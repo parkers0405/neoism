@@ -538,7 +538,58 @@ fn tls_acceptor(cert: &std::path::Path, key: &std::path::Path) -> anyhow::Result
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(tls)))
 }
 
-async fn listen(addr: SocketAddr, origin: Url, operator_key: Digest32, cert: &std::path::Path, key: &std::path::Path, ca: Option<&std::path::Path>, _automatic: bool) -> anyhow::Result<(MobileState, Listener)> {
+fn automatic_state_dir(root: &FsPath, endpoint: &str) -> PathBuf {
+    // Preserve the shipped registry for the default local Agent. Additional
+    // Agent hosts must not contend for its lifetime registry lock.
+    if endpoint == "http://127.0.0.1:4096" {
+        root.to_path_buf()
+    } else {
+        root.join("mobile-hosts").join(URL_SAFE_NO_PAD.encode(digest(endpoint)))
+    }
+}
+
+async fn automatic_listener(mut addr: SocketAddr, mut origin: Url, root: &FsPath) -> anyhow::Result<(TcpListener, Url, Credentials)> {
+    let credentials = Credentials::open(root)?;
+    let port_file = root.join("mobile-device/listen-port");
+    match fs::symlink_metadata(&port_file) {
+        Ok(_) => {
+            check_private(&port_file, false)?;
+            if let Ok(port) = fs::read_to_string(&port_file)?.trim().parse::<u16>() {
+                if port != 0 { addr.set_port(port); }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    let listener = match TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            // Let the OS reserve a free port atomically, on the same private IP.
+            addr.set_port(0);
+            TcpListener::bind(addr).await?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let port = listener.local_addr()?.port();
+    origin.set_port(Some(port)).map_err(|_| anyhow::anyhow!("invalid mobile origin"))?;
+    use std::io::Write;
+    let tmp = port_file.with_file_name(format!(".{}.port", Uuid::new_v4()));
+    let result = (|| -> anyhow::Result<()> {
+        let mut file = private_options().write(true).create_new(true).open(&tmp)?;
+        #[cfg(windows)]
+        crate::windows_acl::harden_owner_only(&tmp)?;
+        writeln!(file, "{port}")?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &port_file)?;
+        Ok(())
+    })();
+    if result.is_err() { let _ = fs::remove_file(tmp); }
+    result?;
+    Ok((listener, origin, credentials))
+}
+
+async fn listen(addr: SocketAddr, origin: Url, operator_key: Digest32, cert: &std::path::Path, key: &std::path::Path, ca: Option<&std::path::Path>, automatic: bool) -> anyhow::Result<(MobileState, Listener)> {
     let endpoint = agent::configured_agent_server();
     anyhow::ensure!(agent::mobile::local_endpoint(&endpoint), "mobile chat requires the local Agent endpoint");
     let ca = ca.map(|path| -> anyhow::Result<_> {
@@ -548,26 +599,32 @@ async fn listen(addr: SocketAddr, origin: Url, operator_key: Digest32, cert: &st
         Ok(encoded)
     }).transpose()?;
     let acceptor = Arc::new(parking_lot::RwLock::new(tls_acceptor(cert, key)?));
-    let listener = TcpListener::bind(addr).await?;
+    let (listener, origin, credentials) = if automatic {
+        let root = automatic_state_dir(&crate::persistence::resolve_state_dir(None), &endpoint);
+        automatic_listener(addr, origin, &root).await?
+    } else {
+        (TcpListener::bind(addr).await?, origin, Credentials::open_default()?)
+    };
+    let addr = listener.local_addr()?;
     let state = MobileState {
         ca,
         origin, name: gethostname::gethostname().to_string_lossy().into_owned(),
         operator_key, agent_endpoint: endpoint,
-        credentials: Arc::new(Mutex::new(Credentials::open_default()?)), sessions: Arc::new(Semaphore::new(32)),
+        credentials: Arc::new(Mutex::new(credentials)), sessions: Arc::new(Semaphore::new(32)),
     };
     let app = phone_router(state.clone());
     let connections = Arc::new(Semaphore::new(64));
     tracing::info!(%addr, "mobile device HTTPS listener ready");
     let task = tokio::spawn(async move {
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        let _renewal = _automatic.then(|| {
+        let _renewal = automatic.then(|| {
             let acceptor = acceptor.clone();
             Listener(tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
                     let renewal: anyhow::Result<_> = async {
                         let cfg = provision::provision().await?;
-                        anyhow::ensure!(cfg.addr == addr, "Tailscale node address changed");
+                        anyhow::ensure!(cfg.addr.ip() == addr.ip(), "Tailscale node address changed");
                         tls_acceptor(&cfg.cert, &cfg.key)
                     }.await;
                     match renewal {
@@ -607,6 +664,44 @@ mod tests {
     use futures::{SinkExt, StreamExt};
     use serde_json::{json, Value};
     use tokio_tungstenite::{connect_async, tungstenite::{client::IntoClientRequest, Error, Message as Frame}};
+
+    #[tokio::test]
+    async fn automatic_hosts_share_no_port_or_registry_and_restore_pairing() {
+        let root = tempfile::tempdir().unwrap();
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = occupied.local_addr().unwrap();
+        let origin = https_origin(&format!("https://{addr}")).unwrap();
+        let mut hosts: Vec<(SocketAddr, TcpListener, Credentials, String)> = Vec::new();
+        // All hosts ask for the same occupied port, as happens with Tailscale
+        // Serve/Funnel or another daemon. They must remain live concurrently.
+        for i in 0..8 {
+            let host_root = automatic_state_dir(root.path(), &format!("http://127.0.0.1:{}", 4096 + i));
+            let (listener, origin, mut credentials) = automatic_listener(addr, origin.clone(), &host_root).await.unwrap();
+            let actual = listener.local_addr().unwrap();
+            assert_ne!(actual.port(), addr.port());
+            assert_eq!(origin.port(), Some(actual.port()));
+            assert!(hosts.iter().all(|(a, _, _, _)| a != &actual));
+            let now = Instant::now();
+            let code = credentials.mint("", now).unwrap();
+            let token = credentials.claim(&code, "phone".into(), "", now).unwrap();
+            hosts.push((actual, listener, credentials, token));
+        }
+        let (actual, listener, credentials, token) = hosts.remove(0);
+        drop(listener);
+        drop(credentials);
+        let host_root = automatic_state_dir(root.path(), "http://127.0.0.1:4096");
+        let (listener, restored_origin, credentials) = automatic_listener(addr, origin.clone(), &host_root).await.unwrap();
+        assert_eq!(listener.local_addr().unwrap(), actual);
+        assert_eq!(restored_origin.port(), Some(actual.port()));
+        assert!(credentials.authenticate(&token).is_some());
+        assert!(hosts.iter().all(|(_, _, credentials, _)| credentials.authenticate(&token).is_none()));
+        drop(credentials);
+        // If the saved port is taken while stopped, keep the device identity
+        // and advertise the replacement port rather than failing to pair.
+        let (_replacement, updated_origin, credentials) = automatic_listener(addr, origin, &host_root).await.unwrap();
+        assert_ne!(updated_origin.port(), restored_origin.port());
+        assert!(credentials.authenticate(&token).is_some());
+    }
 
     pub(super) fn state() -> MobileState {
         MobileState {

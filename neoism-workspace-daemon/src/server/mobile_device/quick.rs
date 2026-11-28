@@ -50,7 +50,7 @@ async fn quick_invite(State(control): State<Control>, peer: Option<ConnectInfo<S
         Err(error) => {
             tracing::warn!(%error, "phone pairing unavailable");
             let hint = if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) {
-                "The private phone port is already in use. Close the other phone host, then try again."
+                "Could not allocate a private phone port. Try again once a local port is available."
             } else {
                 "Could not start private phone access. Make sure Tailscale is installed and connected on this computer, then try again."
             };

@@ -8,10 +8,8 @@ async fn fixture() -> (AppState, SessionInfo, Arc<NativeProjector>, PathBuf) {
 async fn fixture_with_skip_permissions(skip: bool) -> (AppState, SessionInfo, Arc<NativeProjector>, PathBuf) {
     let directory = std::env::temp_dir().join(format!("neoism-native-projection-{}", Id::ascending(IdKind::Event)));
     std::fs::create_dir_all(&directory).unwrap();
-    if skip {
-        std::fs::create_dir_all(directory.join(".agent")).unwrap();
-        std::fs::write(directory.join(".agent/agent.json"), r#"{"dangerouslySkipPermissions":true}"#).unwrap();
-    }
+    std::fs::create_dir_all(directory.join(".agent")).unwrap();
+    std::fs::write(directory.join(".agent/agent.json"), json!({"dangerouslySkipPermissions": skip}).to_string()).unwrap();
     let state = AppState::open_database(directory.join("agent.sqlite3")).await.unwrap();
     let mut session = crate::session_routes::create_session_in_directory(&state, directory.to_str().unwrap(),
         CreateSessionRequest { parent_id: None, title: Some("Native projection test".into()),
@@ -93,6 +91,12 @@ async fn mixed_stream_seals_boundaries_and_preserves_background_tools() {
 #[tokio::test]
 async fn native_children_are_persistent_noncontrollable_scopes() {
     let (state, session, projector, directory) = fixture().await;
+    // Built-in children share the session store but carry no external-agent metadata.
+    let plain_child = crate::session_routes::create_session_in_directory(&state, &session.directory,
+        CreateSessionRequest { parent_id: Some(session.id.clone()), title: Some("Built-in child".into()),
+            agent: None, model: None, permission: None, workspace_id: None,
+            external_provider: None, external_options: None }, BTreeMap::new()).await.unwrap();
+    assert!(!plain_child.extra.contains_key("externalAgent"));
     projector.apply(&json!({"type":"conversation.updated","sessionId":"real-root"})).await.unwrap();
     let native = json!({"id":"real-child-scope","parentId":"real-root","parentToolCallId":"spawn-1","title":"Investigate"});
     projector.apply(&json!({"type":"text.delta","scope":native,"id":"text","text":"child output"})).await.unwrap();
@@ -101,13 +105,18 @@ async fn native_children_are_persistent_noncontrollable_scopes() {
         data.children["real-child-scope"].session.id.clone()
     };
     let child = state.inner.store.get_session(child_id.as_str()).await.unwrap().unwrap();
+    assert_ne!(child.id, plain_child.id);
     assert_eq!(child.parent_id, Some(session.id.clone()));
     let metadata = &child.extra["externalAgent"];
     assert_eq!(metadata["nested"], true);
     assert_eq!(metadata["nativeProjection"], true);
     assert!(metadata.get("nativeSessionId").is_none(), "scope IDs must not become resumable IDs");
     assert!(!ExternalRuntime::Codex.owns_session(&child));
+    projector.apply(&json!({"type":"text.completed","id":"verdict","text":"Final verdict"})).await.unwrap();
     projector.finish("completed").await.unwrap();
+    let messages = state.inner.store.list_messages(session.id.as_str()).await.unwrap();
+    assert!(messages.iter().flat_map(|message| &message.parts)
+        .any(|part| matches!(part, Part::Text(text) if text.text == "Final verdict")));
     assert!(projector.has_background_work().await);
     projector.apply(&json!({"type":"child.updated","scope":native,"status":"completed"})).await.unwrap();
     assert!(!projector.has_background_work().await);

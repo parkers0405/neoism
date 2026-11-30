@@ -318,6 +318,14 @@ async fn execute_stateful_tool_call(
     progress: Option<crate::tool_composition::ProgressSink>,
 ) -> Result<Option<tool::ToolExecutionResult>, String> {
     match tool_name {
+        "workflow" if input == json!({"action": "current"}) => {
+            crate::ensure_tool_permission(permissions, "workflow", "*")?;
+            Ok(Some(tool::ToolExecutionResult {
+                title: "Current conversation".into(),
+                output: json!({"sessionId": session_id}).to_string(),
+                metadata: None,
+            }))
+        }
         "workflow" => crate::workflow::agent_tool(state, directory, permissions, input)
             .await
             .map(Some),

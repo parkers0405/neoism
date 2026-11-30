@@ -180,6 +180,8 @@ impl ProviderPlatform {
                 let providers = self.catalog.providers().await?;
                 let attempt_id = opaque_attempt_id();
                 let expires_at = crate::now_millis().saturating_add(10 * 60 * 1000);
+                let connection_id = input.connection_id.or(request.connection_id);
+                let target_auth = self.auth.scoped(scope.clone(), connection_id.clone());
                 let mut authorization: Option<ProviderAuthAuthorization> =
                     crate::provider_auth::authorize(
                         &provider_id,
@@ -187,7 +189,7 @@ impl ProviderPlatform {
                         &input.method,
                         &input.inputs,
                         &providers,
-                        &auth,
+                        &target_auth,
                         &self.oauth,
                     )
                     .await?;
@@ -200,7 +202,7 @@ impl ProviderPlatform {
                             provider_id: provider_id.clone(),
                             scope,
                             hosted: request.hosted,
-                            connection_id: input.connection_id,
+                            connection_id,
                             label: input.label,
                             expires_at,
                         },

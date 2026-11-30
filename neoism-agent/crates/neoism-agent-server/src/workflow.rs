@@ -14,8 +14,9 @@ use chrono::{
 use chrono_tz::Tz;
 use croner::{errors::CronError, Cron};
 use neoism_agent_core::{
-    event_type, CreateSessionRequest, EventPayload, Id, IdKind, ModelRef,
-    PermissionAction, PermissionRule, PromptPart, PromptRequest,
+    event_type, CreateSessionRequest, CreatedTime, EventPayload, Id, IdKind, MessageInfo,
+    MessageWithParts, ModelRef, Part, PermissionAction, PermissionRule, PromptPart, PromptRequest,
+    SessionInfo, TextPart, UserMessage,
 };
 use notify::{RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,7 @@ const CLOCK_SAFETY_WAKE: Duration = Duration::from_secs(60 * 60);
 const SCHEDULED_SHELL: &str = "scheduledShell";
 const SCHEDULED_COMPOSE: &str = "scheduledCompose";
 const MANUAL_COMPOSE: &str = "manualCompose";
+pub(crate) const WORKFLOW_WAKE_MESSAGE_PREFIX: &str = "msg_workflow_wake_";
 
 fn scheduled_direct_trigger(trigger: &str) -> bool {
     matches!(trigger, SCHEDULED_SHELL | SCHEDULED_COMPOSE)
@@ -55,6 +57,8 @@ pub(crate) struct WorkflowDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) directory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) conversation: Option<WorkflowConversation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) skill: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) agent: Option<String>,
@@ -66,6 +70,31 @@ pub(crate) struct WorkflowDefinition {
     pub(crate) retry: WorkflowRetryPolicy,
     #[serde(default)]
     pub(crate) concurrency: WorkflowConcurrencyPolicy,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WorkflowConversation {
+    mode: WorkflowConversationMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notify_on: Vec<WorkflowConversationNotice>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum WorkflowConversationMode {
+    New,
+    Existing,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum WorkflowConversationNotice {
+    Started,
+    Completed,
+    Failed,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -139,12 +168,20 @@ struct WorkflowDefinitionPatch {
     schedule: Option<WorkflowSchedule>,
     prompt: Option<String>,
     directory: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_conversation_patch")]
+    conversation: Option<Option<WorkflowConversation>>,
     skill: Option<Option<String>>,
     agent: Option<Option<String>>,
     model: Option<Option<ModelRef>>,
     permissions: Option<Option<BTreeMap<String, WorkflowPermission>>>,
     retry: Option<WorkflowRetryPolicy>,
     concurrency: Option<WorkflowConcurrencyPolicy>,
+}
+
+fn deserialize_conversation_patch<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<WorkflowConversation>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1483,6 +1520,9 @@ pub(crate) async fn workflow_update(
         if let Some(directory) = patch.directory {
             value.directory = directory;
         }
+        if let Some(conversation) = patch.conversation {
+            value.conversation = conversation;
+        }
         if let Some(skill) = patch.skill {
             value.skill = skill;
         }
@@ -2129,6 +2169,21 @@ fn validate_definition(definition: &WorkflowDefinition) -> anyhow::Result<()> {
     }
     if definition.name.trim().is_empty() {
         bail!("name must not be empty");
+    }
+    if let Some(conversation) = &definition.conversation {
+        if definition.action.is_some() || definition.schedule.frequency.eq_ignore_ascii_case("event") {
+            bail!("conversation is only supported for ordinary prompt workflows");
+        }
+        if let Some(id) = &conversation.session_id {
+            Id::parse(IdKind::Session, id.clone()).context("invalid conversation.sessionId")?;
+        } else if conversation.mode == WorkflowConversationMode::Existing || !conversation.notify_on.is_empty() {
+            bail!("conversation.sessionId is required for existing mode or notifications");
+        }
+        if conversation.mode == WorkflowConversationMode::Existing
+            && (definition.directory.is_some() || definition.permissions.is_some() || definition.agent.is_some() || definition.model.is_some())
+        {
+            bail!("existing conversation mode uses the chat's directory, agent and model and does not accept workflow permissions");
+        }
     }
     if let Some(action) = &definition.action {
         action.validate_workflow_action()?;
@@ -3012,6 +3067,7 @@ async fn execute_prompt_run(state: AppState, projection: WorkflowProjection, mut
             {
                 Ok(updated) => publish_terminal = updated,
                 Err(error) => {
+                    publish_terminal = false;
                     tracing::error!(%error, run_id = %run.id, "failed to finish workflow run")
                 }
             }
@@ -3046,6 +3102,7 @@ async fn execute_prompt_run(state: AppState, projection: WorkflowProjection, mut
                         tracing::warn!(run_id = %run.id, "workflow failure was already finalized");
                     }
                     Err(store_error) => {
+                        publish_terminal = false;
                         tracing::error!(error = %store_error, run_id = %run.id, "failed to schedule workflow retry")
                     }
                 }
@@ -3064,6 +3121,7 @@ async fn execute_prompt_run(state: AppState, projection: WorkflowProjection, mut
                 {
                     Ok(updated) => publish_terminal = updated,
                     Err(store_error) => {
+                        publish_terminal = false;
                         tracing::error!(error = %store_error, run_id = %run.id, "failed to record workflow failure")
                     }
                 }
@@ -3072,6 +3130,94 @@ async fn execute_prompt_run(state: AppState, projection: WorkflowProjection, mut
     }
     if publish_terminal {
         publish_run(&state, &run);
+        let notice = if run.error.is_some() {
+            WorkflowConversationNotice::Failed
+        } else {
+            WorkflowConversationNotice::Completed
+        };
+        send_conversation_notice(&state, &projection, &run, notice).await;
+    }
+}
+
+async fn conversation_target(
+    state: &AppState,
+    projection: &WorkflowProjection,
+    id: &str,
+) -> Result<SessionInfo, ApiError> {
+    let root = FsPath::new(&projection.workspace_root);
+    if state.services().hosted
+        || state.services().workspace_worker.is_some()
+        || !FsPath::new(&projection.source_path).starts_with(root)
+        || workflow_source_is_global(state.services(), &projection.workspace_root, &projection.source_path)
+    {
+        return Err(ApiError::forbidden("Conversation targets require a local workspace workflow"));
+    }
+    let session = state.inner.store.get_session(id).await?
+        .filter(|session| crate::caller::session_tenant(session) == "local"
+            && session.parent_id.is_none() && session.time.archived.is_none())
+        .ok_or_else(|| ApiError::not_found("Workflow conversation not found in this workspace"))?;
+    let directory = crate::windows_process::canonicalize_path(FsPath::new(&session.directory))
+        .map_err(|_| ApiError::not_found("Workflow conversation directory is unavailable"))?;
+    if !directory.starts_with(root) {
+        return Err(ApiError::not_found("Workflow conversation not found in this workspace"));
+    }
+    Ok(session)
+}
+
+async fn send_conversation_notice(
+    state: &AppState,
+    projection: &WorkflowProjection,
+    run: &WorkflowRun,
+    notice: WorkflowConversationNotice,
+) {
+    let Some(conversation) = &projection.definition.conversation else { return };
+    let Some(id) = conversation.session_id.as_deref().filter(|_| conversation.notify_on.contains(&notice)) else { return };
+    let result = async {
+        let session = conversation_target(state, projection, id).await?;
+        let status = match notice {
+            WorkflowConversationNotice::Started => "started",
+            WorkflowConversationNotice::Completed => "completed",
+            WorkflowConversationNotice::Failed => "failed",
+        };
+        let mut text = format!("Workflow \"{}\" {status} (attempt {}).", projection.definition.name, run.attempt);
+        if let Some(source_id) = run.session_id.as_deref().filter(|source_id| *source_id != id) {
+            text.push_str(&format!(" Run chat: `{source_id}`."));
+        }
+        let message_id = Id::ascending(IdKind::Message);
+        let part = Part::Text(TextPart {
+            id: Id::ascending(IdKind::Part),
+            session_id: session.id.clone(),
+            message_id: message_id.clone(),
+            text,
+            synthetic: None,
+            time: None,
+        });
+        let message = MessageWithParts {
+            info: MessageInfo::User(UserMessage {
+                id: message_id,
+                session_id: session.id,
+                time: CreatedTime { created: now_millis() },
+                agent: session.agent.unwrap_or_default(),
+                model: session.model.as_ref().map(crate::model_selection::user_model_from_model_ref)
+                    .unwrap_or_else(crate::model_selection::default_user_model),
+                system: None,
+                tools: None,
+                author: Some("Neoism Workflow".into()),
+            }),
+            parts: vec![part.clone()],
+        };
+        state.append_message_with_event(id, &message, EventPayload::new(
+            event_type::MESSAGE_UPDATED, json!({"sessionID": id, "info": message.info}),
+        )).await?;
+        let mut part = serde_json::to_value(part).map_err(anyhow::Error::from)?;
+        part["role"] = json!("user");
+        part["author"] = json!("Neoism Workflow");
+        state.publish(EventPayload::new(event_type::MESSAGE_PART_UPDATED,
+            json!({"sessionID": id, "part": part, "time": now_millis()})));
+        Ok::<(), ApiError>(())
+    }.await;
+    if let Err(error) = result {
+        tracing::warn!(%error, run_id = %run.id, "failed to deliver workflow conversation notice");
     }
 }
 
@@ -3108,8 +3254,26 @@ async fn execute_run_inner(
     extra.insert("workflowActivationID".to_string(), json!(run.activation_id));
     extra.insert("workflowScheduledAt".to_string(), json!(run.scheduled_at));
     extra.insert("workflowTrigger".to_string(), json!(run.trigger));
-    let execution_directory = if epoch.is_some() { projection.workspace_root.clone() }
-        else { workflow_execution_directory(state.services(), projection)? };
+    let wake = projection.definition.conversation.as_ref()
+        .filter(|conversation| conversation.mode == WorkflowConversationMode::Existing);
+    let target = if let Some(conversation) = wake {
+        let id = conversation.session_id.as_deref()
+            .ok_or_else(|| ApiError::bad_request("Missing conversation.sessionId"))?;
+        let session = conversation_target(state, projection, id).await?;
+        if session.extra.contains_key("externalAgent") {
+            return Err(ApiError::bad_request("Workflow wakes require a built-in Neoism chat"));
+        }
+        Some(session)
+    } else {
+        None
+    };
+    let execution_directory = if let Some(session) = &target {
+        session.directory.clone()
+    } else if epoch.is_some() {
+        projection.workspace_root.clone()
+    } else {
+        workflow_execution_directory(state.services(), projection)?
+    };
     let plugins = state.plugin_snapshot(&execution_directory).await;
     if !crate::plugins::enabled(&plugins, neoism_agent_builtins::plugin::workflows::ID) {
         return Err(ApiError::not_found(
@@ -3117,22 +3281,26 @@ async fn execute_run_inner(
         ));
     }
     extra.insert("workflowDirectory".to_string(), json!(execution_directory));
-    let session = crate::session_routes::create_session_in_directory(
-        state,
-        &execution_directory,
-        CreateSessionRequest {
-            parent_id: None,
-            title: Some(projection.definition.name.clone()),
-            agent: projection.definition.agent.clone(),
-            model: projection.definition.model.clone(),
-            permission: projection.definition.effective_permission_rules(),
-            workspace_id: None,
-            external_provider: None,
-            external_options: None,
-        },
-        extra,
-    )
-    .await?;
+    let session = if let Some(session) = target {
+        session
+    } else {
+        crate::session_routes::create_session_in_directory(
+            state,
+            &execution_directory,
+            CreateSessionRequest {
+                parent_id: None,
+                title: Some(projection.definition.name.clone()),
+                agent: projection.definition.agent.clone(),
+                model: projection.definition.model.clone(),
+                permission: projection.definition.effective_permission_rules(),
+                workspace_id: None,
+                external_provider: None,
+                external_options: None,
+            },
+            extra,
+        )
+        .await?
+    };
     let started = state
         .inner
         .store
@@ -3147,10 +3315,15 @@ async fn execute_run_inner(
     run.started_at = Some(now_millis());
     run.session_id = Some(session.id.to_string());
     publish_run(state, run);
-    let message_key = format!("{}:{}", run.activation_id, run.scheduled_at);
+    let message_key = if wake.is_some() {
+        run.id.clone()
+    } else {
+        format!("{}:{}", run.activation_id, run.scheduled_at)
+    };
     let digest = format!("{:x}", Sha256::digest(message_key.as_bytes()));
+    let prefix = if wake.is_some() { WORKFLOW_WAKE_MESSAGE_PREFIX } else { "msg_workflow_" };
     let message_id =
-        Id::parse(IdKind::Message, format!("msg_workflow_{}", &digest[..24]))
+        Id::parse(IdKind::Message, format!("{prefix}{}", &digest[..24]))
             .map_err(|error| ApiError::internal(error.to_string()))?;
     // Fence again at prompt admission after session creation. Serialize the check
     // and admission against Pause/Activate and ordinary reconciliation.
@@ -3161,6 +3334,7 @@ async fn execute_run_inner(
         }
         epoch.map(|_| guard)
     } else { None };
+    send_conversation_notice(state, projection, run, WorkflowConversationNotice::Started).await;
     crate::append_prompt(
         state,
         session.id.as_str(),
@@ -3171,7 +3345,7 @@ async fn execute_run_inner(
             no_reply: false,
             system: None,
             tools: None,
-            author: None,
+            author: wake.map(|_| "Neoism Workflow".into()),
             parts: vec![PromptPart::Text { text: prompt }],
         },
         true,
@@ -3808,6 +3982,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[tokio::test]
+    async fn conversation_routing_round_trips_and_posts_only_selected_notices() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let directory = workspace.to_str().unwrap();
+        let state = AppState::open_database(workspace.join("state.sqlite3")).await.unwrap();
+        let chat = crate::session_routes::create_session_in_directory(
+            &state, directory, CreateSessionRequest {
+                parent_id: None, title: Some("Inbox".into()), agent: None, model: None,
+                permission: None, workspace_id: None, external_provider: None, external_options: None,
+            }, BTreeMap::new(),
+        ).await.unwrap();
+        let path = workspace.join(".agent/workflows/report.md");
+        let markdown = |routing: &str| format!(
+            "---\nid: report\nname: Report\nschedule: {{ frequency: daily }}\n{routing}\n---\nReview the workspace.\n"
+        );
+        assert!(parse_source_text(&path, &markdown("conversation: { mode: existing }")).is_err());
+        let existing = markdown(&format!("conversation: {{ mode: existing, sessionId: {} }}", chat.id));
+        assert!(parse_source_text(&path, &existing).is_ok());
+        assert!(parse_source_text(&path, &existing.replace("\n---\nReview", "\npermissions: { bash: allow }\n---\nReview")).is_err());
+        let source = parse_source_text(&path, &markdown(&format!(
+            "conversation: {{ mode: new, sessionId: {}, notifyOn: [completed] }}", chat.id,
+        ))).unwrap();
+        let rendered = workflow_markdown(&source.definition).unwrap();
+        let parsed = parse_source_text(&path, std::str::from_utf8(&rendered).unwrap()).unwrap();
+        let mut projection = ensure_projection(&state, directory.into(), parsed, false).await.unwrap();
+        let run = claim_manual_run(&state, &projection).await.unwrap();
+        send_conversation_notice(&state, &projection, &run, WorkflowConversationNotice::Started).await;
+        send_conversation_notice(&state, &projection, &run, WorkflowConversationNotice::Completed).await;
+        projection.workspace_root = workspace.join("other").display().to_string();
+        assert!(conversation_target(&state, &projection, chat.id.as_str()).await.is_err());
+        let messages = state.inner.store.list_context_messages(chat.id.as_str()).await.unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(&messages[0].parts[..], [Part::Text(part)] if part.text.contains("completed")));
+    }
+
     #[cfg(unix)]
     const SHELL_SOURCE: &str = "---\nid: shell-test\nname: Shell test\nschedule:\n  date: 2099-09-15\n  time: '09:30'\naction:\n  kind: shell\n  command: |\n    printf '%s\\n' \"$PWD\"\n    printf '%4100s' x\n    printf 'oops' >&2\n    exit 7\n---\n";
 
@@ -4235,6 +4445,7 @@ mod tests {
             active: false,
             prompt: "Run".to_string(),
             action: None,
+            conversation: None,
             directory: None,
             schedule: schedule("daily"),
             skill: None,
@@ -4313,6 +4524,7 @@ mod tests {
             schedule: one_time.clone(),
             prompt: "Run".to_string(),
             action: None,
+            conversation: None,
             directory: None,
             skill: None,
             agent: None,
@@ -4351,6 +4563,7 @@ mod tests {
                 schedule: schedule("daily"),
                 prompt: "Run".to_string(),
                 action: None,
+                conversation: None,
                 directory: Some("packages/app".to_string()),
                 skill: None,
                 agent: None,
@@ -4409,6 +4622,7 @@ mod tests {
                 schedule: schedule("daily"),
                 prompt: "Run".to_string(),
                 action: None,
+                conversation: None,
                 directory: None,
                 skill: None,
                 agent: None,
@@ -4495,6 +4709,7 @@ mod tests {
                 schedule: schedule("daily"),
                 prompt: "Run once".to_string(),
                 action: None,
+                conversation: None,
                 directory: None,
                 skill: None,
                 agent: None,
@@ -4886,6 +5101,7 @@ mod tests {
             schedule: schedule("daily"),
             prompt: "Run".into(),
             action: None,
+            conversation: None,
             directory: None,
             skill: None,
             agent: None,

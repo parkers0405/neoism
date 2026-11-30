@@ -2,6 +2,12 @@
 
 All notable user-facing changes to Neoism are documented here.
 
+## [0.7.174] - 2026-11-30
+
+- Scheduled workflows can continue an existing conversation and post run updates.
+- Updates ChatGPT provider sign-in, external-agent transcripts, and context compaction.
+- Improves phone pairing and reconnects, mobile chat controls, and frame pacing on ProMotion displays.
+
 ## [0.7.173] - 2026-11-25
 
 - Pair Neoism Mobile with a Windows or Linux desktop over Tailscale using the same short-lived QR flow as macOS.

@@ -78,6 +78,10 @@ pub(crate) async fn append_prompt_admission(
         return Err(ApiError::conflict("Agent is shutting down"));
     }
     let restarting = admission.is_some_and(|(id, _, _)| id.starts_with("restart:"));
+    // The message ID survives restart recovery, so a recovered wake is still text-only.
+    let workflow_wake = request.message_id.as_ref().is_some_and(|id| {
+        id.as_str().starts_with(crate::workflow::WORKFLOW_WAKE_MESSAGE_PREFIX)
+    });
     let mut recovery_request = request.clone();
     let queued_request = admission.map(|_| request.clone());
     let admission_guard = state
@@ -92,6 +96,9 @@ pub(crate) async fn append_prompt_admission(
         .await?
         .ok_or_else(|| ApiError::not_found("Session not found"))?;
     if crate::external_agent::root_runtime(&info).is_some() {
+        if workflow_wake {
+            return Err(ApiError::bad_request("Workflow wakes require a built-in Neoism chat"));
+        }
         drop(admission_guard);
         let result = crate::external_agent::append_external_root_prompt(
             state,
@@ -141,10 +148,11 @@ pub(crate) async fn append_prompt_admission(
             &info.directory,
         )
         .await?;
-    let goals_enabled = crate::agent_tool_registry::plugin_present(
-        &workspace.snapshot,
-        neoism_agent_builtins::plugin::goals::ID,
-    );
+    let goals_enabled = !workflow_wake
+        && crate::agent_tool_registry::plugin_present(
+            &workspace.snapshot,
+            neoism_agent_builtins::plugin::goals::ID,
+        );
     if request
         .parts
         .iter()
@@ -286,7 +294,7 @@ pub(crate) async fn append_prompt_admission(
         }
     }
     let should_generate_model_title =
-        info.parent_id.is_none() && is_default_session_title(&info.title);
+        !workflow_wake && info.parent_id.is_none() && is_default_session_title(&info.title);
     let title_source = should_generate_model_title
         .then(|| title_source_from_parts(&parts))
         .flatten();
@@ -686,12 +694,14 @@ pub(crate) async fn append_prompt_admission(
             MAX_STEPS_REMINDER,
         ));
     }
-    plugin::chat_messages_transform(
-        &plugin_snapshot,
-        &chat_hook_ctx,
-        &mut provider_messages,
-    )
-    .map_err(|error| ApiError::internal(error.to_string()))?;
+    if !workflow_wake {
+        plugin::chat_messages_transform(
+            &plugin_snapshot,
+            &chat_hook_ctx,
+            &mut provider_messages,
+        )
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    }
     let mut tool_permissions = permission::from_config_map(&agent_info.permission);
     // Session-scoped rules (e.g. `subtask_permission`'s `task: deny` written
     // onto every sub-agent session) are appended AFTER the agent config so
@@ -719,10 +729,14 @@ pub(crate) async fn append_prompt_admission(
         tool_permissions.clone(),
         run_system.as_deref(),
         goals_enabled,
+        workflow_wake,
     )
     .await?;
 
     loop {
+        if workflow_wake {
+            break;
+        }
         let steered =
             Box::pin(crate::session_queue::drain_queued_prompts_into_active_run(
                 state,
@@ -830,6 +844,7 @@ pub(crate) async fn append_prompt_admission(
             tool_permissions.clone(),
             run_system.as_deref(),
             goals_enabled,
+            false,
         )
         .await?;
     }
@@ -2851,28 +2866,33 @@ async fn run_assistant_step(
     tool_permissions: Vec<PermissionRule>,
     run_system: Option<&str>,
     goals_enabled: bool,
+    text_only: bool,
 ) -> Result<MessageWithParts, ApiError> {
     let execution = crate::caller::session_execution_policy(state.services(), info);
     let auth = crate::mcp_auth::McpAuthStore::for_session(state.services(), info)
         .map_err(|error| ApiError::forbidden(error.to_string()))?;
     // Catalog preparation can itself wait on an OAuth/stdio server, before a
     // provider stream exists. Stop must release this run at that boundary too.
-    let mut provider_tools = tokio::select! {
-        biased;
-        _ = crate::session_loop::wait_for_cancellation(cancellation.clone()) => {
-            finish_session_run(state, session_id_text, run_id).await;
-            let _ = state.inner.store.finish_run(run_id, "interrupted", None).await;
-            return Err(ApiError::conflict("Session aborted"));
+    let mut provider_tools = if text_only {
+        Vec::new()
+    } else {
+        tokio::select! {
+            biased;
+            _ = crate::session_loop::wait_for_cancellation(cancellation.clone()) => {
+                finish_session_run(state, session_id_text, run_id).await;
+                let _ = state.inner.store.finish_run(run_id, "interrupted", None).await;
+                return Err(ApiError::conflict("Session aborted"));
+            }
+            tools = provider_tools_for_agent(
+                state,
+                &info.directory,
+                plugin_snapshot,
+                &tool_permissions,
+                &reply_model.model_id,
+                &execution,
+                &auth,
+            ) => tools?,
         }
-        tools = provider_tools_for_agent(
-            state,
-            &info.directory,
-            plugin_snapshot,
-            &tool_permissions,
-            &reply_model.model_id,
-            &execution,
-            &auth,
-        ) => tools?,
     };
     if !crate::caller::native_execution_allowed(&crate::caller::session_execution_policy(
         state.services(),
@@ -2916,8 +2936,10 @@ async fn run_assistant_step(
             .map(usable_context_tokens),
         override_tokens,
     );
-    let enabled =
-        policy.enabled() && !auto_compaction_disabled() && override_tokens != Some(0);
+    let enabled = !text_only
+        && policy.enabled()
+        && !auto_compaction_disabled()
+        && override_tokens != Some(0);
     let mut request = build_provider_generation_request(
         state,
         provider,
@@ -2926,7 +2948,7 @@ async fn run_assistant_step(
         provider_messages,
         provider_tools,
         Some(plugin_snapshot),
-        Some(&chat_hook_ctx),
+        (!text_only).then_some(&chat_hook_ctx),
     )
     .await;
     let compact_at_tokens = if enabled && !cancellation.load(Ordering::SeqCst) {
@@ -3032,7 +3054,7 @@ async fn run_assistant_step(
                 provider_tools: &provider_tool_map,
                 tool_permissions: &tool_permissions,
                 plugin_snapshot,
-                max_steps_reached,
+                max_steps_reached: max_steps_reached || text_only,
                 recover_context_overflow: enabled && !compacted,
             },
             request.clone(),

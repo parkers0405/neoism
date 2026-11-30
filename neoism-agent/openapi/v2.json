@@ -7799,6 +7799,36 @@
         },
         "type": "object"
       },
+      "WorkflowConversation": {
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "enum": [
+              "new",
+              "existing"
+            ],
+            "type": "string"
+          },
+          "notifyOn": {
+            "items": {
+              "enum": [
+                "started",
+                "completed",
+                "failed"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sessionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "type": "object"
+      },
       "WorkflowDefinition": {
         "additionalProperties": false,
         "properties": {
@@ -7820,6 +7850,9 @@
           },
           "concurrency": {
             "$ref": "#/components/schemas/WorkflowConcurrencyPolicy"
+          },
+          "conversation": {
+            "$ref": "#/components/schemas/WorkflowConversation"
           },
           "directory": {
             "type": "string"
@@ -7873,6 +7906,16 @@
           },
           "concurrency": {
             "$ref": "#/components/schemas/WorkflowConcurrencyPolicy"
+          },
+          "conversation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowConversation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "directory": {
             "type": [

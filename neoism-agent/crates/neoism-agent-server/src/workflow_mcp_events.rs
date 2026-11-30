@@ -102,6 +102,7 @@ impl Binding {
             || projection.workflow_id != self.workflow
             || self.revision != format!("sha256:{}", projection.source_hash)
             || projection.definition.action.is_some()
+            || projection.definition.conversation.is_some()
             || projection.definition.skill.is_some()
             || projection.definition.agent.is_some()
             || projection.definition.directory.is_some()

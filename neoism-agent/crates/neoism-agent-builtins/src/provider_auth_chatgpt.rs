@@ -66,10 +66,14 @@ async fn authorize_chatgpt_at(
     issuer: String,
     host_id: String,
 ) -> anyhow::Result<ProviderAuthAuthorization> {
-    // Reauthorizing an existing connection must keep the client it registered.
-    let client_id = match auth_store.get(provider_id).await {
-        Ok(Some(AuthInfo::OAuth { client_id, .. })) => client_id,
-        _ => None,
+    // An unscoped lookup resolves the default connection, not the account being added.
+    let client_id = if auth_store.connection_id().is_some() {
+        match auth_store.get(provider_id).await? {
+            Some(AuthInfo::OAuth { client_id, .. }) => client_id,
+            _ => None,
+        }
+    } else {
+        None
     };
     let code_verifier = random_oauth_string(64);
     let state = random_oauth_string(43);
@@ -516,6 +520,38 @@ mod tests {
         assert_eq!(client_id.as_deref(), Some("issued-client"));
         assert!(account_id.is_none());
         assert!(pending.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn adding_an_account_does_not_reuse_the_default_accounts_client() {
+        let path = std::env::temp_dir()
+            .join(format!("neoism-chatgpt-accounts-{}.json", rand::random::<u64>()));
+        let auth_store = AuthStore::from_service(Arc::new(
+            neoism_agent_service_api::LocalProviderCredentialStore::new(path.clone()),
+        ));
+        auth_store.set("openai", AuthInfo::OAuth {
+            access: "access".into(),
+            refresh: "refresh".into(),
+            expires: 0,
+            account_id: None,
+            enterprise_url: None,
+            client_id: Some("personal-client".into()),
+        }).await.unwrap();
+        let accounts = auth_store.service().list(Some("openai"), auth_store.scope()).await.unwrap();
+        let selected = auth_store.scoped(auth_store.scope().clone(), Some(accounts[0].connection_id.clone()));
+        let pending = RwLock::new(std::collections::HashMap::new());
+        for (key, store, expected_client) in [
+            ("add", &auth_store, REGISTRATION_CLIENT_ID),
+            ("reauthorize", &selected, "personal-client"),
+        ] {
+            let authorization = authorize_chatgpt_at(
+                "openai", key, store, &pending, ISSUER.into(), "urn:uuid:test-host".into(),
+            ).await.unwrap();
+            let query = parse_query(authorization.url.split_once('?').unwrap().1);
+            assert_eq!(query["client_id"], expected_client);
+            assert_eq!(query.contains_key("agent_name_hint"), key == "add");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

@@ -236,7 +236,7 @@ impl NativeProjector {
         };
         let existing = state.inner.store.list_sessions().await.map_err(|e| e.to_string())?
             .into_iter().find(|session| {
-                let meta = &session.extra["externalAgent"];
+                let Some(meta) = session.extra.get("externalAgent") else { return false; };
                 session.parent_id.as_ref() == Some(&parent.id)
                     && meta["runtime"] == self.runtime.native_driver_id()
                     && meta["nativeProjection"] == true

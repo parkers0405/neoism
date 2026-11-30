@@ -83,11 +83,11 @@ pub fn view(app: &App, id: &str, message: &str, attachments: &[neoism_protocol::
             .child(tail(s, blue).pin(None, None, Some(-3.0 * s), Some(-5.0 * s)))
             .child(body));
     }
-    let (seed, _label) = crate::ui::orb::identity(author, &app.local_name);
+    let (seed, gold) = app.chat_orb_identity(author);
     let orb = ORB * s;
     row().w_full().justify_end().items_end().pb(TAIL_H * s)
         .child(content)
-        .child(row().w(lane).justify_end().child(app.orbs.view(&seed, orb.min(lane * 0.7))))
+        .child(row().w(lane).justify_end().child(app.orbs.view_with_palette(seed, orb.min(lane * 0.7), gold)))
 }
 
 /// A sent reply's quote and its own text: the leading `> ` lines, then the rest.

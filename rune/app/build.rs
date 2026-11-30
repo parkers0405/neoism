@@ -35,6 +35,7 @@ fn build_mobile_qr() {
 
     println!("cargo:rerun-if-changed=native/MobileQR.m");
     println!("cargo:rerun-if-changed=native/MobileDictation.m");
+    println!("cargo:rerun-if-changed=native/MobileHeader.m");
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let target = env::var("TARGET").unwrap();
     let (sdk, frameworks): (&str, &[&str]) = match os.as_str() {
@@ -77,12 +78,14 @@ fn build_mobile_qr() {
     let mut archive = Command::new("xcrun");
     archive.args(["--sdk", sdk, "ar", "crs"]).arg(out.join("libNeoismMobileQR.a")).arg(object);
     if os == "ios" {
-        let object = out.join("MobileDictation.o");
-        let status = Command::new("xcrun").args(["--sdk", sdk, "clang", "-target", &clang_target, "-isysroot", sdk_path.trim(),
-            "-fobjc-arc", "-fblocks", "-O2", "-c", "native/MobileDictation.m", "-o"])
-            .arg(&object).status().expect("dictation requires Apple clang");
-        assert!(status.success(), "native dictation compilation failed");
-        archive.arg(object);
+        for name in ["MobileDictation", "MobileHeader"] {
+            let object = out.join(format!("{name}.o"));
+            let status = Command::new("xcrun").args(["--sdk", sdk, "clang", "-target", &clang_target, "-isysroot", sdk_path.trim(),
+                "-fobjc-arc", "-fblocks", "-O2", "-c", &format!("native/{name}.m"), "-o"])
+                .arg(&object).status().expect("native mobile UI requires Apple clang");
+            assert!(status.success(), "native {name} compilation failed");
+            archive.arg(object);
+        }
     }
     let status = archive.status().expect("could not archive native mobile code");
     assert!(status.success(), "native QR scanner archive failed");

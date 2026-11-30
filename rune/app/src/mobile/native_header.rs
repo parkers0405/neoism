@@ -1,0 +1,50 @@
+//! UIKit owns the glass and hit testing; Rune owns the control row and the chat actions.
+use super::{App, HEADER_BUTTON, HEADER_HEIGHT, HEADER_INSET, Sidebar, native_header_visible};
+use std::{cell::{Cell, RefCell}, ffi::c_void};
+
+unsafe extern "C" {
+    fn neoism_mobile_header_attach(view: *mut c_void, press: extern "C" fn(bool), size: f32, inset: f32, top: f32);
+    fn neoism_mobile_header_update(visible: bool, history_open: bool, dark: bool) -> bool;
+}
+
+thread_local! {
+    static WAKE: RefCell<Option<rune::Waker>> = const { RefCell::new(None) };
+    static ACTION: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+pub(super) fn attach(window: &rune::WindowHandle) {
+    let _ = window.with_raw_handle(|handle| {
+        if let rune::raw_window_handle::RawWindowHandle::UiKit(handle) = handle.as_raw() {
+            // SAFETY: on_window runs on the UI thread and UIKit retains its own subviews.
+            unsafe { neoism_mobile_header_attach(handle.ui_view.as_ptr(), press, HEADER_BUTTON,
+                HEADER_INSET, (HEADER_HEIGHT - HEADER_BUTTON) / 2.0); }
+        }
+    });
+}
+
+pub(super) fn update(app: &App, history_open: bool) -> bool {
+    // SAFETY: iOS views are committed on the main thread, as are the UIKit actions.
+    let active = unsafe { neoism_mobile_header_update(native_header_visible(app), history_open,
+        crate::ui::theme::is_dark(app.pal.bg)) };
+    if active { WAKE.with(|wake| *wake.borrow_mut() = app.waker.clone()); }
+    active
+}
+
+extern "C" fn press(new_chat: bool) {
+    ACTION.set(Some(new_chat));
+    WAKE.with(|wake| {
+        if let Some(wake) = wake.borrow().as_ref() { wake(); }
+    });
+}
+
+pub(super) fn poll(app: &mut App) -> bool {
+    let Some(new_chat) = ACTION.take() else { return false };
+    if !native_header_visible(app) { return false; }
+    if new_chat {
+        if app.sidebar == Some(Sidebar::Conversations) { return false; }
+        super::new_chat(app);
+    } else {
+        super::toggle_history(app);
+    }
+    true
+}

@@ -402,7 +402,7 @@ fn user_row(app: &App, session_id: &str, session: &super::Session, message: &His
     // A picture's thumbnail arrives after its row: those rows build every time.
     if !message.attachments.is_empty() { return build(); }
     let revision = session.message_versions.get(&message.id).copied().unwrap_or(0);
-    let version = (revision, &message.author, &app.local_name, app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits());
+    let version = (revision, app.chat_orb_identity(message.author.as_deref()), app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits());
     // Keyed as the row is, so the question rail still finds it by `msg:<id>`.
     rune::memo(format!("msg:{}", message.id), version, build)
 }

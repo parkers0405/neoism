@@ -42,6 +42,12 @@ pub(super) struct Native {
     pub(super) frame: Option<crate::platform::win32::CustomFrame>,
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
+#[cfg(target_os = "ios")]
+pub(super) struct Native {
+    pub(super) _present: Option<crate::frame::present_time::metal::LayerHook>,
+    pub(super) pacing: Option<super::ios_pacing::DisplayLink>,
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
 #[derive(Default)]
 pub(super) struct Native;

@@ -288,6 +288,16 @@ impl QueueInterface for MetalQueue {
             value = self.0.stamp(&mut st, &cb, Vec::new());
         }
         let drawable = ProtocolObject::<dyn MTLDrawable>::from_ref(&**drawable);
+        #[cfg(target_os = "ios")]
+        if let Some(submitted) = crate::window::ios_scroll_trace_time() {
+            let handler = block2_metal::RcBlock::new(move |d: std::ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                // SAFETY: Metal passes a live drawable for the duration of the callback.
+                let at = unsafe { d.as_ref() }.presentedTime();
+                eprintln!("[ios-scroll] submitted={submitted:.6} presented={at:.6}");
+            });
+            // SAFETY: Metal copies the handler.
+            unsafe { drawable.addPresentedHandler(block2_metal::RcBlock::as_ptr(&handler)); }
+        }
         gpu_trace(&cb);
         if output.transaction {
             cb.commit();

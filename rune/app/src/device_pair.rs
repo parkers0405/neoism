@@ -22,12 +22,49 @@ impl crate::app::App {
 }
 pub(crate) type Reply<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
+/// Frontend-only snapshot of the desktop's chat author and orb palette.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct ChatProfile {
+    pub author: String,
+    pub gold: bool,
+}
+
+impl ChatProfile {
+    pub(crate) fn valid(&self) -> bool {
+        !self.author.trim().is_empty() && self.author.chars().count() <= 32 && !self.author.chars().any(char::is_control)
+    }
+
+    fn decode(encoded: &str) -> Option<Self> {
+        // One palette byte plus at most 32 four-byte characters.
+        if encoded.len() > 172 { return None; }
+        let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+        let (&palette, author) = bytes.split_first()?;
+        let gold = match palette { b'0' => false, b'1' => true, _ => return None };
+        let profile = Self { author: std::str::from_utf8(author).ok()?.to_owned(), gold };
+        profile.valid().then_some(profile)
+    }
+}
+
+// Keep the daemon invite intact. The profile only travels in the desktop-rendered QR,
+// not in the claim, socket URL or protocol. Older phones can scan the original invite.
+pub(crate) const PROFILE_SUFFIX: &str = "&profile=";
+
+pub(crate) fn with_profile(invite: &str, profile: &ChatProfile) -> Option<String> {
+    if !profile.valid() { return None; }
+    let base = parse(invite).ok()?;
+    if !base.scan_only || base.profile.is_some() { return None; }
+    let data = format!("{}{}", u8::from(profile.gold), profile.author);
+    let qr = format!("{}{PROFILE_SUFFIX}{}", invite.trim(), URL_SAFE_NO_PAD.encode(data));
+    (qr.len() <= 8192).then_some(qr)
+}
+
 pub(crate) struct Invite {
     pub origin: url::Url,
     pub code: String,
     pub name: String,
     pub ca: Option<String>,
     pub scan_only: bool,
+    pub profile: Option<ChatProfile>,
 }
 
 pub(crate) fn is_device_link(input: &str) -> bool { input.trim().starts_with("neoism://device") }
@@ -41,6 +78,7 @@ pub(crate) fn parse(input: &str) -> Result<Invite, String> {
         || !url.username().is_empty() || url.password().is_some() || url.port().is_some() || url.fragment().is_some()
     { return Err(invalid()); }
     let (mut origin, mut code, mut name, mut ca) = (None, None, None, None);
+    let mut profile = None;
     let mut scan_only = false;
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
@@ -49,6 +87,7 @@ pub(crate) fn parse(input: &str) -> Result<Invite, String> {
             "code" if code.is_none() => code = Some(value.into_owned()),
             "name" if name.is_none() => name = Some(value.into_owned()),
             "ca" if ca.is_none() => { decode_ca(&value)?; ca = Some(value.into_owned()); }
+            "profile" if profile.is_none() => profile = Some(ChatProfile::decode(&value).ok_or_else(invalid)?),
             _ => return Err(invalid()),
         }
     }
@@ -59,7 +98,8 @@ pub(crate) fn parse(input: &str) -> Result<Invite, String> {
     let code = code.filter(|s| !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))).ok_or_else(invalid)?;
     let name = name.filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
         .unwrap_or_else(|| origin.host_str().unwrap_or("Computer").to_owned());
-    Ok(Invite { origin, code, name, ca, scan_only })
+    if profile.is_some() && !scan_only { return Err(invalid()); }
+    Ok(Invite { origin, code, name, ca, scan_only, profile })
 }
 
 /// Only display the local daemon's sanitized diagnostic, not arbitrary upstream HTML or bodies.
@@ -162,11 +202,36 @@ mod tests {
         assert_eq!(invite.origin.host_str(), Some("mac.example"));
         assert_eq!(invite.name, "Studio");
         assert!(!invite.scan_only);
+        assert_eq!(invite.profile, None);
         assert!(parse(&format!("{good}&v=2")).unwrap().scan_only);
         for version in ["2&v=2", "", "3"] { assert!(parse(&format!("{good}&v={version}")).is_err()); }
         assert!(parse(&good.replace("https", "http")).is_err());
         assert!(parse(&format!("{good}&code=987654")).is_err());
         assert!(parse(&format!("{good}&ca=invalid")).is_err());
         assert!(parse(&good.replace("mac.example", "user%40mac.example")).is_err());
+    }
+
+    #[test]
+    fn profile_qr_round_trips_exact_identity_without_changing_the_pinned_invite() {
+        let base = include_str!("../fixtures/device-v2-qr.txt").trim();
+        let legacy = parse(base).unwrap();
+        for (author, gold) in [("Párker + %".into(), true), ("🌙".repeat(32), false)] {
+            let profile = ChatProfile { author, gold };
+            let qr = with_profile(base, &profile).unwrap();
+            let invite = parse(&qr).unwrap();
+            assert_eq!(invite.profile, Some(profile));
+            assert_eq!(invite.origin, legacy.origin);
+            assert_eq!(invite.name, legacy.name);
+            assert_eq!(invite.code, legacy.code);
+            assert_eq!(invite.ca, legacy.ca);
+            assert!(invite.scan_only);
+            assert!(parse(&format!("{qr}{PROFILE_SUFFIX}MFBlZXI")).is_err());
+        }
+        assert_eq!(legacy.profile, None);
+        for data in ["", "not-base64!", "MlBlZXI", "MCB8Cg", "MA"] {
+            assert!(parse(&format!("{base}{PROFILE_SUFFIX}{data}")).is_err());
+        }
+        let long = ChatProfile { author: "x".repeat(33), gold: true };
+        assert!(with_profile(base, &long).is_none());
     }
 }

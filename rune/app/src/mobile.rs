@@ -1,13 +1,20 @@
 //! Neoism's phone surface. The workspace daemon and chat state are shared with desktop.
 
 use crate::app::{App, Connection, Focus, Sidebar};
+use crate::device_pair::ChatProfile;
 use crate::tabs::TabKind;
 use crate::ui::{ChildIf, feather::Icon, theme::rgb};
 use rune::{AppSpec, Cx, El, Key, KeyEvent, Tx, col, el, row, text};
 
 const WIDTH: f32 = 390.0;
 const HEIGHT: f32 = 844.0;
+const HEADER_HEIGHT: f32 = 56.0;
+const HEADER_INSET: f32 = 12.0;
+const HEADER_BUTTON: f32 = 44.0;
 pub(crate) const DEFAULT_FONT_SIZE: f32 = if cfg!(target_os = "ios") { 17.0 } else { 16.0 };
+
+#[cfg(target_os = "ios")]
+mod native_header;
 
 #[derive(Default)]
 pub(crate) struct Pairing {
@@ -23,13 +30,31 @@ pub(crate) struct Pairing {
     saved: Vec<Device>,
 }
 
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
-struct Device { name: String, endpoint: String, token: String }
+#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+struct Device {
+    name: String,
+    endpoint: String,
+    token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<ChatProfile>,
+}
 
 #[derive(serde::Deserialize)]
 struct ClaimReply { token: String }
 
-struct PendingClaim { reply: crate::device_pair::Reply<ClaimReply>, name: String, endpoint: String }
+struct PendingClaim { reply: crate::device_pair::Reply<ClaimReply>, name: String, endpoint: String, profile: Option<ChatProfile> }
+
+impl App {
+    /// Only an explicit profile saved for the selected device session and credential can
+    /// supply a chat identity. Host labels and other authors are never used to infer one.
+    pub(crate) fn paired_chat_profile(&self) -> Option<&ChatProfile> {
+        if !self.paired_chat_device() { return None; }
+        let current = self.server.link.current.as_ref()?;
+        self.mobile_pairing.saved.iter().find(|device| {
+            device.endpoint == current.endpoint && current.auth_token.as_deref() == Some(device.token.as_str())
+        })?.profile.as_ref()
+    }
+}
 
 impl Device {
     fn selection(&self) -> crate::servers::Selection {
@@ -53,10 +78,6 @@ pub(crate) fn accept_scanned_invite(app: &mut App, value: &str) {
 }
 
 fn devices_path() -> std::path::PathBuf { crate::config::dir().join("mobile-devices.json") }
-
-fn save_devices(devices: &[Device]) -> std::io::Result<()> {
-    save_devices_at(devices, &devices_path())
-}
 
 fn save_devices_at(devices: &[Device], path: &std::path::Path) -> std::io::Result<()> {
     let dir = path.parent().expect("mobile config directory");
@@ -155,13 +176,19 @@ fn forget_at(app: &mut App, path: &std::path::Path) {
 }
 
 fn remember_device(app: &mut App, device: Device) {
-    let saved = &mut app.mobile_pairing.saved;
-    if saved.first().is_some_and(|first| first.endpoint == device.endpoint && first.token == device.token && first.name == device.name) { return; }
-    saved.retain(|entry| entry.endpoint != device.endpoint);
-    saved.insert(0, device);
-    if let Err(error) = save_devices(saved) {
+    if let Err(error) = remember_device_at(&mut app.mobile_pairing.saved, device, &devices_path()) {
         app.modal = Some(crate::ui::modal::Modal::notice("Could not remember device", &error.to_string()));
     }
+}
+
+fn remember_device_at(saved: &mut Vec<Device>, device: Device, path: &std::path::Path) -> std::io::Result<()> {
+    if saved.first() == Some(&device) { return Ok(()); }
+    let mut updated = saved.clone();
+    updated.retain(|entry| entry.endpoint != device.endpoint);
+    updated.insert(0, device);
+    save_devices_at(&updated, path)?;
+    *saved = updated;
+    Ok(())
 }
 
 fn pair_device(app: &mut App) {
@@ -179,7 +206,7 @@ fn pair_device(app: &mut App) {
                 let reply = crate::device_pair::request(claim, body, None, invite.ca, app.waker.clone());
                 app.mobile_pairing.invite.focused = false;
                 app.mobile_pairing.password = Default::default();
-                app.mobile_pairing.claim = Some(PendingClaim { reply, name: invite.name, endpoint: socket.to_string() });
+                app.mobile_pairing.claim = Some(PendingClaim { reply, name: invite.name, endpoint: socket.to_string(), profile: invite.profile });
             }
             Ok(_) => {},
             Err(error) => app.modal = Some(crate::ui::modal::Modal::notice("Could not pair device", &error)),
@@ -222,7 +249,7 @@ fn normalize_invite(input: &str, password: &str) -> Result<crate::fast_servers::
 
 fn parse_invite(input: &str, password: &str) -> Result<Device, String> {
     let join = normalize_invite(input, password)?;
-    Ok(Device { name: join.name, endpoint: join.endpoint, token: join.token.ok_or("Enter the host password or use the desktop pairing QR.")? })
+    Ok(Device { name: join.name, endpoint: join.endpoint, token: join.token.ok_or("Enter the host password or use the desktop pairing QR.")?, profile: None })
 }
 
 pub(crate) fn poll_pairing(app: &mut App) -> bool {
@@ -230,7 +257,7 @@ pub(crate) fn poll_pairing(app: &mut App) -> bool {
         let claim = app.mobile_pairing.claim.take().unwrap();
         match result {
             Ok(reply) if !reply.token.is_empty() => {
-                let device = Device { name: claim.name, endpoint: claim.endpoint, token: reply.token };
+                let device = Device { name: claim.name, endpoint: claim.endpoint, token: reply.token, profile: claim.profile };
                 let selection = device.selection();
                 app.mobile_pairing.pending = Some(device);
                 app.connect_server(selection);
@@ -265,7 +292,13 @@ pub fn run() {
         fonts: crate::FONTS,
         families: (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO),
         setup: Some(crate::setup),
-        poll: Some(crate::poll),
+        poll: Some(|app, clock, tx| {
+            #[cfg(target_os = "ios")]
+            let header = native_header::poll(app);
+            #[cfg(not(target_os = "ios"))]
+            let header = false;
+            crate::poll(app, clock, tx) | header
+        }),
         on_key: Some(on_key),
         scenes: &[
             ("welcome", |_| {}),
@@ -277,9 +310,16 @@ pub fn run() {
             ("backgrounds", |app| { fixture(app); open_history(app); open_settings(app); app.settings.as_mut().unwrap().category = crate::settings::Category::Backgrounds; }),
             ("composer-menu", |app| { fixture(app); app.mobile_composer_menu = true; }),
             ("chat", fixture),
+            ("queued", |app| {
+                fixture(app);
+                app.apply_agent(neoism_protocol::agent::AgentServerMessage::CatalogActivity { session_id: "mobile-preview".into(), activity: "running".into() });
+                app.apply_agent(neoism_protocol::agent::AgentServerMessage::QueueUpdate {
+                    session_id: "mobile-preview".into(), count: 2, preview: None, started_at: None,
+                });
+            }),
             ("history", |app| { fixture(app); open_history(app); }),
             ("models", |app| app.open_selection(crate::agent::slash::Kind::Model)),
-            ("systems", |app| { fixture(app); open_history(app); app.mobile_pairing.saved.push(Device { name: "Studio / neoism".into(), endpoint: "wss://example.com/session".into(), token: String::new() }); open_systems(app); }),
+            ("systems", |app| { fixture(app); open_history(app); app.mobile_pairing.saved.push(Device { name: "Studio / neoism".into(), endpoint: "wss://example.com/session".into(), token: String::new(), profile: None }); open_systems(app); }),
             ("crafting", |app| {
                 fixture(app);
                 app.apply_agent(neoism_protocol::agent::AgentServerMessage::CatalogActivity { session_id: "mobile-preview".into(), activity: "running".into() });
@@ -288,6 +328,8 @@ pub fn run() {
         ..AppSpec::new("Neoism", (WIDTH, HEIGHT), init, root)
     };
     let app = rune::App::new(spec);
+    #[cfg(target_os = "ios")]
+    let app = app.on_window(native_header::attach);
     #[cfg(target_os = "macos")]
     let app = {
         use crate::palette::commands::Action;
@@ -393,6 +435,10 @@ pub(crate) fn close_history(app: &mut App) {
     app.focus = Focus::Content;
 }
 
+fn toggle_history(app: &mut App) {
+    if app.sidebar == Some(Sidebar::Conversations) { close_history(app); } else { open_history(app); }
+}
+
 fn compact_width(width: f32) -> bool { width < 640.0 }
 
 pub(crate) fn select_chat_from_history(app: &mut App) {
@@ -463,11 +509,27 @@ fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
+#[cfg(target_os = "ios")]
+fn native_header_visible(app: &App) -> bool {
+    app.settings.is_none() && !app.mobile_pairing.gate && !app.mobile_pairing.adding
+        // Keep Rune's overlay drawing order and let its scrims receive the first tap.
+        && app.modal.is_none() && app.attach.preview.is_none() && app.picker.is_none()
+        && app.browser.is_none() && app.form.is_none() && app.prompt.is_none()
+        && app.project_add.is_none() && app.project_menu.is_none() && app.context.is_none()
+        && app.composer.picker.is_none() && !app.mobile_composer_menu && !app.has_prompt()
+        && app.server.progress().is_none()
+}
+
 fn root(app: &App, cx: &mut Cx<App>) -> El {
     let p = app.pal;
     let [top, right, bottom, left] = cx.safe_area();
     let chrome = cx.chrome_insets();
     let native_titlebar = chrome.height > 0.0 && (chrome.leading > 0.0 || chrome.trailing > 0.0);
+    let history = app.sidebar == Some(Sidebar::Conversations);
+    #[cfg(target_os = "ios")]
+    let glass = native_header::update(app, history);
+    #[cfg(not(target_os = "ios"))]
+    let glass = false;
     if app.settings.is_some() {
         if native_titlebar { cx.caption_color(rgb(p.fg)); }
         return col().key("app-shell").w_full().h_full().fill(rgb(p.bg))
@@ -477,7 +539,6 @@ fn root(app: &App, cx: &mut Cx<App>) -> El {
             .child(crate::settings::mobile_view(app, left + right).grow(1.0).shrink())
             .child_if(app.modal.is_some(), || crate::ui::modal::view(app));
     }
-    let history = app.sidebar == Some(Sidebar::Conversations);
     let pairing = app.mobile_pairing.gate || app.mobile_pairing.adding;
     let session = match &app.active_tab().kind {
         TabKind::Agent { session } => session.as_deref(),
@@ -495,15 +556,17 @@ fn root(app: &App, cx: &mut Cx<App>) -> El {
     let sidebar_width = if compact { (available - 48.0).clamp(0.0, 380.0) } else { 350.0 };
     let docked = history && !compact;
     let chat_width = if docked && !pairing { (available - sidebar_width).max(0.0) } else { available };
-    let nav = row().key("mobile-controls").w_full().h(56.0).px(12.0).center_y()
-        .child(button(app, "mobile-history", if history { "Close chats" } else { "Open chats" }, Icon::Menu)
-            .on_press(move |a: &mut App| if history { close_history(a); } else { open_history(a); }))
+    let nav = row().key("mobile-controls").w_full().h(HEADER_HEIGHT).px(HEADER_INSET).center_y()
+        .child(if glass { el().w(HEADER_BUTTON) } else {
+            button(app, "mobile-history", if history { "Close chats" } else { "Open chats" }, Icon::Menu)
+                .on_press(toggle_history)
+        })
         .child_if(docked, || el().w(sidebar_width))
         .child(col().grow(1.0).shrink().min_w(0.0).px(12.0).items_center().gap(2.0)
             .child_if(session.is_some() && (!history || docked), || text(app.tab_title(app.active_tab())).key("mobile-chat-title")
                 .max_w(f32::INFINITY).font(app.ty.sans(15.0, 600.0)).color(rgb(p.fg)).truncate())
             .child_if(app.server.link.current.is_some() && link != "Connected", || text(link).font(app.ty.sans(11.0, 550.0)).color(rgb(p.dim))))
-        .child(if history { el().w(44.0) } else { button(app, "mobile-new-chat", "New chat", Icon::Edit).on_press(new_chat) });
+        .child(if history || glass { el().w(HEADER_BUTTON) } else { button(app, "mobile-new-chat", "New chat", Icon::Edit).on_press(new_chat) });
     let chat = row().key("mobile-chat-body").w_full().grow(1.0).shrink().clip_rounded(0.0)
         .child_if(history && !pairing, || sidebar(app).w(sidebar_width))
         .child(col().key("mobile-chat-content").h_full().w(chat_width).clip_rounded(0.0)
@@ -522,7 +585,7 @@ fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(native_titlebar, || el().key("mobile-titlebar").w_full().h(chrome.height).window_drag())
         .child_if(!pairing, || nav)
         .child(chat)
-        .child_if(history && app.mobile_pairing.devices && !pairing, || device_picker(app, top + 56.0 + if native_titlebar { chrome.height } else { 0.0 }, bottom))
+        .child_if(history && app.mobile_pairing.devices && !pairing, || device_picker(app, top + HEADER_HEIGHT + if native_titlebar { chrome.height } else { 0.0 }, bottom))
         .child_if((!history || !compact) && !pairing, || crate::agent::overlay(app, [top, right, bottom, left]))
         .child_if(app.mobile_composer_menu && (!history || !compact) && !pairing, || crate::agent::mobile_menu(app))
         .child_if(app.project_menu.is_some(), || crate::agent::project_menu(app))
@@ -569,6 +632,8 @@ fn pairing_view(app: &App, width: f32, height: f32) -> El {
     let form = col().w_full().max_w(450.0).px(26.0).gap(14.0).items_center()
             .child(text("Pair a device").font(app.ty.sans(28.0, 650.0)).color(rgb(p.fg)))
             .child(text("Connect to Tailscale, then scan the QR code from desktop Neoism or paste an invite link. Older invites may ask for a password.")
+                .font(app.ty.sans(14.0, 450.0).lh(21.0)).color(rgb(p.dim)).w_full().wrap())
+            .child_if(state.adding, || text("To sync or refresh your chat profile, scan a fresh pairing code from the same desktop. You don’t need to forget it first.")
                 .font(app.ty.sans(14.0, 450.0).lh(21.0)).color(rgb(p.dim)).w_full().wrap())
             .child(surface(field(&state.invite, "pair-invite", "Pairing link").on_edit(|a: &mut App| &mut a.mobile_pairing.invite)))
             .child_if(needs_password, || {
@@ -674,7 +739,7 @@ fn splash_width(available: f32) -> f32 { (available - 72.0).clamp(100.0, 460.0) 
 
 fn button(app: &App, key: &'static str, label: &'static str, icon: Icon) -> El {
     let p = app.pal;
-    el().key(key).label(label).w(44.0).h(44.0).radius(22.0).center()
+    el().key(key).label(label).w(HEADER_BUTTON).h(HEADER_BUTTON).radius(HEADER_BUTTON / 2.0).center()
         .backdrop_blur(8.0).fill(rgb(p.bg).mix(rgb(p.fg), 0.07).alpha(0.78))
         .border(1.0, rgb(p.fg).alpha(0.16)).shadow(2.0, 8.0, rune::Color::BLACK.alpha(0.12)).hover(rgb(p.hover))
         .child(crate::ui::feather::view(app, icon, 18.0, p.fg))
@@ -689,7 +754,7 @@ mod tests {
         let mut app = App::new_surface(String::new(), true);
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("mobile-devices.json");
-        let device = |host: &str| Device { name: "Studio".into(), endpoint: format!("wss://{host}.invalid/session"), token: host.into() };
+        let device = |host: &str| Device { name: "Studio".into(), endpoint: format!("wss://{host}.invalid/session"), token: host.into(), profile: None };
         let first = device("one");
         let other = device("two");
         app.mobile_pairing.saved = vec![first.clone(), other.clone()];
@@ -715,14 +780,58 @@ mod tests {
     fn scan_pinned_v2_immediately_starts_a_claim_and_retains_the_ca_for_reconnect() {
         let mut app = App::new_surface(String::new(), true);
         app.mobile_pairing.gate = true;
-        let qr = include_str!("../fixtures/device-v2-qr.txt").trim().replace("studio.example.invalid", "127.0.0.1:1");
+        let base = include_str!("../fixtures/device-v2-qr.txt").trim().replace("studio.example.invalid", "127.0.0.1:1");
+        let profile = ChatProfile { author: "Párker".into(), gold: true };
+        let qr = crate::device_pair::with_profile(&base, &profile).unwrap();
         let invite = crate::device_pair::parse(&qr).unwrap();
         let ca = invite.ca.as_deref().unwrap();
         assert_eq!(claim_body(&invite, "stale password"), serde_json::json!({"code":"fixture", "device_label":"Neoism Mobile"}));
         accept_scanned_invite(&mut app, &qr);
         let pending = app.mobile_pairing.claim.as_ref().unwrap();
         assert_eq!(pending.endpoint, format!("wss://127.0.0.1:1/mobile-device/session#{ca}"));
+        assert_eq!(pending.profile.as_ref(), Some(&profile));
+        assert!(app.mobile_pairing.saved.is_empty());
         assert!(app.mobile_pairing.password.text.is_empty());
+    }
+
+    #[test]
+    fn chat_profile_refresh_is_persisted_and_scoped_to_the_paired_credential() {
+        let mut app = App::new_surface(String::new(), true);
+        app.local_name = "Phone".into();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mobile-devices.json");
+        app.mobile_pairing.saved = serde_json::from_str(r#"[
+            {"name":"Studio","endpoint":"wss://desk.invalid/mobile-device/session","token":"old"},
+            {"name":"Studio","endpoint":"wss://other.invalid/mobile-device/session","token":"other"}
+        ]"#).unwrap();
+        let mut updated = app.mobile_pairing.saved[0].clone();
+        let other = app.mobile_pairing.saved[1].selection();
+        app.server.link.current = Some(updated.selection());
+        assert_eq!(app.chat_author(), "Phone");
+        updated.profile = Some(ChatProfile { author: "Exact desktop".into(), gold: true });
+        updated.token = "new".into();
+        remember_device_at(&mut app.mobile_pairing.saved, updated.clone(), &path).unwrap();
+        app.mobile_pairing.saved = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(app.mobile_pairing.saved.len(), 2);
+        assert_eq!(app.chat_author(), "Phone", "old credential must not select the new profile");
+        app.server.link.current = Some(updated.selection());
+        assert_eq!(app.chat_author(), "Exact desktop");
+        assert_eq!(app.chat_orb_identity(Some("Exact desktop")), ("Exact desktop", true));
+        assert_eq!(app.chat_orb_identity(Some("Exact desktop ")), ("Exact desktop", false));
+        assert_eq!(app.chat_orb_identity(Some("Phone")), ("Phone", false));
+        assert_eq!(app.chat_orb_identity(None), ("unknown-user", false));
+        app.submit_prompt("profile-test", "hello".into());
+        assert_eq!(app.sessions["profile-test"].messages[0].author.as_deref(), Some("Exact desktop"));
+
+        // Even a palette-only refresh on an otherwise identical saved device is a write.
+        updated.profile.as_mut().unwrap().gold = false;
+        remember_device_at(&mut app.mobile_pairing.saved, updated, &path).unwrap();
+        app.mobile_pairing.saved = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(app.chat_orb_identity(Some("Exact desktop")), ("Exact desktop", false));
+        app.server.link.current = Some(other);
+        assert_eq!(app.chat_author(), "Phone", "same host label is not a match");
+        app.server.link.current = None;
+        assert_eq!(app.chat_author(), "Phone");
     }
 
     #[test]

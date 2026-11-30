@@ -45,6 +45,16 @@ Install the `aarch64-apple-ios` target for the pinned Rust toolchain. From `rune
 
 Both native build scripts compile the app icon from the shipping `misc/macos/neoism.icns`; there is no separate mobile artwork to update. To check a bundle without installing or launching, use `assetutil --info "$bundle/Assets.car"` and `plutil -extract CFBundleIcons xml1 -o - "$bundle/Info.plist"`.
 
+## Scroll timing diagnostics
+
+Use an optimized physical-device build for scroll performance. `RUNE_TRACE_IOS_SCROLL=1` reports touch delivery, drawable acquisition, display-link callbacks, consumed ticks, and actual Metal presentation timestamps. Launch with `DEVICECTL_CHILD_RUNE_TRACE_IOS_SCROLL=1 xcrun devicectl device process launch --terminate-existing --console --device DEVICE ai.neoism.mobile`. This relaunches the app; run it only when the tester is ready. Zero presentation timestamps represent discarded drawables, not displayed frames. Compare frame intervals within the same drag and coast, excluding idle gaps, and report hitches as well as throughput. A successful build, requested 120 Hz, or a 120 Hz callback is not proof of displayed 120 FPS.
+
+The iOS display link uses default run-loop mode to match winit's event observers. Delivered ticks draw directly, without going through another UIKit `drawRect` request. Startup preserves ordinary redraws until the first tick. A watchdog detects a stalled link and leaves it unpaced for the rest of the interaction, rather than repeatedly pausing and restarting it. `RUNE_IOS_DISABLE_DISPLAY_LINK=1` permits an explicit same-build comparison; it is not the default. The scheduler lifecycle tests can run independently of the vendored shader test fixtures: `rustc --edition 2024 --test ../vendor/rune/crates/rune/src/window/ios_pacing/state.rs -o /tmp/neoism-ios-pacing-tests && /tmp/neoism-ios-pacing-tests` from `rune/app`.
+
+See Apple's [ProMotion guidance](https://developer.apple.com/documentation/quartzcore/optimizing-iphone-and-ipad-apps-to-support-promotion-displays). The system chooses the actual refresh rate and may lower it for thermal or power reasons; high-refresh opt-in and the display link do not override those limits.
+
+Physical iPhone 17 Pro Max verification after the direct-tick correction: a 55-second capture recorded 29 touch starts, 339 moved samples, and 1,705 display-link callbacks, all consumed at reported 8.33 ms periods. Within touch/coast windows (through 0.8 seconds after a delivered touch), 1,867 actual presentation intervals had median 8.33 ms, p95 16.67 ms and maximum 41.67 ms. Drawable acquisition had median 0.92 ms, p95 1.25 ms and maximum 9.90 ms. No scheduler-stall recovery was logged. This confirms high-refresh frame delivery, not hitch-free or sustained 120 FPS; the earlier 60 Hz baseline and this capture are manual gestures, not a controlled benchmark replay. The console command ended at its configured timeout, after printing the summary.
+
 ## Design references
 
 - [T3 Code's public native client](https://github.com/pingdotgg/t3code/tree/main/apps/mobile): searchable sessions, a compact composer, and keyboard-aware layout. Use the inbox and composer patterns, not the thread header's desktop tool shortcuts.

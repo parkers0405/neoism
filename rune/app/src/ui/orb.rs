@@ -148,10 +148,10 @@ impl Orb {
     }
 }
 
-/// Every orb shown so far, by seed and size, and the clock they flow on.
+/// Every orb shown so far, by seed, size and palette, and the clock they flow on.
 pub struct Orbs {
     gold_seed: Option<String>,
-    orbs: RefCell<HashMap<(String, u32), Rc<Orb>>>,
+    orbs: RefCell<HashMap<(String, u32, bool), Rc<Orb>>>,
     epoch: Instant,
     /// When the colours last flowed: the plasma drifts at most ~2 rad/s, so it steps at
     /// `STEP` rather than repainting every vblank.
@@ -172,11 +172,13 @@ impl Orbs {
 
     fn seconds(&self) -> f32 { self.epoch.elapsed().as_secs_f32() }
 
-    fn orb(&self, seed: &str, side: u32) -> Rc<Orb> {
-        let key = (seed.to_owned(), side);
+    pub(crate) fn uses_gold(&self, seed: &str) -> bool { self.gold_seed.as_deref() == Some(seed) }
+
+    fn orb(&self, seed: &str, side: u32, gold: bool) -> Rc<Orb> {
+        let key = (seed.to_owned(), side, gold);
         if let Some(orb) = self.orbs.borrow().get(&key) { return orb.clone(); }
         let mut profile = Profile::from_seed(seed);
-        profile.gold = self.gold_seed.as_deref() == Some(seed);
+        profile.gold = gold;
         let orb = Rc::new(Orb::new(profile, side, self.seconds()));
         self.orbs.borrow_mut().insert(key, orb.clone());
         orb
@@ -184,7 +186,11 @@ impl Orbs {
 
     /// The orb for `seed`, `size` points square.
     pub fn view(&self, seed: &str, size: f32) -> El {
-        let orb = self.orb(seed, (size * TEXELS).round().max(1.0) as u32);
+        self.view_with_palette(seed, size, self.uses_gold(seed))
+    }
+
+    pub(crate) fn view_with_palette(&self, seed: &str, size: f32, gold: bool) -> El {
+        let orb = self.orb(seed, (size * TEXELS).round().max(1.0) as u32, gold);
         el().w(size).h(size).pixels(&orb.pixels)
     }
 
@@ -201,13 +207,22 @@ impl Orbs {
     }
 }
 
-/// The sender identity on a user message (`user_message_orb_identity`): the local person is
-/// "You"; a message with no author is never assumed to be ours.
-pub fn identity(author: Option<&str>, local: &str) -> (String, String) {
-    match author.map(str::trim).filter(|a| !a.is_empty()) {
-        Some(name) if name == local.trim() => (name.to_owned(), "You".to_owned()),
-        Some(name) => (name.to_owned(), name.to_owned()),
-        None => ("unknown-user".to_owned(), "Unknown user".to_owned()),
+impl crate::app::App {
+    pub(crate) fn chat_author(&self) -> &str {
+        self.paired_chat_profile().map_or(self.local_name.as_str(), |profile| profile.author.as_str())
+    }
+
+    /// Retain the historical author seed. On a profiled host only an exact author match
+    /// gets its gold palette; a missing author is never assumed to be the local person.
+    pub(crate) fn chat_orb_identity<'a>(&self, author: Option<&'a str>) -> (&'a str, bool) {
+        let Some(author) = author else { return ("unknown-user", false) };
+        let seed = author.trim();
+        if seed.is_empty() { return ("unknown-user", false); }
+        let gold = match self.paired_chat_profile() {
+            Some(profile) => profile.gold && author == profile.author,
+            None => self.orbs.uses_gold(author),
+        };
+        (seed, gold)
     }
 }
 
@@ -255,30 +270,25 @@ mod tests {
     #[test]
     fn one_picture_per_person_and_size() {
         let orbs = Orbs::default();
-        let a = orbs.orb("Parker", 56);
-        assert!(Rc::ptr_eq(&a, &orbs.orb("Parker", 56)));
-        assert!(!Rc::ptr_eq(&a, &orbs.orb("Parker", 40)));
-        assert!(!Rc::ptr_eq(&a, &orbs.orb("Peer", 56)));
+        let a = orbs.orb("Parker", 56, false);
+        assert!(Rc::ptr_eq(&a, &orbs.orb("Parker", 56, false)));
+        assert!(!Rc::ptr_eq(&a, &orbs.orb("Parker", 40, false)));
+        assert!(!Rc::ptr_eq(&a, &orbs.orb("Peer", 56, false)));
+        assert!(!Rc::ptr_eq(&a, &orbs.orb("Parker", 56, true)));
     }
 
     #[test]
     fn gold_palette_only_changes_the_matching_orb() {
         let plain = Orbs::default();
         let custom = Orbs::new(Some("Parker".into()));
-        let picture = custom.orb("Parker", 56).picture(1.5);
+        let picture = custom.orb("Parker", 56, custom.uses_gold("Parker")).picture(1.5);
         let opaque = || picture.chunks_exact(4).filter(|p| p[3] == 255);
         assert!(opaque().filter(|p| p[0] < 24 && p[1] < 24 && p[2] < 24).count() * 2 > opaque().count());
-        let orb = custom.orb("Parker", 56);
+        let orb = custom.orb("Parker", 56, true);
         assert!([0.5, 1.5, 2.5].into_iter().any(|t| orb.picture(t).chunks_exact(4)
             .any(|p| p[3] == 255 && p[0] > 150 && p[1] > 100 && f32::from(p[2]) < 0.65 * f32::from(p[1]))));
-        assert_ne!(picture, plain.orb("Parker", 56).picture(1.5));
-        assert_eq!(custom.orb("Peer", 56).picture(1.5), plain.orb("Peer", 56).picture(1.5));
-    }
-
-    #[test]
-    fn identity_labels() {
-        assert_eq!(identity(Some("Parker"), "Parker").1, "You");
-        assert_eq!(identity(Some("Peer"), "Parker").1, "Peer");
-        assert_eq!(identity(None, "Parker").0, "unknown-user");
+        assert_eq!(picture, plain.orb("Parker", 56, true).picture(1.5));
+        assert_ne!(picture, plain.orb("Parker", 56, false).picture(1.5));
+        assert_eq!(custom.orb("Peer", 56, custom.uses_gold("Peer")).picture(1.5), plain.orb("Peer", 56, false).picture(1.5));
     }
 }

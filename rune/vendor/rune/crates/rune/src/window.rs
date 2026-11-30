@@ -62,6 +62,8 @@ mod lifecycle;
 #[cfg(target_os = "macos")]
 mod mac;
 mod pacing;
+#[cfg(target_os = "ios")]
+mod ios_pacing;
 pub(crate) use pacing::{
     HiddenPace, Missed, TimerFrame, OCCLUDED_MAX, OCCLUDED_RETRY, TIMEOUT_RETRY, TIMER_FRAME,
     acquire, acquire_checked, timer_deadline, timer_wants_frame,
@@ -452,7 +454,7 @@ struct Host<S: 'static> {
     /// Present times of every window this host opens while tracing.
     #[cfg(target_os = "macos")]
     present_log: Option<Arc<crate::frame::present_time::metal::Log>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     frame_wake: Waker,
 }
 
@@ -469,7 +471,7 @@ impl<S: 'static> Host<S> {
         crate::native_menu::install_standard_menus(app.standard_menus);
         native_handle.bind(proxy.clone(), slot);
         let live_proxy = proxy.clone();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         let frame_proxy = proxy.clone();
         let waker: Waker = Arc::new(move || {
             let _ = proxy.send_event(WakeEvent::App(slot));
@@ -596,7 +598,7 @@ impl<S: 'static> Host<S> {
             meter,
             #[cfg(target_os = "macos")]
             present_log,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             frame_wake: Arc::new(move || { let _ = frame_proxy.send_event(WakeEvent::DisplayTick(slot)); }),
         }
     }
@@ -651,6 +653,16 @@ pub(crate) fn surface_config(surface: &wgpu::Surface, adapter: &wgpu::Adapter, (
     config.present_mode = wgpu::PresentMode::AutoVsync;
     config.desired_maximum_frame_latency = 2;
     Some((config, crate::render::translucency::mode(surface, adapter)))
+}
+
+/// Uses the same clock as Metal's `presentedTime` so input, acquisition and presentation line up.
+#[cfg(target_os = "ios")]
+pub(crate) fn ios_scroll_trace_time() -> Option<f64> {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("RUNE_TRACE_IOS_SCROLL").is_some());
+    #[link(name = "QuartzCore", kind = "framework")]
+    unsafe extern "C" { fn CACurrentMediaTime() -> f64; }
+    // SAFETY: no preconditions.
+    ON.then(|| unsafe { CACurrentMediaTime() })
 }
 
 /// Configures `surface`, returning wgpu's error instead of panicking in its default handler,

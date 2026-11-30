@@ -1,6 +1,6 @@
 //! Desktop device pairing and native QR artwork.
 
-use super::{feather, modal::Modal, theme::rgb};
+use super::{feather, modal::{Action, Button, Modal}, theme::rgb};
 use crate::{app::App, servers};
 use rune::{El, Pixels, el, row};
 
@@ -52,10 +52,25 @@ fn open_with(app: &mut App, local: impl FnOnce() -> Result<(url::Url, String), S
 pub(crate) struct InviteReply { invite: String }
 
 pub(super) const QR_TITLE: &str = "Pair this computer";
+const SCAN: &str = "Connect your phone to Tailscale and scan in Neoism. Anyone with this code can pair until it expires or is used.";
 
 pub(crate) fn ready(app: &mut App, invite: String) -> Modal {
-    app.device_qr = Some(invite);
-    Modal::notice(QR_TITLE, "Connect your phone to Tailscale and scan in Neoism. Anyone with this code can pair until it expires or is used.")
+    let profile = crate::device_pair::ChatProfile { author: app.local_name.clone(), gold: app.orbs.uses_gold(&app.local_name) };
+    let profiled = crate::device_pair::with_profile(&invite, &profile)
+        .filter(|qr| qrcode::QrCode::new(qr.as_bytes()).is_ok());
+    let mut modal = Modal::notice(QR_TITLE, SCAN);
+    if profiled.is_some() {
+        modal.buttons.push(Button { label: "Use code for older phones".into(), key: String::new(), action: Action::LegacyDeviceQr });
+    }
+    app.device_qr = Some(profiled.unwrap_or(invite));
+    modal
+}
+
+pub(super) fn use_legacy_qr(app: &mut App) {
+    if let Some((invite, _)) = app.device_qr.as_deref().and_then(|qr| qr.rsplit_once(crate::device_pair::PROFILE_SUFFIX)) {
+        app.device_qr = Some(invite.to_owned());
+        app.modal = Some(Modal::notice(QR_TITLE, SCAN));
+    }
 }
 
 pub(crate) fn poll(app: &mut App) -> bool {
@@ -132,6 +147,8 @@ mod tests {
         }));
         let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
         let mut app = App::new();
+        app.local_name = "Párker + %".into();
+        app.orbs = super::super::orb::Orbs::new(Some(app.local_name.clone()));
         let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
         app.waker = Some(std::sync::Arc::new(move || { let _ = send.send(()); }));
         open_with(&mut app, || Ok((url, "local-test".into())));
@@ -140,7 +157,14 @@ mod tests {
         assert!(app.server.connecting().is_none());
         assert!(app.server.ready_invite.is_none());
         assert!(app.form.is_none());
+        let qr = app.device_qr.as_deref().unwrap();
+        let parsed = crate::device_pair::parse(qr).unwrap();
+        assert!(parsed.scan_only);
+        assert_eq!(parsed.profile.unwrap(), crate::device_pair::ChatProfile { author: app.local_name.clone(), gold: true });
+        assert!(app.modal.as_ref().unwrap().buttons.iter().any(|button| button.action == Action::LegacyDeviceQr));
+        app.run_modal_action(Action::LegacyDeviceQr);
         assert_eq!(app.device_qr.as_deref(), Some(INVITE));
+        assert_eq!(app.modal.as_ref().unwrap().title, QR_TITLE);
         server.abort();
     }
 

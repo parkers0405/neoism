@@ -27,6 +27,7 @@ pub enum Action {
     /// Remove the server or system awaiting confirmation.
     ConfirmRemove,
     ForgetDevice,
+    LegacyDeviceQr,
     CopyServerInvite,
     Workflow(crate::workflows::Operation),
 }
@@ -95,6 +96,10 @@ impl App {
     }
 
     pub fn run_modal_action(&mut self, action: Action) {
+        if action == Action::LegacyDeviceQr {
+            super::phone_share::use_legacy_qr(self);
+            return;
+        }
         self.modal = None;
         self.device_qr = None;
         self.device_invite = None;
@@ -106,6 +111,7 @@ impl App {
             Action::CancelConnect => self.cancel_connect(),
             Action::ConfirmRemove => self.confirm_remove(),
             Action::ForgetDevice => crate::mobile::forget_device(self),
+            Action::LegacyDeviceQr => {},
             Action::CopyServerInvite => {},
             Action::Workflow(operation) => self.confirm_workflow_operation(operation),
         }

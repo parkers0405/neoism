@@ -32,6 +32,8 @@ impl<S: 'static> AnyHost for Host<S> {
         // (`TimerFrame`), so the loop sleeps rather than waking at once for a frame that can't
         // come.
         let runtime = win.filter(|w| w.visible).map_or(runtime, |w| w.timer_frame.wait(runtime, now));
+        #[cfg(target_os = "ios")]
+        let runtime = runtime.into_iter().chain(win.and_then(|w| w.native.pacing.as_ref()?.fallback_at())).min();
         runtime.into_iter()
             .chain(win.and_then(|w| w.first_frame.deadline.map(|(retry, _)| retry)))
             .chain(win.and_then(|w| w.first_frame.ready_deadline()))
@@ -175,6 +177,13 @@ impl<S: 'static> Host<S> {
             }
         }
         let launcher = self.launcher();
+        #[cfg(target_os = "ios")]
+        if let Some(w) = &mut self.win
+            && let Some(pacing) = &mut w.native.pacing
+            && pacing.recover_if_stalled(Instant::now())
+        {
+            if w.visible && !w.occluded { w.request_redraw(); }
+        }
         if let Some(w) = &mut self.win && w.retry.is_some_and(|retry| retry <= Instant::now()) {
             w.retry = None;
             // A missed frame marked it occluded; look at the surface again.

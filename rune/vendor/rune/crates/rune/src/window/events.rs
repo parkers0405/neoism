@@ -111,6 +111,15 @@ impl<S: 'static> Host<S> {
                 self.drain(event_loop, true);
             }
             WakeEvent::DisplayTick(_) => {
+                #[cfg(target_os = "ios")]
+                if self.win.as_ref().is_some_and(|w| w.visible && !w.occluded
+                    && w.native.pacing.as_ref().is_some_and(|p| p.pending())) {
+                    // Already in winit's event phase: render this tick now, before Core
+                    // Animation commits, rather than enqueueing a second UIKit drawRect.
+                    self.redraw();
+                    self.shell(event_loop);
+                }
+                #[cfg(not(target_os = "ios"))]
                 if self.win.as_ref().is_some_and(Win::paced) {
                     self.redraw();
                     self.shell(event_loop);
@@ -469,6 +478,10 @@ impl<S: 'static> Host<S> {
                 l.request_redraw();
             }
             WindowEvent::Touch(touch) => {
+                #[cfg(target_os = "ios")]
+                if let Some(at) = super::ios_scroll_trace_time() {
+                    eprintln!("[ios-scroll] touch={:?} delivered={at:.6}", touch.phase);
+                }
                 crate::window::touch(rt, &touch, scale);
                 l.request_redraw();
             }

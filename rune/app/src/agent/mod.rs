@@ -789,6 +789,7 @@ impl App {
 
     pub(crate) fn submit_prompt(&mut self, session_id: &str, text: String) {
         let (attachments, echo) = self.take_attachments(session_id);
+        let author = self.chat_author().to_owned();
         let turn_at_top = self.turn_at_top;
         let message_id = format!("msg_rune_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
         let session = self.sessions.entry(session_id.into()).or_default();
@@ -797,7 +798,7 @@ impl App {
             id: message_id.clone(),
             role: Role::User,
             kind: HistoryMessageKind::User,
-            author: Some(self.local_name.clone()),
+            author: Some(author.clone()),
             title: String::new(),
             text: text.clone(),
             status: String::new(),
@@ -816,7 +817,6 @@ impl App {
             created_at: 0,
         };
         // Idle sends keep their immediate bubble. Busy prompts wait for consumption.
-        let delivery = if self.mobile && (session.streaming || session.queued_prompts > 0) { PromptDelivery::Queue } else { PromptDelivery::Steer };
         if !session.streaming && session.queued_prompts == 0 {
             session.messages.push(echo.clone());
             session.activity_reveal = Some((message_id.clone(), None));
@@ -827,13 +827,14 @@ impl App {
             session_id: session_id.into(),
             message_id,
             text,
-            author: Some(self.local_name.clone()),
+            author: Some(author),
             attachments,
             mode: Some(self.composer.selection.agent.clone()).filter(|a| !a.is_empty()),
             model: Some(self.composer.selection.model.clone()).filter(|m| !m.is_empty()),
             connection_id: self.composer.selection.connection_id.clone(),
             thinking: Some(self.composer.selection.thinking.clone()).filter(|t| !t.is_empty()),
-            delivery,
+            // The host queues steers until it can consume them at a safe boundary.
+            delivery: PromptDelivery::Steer,
         });
     }
 

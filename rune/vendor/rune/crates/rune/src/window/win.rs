@@ -268,15 +268,17 @@ impl Win {
     pub(super) fn next_tick(&self, now: Instant) -> Option<Instant> {
         #[cfg(target_os = "macos")]
         return self.native.pacing.as_ref().filter(|p| p.running()).map(|p| now + Duration::from_secs_f64(1.0 / p.refresh_hz()));
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "ios")]
+        return self.native.pacing.as_ref().filter(|p| p.running()).map(|p| now + p.period());
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         { let _ = now; None }
     }
 
     /// Whether the display link drives redraws. Other platforms redraw on request.
     pub(super) fn paced(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         return self.native.pacing.as_ref().is_some_and(|p| p.running());
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         false
     }
 
@@ -316,6 +318,8 @@ impl Win {
     }
 
     pub(super) fn stop_pacing(&mut self) {
+        #[cfg(target_os = "ios")]
+        if let Some(pacing) = &mut self.native.pacing { pacing.set_running(false); }
         #[cfg(target_os = "macos")]
         if let Some(pacing) = &mut self.native.pacing { pacing.stop(); }
         #[cfg(target_os = "macos")]

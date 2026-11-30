@@ -114,7 +114,13 @@ impl<S: 'static> Host<S> {
         if self.native_handle.native.number.load(Ordering::Relaxed) == 0 {
             self.native_handle.native.number.store(native_window_number(&l.window).unwrap_or(0), Ordering::Release);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "ios")]
+        let target = if !hidden && !resizing {
+            // A display tick requests a paint, but input, navigation and live updates must
+            // still be allowed to paint when there is no tick to consume.
+            l.native.pacing.as_ref().filter(|p| p.pending()).and_then(|p| p.take_target())
+        } else { None };
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let target: Option<Instant> = None;
         if !hidden { self.meter.redraw(l.paced_for_stats() || deferred); }
         #[cfg(target_os = "macos")]
@@ -168,11 +174,17 @@ impl<S: 'static> Host<S> {
         // It draws: the link starts, and still says draw at once.
         #[cfg(target_os = "macos")]
         if deferred && let Some(pacing) = &mut l.native.pacing { let _ = pacing.next_frame(); }
+        #[cfg(target_os = "ios")]
+        let acquire_started = super::ios_scroll_trace_time();
         let frame = match acquire(&l.surface, &gpu.device, &l.config, 1, &mut self.meter) {
             Ok(frame) => frame,
             Err(_) if hidden => { l.retry = l.first_frame.missed(Instant::now(), &mut l.hidden_wait); self.frame_reports.skipped(); return; }
             Err(missed) => return self.missed_frame(missed, built.is_some()),
         };
+        #[cfg(target_os = "ios")]
+        if let Some((start, end)) = acquire_started.zip(super::ios_scroll_trace_time()) {
+            eprintln!("[ios-scroll] acquire_start={start:.6} acquire_end={end:.6}");
+        }
         if !hidden && !self.rt.live_visible() && { let size = l.window.inner_size(); size.width > 0 && size.height > 0 } {
             // Uncovered after a missed frame said it was occluded.
             self.rt.set_live_visible(true);
@@ -354,7 +366,12 @@ impl<S: 'static> Host<S> {
             // display shows them, so a timer paces the next frame instead of the loop.
             #[cfg(target_os = "macos")]
             if !l.native.pacing.as_mut().is_some_and(|p| p.start()) { l.retry = Some(now + TIMER_FRAME); }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "ios")]
+            {
+                if let Some(pacing) = &mut l.native.pacing { pacing.set_running(rt.scrolling()); }
+                if !l.paced() { l.request_redraw(); }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             l.request_redraw();
             self.meter.set_pacing(l.pacing_state(true));
         } else {

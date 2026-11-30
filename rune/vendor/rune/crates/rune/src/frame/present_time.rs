@@ -28,7 +28,7 @@ impl PresentationFeedback {
         self.0.lock().unwrap().iter().copied().collect()
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_vendor = "apple", test))]
     fn record(&self, at: Instant) {
         let mut times = self.0.lock().unwrap();
         let index = times.partition_point(|t| *t <= at);
@@ -160,7 +160,8 @@ use summary::Spread;
 /// How long a finished trace waits for its last frames' present times.
 pub(crate) const SETTLE: Duration = Duration::from_millis(150);
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 pub(crate) mod metal {
     //! Present times from a CAMetalLayer. wgpu acquires and presents the drawable itself and
     //! exposes neither, so the traced window's layer becomes an instance of a subclass of its
@@ -230,6 +231,8 @@ pub(crate) mod metal {
 
         fn record_presented(&self, seq: u64, at: f64) {
             let valid = at.is_finite() && at > 0.0;
+            #[cfg(target_os = "ios")]
+            eprintln!("[ios-scroll] seq={seq} presented={at:.6}");
             static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("RUNE_TRACE_GPU").is_some());
             if *TRACE { eprintln!("[rune-shown] seq={seq} at={at:.6}"); }
             if !self.untraced { self.presented.lock().unwrap().push((seq, if valid { at } else { 0.0 })); }

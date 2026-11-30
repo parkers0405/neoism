@@ -205,7 +205,14 @@ impl<S: 'static> Host<S> {
         cloak.extend(Instant::now() + win::READY_FALLBACK);
         #[cfg(target_os = "windows")]
         let native = Native { cloak, frame };
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(target_os = "ios")]
+        let native = Native { pacing: super::ios_pacing::DisplayLink::new(self.frame_wake.clone()), _present: super::ios_scroll_trace_time().and_then(|_| {
+            let log = Arc::new(crate::frame::present_time::metal::Log::untraced());
+            let hook = crate::frame::present_time::metal::LayerHook::attach(&surface, log);
+            if hook.is_none() { eprintln!("[ios-scroll] presentation probe unavailable"); }
+            hook
+        }) };
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
         let native = Native::default();
         self.win = Some(Win {
             a11y,

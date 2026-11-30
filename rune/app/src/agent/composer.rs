@@ -37,18 +37,21 @@ impl App {
             return false;
         }
         if e.key == rune::Key::Escape && running && !e.mods.ctrl && !e.mods.alt {
-            let now = std::time::Instant::now();
-            let twice = self.esc_at.take().is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(1));
-            let queued = session.as_ref().is_some_and(|id| self.sessions.get(id).is_some_and(|s| s.queued_prompts > 0));
-            if queued || twice {
-                // Interrupt only the active run; the server hands off to the queued steer.
-                if let Some(id) = &session { self.stop(id); }
-            } else {
-                self.esc_at = Some(now);
-            }
+            if let Some(id) = &session { self.interrupt_like_escape(id); }
             return true;
         }
         false
+    }
+
+    fn interrupt_like_escape(&mut self, session: &str) {
+        let now = std::time::Instant::now();
+        let twice = self.esc_at.take().is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(1));
+        if twice || self.sessions.get(session).is_some_and(|s| s.queued_prompts > 0) {
+            // Interrupt only the active run; the server hands off to the queued steer.
+            self.stop(session);
+        } else {
+            self.esc_at = Some(now);
+        }
     }
 
     fn chip_index(kind: Kind) -> usize { match kind { Kind::Agent => 0, Kind::Model => 1, _ => 2 } }
@@ -82,7 +85,7 @@ mod interrupt_tests {
     use super::*;
 
     #[test]
-    fn mobile_send_queues_a_draft_without_stopping_the_stream() {
+    fn mobile_send_uses_desktop_steer_without_stopping_the_stream() {
         let mut app = App::new_surface(String::new(), true);
         app.load_fixture("busy", "Busy chat", "[]");
         app.composer.selection.model = "local/one".into();
@@ -93,16 +96,41 @@ mod interrupt_tests {
         let mut rt = rune::Runtime::new(app, |a, _| composer(a, 390.0), (390.0, 300.0), rune::Env::default());
         rt.frame(0.0);
         let [x, y, w, h] = rt.elements().iter().find(|e| e.key.as_deref() == Some("composer-send")).unwrap().rect;
-        rt.pointer_down(x + w / 2.0, y + h / 2.0);
-        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.touch(1, rune::TouchPhase::Started, x + w / 2.0, y + h / 2.0, 0.0);
+        rt.touch(1, rune::TouchPhase::Ended, x + w / 2.0, y + h / 2.0, 0.01);
         rt.frame(1.0 / 60.0);
         let sent = rt.state.agent_sent.borrow();
-        let delivery = serde_json::to_value(neoism_protocol::agent::PromptDelivery::Queue).unwrap();
+        let delivery = serde_json::to_value(neoism_protocol::agent::PromptDelivery::Steer).unwrap();
         assert!(sent.iter().filter_map(|message| serde_json::from_str::<serde_json::Value>(message).ok()).any(|message| {
             message["SubmitPrompt"]["delivery"] == delivery && message["SubmitPrompt"]["text"] == "Follow up when finished"
         }));
         assert!(!sent.iter().any(|message| message.contains("CancelInflight")));
         assert!(rt.state.active_tab().draft.text.is_empty());
+    }
+
+    #[test]
+    fn mobile_stop_tap_matches_escape_with_and_without_queued_steers() {
+        for count in [0, 2] {
+            let mut app = App::new_surface(String::new(), true);
+            app.load_fixture("busy", "Busy chat", "[]");
+            app.sessions.get_mut("busy").unwrap().streaming = true;
+            app.apply_agent(neoism_protocol::agent::AgentServerMessage::QueueUpdate {
+                session_id: "busy".into(), count, preview: None, started_at: None,
+            });
+            let mut rt = rune::Runtime::new(app, |a, _| composer(a, 390.0), (390.0, 300.0), rune::Env::default());
+            rt.frame(0.0);
+            for tap in 0..if count == 0 { 2 } else { 1 } {
+                let [x, y, w, h] = rt.elements().iter().find(|e| e.key.as_deref() == Some("composer-send")).unwrap().rect;
+                let at = f64::from(tap) * 0.1;
+                rt.touch(1, rune::TouchPhase::Started, x + w / 2.0, y + h / 2.0, at);
+                rt.touch(1, rune::TouchPhase::Ended, x + w / 2.0, y + h / 2.0, at + 0.01);
+                rt.frame(1.0 / 60.0);
+                let sent = rt.state.agent_sent.borrow();
+                let cancels = sent.iter().filter(|message| message.contains("CancelInflight")).count();
+                assert_eq!(cancels, usize::from(count > 0 || tap == 1));
+                assert_eq!(rt.state.sessions["busy"].queued_prompts, count);
+            }
+        }
     }
 
     #[test]
@@ -223,7 +251,9 @@ pub fn composer(app: &App, max_w: f32) -> El {
             let i = s.active;
             match s.tabs[i].kind.clone() {
                 TabKind::Agent { session: Some(id) } if s.sessions.get(&id).is_some_and(|x| x.streaming)
-                    && (!s.mobile || s.tabs[i].draft.text.trim().is_empty()) => s.stop(&id),
+                    && (!s.mobile || s.tabs[i].draft.text.trim().is_empty()) => {
+                        if s.mobile { s.interrupt_like_escape(&id); } else { s.stop(&id); }
+                    }
                 _ => if !s.submit_command(tx) { s.submit(); },
             }
         });

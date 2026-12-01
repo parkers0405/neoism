@@ -936,6 +936,16 @@ impl El {
         }));
         self
     }
+    /// Opt into calling [`El::on_secondary_press`] after a stationary touch hold of 0.5 seconds,
+    /// while the finger is still down. The hold consumes the primary click, including release.
+    /// Moving beyond the normal touch slop or cancelling the touch cancels the hold.
+    /// Custom drags, text selection/editing, and primary controls nested inside this element
+    /// keep their existing gestures. Without this opt-in, touch behavior is unchanged.
+    pub fn touch_context_menu(mut self) -> Self {
+        self.handlers.touch_context_menu = true;
+        self
+    }
+
     /// [`El::on_secondary_press`] with the point in this element's own layout points too, as
     /// [`Drag`] gives them, so a canvas finds what was right-clicked at any zoom. Open the menu
     /// at [`PointerEvent::window`].

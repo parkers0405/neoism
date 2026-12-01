@@ -2596,7 +2596,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-agent-service-api"
-version = "0.7.174"
+version = "0.7.175"
 dependencies = [
  "base64 0.22.1",
  "dirs",
@@ -2616,7 +2616,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-protocol"
-version = "0.7.174"
+version = "0.7.175"
 dependencies = [
  "serde",
  "serde_json",
@@ -2632,6 +2632,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "block2 0.5.1",
+ "block2 0.6.2",
  "dirs",
  "futures",
  "image",
@@ -2641,7 +2642,10 @@ dependencies = [
  "neoism-agent-service-api",
  "neoism-protocol",
  "objc2 0.5.3",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "objc2-foundation 0.2.2",
+ "objc2-foundation 0.3.2",
  "objc2-photos-ui",
  "objc2-ui-kit",
  "opentunnel",

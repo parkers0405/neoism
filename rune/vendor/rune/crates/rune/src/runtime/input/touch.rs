@@ -11,9 +11,14 @@ use crate::el::TouchPolicy;
 #[path = "touch/edit_menu.rs"]
 mod edit_menu;
 
+#[cfg(test)]
+#[path = "touch/context_menu_tests.rs"]
+mod context_menu_tests;
+
 /// How far (points) a finger travels before its touch is a drag or a pan, not a tap.
 const TOUCH_SLOP: f32 = 8.0;
 const DRAG_HOLD: f64 = 0.5;
+const CONTEXT_HOLD: f64 = 0.5;
 /// A finger held this long (seconds) before lifting throws nothing.
 const FLING_HOLD: f64 = 0.1;
 
@@ -51,12 +56,24 @@ struct Finger {
     scroll: Option<NodeId>,
     horizontal: bool,
     edit: Option<(String, bool)>,
+    context: Option<ContextHold>,
+}
+
+struct ContextHold {
+    target: NodeId,
+    path: String,
+    primary: Option<String>,
+    /// Runtime clock, not the host's arbitrary touch-event clock.
+    deadline: f64,
+    queued: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     /// Still within the slop: lifting it here is a tap.
     Pending,
+    /// The hold consumed this touch; neither motion nor release activates anything else.
+    ContextMenu,
     Drag,
     EditSelection,
     Pan,
@@ -89,7 +106,60 @@ impl<S: 'static> Runtime<S> {
         });
         let policy = self.press.path().and_then(|p| self.live_index(p))
             .map_or(TouchPolicy::Drag, |i| self.nodes[i].handlers.touch_policy);
-        self.touch.finger = Some(Finger { id, origin: (x, y), last: 0.0, at: time, down_at: time, policy, velocity: 0.0, mode: Mode::Pending, scroll, horizontal: false, edit });
+        let context = self.touch_context_target(x, y).map(|i| ContextHold {
+            target: self.nodes[i].id,
+            path: self.nodes[i].path.clone(),
+            primary: self.press.path().map(str::to_owned),
+            deadline: self.now_clock() + CONTEXT_HOLD,
+            queued: false,
+        });
+        self.touch.finger = Some(Finger { id, origin: (x, y), last: 0.0, at: time, down_at: time, policy, velocity: 0.0, mode: Mode::Pending, scroll, horizontal: false, edit, context });
+    }
+
+    /// Only the opted-in secondary target itself may consume a primary press. Never steal
+    /// a nested button, a custom drag, a link, or native text selection/editing.
+    fn touch_context_target(&self, x: f32, y: f32) -> Option<usize> {
+        if self.text_sel.dragging || self.input_click.captured { return None; }
+        let path = self.secondary_target(x, y)?;
+        let i = self.live(path)?;
+        let n = &self.nodes[i];
+        (n.handlers.touch_context_menu && n.handlers.on_secondary_press.is_some()
+            && n.handlers.on_drag.is_none() && n.handlers.drag_out.is_none() && n.input.is_none()
+            && self.secondary_link_at(i, x, y).is_none()
+            && self.press.path().is_none_or(|p| p == path)).then_some(i)
+    }
+
+    pub(super) fn touch_context_deadline(&self) -> Option<f64> {
+        let f = self.touch.finger.as_ref()?;
+        f.context.as_ref().filter(|c| f.mode == Mode::Pending && !c.queued).map(|c| c.deadline)
+    }
+
+    pub(super) fn cancel_touch_context(&mut self) {
+        if let Some(f) = &mut self.touch.finger { f.context = None; }
+    }
+
+    pub(super) fn fire_touch_context(&mut self) {
+        if self.touch_context_deadline().is_none_or(|at| at > self.clock) { return; }
+        let c = self.touch.finger.as_mut().unwrap().context.as_mut().unwrap();
+        c.queued = true;
+        self.queue.push(Action::TouchContextMenu(c.target));
+    }
+
+    /// Runs after queued model changes have committed, so removal, disabling, a modal, or
+    /// movement away from the held point cannot invoke a stale row's handler.
+    pub(super) fn run_touch_context(&mut self, target: NodeId, tx: &mut Tx) -> bool {
+        let Some(f) = self.touch.finger.as_mut().filter(|f| f.mode == Mode::Pending) else { return false };
+        let Some(c) = f.context.take().filter(|c| c.target == target && c.queued) else { return false };
+        let (x, y) = f.origin;
+        if self.press.path() != c.primary.as_deref() { return false; }
+        let Some(i) = self.touch_context_target(x, y)
+            .filter(|&i| self.nodes[i].id == target && self.nodes[i].path == c.path) else { return false };
+        let handler = self.nodes[i].handlers.on_secondary_press.clone().unwrap();
+        let point = self.pointer_event(i, x, y);
+        self.touch.finger.as_mut().unwrap().mode = Mode::ContextMenu;
+        self.cancel_pointer();
+        handler(states!(self), point, tx);
+        true
     }
 
     pub(super) fn touch_edit_field(&self, i: usize) -> bool {
@@ -97,8 +167,9 @@ impl<S: 'static> Runtime<S> {
     }
 
     fn touch_move(&mut self, id: u64, x: f32, y: f32, time: f64) {
-        let Some(f) = self.touch.finger.as_ref().filter(|f| f.id == id) else { return };
+        let Some(f) = self.touch.finger.as_mut().filter(|f| f.id == id) else { return };
         let (dx, dy) = (x - f.origin.0, y - f.origin.1);
+        if dx.hypot(dy) > TOUCH_SLOP { f.context = None; }
         if f.mode == Mode::Pending && dx.hypot(dy) > TOUCH_SLOP {
             let (origin, scroll, policy, held, editing) = (f.origin, f.scroll, f.policy, time - f.down_at >= DRAG_HOLD, f.edit.is_some());
             if let Some((path, multi)) = &f.edit
@@ -150,6 +221,10 @@ impl<S: 'static> Runtime<S> {
         let pan = f.mode == Mode::Pan;
         let velocity = if pan && !cancelled && time - f.at < FLING_HOLD { f.velocity } else { 0.0 };
         self.touch_scroll_end(f.scroll, velocity);
+        if f.mode == Mode::ContextMenu {
+            self.pointer_leave();
+            return;
+        }
         if cancelled {
             self.clear_text_selection();
             self.cancel_pointer();

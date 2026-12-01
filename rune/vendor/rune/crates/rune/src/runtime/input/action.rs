@@ -30,6 +30,8 @@ pub(super) enum Action {
     /// `El::on_link_secondary`: the text, its link and the press.
     LinkSecondary(String, usize, PointerEvent),
     SecondaryPress(String, PointerEvent),
+    /// A due opt-in touch hold; revalidate its still-held target at dispatch.
+    TouchContextMenu(NodeId),
     Drag(String, Drag, crate::PointerButton),
     /// A held press's drag hearing the pointer again (`Tx::drag_repeat_after`).
     DragRepeat(String, Drag, crate::PointerButton),
@@ -123,7 +125,7 @@ pub(super) fn live_only_handler(action: &Action) -> Option<&'static str> {
         Action::DoublePress(_) => "on_double_press",
         Action::Link(..) => "on_link",
         Action::LinkSecondary(..) => "on_link_secondary",
-        Action::SecondaryPress(..) => "on_secondary_press",
+        Action::SecondaryPress(..) | Action::TouchContextMenu(..) => "on_secondary_press",
         Action::Drag(..) | Action::DragRepeat(..) => "on_drag",
         Action::DragStart(_) => "on_drag_start",
         Action::DragEnd(..) => "on_drag_end",
@@ -421,6 +423,7 @@ impl<S: 'static> Runtime<S> {
                 f(states!(self), point, &mut one);
                 true
             }
+            Action::TouchContextMenu(target) => self.run_touch_context(target, &mut one),
             Action::Drag(path, mut d, button) | Action::DragRepeat(path, mut d, button) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag.clone()) else { return false };
                 if d.phase == Phase::Move {

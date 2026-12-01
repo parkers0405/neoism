@@ -36,14 +36,15 @@ fn build_mobile_qr() {
     println!("cargo:rerun-if-changed=native/MobileQR.m");
     println!("cargo:rerun-if-changed=native/MobileDictation.m");
     println!("cargo:rerun-if-changed=native/MobileHeader.m");
+    println!("cargo:rerun-if-changed=native/MobileBrowser.m");
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let target = env::var("TARGET").unwrap();
     let (sdk, frameworks): (&str, &[&str]) = match os.as_str() {
         "macos" => ("macosx", &["Foundation", "Vision"]),
         "ios" if target.ends_with("-sim") || target.starts_with("x86_64-") => {
-            ("iphonesimulator", &["Foundation", "UIKit", "AVFoundation", "Speech"])
+            ("iphonesimulator", &["Foundation", "UIKit", "AVFoundation", "Speech", "SafariServices"])
         }
-        "ios" => ("iphoneos", &["Foundation", "UIKit", "AVFoundation", "Speech"]),
+        "ios" => ("iphoneos", &["Foundation", "UIKit", "AVFoundation", "Speech", "SafariServices"]),
         _ => return,
     };
     let deployment_var = if os == "ios" { "IPHONEOS_DEPLOYMENT_TARGET" } else { "MACOSX_DEPLOYMENT_TARGET" };
@@ -78,7 +79,7 @@ fn build_mobile_qr() {
     let mut archive = Command::new("xcrun");
     archive.args(["--sdk", sdk, "ar", "crs"]).arg(out.join("libNeoismMobileQR.a")).arg(object);
     if os == "ios" {
-        for name in ["MobileDictation", "MobileHeader"] {
+        for name in ["MobileDictation", "MobileHeader", "MobileBrowser"] {
             let object = out.join(format!("{name}.o"));
             let status = Command::new("xcrun").args(["--sdk", sdk, "clang", "-target", &clang_target, "-isysroot", sdk_path.trim(),
                 "-fobjc-arc", "-fblocks", "-O2", "-c", &format!("native/{name}.m"), "-o"])

@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+mod macos_daemon;
+
 /// The user's home folder (`HOME` is not set on Windows).
 pub fn home() -> String {
     dirs::home_dir().map(|p| p.display().to_string()).unwrap_or_default()
@@ -131,10 +134,14 @@ pub fn daemon_executable() -> Option<PathBuf> {
 }
 
 /// Where the local daemon's output goes (`$XDG_STATE_HOME/neoism/daemon.log`).
-fn daemon_log() -> Option<std::fs::File> {
+fn daemon_log_path() -> Option<PathBuf> {
     let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).or_else(|| dirs::home_dir().map(|h| h.join(".local/state")))?.join("neoism");
     std::fs::create_dir_all(&state).ok()?;
-    std::fs::OpenOptions::new().create(true).append(true).open(state.join("daemon.log")).ok()
+    Some(state.join("daemon.log"))
+}
+
+fn daemon_log() -> Option<std::fs::File> {
+    std::fs::OpenOptions::new().create(true).append(true).open(daemon_log_path()?).ok()
 }
 
 /// The arguments a shared local daemon starts with (`localDaemonArgs`): it picks free ports
@@ -148,7 +155,39 @@ fn daemon_args(directory: &str, env: impl Fn(&str) -> bool) -> Vec<String> {
 
 /// The daemon this process started, and when. One window's reconnect loop per workspace would
 /// otherwise start one each; the daemon also holds its own ownership lock.
-static STARTED: Mutex<Option<(std::process::Child, Instant)>> = Mutex::new(None);
+static STARTED: Mutex<Option<(StartedDaemon, Instant)>> = Mutex::new(None);
+
+enum StartedDaemon {
+    Child(std::process::Child),
+    #[cfg(target_os = "macos")]
+    BackgroundApp(objc2::rc::Retained<objc2_app_kit::NSRunningApplication>),
+}
+
+impl StartedDaemon {
+    fn exited(&mut self) -> bool {
+        match self {
+            Self::Child(child) => matches!(child.try_wait(), Ok(Some(_))),
+            #[cfg(target_os = "macos")]
+            Self::BackgroundApp(app) => app.isTerminated(),
+        }
+    }
+
+    fn stop(&mut self) -> bool {
+        match self {
+            Self::Child(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                true
+            }
+            #[cfg(target_os = "macos")]
+            Self::BackgroundApp(app) => {
+                // LaunchServices owns this process, so wait for termination on the next check.
+                app.forceTerminate();
+                app.isTerminated()
+            }
+        }
+    }
+}
 /// A daemon still running gets this long to publish its endpoint before another is started.
 const START_GRACE: Duration = Duration::from_secs(if cfg!(windows) { 240 } else { 120 });
 /// One that exited is started again no sooner than this.
@@ -187,18 +226,32 @@ pub fn ensure_local_daemon() -> Result<(), String> {
     let mut started = STARTED.lock().unwrap();
     if let Some((child, at)) = started.as_mut() {
         // `try_wait` also reaps it. An error says nothing about it: treat it as running.
-        let exited = matches!(child.try_wait(), Ok(Some(_)));
+        let exited = child.exited();
         if stuck(unanswered.min(at.elapsed()), exited) {
-            let _ = child.kill();
-            let _ = child.wait();
+            if !child.stop() { return Ok(()); }
             *UNANSWERED.lock().unwrap() = Some(Instant::now());
         } else if wait_for_start(at.elapsed(), exited) || !exited { return Ok(()); }
     }
     let binary = daemon_executable().ok_or("The workspace daemon is missing from this installation. Reinstall the complete Neoism bundle.")?;
     let directory = std::env::current_dir().ok().filter(|d| !launcher_directory(d)).or_else(dirs::home_dir).unwrap_or_default();
     let directory = directory.display().to_string();
+    let args = daemon_args(&directory, |key| std::env::var_os(key).is_some());
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("NEOISM_GPUIX_WORKSPACE_DAEMON").is_none() {
+        // Don't spawn the packaged daemon directly: TCC would attribute capture to the GUI's
+        // launcher (e.g. a keyboard shortcut or terminal), not to a stable bundle identity.
+        if let Some(app) = binary.parent().filter(|dir| dir.ends_with("Contents/MacOS")).and_then(Path::parent)
+            .map(|contents| contents.join("Helpers/Neoism Computer Use.app"))
+            .filter(|app| app.is_dir())
+        {
+            let process = macos_daemon::launch(&app, &directory, daemon_log_path().as_deref(), &args)
+                .map_err(|e| format!("Could not start the workspace daemon ({}): {e}", app.display()))?;
+            *started = Some((StartedDaemon::BackgroundApp(process), Instant::now()));
+            return Ok(());
+        }
+    }
     let mut command = crate::cli::quiet(&binary);
-    command.args(daemon_args(&directory, |key| std::env::var_os(key).is_some()))
+    command.args(args)
         .env("NEOISM_WORKSPACE_ROOT", &directory).current_dir(&directory).stdin(std::process::Stdio::null());
     match (daemon_log(), daemon_log()) {
         (Some(out), Some(err)) => { command.stdout(out).stderr(err); }
@@ -212,7 +265,7 @@ pub fn ensure_local_daemon() -> Result<(), String> {
         command.process_group(0);
     }
     let child = command.spawn().map_err(|e| format!("Could not start the workspace daemon ({}): {e}", binary.display()))?;
-    *started = Some((child, Instant::now()));
+    *started = Some((StartedDaemon::Child(child), Instant::now()));
     Ok(())
 }
 

@@ -130,7 +130,13 @@ fn background(args: &[String]) -> Result<i32, String> {
     Ok(status.code().unwrap_or(1))
 }
 
-/// Open a file or URL with the system's default application.
+/// Desktop uses the system's default application; iOS opens validated web URLs in-app.
+#[cfg(target_os = "ios")]
+pub fn open_external(target: &str) -> std::io::Result<()> {
+    crate::link_dispatch::open_mobile(target)
+}
+
+#[cfg(not(target_os = "ios"))]
 pub fn open_external(target: &str) -> std::io::Result<()> {
     let mut command = if cfg!(target_os = "macos") {
         let mut c = Command::new("open"); c.arg(target); c

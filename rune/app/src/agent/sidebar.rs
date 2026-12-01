@@ -343,7 +343,8 @@ pub fn conversations(app: &App) -> El {
     let s = app.ty.scale();
     let meta = app.ty.chat_sized(12.0);
     let title_font = TextStyle::new(14.0 * s, 600.0);
-    let focused = app.focus == crate::app::Focus::Sidebar && !app.conv_query.focused;
+    // Mobile focuses the drawer for input routing, not desktop keyboard-row selection.
+    let focused = !app.mobile && app.focus == crate::app::Focus::Sidebar && !app.conv_query.focused;
     let keyboard_row = |index: usize, item: El| {
         // Each row's place in the scrolled content (window y plus the scroll at layout time), so
         // the follow stays exact while the list glides between layouts.
@@ -380,7 +381,7 @@ pub fn conversations(app: &App) -> El {
         // runs, red for background work, yellow while it waits on a permission.
         let status = if app.mobile { Status::for_conversation(app, &t.session_id, Some(app.activity_of(t))) }
             else { Status::for_session(app, &t.session_id, app.activity_of(t)) };
-        item.fill(if open { rgb(p.surface).alpha(0.45) } else if keyboard { rgb(p.hover) } else { Color::TRANSPARENT })
+        let item = item.fill(if open { rgb(p.surface).alpha(0.45) } else if keyboard { rgb(p.hover) } else { Color::TRANSPARENT })
             .hover(if open { rgb(p.surface).alpha(0.45) } else { rgb(p.hover).alpha(0.7) })
             .child(row().w_full().center_y().gap(6.0 * s)
                 .child(text(project.unwrap_or_else(|| "No project".into())).font(meta).color(rgb(p.muted)).truncate().shrink().grow(1.0))
@@ -392,8 +393,9 @@ pub fn conversations(app: &App) -> El {
                 .child(framework_mark(app, t, 14.0 * s)))
             .on_hover_change(move |a: &mut App, inside: bool, _: &mut rune::Tx| a.title_hover(&title_key, title_w, inside))
             .on_press({ let id = id.clone(); move |s: &mut App| s.open_conversation(&id) })
-            // Right-click: pin, rename or delete the chat (`ui/context.rs`).
-            .on_secondary_press(move |a: &mut App, at: rune::PointerPress, _: &mut rune::Tx| a.open_chat_context(&id, [at.x, at.y]))
+            // Right-click or a mobile long press: pin, rename or delete the chat.
+            .on_secondary_press(move |a: &mut App, at: rune::PointerPress, _: &mut rune::Tx| a.open_chat_context(&id, [at.x, at.y]));
+        if app.mobile { item.touch_context_menu() } else { item }
     };
     // A sub-agent under its conversation (`render_subagent_row`): one 24 pt step in per level,
     // joined to the row above by a line that turns in to its title; the last one ends the line.

@@ -981,14 +981,16 @@ impl Meta for El {
 }
 
 impl App {
-    /// Follow a transcript link: a web or mail link opens in the default browser, anything else
-    /// is a file in the workspace, with an optional line or Markdown section.
+    /// Web links use the platform opener (in-app Safari on iOS). Desktop also supports mail
+    /// and workspace files, with an optional line or Markdown section.
     pub fn open_link(&mut self, url: &str) {
         let url = url.trim();
         // Tests: report the link instead of opening it.
-        if std::env::var_os("NEOISM_RUNE_TRACE_LINK").is_some() { eprintln!("open link {url}"); return; }
-        if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
-            super::slash::actions::open_in_browser(url);
+        if std::env::var_os("NEOISM_RUNE_TRACE_LINK").is_some() { eprintln!("open link (target redacted)"); return; }
+        if crate::link_dispatch::is_external(url) {
+            if let Err(error) = crate::cli::open_external(url) {
+                self.modal = Some(crate::ui::modal::Modal::notice("Could not open link", &error.to_string()));
+            }
             return;
         }
         if self.mobile { return; }

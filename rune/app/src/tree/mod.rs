@@ -38,7 +38,7 @@ pub struct Tree {
     /// Deleted children absent from disk, indexed once per Git snapshot.
     git_deleted: HashMap<String, Vec<Entry>>,
     pub open: HashSet<String>,
-    requested: HashSet<String>,
+    requested: HashMap<String, u64>,
     pub selected: usize,
     /// The note or folder being created (its folder, name, and whether it is a folder), until
     /// the daemon says it exists.
@@ -52,6 +52,8 @@ pub struct Tree {
 pub(crate) fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() { name.to_owned() } else { format!("{dir}/{name}") }
 }
+
+fn parent_name(path: &str) -> (&str, &str) { path.rsplit_once('/').unwrap_or(("", path)) }
 
 impl Tree {
     /// Visible rows in display order: each open folder's children under it.
@@ -162,13 +164,14 @@ impl App {
     }
 
     pub(crate) fn list_dir(&mut self, sidebar: Sidebar, dir: &str) {
+        let daemon = self.daemon.clone();
+        let cwd = self.cwd.clone();
         let tree = self.tree_of(sidebar);
-        if !tree.requested.insert(dir.to_owned()) { return; }
+        if tree.requested.contains_key(dir) { return; }
         let path = tree.request_path(dir);
-        let scope = tree.root.clone().unwrap_or_else(|| self.cwd.clone());
-        if let Some(daemon) = &self.daemon {
-            daemon.send_scoped(Family::Files, serde_json::json!({"ListDir": {"path": path}}), &scope);
-        }
+        let scope = tree.root.clone().unwrap_or(cwd);
+        let request = daemon.map_or(0, |daemon| daemon.request(Family::Files, serde_json::json!({"ListDir": {"path": path}}), Some(scope)));
+        tree.requested.insert(dir.to_owned(), request);
     }
 
     /// Per frame: a tree that is showing with nothing listed asks for its listing. A sidebar
@@ -180,7 +183,7 @@ impl App {
         if self.tree_of(sidebar).loaded() { return; }
         if sidebar == Sidebar::Notes && self.notes.root.is_none() {
             // The vault is resolved per workspace; its listing follows `NotesVaultResolved`.
-            if self.notes.requested.insert(RESOLVE.to_owned()) && let Some(daemon) = &self.daemon {
+            if self.notes.requested.insert(RESOLVE.to_owned(), 0).is_none() && let Some(daemon) = &self.daemon {
                 daemon.send(Family::Workspace, serde_json::json!({"ResolveNotesVault": {"root_dir": default_vault_probe(&self.cwd)}}));
             }
             return;
@@ -233,6 +236,14 @@ impl App {
         self.list_dir(Sidebar::Notes, "");
     }
 
+    pub(crate) fn apply_tree_listing_reply(&mut self, request: u64, path: &str, entries: &serde_json::Value) {
+        // Editor/watch-only listings and superseded replies must not replace tree state.
+        let tree = if self.notes.root.is_some() && self.notes.own(path).is_some() { &self.notes } else { &self.tree };
+        if tree.own(path).is_some_and(|dir| tree.requested.get(&dir) == Some(&request)) {
+            self.apply_dir_listing(path, entries);
+        }
+    }
+
     pub(crate) fn apply_dir_listing(&mut self, path: &str, entries: &serde_json::Value) {
         let mut entries: Vec<Entry> = entries.as_array().into_iter().flatten().filter_map(|e| {
             Some(Entry { name: e["name"].as_str()?.to_owned(), is_dir: e["is_dir"].as_bool().unwrap_or(false) })
@@ -243,7 +254,11 @@ impl App {
         if notes { entries.retain(|e| e.is_dir || !vault_bookkeeping(&e.name)); }
         let tree = if notes { &mut self.notes } else { &mut self.tree };
         if let Some(dir) = tree.own(path) { tree.set_listing(dir, entries); }
-        // A note or folder just made takes the selection once it is listed.
+        self.select_tree_pending(if notes { Sidebar::Notes } else { Sidebar::Files });
+    }
+
+    fn select_tree_pending(&mut self, sidebar: Sidebar) {
+        let tree = self.tree_of(sidebar);
         if let Some(made) = tree.select_after.take() {
             match tree.rows().iter().position(|row| row.path == made) {
                 Some(index) => { tree.selected = index; self.tree_follow.request(); }
@@ -318,10 +333,10 @@ impl App {
             let request = daemon.request(Family::Files, serde_json::json!({"Rename": {"from": from, "to": to}}), Some(root.clone()));
             let sidebar = if notes { Sidebar::Notes } else { Sidebar::Files };
             self.tree_of(sidebar).renames.insert(request, (root, from.into(), to.into()));
+            return;
         }
         let tree = if notes { &mut self.notes } else { &mut self.tree };
-        // Where it lands is shown (its folder opened) and it keeps the selection.
-        let folder = to.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let folder = parent_name(to).0;
         if !folder.is_empty() { tree.open.insert(folder.to_owned()); }
         tree.select_after = Some(to.to_owned());
     }
@@ -330,10 +345,44 @@ impl App {
         for sidebar in [Sidebar::Files, Sidebar::Notes] {
             if let Some((root, old, new)) = self.tree_of(sidebar).renames.remove(&request) {
                 self.apply_editor_renamed(&root, &old, &new);
-                break;
+                if self.tree_root(sidebar == Sidebar::Notes).as_deref() == Some(root.as_str()) {
+                    self.update_renamed_row(sidebar, &old, &new);
+                }
+                return;
             }
         }
         self.apply_tree_changed(&[from, to]);
+    }
+
+    fn update_renamed_row(&mut self, sidebar: Sidebar, from: &str, to: &str) {
+        let (old_dir, old_name) = parent_name(from);
+        let (new_dir, new_name) = parent_name(to);
+        let tree = self.tree_of(sidebar);
+        let entry = tree.listings.get_mut(old_dir).and_then(|entries| {
+            let index = entries.iter().position(|entry| entry.name == old_name)?;
+            Some(entries.remove(index))
+        });
+        if let Some(mut entry) = entry {
+            entry.name = new_name.to_owned();
+            if sidebar != Sidebar::Notes || entry.is_dir || !vault_bookkeeping(new_name) {
+                let mut entries = tree.listings.remove(new_dir).unwrap_or_default();
+                entries.retain(|entry| entry.name != new_name);
+                entries.push(entry);
+                tree.set_listing(new_dir.to_owned(), entries);
+            }
+        }
+        let prefix = format!("{from}/");
+        tree.listings.retain(|dir, _| dir != from && !dir.starts_with(&prefix));
+        tree.open.retain(|dir| dir != from && !dir.starts_with(&prefix));
+        tree.requested.retain(|dir, _| dir != from && !dir.starts_with(&prefix));
+        if !new_dir.is_empty() { tree.open.insert(new_dir.to_owned()); }
+        tree.selected = tree.selected.min(tree.rows().len().saturating_sub(1));
+        tree.select_after = Some(to.to_owned());
+        tree.requested.remove(old_dir);
+        tree.requested.remove(new_dir);
+        self.list_dir(sidebar, old_dir);
+        self.list_dir(sidebar, new_dir);
+        self.select_tree_pending(sidebar);
     }
 
     /// Watch pushes cover external writers too (agent tools, shells and other windows).
@@ -539,8 +588,8 @@ mod tests {
                 family: "Files".into(), request_id: 0,
                 message: serde_json::json!({"Changed": {"root": root, "paths": [format!("{root}/src/old.rs"), format!("{root}/new-folder")]}}),
             });
-            assert!(app.tree.requested.contains(""), "new root entries trigger a listing");
-            assert!(app.tree.requested.contains("src"), "external child changes trigger a listing");
+            assert!(app.tree.requested.contains_key(""), "new root entries trigger a listing");
+            assert!(app.tree.requested.contains_key("src"), "external child changes trigger a listing");
             assert!(app.tree.open.contains("src"), "watch bursts preserve expanded folders");
             assert!(app.notes.requested.is_empty(), "another root must not refresh notes");
             app.apply_dir_listing("", &serde_json::json!([{"name":"src", "is_dir":true}, {"name":"new-folder", "is_dir":true}]));
@@ -551,7 +600,7 @@ mod tests {
             app.apply_tree_watch_changed("/other-project", &["/other-project/file.rs".into()]);
             assert!(app.tree.requested.is_empty());
             app.apply_tree_watch_changed("/vault", &["/vault/New Note.md".into()]);
-            assert!(app.notes.requested.contains(""));
+            assert!(app.notes.requested.contains_key(""));
             assert!(app.tree.requested.is_empty());
         }
     }
@@ -649,6 +698,48 @@ mod tests {
         app.apply_file_created("Ideas/Archive/2026", true);
         assert!(app.notes.open.contains("Ideas/Archive"));
         assert_eq!(app.active, active, "creating a folder does not open an editor");
+    }
+
+    #[test]
+    fn notes_rename_updates_the_row_and_reuses_the_open_tab_before_the_refresh() {
+        use crate::daemon::Inbound;
+        use serde_json::json;
+
+        let mut app = App::new();
+        app.cwd = "/project".into();
+        app.sidebar = Some(Sidebar::Notes);
+        app.apply_notes_vault("/vault");
+        app.apply_dir_listing("/vault", &json!([{"name":"Agenda.md"}, {"name":"Ideas.md"}]));
+        app.tree_activate(Some(0));
+        app.apply_opened_file("/vault/Agenda.md", b"saved\n");
+        let buffer = app.active_buffer_mut().unwrap();
+        buffer.doc.lines[0] = "unsaved".into();
+        buffer.doc.mark_edited();
+        let tab = app.active_tab().id;
+        let tab_count = app.tabs.len();
+        app.notes.requested.insert(String::new(), 41);
+        assert!(app.prepare_editor_rename("/vault", "Agenda.md", "Planning.md"));
+        app.notes.renames.insert(42, ("/vault".into(), "Agenda.md".into(), "Planning.md".into()));
+        app.apply(Inbound::Reply { family: "Files".into(), request_id: 42,
+            message: json!({"Renamed": {"from":"Agenda.md", "to":"Planning.md"}}) });
+        assert_eq!(app.tab_title(app.active_tab()), "Planning.md");
+        assert_eq!(app.notes.rows()[app.notes.selected].path, "Planning.md");
+
+        app.apply(Inbound::Reply { family: "Files".into(), request_id: 41,
+            message: json!({"DirListing": {"path":"/vault", "entries":[{"name":"Agenda.md"}, {"name":"Ideas.md"}]}}) });
+        let mut rt = rune::Runtime::new(app, |a, _| super::view::view(a), (300.0, 600.0), rune::Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        let elements = rt.elements();
+        assert!(!elements.iter().any(|e| e.key.as_deref() == Some("tree:Agenda.md")));
+        let [x, y, w, h] = elements.iter().find(|e| e.key.as_deref() == Some("tree:Planning.md")).unwrap().rect;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tabs.len(), tab_count);
+        assert_eq!(rt.state.active_tab().id, tab);
+        assert_eq!(rt.state.active_buffer().unwrap().doc.lines, ["unsaved"]);
+        assert!(rt.state.active_buffer().unwrap().dirty());
+        assert!(!rt.state.buffers.contains_key("/vault/Agenda.md"));
     }
 
     #[test]

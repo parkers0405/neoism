@@ -125,9 +125,24 @@ with tempfile.TemporaryDirectory(prefix='neoism-package-') as temporary:
         shutil.copy2(ROOT / 'misc/macos/neoism.icns', resources / 'neoism.icns')
         plist = (ROOT / 'misc/macos/Info.plist').read_text()
         (contents / 'Info.plist').write_text(plist.replace('{{RELEASE_VERSION}}', VERSION).replace('{{VERSION}}', VERSION.split('-')[0]))
+        helper = contents / 'Helpers/Neoism Computer Use.app'
+        helper_macos = helper / 'Contents/MacOS'
+        helper_macos.mkdir(parents=True)
+        shutil.copy2(bundle / 'neoism-workspace-daemon', helper_macos / 'neoism-workspace-daemon')
+        (helper / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+            'CFBundleIdentifier': 'dev.neoism.Neoism.ComputerUse',
+            'CFBundleName': 'Neoism Computer Use',
+            'CFBundleDisplayName': 'Neoism Computer Use',
+            'CFBundleExecutable': 'neoism-workspace-daemon',
+            'CFBundlePackageType': 'APPL',
+            'CFBundleVersion': VERSION.split('-')[0],
+            'LSUIElement': True,
+            'LSMinimumSystemVersion': '11.0',
+        }))
         # Nested code first, then the bundle that seals it. The loose copies beside the app
         # ship in the archive, so they carry the same identity.
         sign_executables(bundle)
+        sign(helper)
         sign(app)
         run('codesign', '--verify', '--deep', '--strict', app)
         assert VERSION in run(macos / 'neoism', '--version')
@@ -190,6 +205,7 @@ with tempfile.TemporaryDirectory(prefix='neoism-package-') as temporary:
             icon = plistlib.load(source)['CFBundleIconFile']
         assert icon == 'neoism', 'The macOS bundle does not point to the shipping Neoism icon'
         assert (contents / 'Resources' / f'{icon}.icns').read_bytes() == (ROOT / 'misc/macos/neoism.icns').read_bytes()
+        run('codesign', '--verify', '--deep', '--strict', contents.parent)
     elif SYSTEM == 'linux':
         assert 'Icon=neoism' in (installed / 'neoism.desktop').read_text().splitlines()
         assert (installed / 'neoism.png').read_bytes() == (ROOT / 'neoism-frontend/shared/assets/icons/neoism.png').read_bytes()

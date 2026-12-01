@@ -311,12 +311,21 @@ pub fn view(app: &App) -> El {
     let icon = |glyph: &'static str, size: f32, color: u32| text(glyph).font(TextStyle::new(size * s, 400.0).family(NERD)).color(rgb(color));
 
     let input = rune::text_input(&add.query, app.ty.chat_sized(15.0)).key(format!("project-add-query:{:?}", add.source))
+        .single_line()
         .caret(rgb(p.fg), crate::ui::cursor::selection(app))
         .placeholder(add.source.map_or("Search...", Source::placeholder), rgb(p.muted))
         .color(rgb(p.fg)).grow(1.0).shrink()
         .on_edit(|a: &mut App| &mut a.project_add.as_mut().expect("add project open").query)
         .on_input_change(|a: &mut App, _: &mut Tx| { if let Some(add) = a.project_add.as_mut() { add.selected = 0; } })
-        .on_input_key(|a: &mut App, e: &KeyEvent, _: &mut Tx| a.project_add_key(e));
+        .on_submit(|a: &mut App, _: &mut Tx| a.project_add_accept())
+        .on_input_key(|a: &mut App, e: &KeyEvent, _: &mut Tx| {
+            // UIKit's software Return arrives as text, not a physical Enter key.
+            if a.mobile && matches!(&e.key, Key::Text(text) if text == "\n" || text == "\r") {
+                a.project_add_accept();
+                true
+            } else { a.project_add_key(e) }
+        });
+    let input = if app.mobile { input.touch_edit_menu() } else { input };
     let header = row().w_full().h(52.0 * s).px(18.0 * s).gap(12.0 * s).center_y()
         .child(el().w(24.0 * s).h(24.0 * s).radius(6.0 * s).center().hover(rgb(p.fg).alpha(0.08)).cursor(rune::Cursor::Pointer)
             .child(icon("\u{f004d}", 15.0, p.dim))
@@ -398,6 +407,34 @@ mod tests {
     use super::*;
 
     fn wire(message: &neoism_protocol::git::GitClientMessage) -> serde_json::Value { serde_json::to_value(message).unwrap() }
+
+    #[test]
+    fn mobile_project_input_pastes_and_software_return_submits() {
+        for (source, value) in [(Source::GitUrl, "https://example.invalid/team/repo.git"), (Source::New, "notes")] {
+            let mut app = App::new_surface(String::new(), true);
+            app.cwd = "/work/app".into();
+            let (daemon, requests) = crate::daemon::Daemon::capture_requests();
+            app.daemon = Some(daemon);
+            app.open_project_add();
+            app.choose_source(source);
+            let mut rt = rune::Runtime::new(app, |a, _| view(a), (390.0, 844.0), rune::Env::default());
+            rt.frame(0.0);
+            rt.paste(value);
+            rt.frame(0.0);
+            assert_eq!(rt.state.project_add.as_ref().unwrap().query.text, value);
+            rt.key(KeyEvent { key: Key::Text("\n".into()), mods: Default::default() });
+            rt.frame(0.0);
+            assert!(rt.state.project_job.is_some(), "software Return should submit rather than insert a newline");
+            assert_eq!(rt.state.project_add.as_ref().unwrap().query.text, value);
+            let sent: Vec<_> = requests().into_iter().filter(|(family, _)| *family == crate::daemon::Family::Git).collect();
+            assert_eq!(sent.len(), 1);
+            match source {
+                Source::GitUrl => assert_eq!(sent[0].1["CloneRepository"]["url"], value),
+                Source::New => assert_eq!(sent[0].1["CreateRepository"]["path"], "/work/notes"),
+                _ => unreachable!(),
+            }
+        }
+    }
 
     #[test]
     fn sources_plan_a_daemon_request_and_the_same_work_for_a_shell() {

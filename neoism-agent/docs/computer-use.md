@@ -148,7 +148,7 @@ Current limitation: capture supports selecting among multiple outputs, but point
 
 ### macOS
 
-Uses native CoreGraphics capture through XCap, Enigo for key/button events, and paired CoreGraphics Unicode events for text. Grant **Screen Recording** and **Accessibility** to the actual host process in System Settings. The capability probe checks both without opening an OS prompt. Capture refuses to proceed without Screen Recording permission. Retina image pixels map back to CoreGraphics display coordinates. No AppleScript, `screencapture` executable, or permission bypass is used.
+Uses native CoreGraphics capture through XCap, Enigo for key/button events, and paired CoreGraphics Unicode events for text. For the packaged desktop app, grant **Screen Recording** and **Accessibility** to **Neoism Computer Use** in System Settings, not to the Neoism window or its launcher. Standalone Agent installs use their actual host process. The capability probe is passive; an authorized capture or input attempt can request its missing OS permission. If an older workspace daemon is still running after updating, save any active terminal work, quit Neoism, stop `neoism-workspace-daemon` in Activity Monitor, and reopen Neoism so the new helper starts. Retina image pixels map back to CoreGraphics display coordinates. No AppleScript, `screencapture` executable, or permission bypass is used.
 
 ### Windows
 

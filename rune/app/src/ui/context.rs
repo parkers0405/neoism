@@ -282,7 +282,8 @@ pub fn menu_view(app: &App) -> El {
     let Some(menu) = &app.context else { return el() };
     let p = app.pal;
     let s = app.ty.scale();
-    let height = ITEM_H * s * menu.items.len() as f32 + PAD_Y * s * 2.0;
+    let item_h = if app.mobile { (ITEM_H * s).max(44.0) } else { ITEM_H * s };
+    let height = item_h * menu.items.len() as f32 + PAD_Y * s * 2.0;
     let x = menu.at[0].min((app.window[0] - WIDTH * s - 4.0).max(0.0));
     let y = menu.at[1].min((app.window[1] - height - 4.0).max(0.0));
     let last = menu.items.len() - 1;
@@ -290,7 +291,7 @@ pub fn menu_view(app: &App) -> El {
     for (index, item) in menu.items.iter().enumerate() {
         let selected = index == menu.selected;
         let radius = if index == 0 || index == last { RADIUS * s * 0.6 } else { 0.0 };
-        rows = rows.child(row().key(format!("context-row:{index}")).w_full().h(ITEM_H * s).px(4.0 * s)
+        rows = rows.child(row().key(format!("context-row:{index}")).w_full().h(item_h).px(4.0 * s)
             .on_hover_change(move |a: &mut App, inside: bool, _: &mut Tx| {
                 if let (true, Some(menu)) = (inside, &mut a.context) { menu.selected = index; }
             })
@@ -298,7 +299,7 @@ pub fn menu_view(app: &App) -> El {
             .child(row().w_full().h_full().px(8.0 * s).center_y().justify_between().radius(radius)
                 .fill(if selected { rgb(p.hover) } else { Color::TRANSPARENT })
                 .child(text(item.label(&menu.target)).font(app.ty.chat_sized(FONT)).color(rgb(if matches!(item, Command::Delete | Command::DeleteChat) { p.red } else { p.fg })))
-                .child(text(item.hint().to_string()).font(app.ty.sized(FONT)).color(rgb(p.muted)))));
+                .children((!app.mobile).then(|| text(item.hint().to_string()).font(app.ty.sized(FONT)).color(rgb(p.muted))))));
     }
     el().key("context-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .on_press(|a: &mut App| a.context = None)
@@ -332,10 +333,12 @@ pub fn prompt_view(app: &App) -> El {
             .on_submit(|a: &mut App, _: &mut Tx| a.accept_prompt());
         card = card.child(row().w_full().h(32.0 * s).px(10.0 * s).center_y().radius(6.0 * s).fill(rgb(p.surface)).child(input));
     }
-    let button = |label: &str, key: &str, ink: u32, accept: bool| row().h(30.0 * s).px(12.0 * s).gap(8.0 * s).center_y().radius(6.0 * s)
+    let button = |label: &str, key: &str, ink: u32, accept: bool| row()
+        .key(if accept { "context-prompt-accept" } else { "context-prompt-cancel" })
+        .h(if app.mobile { (30.0 * s).max(44.0) } else { 30.0 * s }).px(12.0 * s).gap(8.0 * s).center_y().radius(6.0 * s)
         .fill(if accept { rgb(p.hover) } else { Color::TRANSPARENT }).hover(rgb(p.hover))
         .child(text(label.to_owned()).font(app.ty.chat_sized(13.0)).color(rgb(ink)))
-        .child(text(key.to_owned()).font(app.ty.sized(12.0)).color(rgb(p.muted)))
+        .children((!app.mobile).then(|| text(key.to_owned()).font(app.ty.sized(12.0)).color(rgb(p.muted))))
         .on_press(move |a: &mut App| if accept { a.accept_prompt() } else { a.prompt = None });
     let danger = matches!(prompt.command, Command::Delete | Command::DeleteChat);
     card = card.child(row().w_full().justify_end().gap(6.0 * s).mt(6.0 * s)

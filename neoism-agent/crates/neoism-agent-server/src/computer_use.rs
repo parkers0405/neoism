@@ -211,6 +211,21 @@ fn input_timeout(
     result.is_error = Some(true);
     result
 }
+#[cfg(not(target_os = "linux"))]
+fn connect_input() -> anyhow::Result<Enigo> {
+    #[cfg(target_os = "macos")]
+    ensure!(
+        platform::accessibility_granted(),
+        "Grant Accessibility to Neoism Computer Use (or the standalone Agent host) in System Settings"
+    );
+    Enigo::new(&Settings {
+        open_prompt_to_get_permissions: false,
+        release_keys_when_dropped: false,
+        ..Settings::default()
+    })
+    .context("Native input unavailable")
+}
+
 fn dispatched(method: &str) -> BuiltinMcpCallResult {
     text(
         json!({"status":"dispatched_unverified","applicationVerified":false,"method":method,"note":"Native event acceptance is not application consumption. Verify the effect with a new observation; do not blindly retry."}),
@@ -925,7 +940,7 @@ fn pointer_action(
         // Do not silently fall back to XWayland: it cannot control native windows.
         // Explicit chord/button guards own releases. Avoid Enigo re-entering
         // a panicking keymap parser from its Drop during an existing unwind.
-        let mut input = Enigo::new(&Settings { open_prompt_to_get_permissions: false, release_keys_when_dropped:false, ..Settings::default() }).context("Native input unavailable (macOS requires Accessibility permission; Wayland requires virtual input protocols)")?;
+        let mut input = connect_input()?;
         check.check()?;
         match action {
             Action::Move { frame, x, y } => {
@@ -2734,11 +2749,7 @@ mod input_pipeline {
                 None
             };
             #[cfg(not(target_os = "linux"))]
-            let mut input = Enigo::new(&Settings {
-                open_prompt_to_get_permissions: false,
-                release_keys_when_dropped: false,
-                ..Settings::default()
-            })?;
+            let mut input = connect_input()?;
             let outcome = native_boundary(|| {
                 let prepared = latency::measure(
                     "planning",

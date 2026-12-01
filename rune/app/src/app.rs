@@ -632,7 +632,7 @@ impl App {
                 if let Some(error) = message["Error"]["message"].as_str() && self.tree_creation_error(request_id, error) { return; }
                 self.apply_files(&message);
                 if let Some(listing) = message.get("DirListing") {
-                    self.apply_dir_listing(listing["path"].as_str().unwrap_or_default(), &listing["entries"]);
+                    self.apply_tree_listing_reply(request_id, listing["path"].as_str().unwrap_or_default(), &listing["entries"]);
                 }
                 if let Some(renamed) = message.get("Renamed") {
                     self.apply_tree_renamed(request_id, renamed["from"].as_str().unwrap_or_default(), renamed["to"].as_str().unwrap_or_default());

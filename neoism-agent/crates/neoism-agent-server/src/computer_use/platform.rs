@@ -13,7 +13,7 @@ pub const REQUIREMENTS: &str = "Run on the local Wayland desktop (Omarchy/Hyprla
 #[cfg(target_os = "macos")]
 pub const NAME: &str = "macOS (CoreGraphics capture and CGEvent input)";
 #[cfg(target_os = "macos")]
-pub const REQUIREMENTS: &str = "Grant Screen Recording and Accessibility to the process hosting Neoism Agent in System Settings. Run in the logged-in graphical session. Secure/password fields and protected content may reject input/capture. Literal typing uses explicit native Unicode CGEvents; forced existing-layout keyboard typing and clipboard paste are unsupported on macOS.";
+pub const REQUIREMENTS: &str = "Grant Screen Recording and Accessibility to Neoism Computer Use (or the actual host process for standalone installs) in System Settings. Run in the logged-in graphical session. Secure/password fields and protected content may reject input/capture. Literal typing uses explicit native Unicode CGEvents; forced existing-layout keyboard typing and clipboard paste are unsupported on macOS.";
 #[cfg(target_os = "windows")]
 pub const NAME: &str = "Windows (native capture + SendInput/SetCursorPos)";
 #[cfg(target_os = "windows")]
@@ -100,8 +100,8 @@ pub fn displays() -> anyhow::Result<Vec<Display>> {
 pub fn capture(display: &Display) -> anyhow::Result<image_rs::DynamicImage> {
     #[cfg(target_os = "macos")]
     ensure!(
-        screen_capture_allowed(),
-        "Screen Recording permission is not granted to the Neoism Agent host process"
+        request_screen_capture_if_needed(),
+        "Grant Screen Recording to Neoism Computer Use (or the standalone Agent host) in System Settings, then restart the workspace daemon if prompted"
     );
     #[cfg(target_os = "windows")]
     let _dpi = DpiGuard::new()?;
@@ -199,6 +199,21 @@ fn screen_capture_allowed() -> bool {
         fn CGPreflightScreenCaptureAccess() -> bool;
     }
     unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+#[cfg(target_os = "macos")]
+fn request_screen_capture_if_needed() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+    static PROMPTED: std::sync::Once = std::sync::Once::new();
+    if screen_capture_allowed() {
+        return true;
+    }
+    let mut granted = false;
+    PROMPTED.call_once(|| granted = unsafe { CGRequestScreenCaptureAccess() });
+    granted
 }
 /// Whether Accessibility is granted. The first refusal asks macOS to show its prompt, which
 /// is also what lists Neoism under Privacy & Security > Accessibility: a plain

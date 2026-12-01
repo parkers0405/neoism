@@ -2,6 +2,11 @@
 
 All notable user-facing changes to Neoism are documented here.
 
+## [0.7.175] - 2026-11-30
+
+- macOS packages now use a dedicated helper for Screen Recording and Accessibility permissions.
+- Improves project navigation and adds in-app web links and touch context menus to the mobile source.
+
 ## [0.7.174] - 2026-11-30
 
 - Scheduled workflows can continue an existing conversation and post run updates.

@@ -26,6 +26,7 @@ mod image_viewer;
 mod keys;
 mod mermaid;
 mod mobile;
+mod link_dispatch;
 mod mobile_photo;
 mod device_pair;
 mod mobile_qr;

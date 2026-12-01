@@ -15,6 +15,8 @@ thread_local! {
 pub(super) fn attach(window: &rune::WindowHandle) {
     let _ = window.with_raw_handle(|handle| {
         if let rune::raw_window_handle::RawWindowHandle::UiKit(handle) = handle.as_raw() {
+            // SAFETY: this is the live Rune UIKit view on the UI thread.
+            unsafe { crate::link_dispatch::attach(handle.ui_view.as_ptr()); }
             // SAFETY: on_window runs on the UI thread and UIKit retains its own subviews.
             unsafe { neoism_mobile_header_attach(handle.ui_view.as_ptr(), press, HEADER_BUTTON,
                 HEADER_INSET, (HEADER_HEIGHT - HEADER_BUTTON) / 2.0); }

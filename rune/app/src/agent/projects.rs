@@ -150,9 +150,11 @@ impl App {
             self.open_file_browser(crate::browser::Mode::ChooseDirectory);
         } else if let Some(path) = value.strip_prefix("project:") {
             if self.paired_chat_device() {
+                self.conv_all = false;
                 self.resolve_root(path);
                 self.workspace_name = if path == "~" { "Home".into() } else { super::sidebar::project_name(path) };
                 self.slash_connected();
+                self.refresh_threads();
             } else { self.change_directory(path); }
             self.conv_selected = 0;
             self.conv_header = None;

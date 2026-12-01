@@ -104,6 +104,7 @@ impl<S: 'static> Runtime<S> {
     }
 
     pub(crate) fn cancel_pointer(&mut self) {
+        self.cancel_touch_context();
         self.cancel_drag();
         self.drop_drag_out_request();
         self.text_sel.dragging = false;

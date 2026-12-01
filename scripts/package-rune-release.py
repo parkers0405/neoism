@@ -161,8 +161,13 @@ with tempfile.TemporaryDirectory(prefix='neoism-package-') as temporary:
         shutil.copytree(app, dmg_source / 'Neoism.app')
         os.symlink('/Applications', dmg_source / 'Applications')
         dmg = OUT / f'{NAME}.dmg'
+        # Size for logical bytes, not APFS blocks shared by cloned copies on the runner.
+        payload_bytes = sum(path.stat().st_size for path in dmg_source.rglob('*')
+                            if not path.is_symlink() and path.is_file())
+        mib = 1024 * 1024
+        image_mib = (payload_bytes + mib - 1) // mib + max(64, payload_bytes // (4 * mib))
         run('hdiutil', 'create', '-volname', 'Neoism', '-srcfolder', dmg_source,
-            '-ov', '-format', 'UDZO', dmg)
+            '-size', f'{image_mib}m', '-ov', '-format', 'UDZO', dmg)
         if IDENTITY != '-':
             run('codesign', '--force', '--sign', IDENTITY, '--timestamp', dmg)
         if NOTARY_PROFILE:

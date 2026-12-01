@@ -2,6 +2,10 @@
 
 All notable user-facing changes to Neoism are documented here.
 
+## [0.7.176] - 2026-11-30
+
+- Fixes macOS disk image sizing so the installer can include the Neoism Computer Use helper.
+
 ## [0.7.175] - 2026-11-30
 
 - macOS packages now use a dedicated helper for Screen Recording and Accessibility permissions.

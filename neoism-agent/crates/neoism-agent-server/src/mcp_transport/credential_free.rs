@@ -124,14 +124,15 @@ pub(crate) struct DetachedRemote {
 }
 
 impl DetachedRemote {
-    #[cfg(feature = "reviewed-store-smoke")]
-    pub(crate) async fn fixture_first_submit(mut self, first: crate::state::FirstAssociation) -> Result<()> {
-        ensure!(self.lookup_negotiated && self.remote.endpoint.host_str() == Some("127.0.0.1")
-            && SMOKE_TRUST.try_with(|(url, _)| url == self.remote.endpoint.as_str()).unwrap_or(false), "not the private fixture");
+    #[cfg(feature = "reviewed-local")]
+    pub(crate) async fn first_submit(mut self, first: crate::state::FirstAssociation) -> Result<Value> {
+        ensure!(self.lookup_negotiated, "persistent submission was not negotiated");
+        let key = first.key();
         let method = "io.neoism.fixture-intent.v1/submit";
-        let (response, id) = self.remote.request_once(method, json!({"key":first.into_fixture_key(),"binding":self.binding,"arguments":{}})).await?;
-        let _: Value = decode_json_result(method, id, response).await?;
-        Ok(())
+        let (response, id) = self.remote.request_once(method, json!({"key":key,"binding":self.binding,"arguments":{}})).await?;
+        let reply: IntentReply = decode_json_result(method, id, response).await?;
+        ensure!(reply.key == key, "mismatched submission reply");
+        Ok(reply.operation.result)
     }
     /// Admission v2 by itself promises no persistent identity lookup. The
     /// private fixture extension requires a second affirmative negotiation.
@@ -147,13 +148,10 @@ impl DetachedRemote {
 
     async fn lookup_operation_once(mut self, key: [u8; 32]) -> Result<(AcceptedOperation, Value)> {
         ensure!(self.lookup_negotiated, "persistent lookup was not negotiated");
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct LookupReply { key: [u8; 32], operation: OperationReply }
         let method = "io.neoism.fixture-intent.v1/lookup";
         let params = json!({"key":key,"binding":self.binding});
         let (response, id) = self.remote.request_once(method, params).await?;
-        let reply: LookupReply = decode_json_result(method, id, response).await?;
+        let reply: IntentReply = decode_json_result(method, id, response).await?;
         ensure!(reply.key == key, "mismatched lookup reply");
         Ok((AcceptedOperation { endpoint: self.remote.endpoint, binding: self.binding, handle: reply.operation.handle }, reply.operation.result))
     }
@@ -430,6 +428,10 @@ impl CredentialFreeRemote {
         Ok(response)
     }
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntentReply { key: [u8; 32], operation: OperationReply }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

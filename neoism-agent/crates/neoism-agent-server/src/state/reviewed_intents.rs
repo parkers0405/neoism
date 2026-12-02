@@ -1,5 +1,5 @@
 //! Private store mode. No conversion from other tables and no executable catalog.
-//! The only transition is pending -> associated; lookup never returns a snapshot.
+//! Pending -> associated -> taken (deleted); lookup never returns a snapshot.
 use super::{composition_checkpoints::{HAS_ROOM, SESSION_STAMP}, run_recovery::{fresh_interactive_claim_params, FRESH_INTERACTIVE_CLAIM}, text, AppState, SqlValue};
 use crate::tool_composition::PreparedRemote;
 use anyhow::{ensure, Context, Result};
@@ -21,12 +21,12 @@ const LOOKUP: &str = "SELECT operation, snapshot FROM composition_reviewed_inten
 const UNAVAILABLE: &str = "reviewed checkpoint unavailable for this operation";
 
 // Only the winning conditional write produces this (non-Clone) value. A
-// recovery read cannot recreate it. No production submission API consumes it.
+// recovery read cannot recreate it.
 pub(crate) struct FirstAssociation([u8; 32]);
 
-#[cfg(feature = "reviewed-store-smoke")]
+#[cfg(feature = "reviewed-local")]
 impl FirstAssociation {
-    pub(crate) fn into_fixture_key(self) -> [u8; 32] { self.0 }
+    pub(crate) fn key(&self) -> [u8; 32] { self.0 }
 }
 
 fn validate(bytes: &[u8], limits: &Limits) -> Result<()> {
@@ -84,7 +84,7 @@ impl PreparedRemote {
 
     /// One conditional write commits the pre-submission identity. No DELETE,
     /// no return of executable bytes and no second identity on ambiguous commit.
-    pub(crate) async fn associate_reviewed(self, state: &AppState, rules: &[PermissionRule], model: &UserModel,
+    pub(crate) async fn associate_reviewed(&self, state: &AppState, rules: &[PermissionRule], model: &UserModel,
         id: &str, limits: &Limits) -> Result<FirstAssociation> {
         let db = &state.inner.store.db;
         let guard = fence(&self, state).await?;
@@ -105,6 +105,21 @@ impl PreparedRemote {
         update.extend(guard);
         ensure!(db.execute(&fenced(&format!("{CLAIM} AND {MATCH}")), update).await? == 1, UNAVAILABLE);
         Ok(FirstAssociation(key))
+    }
+
+    /// At-most-once local handoff. Losing the response after this conditional
+    /// delete loses the result; it does not make the operation pending again.
+    #[cfg(feature = "reviewed-local")]
+    pub(crate) async fn take_reviewed(&self, state: &AppState, rules: &[PermissionRule], model: &UserModel,
+        id: &str, key: [u8; 32]) -> Result<()> {
+        let guard = fence(self, state).await?;
+        self.recheck(state, rules, model).await?;
+        let mut params = vec![SqlValue::Blob(key.to_vec())];
+        params.extend(scope(self, id));
+        params.extend(guard);
+        let sql = fenced(&format!("DELETE FROM composition_reviewed_intents_v1 WHERE operation=? AND {MATCH}"));
+        ensure!(state.inner.store.db.execute(&sql, params).await? == 1, UNAVAILABLE);
+        Ok(())
     }
 
     /// Lookup only: no creation on miss, no arguments or submit transport.

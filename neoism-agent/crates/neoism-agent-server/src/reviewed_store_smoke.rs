@@ -1,6 +1,7 @@
 //! Explicit example only. Uses an actual AppState, including its prompt coordinator,
 //! Turso store, effective configuration and workspace generation. No HTTP agent routes.
 use super::*;
+use super::local::{LocalIntentCommand as CommandKind, LocalIntentOutcome as Outcome, OperatorReview};
 use crate::state::SessionRun;
 use futures::future::BoxFuture;
 use neoism_agent_composition::{
@@ -147,6 +148,9 @@ pub async fn run_reviewed_store_smoke() -> Result<()> {
         definition_sha256: Sha256::digest(RAW).into(),
     };
     let db = root.join("server.db");
+    let operator = OperatorReview::parse(&json!({"session":session.id,"directory":directory,
+        "server":review.server,"tool":review.tool,"endpoint":endpoint,"provider":pin,
+        "definitionSha256":review.definition_sha256}).to_string())?;
     let state = AppState::open_database_with_services(&db, services()).await?;
     state.inner.store.insert_session(&session).await?;
     let generation = state
@@ -184,11 +188,9 @@ pub async fn run_reviewed_store_smoke() -> Result<()> {
         root.join("review.json"),
         serde_json::to_vec(&authority.binding)?,
     )?;
-    let id = authority
-        .prepare(&state, "origin")
-        .await?
-        .save_reviewed(&state, &rules, &model, bytes, &limits)
-        .await?;
+    drop(authority);
+    let Outcome::Saved(immediate) = operator.run(&state, "origin", &rules, &model, CommandKind::Save(bytes.clone()), &limits).await? else { anyhow::bail!("not saved") };
+    let Outcome::Saved(id) = operator.run(&state, "origin", &rules, &model, CommandKind::Save(bytes), &limits).await? else { anyhow::bail!("not saved") };
     ensure!(
         capture()?
             .prepare(&state, "origin")
@@ -220,11 +222,10 @@ pub async fn run_reviewed_store_smoke() -> Result<()> {
     );
     crate::mcp::SMOKE_TRUST
         .scope((endpoint.clone(), cert.clone()), async {
-            let first = capture()?
-                .prepare(&state, "claim")
-                .await?
-                .associate_reviewed(&state, &rules, &model, &id, &limits)
-                .await?;
+            fs::write(root.join("reply-on-submit"), b"")?;
+            ensure!(matches!(operator.run(&state, "claim", &rules, &model, CommandKind::FirstSubmit(&immediate), &limits).await?, Outcome::Taken(v) if v == json!({"content":[]})));
+            fs::remove_file(root.join("reply-on-submit"))?;
+            ensure!(matches!(operator.run(&state, "claim", &rules, &model, CommandKind::FirstSubmit(&id), &limits).await?, Outcome::Uncertain));
             ensure!(
                 capture()?
                     .prepare(&state, "claim")
@@ -233,17 +234,6 @@ pub async fn run_reviewed_store_smoke() -> Result<()> {
                     .await
                     .is_err(),
                 "double claim"
-            );
-            let a = capture()?;
-            let mut remote =
-                DetachedRemote::connect(&a.config, TIMEOUT, a.binding).await?;
-            remote.verify_lookup_protocol().await?;
-            ensure!(
-                remote
-                    .fixture_first_submit(first)
-                    .await
-                    .is_err(),
-                "expected provider exit before response"
             );
             Ok::<_, anyhow::Error>(())
         })
@@ -303,13 +293,6 @@ pub async fn run_reviewed_store_smoke() -> Result<()> {
                 "revoked local grant contacted provider"
             );
             state.inner.store.update_session(&session).await?;
-            let Recovery::Observed(result) = prepared
-                .recover(&state, &rules, &model, &id, &limits)
-                .await?
-            else {
-                anyhow::bail!("could not observe committed result")
-            };
-            ensure!(result == json!({"content":[]}));
             let mut revoked = capture()?.binding;
             revoked.authority_sha256[0] ^= 1;
             fs::write(root.join("review.json"), serde_json::to_vec(&revoked)?)?;
@@ -319,6 +302,12 @@ pub async fn run_reviewed_store_smoke() -> Result<()> {
                     .await?,
                 Recovery::Uncertain
             ));
+            fs::write(root.join("review.json"), serde_json::to_vec(&capture()?.binding)?)?;
+            ensure!(matches!(operator.run(&state, "recover", &rules, &model, CommandKind::TakeResult(&id), &limits).await?, Outcome::Taken(v) if v == json!({"content":[]})));
+            for used in [&id, &immediate] {
+                ensure!(operator.run(&state, "recover", &rules, &model, CommandKind::TakeResult(used), &limits).await.is_err());
+                ensure!(operator.run(&state, "recover", &rules, &model, CommandKind::FirstSubmit(used), &limits).await.is_err());
+            }
             Ok::<_, anyhow::Error>(())
         })
         .await?;
@@ -339,6 +328,7 @@ pub async fn run_reviewed_store_smoke() -> Result<()> {
         operations
             == [
                 "io.neoism.fixture-intent.v1/submit",
+                "io.neoism.fixture-intent.v1/submit",
                 "io.neoism.fixture-intent.v1/lookup",
                 "io.neoism.fixture-intent.v1/lookup"
             ],
@@ -349,6 +339,6 @@ pub async fn run_reviewed_store_smoke() -> Result<()> {
     ensure!(state.inner.session_coordinator.finish_run(session.id.as_str(), "recover").await);
     drop(generation);
     state.shutdown().await?;
-    println!("reviewed SessionStore HTTPS smoke passed: valid suspension; one claim and submit; store reopen and provider restart; observed result; local and provider revocation; lookup only on recovery");
+    println!("reviewed SessionStore HTTPS smoke passed: immediate and lost reply; one submit per intent; store reopen and provider restart; local and provider revocation; one result take per intent");
     Ok(())
 }

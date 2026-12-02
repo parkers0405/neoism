@@ -1,6 +1,5 @@
-//! Preparation for a detached remote MCP binding, not a dispatch API. Require
-//! explicit cooperative negotiation; catalog inspection is still not a permit.
-//! Do not let this evidence claim a checkpoint or execute an MCP tool.
+//! Authority for a reviewed remote MCP binding. Catalog inspection is not a
+//! dispatch permit: the local adapter also needs a fresh, fenced store claim.
 
 use std::{path::Path, sync::atomic::Ordering, time::Duration};
 
@@ -244,6 +243,8 @@ impl Prepared {
             ensure!(self.lookup_reviewed(state, rules, model, id, limits).await? == Some(key), "operation scope changed");
             let result = remote.lookup_result_once(key).await?;
             ensure!(self.lookup_reviewed(state, rules, model, id, limits).await? == Some(key), "operation scope changed");
+            #[cfg(feature = "reviewed-local")]
+            self.take_reviewed(state, rules, model, id, key).await?;
             Ok::<_, anyhow::Error>(result)
         }).await;
         Ok(match observed {
@@ -254,6 +255,12 @@ impl Prepared {
 }
 
 pub(super) enum Recovery { Unsent, Uncertain, Observed(Value) }
+
+// Private local-host boundary. Never deserialize this capability from an HTTP
+// body, a tool argument, an MCP reply or a workspace configuration layer.
+#[cfg(feature = "reviewed-local")]
+#[path = "reviewed_local.rs"]
+pub mod local;
 
 #[cfg(feature = "reviewed-store-smoke")]
 #[path = "reviewed_store_smoke.rs"]

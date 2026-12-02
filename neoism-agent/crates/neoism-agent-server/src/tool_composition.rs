@@ -30,9 +30,11 @@ pub(crate) mod background;
 #[path = "tool_composition_session_title.rs"]
 mod session_title;
 #[path = "tool_composition_remote_authority.rs"]
-#[allow(dead_code)] // Preparation only; no restart or dispatch path is exposed.
+#[allow(dead_code)] // No ordinary compose dispatch; local embedding is opt-in.
 mod remote_authority;
 pub(crate) use remote_authority::Prepared as PreparedRemote;
+#[cfg(feature = "reviewed-local")]
+pub use remote_authority::local::{local_reviewed_intent, LocalIntentCommand, LocalIntentOutcome};
 #[cfg(feature = "reviewed-store-smoke")]
 pub use remote_authority::smoke::run_reviewed_store_smoke;
 

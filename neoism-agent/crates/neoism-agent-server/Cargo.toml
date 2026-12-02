@@ -6,7 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-reviewed-store-smoke = []
+reviewed-local = []
+reviewed-store-smoke = ["reviewed-local"]
 
 [[example]]
 name = "reviewed_store_smoke"

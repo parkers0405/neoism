@@ -19,7 +19,7 @@ RAW = '{"name":"metadata","inputSchema":{"type":"object","additionalProperties":
 PIN = {'providerId': 'fixture-only', 'revision': '1'}
 
 
-def handle(db, binding, method, params):
+def handle(db, binding, method, params, reply_on_submit=False):
     # Current binding is provisioned on process start, never from a request.
     # One SQLite row is the entire fixture effect (not an external side effect).
     if method == EXT + 'describe' and params == {}:
@@ -39,7 +39,9 @@ def handle(db, binding, method, params):
         with db:
             db.execute('INSERT INTO ops VALUES (?, ?, ?, ?)', (
                 bytes(token), scope, secrets.token_bytes(32), '{"content":[]}'))
-        os._exit(23)  # FULL synchronous commit; process dies before writing any HTTP response.
+        if not reply_on_submit:
+            os._exit(23)  # FULL synchronous commit; process dies before writing any HTTP response.
+        method = EXT + 'lookup'  # Reply from the committed record; no new effect.
     if not by_handle and method != EXT + 'lookup':
         raise ValueError
     column = 'receipt' if by_handle else 'identity'
@@ -92,7 +94,7 @@ def serve(directory, port, policy, tls=False):
                     # HTTPS integration fixture policy comes from its owner's
                     # private directory, never from caller arguments/headers.
                     current = json.loads((directory / 'review.json').read_text()) if tls else binding
-                    result = handle(db, current, method, request['params'])
+                    result = handle(db, current, method, request['params'], tls and (directory / 'reply-on-submit').exists())
                 except (ValueError, sqlite3.IntegrityError):
                     return self.send_error(409)
             body = json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}, separators=(',', ':')).encode()

@@ -194,13 +194,8 @@ async fn main() {
     expect(finished(resume_durable_with_value(&bytes, &Value::Null, host.clone(), limits.clone(), cancel()).await),
         &json!([1, 99, 2, true]));
 
-    for (source, message) in [
-        ("function* g(child) { yield* child(); }", "call-free"),
-        ("function* g() { const v = yield* [1]; }", "standalone"),
-    ] {
-        let error = execute(source, host.clone(), limits.clone(), cancel()).await.error.unwrap();
-        assert!(error.message.contains(message), "{error:?}");
-    }
+    let checked_delegate = "function* g(child) { const v = yield* child(); return v; } function* child() { return 3; } return g(child).next().value;";
+    expect(execute(checked_delegate, host.clone(), limits.clone(), cancel()).await, &json!(3));
 
     let structured = include_str!("fixtures/sync_generator_structure_smoke.js");
     let expected = json!([0, 1, true, 5, 6, 7, 2, true, 12]);
@@ -246,9 +241,7 @@ async fn main() {
     for source in ["function* g() { if (tools.demo.call({})) yield 1; }",
         "function* g() { for (; true; suspend()) yield 1; }",
         "function* g() { for (let x = suspend(); ; ) yield x; }",
-        "function* g() { while (true) { let x = suspend(); yield x; } }",
-        "function* g() { for (const x of [1]) yield x; }",
-        "function* g() { try { yield 1; } finally {} }"] {
+        "function* g() { while (true) { let x = suspend(); yield x; } }"] {
         assert_eq!(execute(source, host.clone(), limits.clone(), cancel()).await.error.unwrap().kind, "unsupported", "{source}");
     }
     let limited = "function* g() { while (true) {} } return g().next();";

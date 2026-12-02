@@ -125,6 +125,27 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+// Materialize one iterable at its operand boundary. Use the VM's source-derived
+// for-of activation: factory, next, done/value getters and the partial output
+// then have the same checkpoint roots and callback checks as a written loop.
+fn iterable_operand(spread: bool, source: Expr) -> Expr {
+    if !spread || matches!(source.kind, E::Array(_) | E::SpreadArray(_)) { return source; }
+    let at = source.at;
+    let expr = |kind| Expr { at, kind };
+    let stmt = |kind| Stmt { at, kind };
+    let name = |k: &str| expr(E::Name(k.into()));
+    let member = |key| expr(E::Member(Box::new(name("#out")), Box::new(key)));
+    let len = member(expr(E::Literal("length".into())));
+    let append = stmt(S::Expr(expr(E::Assign(Box::new(member(len)), "=".into(), Box::new(name("#item"))))));
+    let function = Function { name: String::new(), arguments: false, params: vec!["#src".into()], asynchronous: false, generator: false, parameter_patterns: None, body: vec![
+        stmt(S::If(expr(E::Unary("#spread-array".into(), Box::new(name("#src")))), Box::new(stmt(S::Return(Some(name("#src"))))), None)),
+        stmt(S::Bind(vec![("#out".into(), true, Some(expr(E::Array(vec![]))))])),
+        stmt(S::ForOf("#item".into(), true, name("#src"), Box::new(append))),
+        stmt(S::Return(Some(name("#out")))),
+    ] };
+    expr(E::Call(Box::new(expr(E::Function(Arc::new(function)))), vec![source]))
+}
+
 // Snapshot the source at this operand, not when the containing record finishes.
 // Member reads use normal call frames, so a suspended getter is never replayed.
 fn snapshot_spread(source: Expr) -> Expr {
@@ -197,6 +218,9 @@ pub(crate) enum S {
     YieldBind(String, bool, Option<Expr>),
     // Keep the existing YieldStar and YieldBind checkpoint shapes.
     YieldStarBind(String, bool, Expr),
+    // Ordered generator instructions in the For head scope, plus a Bind shape
+    // used only to enumerate lexical names for preflight and iteration copies.
+    GeneratorForInit(Vec<Stmt>, Box<Stmt>),
 }
 
 impl S {
@@ -215,14 +239,18 @@ impl S {
     }
 }
 
-// A next() turn can use the ordinary evaluator without a continuation only if
-// the entire tree cannot call or await, including in computed keys and targets.
-// Use the same allowlist for source and for ASTs recovered from a checkpoint.
+// Source and recovered ASTs use the same allowlist. Calls in an ordinary
+// operand also require a checked runtime target; binding patterns stay call-free.
 pub(crate) fn generator_expression(e: &Expr, visit: &mut impl FnMut(usize) -> bool) -> bool {
-    use generator_expression as expr;
+    generator_operand(e, visit, true)
+}
+
+fn generator_operand(e: &Expr, visit: &mut impl FnMut(usize) -> bool, calls: bool) -> bool {
+    let expr = |e: &Expr, visit: &mut _| generator_operand(e, visit, calls);
     visit(e.at) && match &e.kind {
         E::Elision => true,
         E::Literal(v) => !v.is_array() && !v.is_object(),
+        E::Name(n) if calls && matches!(n.as_str(), "tools" | "suspend" | "search" | "describe") => false,
         E::Name(_) | E::TypeofName(_) | E::BigInt(_) => true,
         // Template conversion is VM-local and cannot invoke a script or host
         // hook. Tagged templates are calls and do not take this path.
@@ -234,6 +262,7 @@ pub(crate) fn generator_expression(e: &Expr, visit: &mut impl FnMut(usize) -> bo
             expr(a, visit) && expr(b, visit)
         }
         E::Conditional(a, b, c) => expr(a, visit) && expr(b, visit) && expr(c, visit),
+        E::Call(target, args) | E::ChainCall(target, args, _) | E::Construct(target, args) if calls => expr(target, visit) && args.iter().all(|arg| expr(arg, visit)),
         _ => false,
     }
 }
@@ -251,13 +280,22 @@ fn generator_features_with_close(body: &[Stmt], include_item_close: bool) -> (bo
     fn visit(stmt: &Stmt, features: &mut (bool, bool), include_item_close: bool) {
         let mut list = |body: &[Stmt]| body.iter().for_each(|stmt| visit(stmt, features, include_item_close));
         match &stmt.kind {
-            S::TryFinally(..) => features.0 = true, // Delegation inside is independently forbidden.
+            S::TryFinally(body, catch, cleanup) => {
+                list(body);
+                if let Some(catch) = catch { list(&catch.body); }
+                list(cleanup);
+            }
             S::YieldStar(_) | S::YieldStarBind(..) => features.1 = true,
             S::Block(body) => list(body),
             S::Try(body, _, catch) => { list(body); list(catch); }
             S::If(_, yes, no) => { visit(yes, features, include_item_close); if let Some(no) = no { visit(no, features, include_item_close); } }
             S::GeneratorForOf(..) | S::GeneratorForPattern(..) if include_item_close => features.0 = true,
-            S::While(_, body) | S::DoWhile(_, body) | S::For(_, _, _, body) | S::ForOf(_, _, _, body)
+            S::GeneratorForInit(steps, _) => list(steps),
+            S::For(init, _, _, body) => {
+                if let Some(init) = init { visit(init, features, include_item_close); }
+                visit(body, features, include_item_close);
+            }
+            S::While(_, body) | S::DoWhile(_, body) | S::ForOf(_, _, _, body)
             | S::GeneratorForOf(_, _, _, body) | S::GeneratorForPattern(_, _, _, _, body) | S::ForIn(_, _, _, body) => visit(body, features, include_item_close),
             _ => {}
         }
@@ -280,12 +318,12 @@ pub(crate) fn generator_statement(stmt: &Stmt, visit: &mut impl FnMut(usize) -> 
                 fields.iter().all(|child| visit(at) && child.as_ref().is_none_or(|child| pattern(child, at, visit)))
                     && p.rest().is_none_or(|rest| pattern(rest, at, visit))
             }
-            Pattern::Default(child, init) => pattern(child, at, visit) && generator_expression(init, visit),
+            Pattern::Default(child, init) => pattern(child, at, visit) && generator_operand(init, visit, false),
             Pattern::ComputedObject(fields, rest) => {
                 fields.iter().all(|(key, child)| {
                     let valid_key = match key {
                         BindingKey::Static(key) => !blocked(key),
-                        BindingKey::Computed(key) => generator_expression(key, visit),
+                        BindingKey::Computed(key) => generator_operand(key, visit, false),
                     };
                     valid_key && pattern(child, at, visit)
                 }) && rest.as_ref().is_none_or(|rest| pattern(rest, at, visit))
@@ -361,11 +399,11 @@ impl Pattern {
             Self::Name(name) => return !reserved(name) && !blocked(name) && visit(name),
             Self::Object(fields) | Self::ObjectRest(fields, _) => fields.iter().all(|(key, child)| !blocked(key) && child.generator_loop_names(visit)),
             Self::Array(items) | Self::ArrayRest(items, _) => items.iter().flatten().all(|child| child.generator_loop_names(visit)),
-            Self::Default(child, init) => generator_expression(init, &mut |_| true) && child.generator_loop_names(visit),
+            Self::Default(child, init) => generator_operand(init, &mut |_| true, false) && child.generator_loop_names(visit),
             Self::ComputedObject(fields, _) => fields.iter().all(|(key, child)| {
                 let valid_key = match key {
                     BindingKey::Static(key) => !blocked(key),
-                    BindingKey::Computed(expr) => generator_expression(expr, &mut |_| true),
+                    BindingKey::Computed(expr) => generator_operand(expr, &mut |_| true, false),
                 };
                 valid_key && child.generator_loop_names(visit)
             }),
@@ -1077,18 +1115,25 @@ pub(crate) fn parse(code: &str, limits: &Limits) -> Result<CompiledProgram, Diag
 // their IDs stable lets script-iterator validation recover saved symbol slots.
 pub(crate) fn iterator_library() -> &'static (Arc<Function>, MethodDefs) {
     static LIB: std::sync::OnceLock<(Arc<Function>, MethodDefs)> = std::sync::OnceLock::new();
-    LIB.get_or_init(|| {
-        let code = " ".repeat(65537) + include_str!("runtime/iterator_helpers.js");
-        let allocator = Allocator::default();
-        let parsed = Parser::new(&allocator, &code, SourceType::mjs()).parse();
-        assert!(parsed.errors.is_empty());
-        let mut lower = Lower { code: &code, max_depth: 64, required_depth: 0, nodes: 0, max_nodes: 10000,
-            class_names: Default::default(), class_defs: Default::default(), control: Default::default(),
-            getters: vec![], computed_methods: Default::default(), argument_reads: 0 };
-        let stmt = lower.stmt(&parsed.program.body[0], 1).expect("iterator library must lower");
-        let S::Expr(Expr { kind: E::Function(f), .. }) = stmt.kind else { unreachable!() };
-        (f,lower.computed_methods)
-    })
+    LIB.get_or_init(|| lower_helper(65537, include_str!("runtime/iterator_helpers.js")))
+}
+
+pub(crate) fn set_like_library() -> &'static Arc<Function> {
+    static LIB: std::sync::OnceLock<Arc<Function>> = std::sync::OnceLock::new();
+    LIB.get_or_init(|| lower_helper(131073, include_str!("runtime/set_like.js")).0)
+}
+
+fn lower_helper(base: usize, source: &str) -> (Arc<Function>, MethodDefs) {
+    let code = " ".repeat(base) + source;
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &code, SourceType::mjs()).parse();
+    assert!(parsed.errors.is_empty());
+    let mut lower = Lower { code: &code, max_depth: 64, required_depth: 0, nodes: 0, max_nodes: 10000,
+        class_names: Default::default(), class_defs: Default::default(), control: Default::default(),
+        getters: vec![], computed_methods: Default::default(), argument_reads: 0 };
+    let stmt = lower.stmt(&parsed.program.body[0], 1).expect("private helper must lower");
+    let S::Expr(Expr { kind: E::Function(f), .. }) = stmt.kind else { unreachable!() };
+    (f, lower.computed_methods)
 }
 pub(crate) fn native_module_exports(module: &str) -> &'static [&'static str] {
     match module { "url" => &["URL", "URLSearchParams"], "util" => &["TextEncoder", "TextDecoder"], "buffer" => &["Buffer", "atob", "btoa"], _ => &[] }
@@ -1176,7 +1221,6 @@ struct Control {
     labels: Vec<Label>,
     breakable: usize,
     iterations: usize,
-    generator_finally: bool,
 }
 
 struct Label {
@@ -1566,11 +1610,7 @@ impl Lower<'_> {
                 if parameter_patterns.is_some() {
                     return lower.err(f.span, "Generators require plain identifier parameters");
                 }
-                let statements = lower.generator_list(&body.statements, depth + 2, f.r#async)?;
-                if !f.r#async && generator_features(&statements) == (true, true) {
-                    return lower.err(f.span, "Synchronous generators cannot combine finally and yield*");
-                }
-                statements
+                lower.generator_list(&body.statements, depth + 2, f.r#async)?
             } else {
                 lower.list(&body.statements, depth + 1)?
             };
@@ -1730,8 +1770,6 @@ impl Lower<'_> {
                 }
                 js::Statement::TryStatement(t) => {
                     self.guard(stmt.span(), depth)?;
-                    let outer = self.control.generator_finally;
-                    self.control.generator_finally |= t.finalizer.is_some();
                     let body = self.generator_list(&t.block.body, depth + 2, asynchronous)?;
                     let catch = if let Some(handler) = &t.handler {
                         Some(CatchClause {
@@ -1746,7 +1784,6 @@ impl Lower<'_> {
                     } else {
                         return self.err(t.span, "Async generator try requires catch or finally");
                     };
-                    self.control.generator_finally = outer;
                     Some(kind)
                 }
                 js::Statement::WhileStatement(w) => {
@@ -1780,11 +1817,29 @@ impl Lower<'_> {
                     let at = f.span.start as usize;
                     let init = match f.init.as_ref() {
                         Some(js::ForStatementInit::VariableDeclaration(v)) if v.declarations.iter().any(|d|d.init.as_ref().is_some_and(|x|yield_operands::contains(x,128))) => {
-                            let [d] = v.declarations.as_slice() else { return self.err(v.span,"A parked for declaration requires one identifier"); };
                             if !matches!(v.kind,js::VariableDeclarationKind::Let|js::VariableDeclarationKind::Const) {return self.err(v.span,"A parked for declaration requires let or const");}
-                            let name = self.binding(&d.id)?;
-                            let value = self.generator_header(d.init.as_ref().unwrap(),depth+1,asynchronous,&mut header_prefix)?;
-                            Some(Box::new(Stmt {at,kind:S::Bind(vec![(name,v.kind==js::VariableDeclarationKind::Const,Some(value))])}))
+                            let constant = v.kind == js::VariableDeclarationKind::Const;
+                            if let Some(d) = v.declarations.first().filter(|d| v.declarations.len() == 1 && matches!(d.id.kind, js::BindingPatternKind::BindingIdentifier(_))) {
+                                // Preserve existing single-identifier checkpoint PCs.
+                                let name = self.binding(&d.id)?;
+                                let value = self.generator_header(d.init.as_ref().unwrap(),depth+1,asynchronous,&mut header_prefix)?;
+                                Some(Box::new(Stmt {at,kind:S::Bind(vec![(name,constant,Some(value))])}))
+                            } else {
+                                let mut steps = Vec::new();
+                                let mut names = BTreeSet::new();
+                                for d in &v.declarations {
+                                    let pattern = self.pattern(&d.id, depth + 1, &mut names)?;
+                                    let value = d.init.as_ref().map(|e| self.generator_header(e, depth + 1, asynchronous, &mut steps)).transpose()?;
+                                    if value.is_none() && (constant || !matches!(pattern, Pattern::Name(_))) {
+                                        return self.err(d.span, "Const and destructuring bindings require an initializer");
+                                    }
+                                    let bind = Stmt { at: d.span.start as usize, kind: S::Destructure(vec![(pattern, value)], constant) };
+                                    if !asynchronous && !generator_statement(&bind, &mut |_| true) { return self.err(d.span, "Synchronous generator bindings require call-free operands"); }
+                                    steps.push(bind);
+                                }
+                                let shape = S::Bind(names.into_iter().map(|name| (name, constant, None)).collect());
+                                Some(Box::new(Stmt { at, kind: S::GeneratorForInit(steps, Box::new(Stmt { at, kind: shape })) }))
+                            }
                         }
                         Some(x) if x.as_expression().is_some_and(|e|yield_operands::contains(e,128)) => {
                             let value = self.generator_header(x.to_expression(),depth+1,asynchronous,&mut header_prefix)?;
@@ -1792,7 +1847,7 @@ impl Lower<'_> {
                         }
                         _ => self.for_init(f.init.as_ref(), depth)?,
                     };
-                    if !asynchronous && init.as_ref().is_some_and(|stmt| !generator_statement(stmt, &mut |_| true)) {
+                    if !asynchronous && init.as_ref().is_some_and(|stmt| !matches!(stmt.kind, S::GeneratorForInit(..)) && !generator_statement(stmt, &mut |_| true)) {
                         return self.err(f.span, "Synchronous generator for initializers require simple declarations or call-free expressions");
                     }
                     let mut check = Vec::new(); let mut advance = Vec::new();
@@ -1889,9 +1944,6 @@ impl Lower<'_> {
                     if let (js::BindingPatternKind::BindingIdentifier(_), Some(js::Expression::YieldExpression(y))) =
                         (&binding.id.kind, &binding.init)
                     {
-                        if y.delegate && !asynchronous && self.control.generator_finally {
-                            return self.err(y.span, "Synchronous generators cannot combine finally and yield*");
-                        }
                         self.guard(stmt.span(), depth)?;
                         self.guard(y.span, depth + 1)?;
                         let name = self.binding(&binding.id)?;
@@ -1920,9 +1972,6 @@ impl Lower<'_> {
                 self.guard(yield_expr.span, depth + 1)?;
                 let value = yield_expr.argument.as_ref().map(|e| self.expr(e, depth + 2)).transpose()?;
                 let kind = if yield_expr.delegate {
-                    if !asynchronous && self.control.generator_finally {
-                        return self.err(yield_expr.span, "Synchronous generators cannot combine finally and yield*");
-                    }
                     let Some(value) = value else {
                         return self.err(yield_expr.span, "Generator delegation (yield*) requires an operand");
                     };
@@ -2265,7 +2314,7 @@ impl Lower<'_> {
                 js::Argument::SpreadElement(s) => (true, &s.argument),
                 _ => (false, arg.to_expression()),
             };
-            Ok((spread, self.expr(operand, depth + 1)?))
+            Ok((spread, iterable_operand(spread, self.expr(operand, depth + 1)?)))
         }).collect()
     }
 
@@ -2391,7 +2440,7 @@ impl Lower<'_> {
                         }
                         _ => (false, item.to_expression()),
                     };
-                    values.push((spread, self.expr(operand, depth + 1)?));
+                    values.push((spread, iterable_operand(spread, self.expr(operand, depth + 1)?)));
                 }
                 if values.iter().any(|(spread, e)| *spread || matches!(e.kind, E::Elision)) {
                     E::SpreadArray(values)
@@ -2498,8 +2547,7 @@ impl Lower<'_> {
                 let callee = Box::new(self.expr(&c.callee, depth + 1)?);
                 let factory = match &callee.kind {
                     E::Name(name) if self.class_names.contains(name) => Some(classes::construction_target(c.span.start as usize, name)),
-                    E::Name(_) => None,
-                    _ => Some(Box::new(Expr {at:c.span.start as usize,kind:E::Unary("#class-target".into(),callee.clone())})),
+                    _ => None,
                 };
                 if c.arguments.iter().any(|arg| matches!(arg, js::Argument::SpreadElement(_))) {
                     let args = self.spread_arguments(&c.arguments, depth)?;

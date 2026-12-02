@@ -12,7 +12,7 @@ pub(super) fn contains(e: &js::Expression<'_>, budget: usize) -> bool {
         X::YieldExpression(_) => true,
         X::ParenthesizedExpression(p) => has(&p.expression),
         X::UnaryExpression(u) => has(&u.argument), X::AwaitExpression(a) => has(&a.argument),
-        X::ArrayExpression(a) => a.elements.iter().any(|x| x.as_expression().is_some_and(has)),
+        X::ArrayExpression(a) => a.elements.iter().any(|x| match x { js::ArrayExpressionElement::SpreadElement(s) => has(&s.argument), _ => x.as_expression().is_some_and(has) }),
         X::ObjectExpression(o) => o.properties.iter().any(|p| matches!(p, js::ObjectPropertyKind::ObjectProperty(p) if has(&p.value))),
         X::ChainExpression(c) => match &c.expression {
             js::ChainElement::ComputedMemberExpression(m) => has(&m.object) || has(&m.expression),
@@ -122,7 +122,7 @@ impl Lower<'_> {
             let (spread,x) = argument(a);
             let mut value = self.yielding_operand(x,d,out)?;
             // Expand now, not when a later pull finally invokes the callee.
-            if spread { value = Expr { at:a.span().start as usize,kind:E::SpreadArray(vec![(true,value)]) }; }
+            if spread { value = Expr { at:a.span().start as usize,kind:E::SpreadArray(vec![(true,iterable_operand(true,value))]) }; }
             values.push((spread,slot(a.span(),if spread {"spread"} else {"argument"},Some(value),out)));
         }
         Ok(values)
@@ -243,11 +243,10 @@ impl Lower<'_> {
                 let dynamic = !matches!(c.callee,X::Identifier(_));
                 let target = slot(span,"constructor",Some(callee),out);
                 let args = self.parked_arguments(&c.arguments,d,out)?;
-                if dynamic {
-                    let op = format!("#park-class:{}",diagnostic_name(&c.callee,128).unwrap_or_else(||"The called value".into()));
-                    let factory = Expr {at,kind:E::Unary(op,Box::new(target))};
-                    return Ok(invoke(at,factory,None,args));
-                }
+                let target = if dynamic {
+                    let op = format!("#park-constructor:{}",diagnostic_name(&c.callee,128).unwrap_or_else(||"The called value".into()));
+                    Expr {at,kind:E::Unary(op,Box::new(target))}
+                } else { target };
                 if args.iter().any(|(spread,_)| *spread) { E::SpreadConstruct(Box::new(target),args) }
                 else { E::Construct(Box::new(target),args.into_iter().map(|(_,v)|v).collect()) }
             }
@@ -283,13 +282,24 @@ impl Lower<'_> {
                 }
                 return Ok(invoke(at,checked_call(&t.tag,tag),receiver,args));
             }
-            X::ArrayExpression(a) if a.elements.iter().all(|x| x.as_expression().is_some()) => {
+            X::ArrayExpression(a) => {
                 let mut values = Vec::new();
                 for x in &a.elements {
+                    if let js::ArrayExpressionElement::SpreadElement(s) = x {
+                        let value = iterable_operand(true, self.yielding_operand(&s.argument, d, out)?);
+                        let snapshot = Expr { at:x.span().start as usize, kind:E::SpreadArray(vec![(true,value)]) };
+                        values.push((true, slot(x.span(), "spread", Some(snapshot), out)));
+                        continue;
+                    }
+                    if let js::ArrayExpressionElement::Elision(e) = x {
+                        values.push((false, Expr { at:e.span.start as usize, kind:E::Elision }));
+                        continue;
+                    }
                     let value = self.yielding_operand(x.to_expression(), d, out)?;
-                    values.push(slot(x.span(), "element", Some(value), out));
+                    values.push((false, slot(x.span(), "element", Some(value), out)));
                 }
-                E::Array(values)
+                if values.iter().any(|(spread,v)| *spread || matches!(v.kind,E::Elision)) { E::SpreadArray(values) }
+                else { E::Array(values.into_iter().map(|(_,v)|v).collect()) }
             }
             X::ObjectExpression(o) => {
                 let mut fields = Vec::new();

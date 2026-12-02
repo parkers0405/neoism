@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ty<'a> {
+    PendingForBinding,
     Unknown,
     String,
     Array,
@@ -207,6 +208,7 @@ impl Check<'_> {
         match pattern {
             Pattern::Name(name) => match mode {
                 PatternMode::Declare(constant) => self.bind(env, name, Ty::Unknown, constant, at)?,
+                PatternMode::Assign if env.get(name) == Ty::PendingForBinding => return Err(diagnostic(self.code, at, "unsupported", "Cannot assign a pending for binding")),
                 PatternMode::Assign => env.set(name, Ty::Unknown),
             },
             Pattern::Object(properties) | Pattern::ObjectRest(properties, _) => {
@@ -349,6 +351,14 @@ impl Check<'_> {
                 }
                 env.scopes.pop();
             }
+            S::GeneratorForInit(steps, shape) => {
+                let S::Bind(names) = &shape.kind else { return Err(diagnostic(self.code, stmt.at, "unsupported", "Invalid generator for initializer")); };
+                for (name, _, _) in names {
+                    // Keep the sentinel through forget_mutable until the actual declaration.
+                    self.bind(env, name, Ty::PendingForBinding, true, stmt.at)?;
+                }
+                self.list(steps, env, depth + 1)?;
+            }
             S::For(init, test, update, body) => {
                 self.scope(env, stmt.at)?;
                 if let Some(init) = init {
@@ -466,6 +476,7 @@ impl Check<'_> {
         let ty = match &expr.kind {
             E::Elision => Ty::Undefined,
             E::TemplateSite(_) => Ty::Array,
+            E::TypeofName(name) | E::Name(name) if env.get(name) == Ty::PendingForBinding => return Err(diagnostic(self.code, expr.at, "unsupported", "Cannot reference a pending for binding")),
             E::TypeofName(_) => Ty::String,
             E::ClassInstance(_) => Ty::Object,
             E::Literal(value) => match value {
@@ -684,6 +695,7 @@ impl Check<'_> {
                     Ty::Builtin("Promise") => Ty::Unknown,
                     Ty::Function => Ty::Unknown, // Runtime accepts only a registered script class.
                     Ty::Unknown if matches!(&callee.kind, E::Name(name) if env.scopes.iter().any(|scope| scope.contains_key(name.as_str()))) => Ty::Unknown,
+                    Ty::Unknown if !matches!(callee.kind, E::Name(_)) => Ty::Unknown, // Runtime checks the evaluated value, never a property path.
                     _ => return Err(diagnostic(self.code, expr.at, "unsupported", "Only supported native constructors and their local aliases can be constructed with 'new'")),
                 };
                 for (_, arg) in (0..).map_while(|i| expr.kind.call_argument(i)) {
@@ -936,9 +948,10 @@ impl Check<'_> {
                     "typeof" => Ty::String,
                     "#class-target" => Ty::Function,
                     op if op.starts_with("#park-class:") => Ty::Function,
+                    op if op.starts_with("#park-constructor:") => Ty::Unknown,
                     op if op.starts_with("#park-call:") => match operand { Ty::Function | Ty::Builtin(_) | Ty::Unknown => operand, _ => Ty::Unknown },
                     "#spread-keys" => Ty::Array,
-                    "!" => Ty::Bool,
+                    "!" | "#spread-array" => Ty::Bool,
                     "void" => Ty::Undefined,
                     "-" | "~" if matches!(operand, Ty::BigInt | Ty::Unknown) => operand,
                     _ => Ty::Number,

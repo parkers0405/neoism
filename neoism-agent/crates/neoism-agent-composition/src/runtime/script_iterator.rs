@@ -83,9 +83,12 @@ impl Engine {
     }
     pub(super) fn iterator_advance(&self, mode: Mode, phase: Phase, v: V) -> R<Option<Phase>> {
         Ok(Some(match phase {
-            Phase::Open(..) => Phase::NextMethod(record(v)?),
+            Phase::Open(..) if !matches!(v,V::Object(_) | V::GetterRecord(_)) => return self.function_type_error("Iterator method result must be an object."),
+            Phase::Open(..) => Phase::NextMethod(v),
+            Phase::NextMethod(_) if !matches!(v,V::Function(..)) => return self.function_type_error("Iterator next must be a function."),
             Phase::NextMethod(r) => Phase::Next(r,self.iterator_slot(v,false,mode == Mode::Async)?),
-            Phase::Next(r,f) => Phase::Done(r,f,record(v)?),
+            Phase::Next(..) if !matches!(v,V::Object(_) | V::GetterRecord(_)) => return self.function_type_error("Iterator next() result must be an object."),
+            Phase::Next(r,f) => Phase::Done(r,f,v),
             Phase::Done(r,f,s) if !v.truthy() => Phase::Value(r,f,s),
             Phase::Done(_,_,s) if mode == Mode::Adapt => Phase::EndValue(s),
             Phase::Done(..) => return Ok(None),

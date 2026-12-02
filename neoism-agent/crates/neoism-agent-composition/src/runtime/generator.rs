@@ -103,7 +103,6 @@ impl<'a> AsyncCode<'a> {
     }
 
     fn for_body(body: &'a [Stmt], asynchronous: bool) -> Option<Self> {
-        if !asynchronous && lower::generator_features(body) == (true, true) { return None; }
         // Preserve the original statement ordinals for linear checkpoints.
         // Structured sync turns use the same tape, but reject any operand
         // that could suspend, including in functions restored from the heap.
@@ -239,7 +238,13 @@ impl<'a> AsyncCode<'a> {
                 if !test.as_ref().is_none_or(valid_expr) || !update.as_ref().is_none_or(valid_expr) { return None; }
                 out.push(instruction(Op::EnterBlock));
                 let head = |op| Instruction { scopes: scopes + 1, ..instruction(op) };
-                if let Some(init) = init {
+                let mut declarations = init.as_deref();
+                if let Some(Stmt { kind: S::GeneratorForInit(steps, shape), .. }) = declarations {
+                    for step in steps {
+                        Self::emit(out, step, nesting + 1, scopes + 1, regions, None, asynchronous)?;
+                    }
+                    declarations = Some(shape);
+                } else if let Some(init) = init {
                     let valid_init = if asynchronous {
                         lower::async_generator_statement(init) && !matches!(init.kind, S::YieldBind(..) | S::YieldStarBind(..))
                     } else {
@@ -248,7 +253,7 @@ impl<'a> AsyncCode<'a> {
                     if !valid_init { return None; }
                     out.push(head(Op::Statement(init)));
                 }
-                let bindings = super::mutable_declarations(init.as_deref());
+                let bindings = super::mutable_declarations(declarations);
                 if let Some(bindings) = bindings { out.push(head(Op::IterationScope(bindings, true))); }
                 let loop_scopes = scopes + 1 + usize::from(bindings.is_some());
                 let header = |op| Instruction { scopes: loop_scopes, ..instruction(op) };
@@ -339,8 +344,6 @@ impl<'a> AsyncCode<'a> {
                 out.push(instruction(Op::Jump(0)));
             }
             _ if Self::leaf(stmt, asynchronous) => {
-                if !asynchronous && stmt.kind.delegated_yield().is_some()
-                    && (regions.protected.is_some() || regions.cleanup.is_some()) { return None; }
                 out.push(instruction(Op::Statement(stmt)));
             }
             _ => return None,
@@ -1284,7 +1287,7 @@ impl Slot {
     }
 
     pub(super) fn return_enters_finally(&self) -> bool {
-        matches!(self, Self::Ready(cursor) if cursor.has_finally_at_yield() || matches!(cursor.delegate,Some(Delegate::Script(_))))
+        matches!(self, Self::Ready(cursor) if cursor.has_finally_at_yield() || matches!(cursor.delegate,Some(Delegate::SyncGenerator { .. } | Delegate::Script(_))))
     }
     pub(super) fn is_async(&self) -> bool {
         match self {
@@ -1303,7 +1306,7 @@ pub(super) fn loop_return_origin(engine: &Engine, id: usize) -> Option<usize> {
     let state = engine.state.lock().unwrap();
     let Slot::Ready(cursor) = state.generators.get(id)? else { return None; };
     if !cursor.function.asynchronous { return None; }
-    if matches!(cursor.delegate, Some(Delegate::AsyncGenerator { .. } | Delegate::Script(_))) { Some(cursor.next) }
+    if matches!(cursor.delegate, Some(Delegate::AsyncGenerator { .. } | Delegate::SyncGenerator { .. } | Delegate::Script(_))) { Some(cursor.next) }
     else { cursor.finally_yield_origin() }
 }
 
@@ -1321,7 +1324,7 @@ pub(super) async fn close_loop(engine: &Engine, id: usize, depth: usize, prior: 
 
 pub(super) async fn close_sync_loop(engine: &Engine, id: usize, depth: usize, prior: &R<Flow>) -> Option<R<Flow>> {
     let needs_cleanup = matches!(engine.state.lock().unwrap().generators.get(id),
-        Some(Slot::Ready(cursor)) if !cursor.function.asynchronous && (cursor.has_finally_at_yield() || matches!(cursor.delegate,Some(Delegate::Script(_)))));
+        Some(slot @ Slot::Ready(cursor)) if !cursor.function.asynchronous && slot.return_enters_finally());
     if !needs_cleanup { return None; }
     if matches!(prior, Err(error) if error.fatal) { return Some(prior.clone()); }
     let closed = advance_impl(engine, id, depth, false, false, 0, Resume::Return(V::Undefined)).await.map(|_| ());
@@ -1335,7 +1338,7 @@ pub(super) fn complete_loop_close(prior: R<Flow>, result: R<()>) -> R<Flow> {
     }
 }
 
-fn is_async(engine: &Engine, id: usize) -> R<bool> {
+pub(super) fn is_async(engine: &Engine, id: usize) -> R<bool> {
     engine.state.lock().unwrap().generators.get(id).map(Slot::is_async).ok_or_else(invalid)
 }
 
@@ -1462,7 +1465,7 @@ pub(super) async fn delegate_from(engine: &Engine, value: V, at: usize, depth: u
         V::Generator(id) if !is_async(engine, id)? => {
             if matches!(engine.state.lock().unwrap().generators.get(id), Some(Slot::Ready(cursor))
                 if lower::generator_needs_delegate_close(&cursor.function.body)) {
-                return Err(fault("unsupported", "yield* cannot delegate to a synchronous generator with cleanup-capable loops or finally", at, false));
+                return Err(fault("unsupported", "yield* cannot delegate to a synchronous generator with cleanup-capable loops", at, false));
             }
             Ok(Delegate::SyncGenerator { id })
         }
@@ -1552,6 +1555,12 @@ pub(super) fn complete_delegate(engine: &Engine, cursor: &mut Cursor, stmt: &Stm
 }
 
 async fn advance_impl(engine: &Engine, id: usize, depth: usize, asynchronous: bool, direct: bool, at: usize, input: Resume) -> R<(V, bool)> {
+    // Restriction belongs to this call tree, not shared state or the caller.
+    let scoped;
+    let engine = if !asynchronous && !engine.sync_turn {
+        scoped = Engine { sync_turn: true, ..engine.clone() };
+        &scoped
+    } else { engine };
     engine.step(at, depth)?;
     let cursor = {
         let mut state = engine.state.lock().unwrap();

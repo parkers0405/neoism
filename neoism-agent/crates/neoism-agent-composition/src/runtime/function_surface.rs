@@ -73,6 +73,22 @@ impl Engine {
 
     pub(super) fn prepare_function_helper(&self, callee: V, mut args: Vec<V>) -> R<Dispatch> {
         if let V::Method(r, k) = &callee {
+            if let (V::Collection(id), Some(other @ (V::Object(_) | V::GetterRecord(_)))) = (r.as_ref(), args.first()) {
+                if crate::members::set_operation(k) && self.state.lock().unwrap().collections.instance_of(*id, "Set") {
+                    let env = self.env(0)?;
+                    for name in ["RangeError", "TypeError"] {
+                        self.bind(env, name, V::Builtin(name.into()), true)?;
+                    }
+                    for name in ["callback", "iterator", "native", "noReturn"] {
+                        self.bind(env, name, V::Builtin(format!("#set:{name}")), true)?;
+                    }
+                    self.reserve(128)?;
+                    let mut state = self.state.lock().unwrap();
+                    let n = state.function_ids;
+                    state.function_ids += 1;
+                    return Ok(Dispatch::Call(V::Function(lower::set_like_library().clone(), env, n), vec![r.as_ref().clone(), other.clone(), V::Str(Arc::new(k.clone()))]));
+                }
+            }
             if matches!(r.as_ref(),V::Object(_) | V::GetterRecord(_)) && k=="toLocaleString" {
                 let target=self.class_member(r.as_ref().clone(),"toString".into(),true)?;
                 if !matches!(&target,V::Function(..)) && !matches!(&target,V::Method(_,k) if k=="toString") {

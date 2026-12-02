@@ -429,6 +429,7 @@ impl Drop for ExecutionGuard {
 }
 #[derive(Clone)]
 struct Engine {
+    sync_turn: bool,
     raw_reasons: bool,
     class_defs: Arc<lower::ClassDefs>,
     computed_methods: Arc<lower::MethodDefs>,
@@ -1598,6 +1599,7 @@ impl Engine {
         async move {
             self.step(0, depth)?;
             if let V::Promise(id) = value {
+                if self.sync_turn { return Err(fault("unsupported", "Synchronous generator calls cannot wait on a promise", 0, false)); }
                 let promise = self.state.lock().unwrap().promises[id].clone();
                 let v = self.wait(promise).await?;
                 self.resolve(v, depth + 1).await
@@ -1782,6 +1784,7 @@ impl Engine {
                         self.call(f, draft.finish_arguments(), depth + 1).await?
                     }
                     E::Await(e) => {
+                        if self.sync_turn { return Err(fault("unsupported", "Synchronous generator calls cannot await", e.at, false)); }
                         let v = self.eval(e, env, depth + 1).await?;
                         let v = scheduler::adopt_thenable(self, v, depth + 1, false)?;
                         self.resolve(v, depth + 1).await?
@@ -2010,6 +2013,15 @@ impl Engine {
         Ok((V::Num(new), V::Num(if prefix { new } else { old })))
     }
     fn unary(&self, op: &str, v: V) -> R<V> {
+        if op == "#spread-array" {
+            return match v {
+                V::Array(_) => Ok(V::Bool(true)),
+                V::Str(_) | V::Collection(_) | V::CollectionIterator(_) | V::ByteCodec(_) | V::SearchParams(_) => Ok(V::Bool(false)),
+                V::Generator(id) if !generator::is_async(self, id)? => Ok(V::Bool(false)),
+                _ if self.script_factory(&v, false).is_some() => Ok(V::Bool(false)),
+                _ => self.function_type_error("Spread requires a synchronous iterable."),
+            };
+        }
         if op == "#arguments-values" {
             let V::Object(id)=v else{return Err(fault("type","Invalid arguments iterator receiver",0,false))};
             let mut s=self.state.lock().unwrap();
@@ -2035,6 +2047,11 @@ impl Engine {
         }
         if let Some(label) = op.strip_prefix("#park-class:") {
             return match self.class_factory(&v) {Some(factory)=>Ok(factory), None=>self.function_type_error(&format!("{label} is not a constructor."))};
+        }
+        if let Some(label) = op.strip_prefix("#park-constructor:") {
+            // Construct dispatch still has to recognize this native or class.
+            return if matches!(&v, V::Builtin(_)) || self.class_factory(&v).is_some() { Ok(v) }
+                else { self.function_type_error(&format!("{label} is not a constructor.")) };
         }
         if op == "#argument-count" {
             let count = (self.builtin_number(&v, 0)? as usize).min(10_000_000);
@@ -2331,8 +2348,9 @@ impl Engine {
                     }
                     Flow::Next(V::Undefined)
                 }
-                S::GeneratorForAwait(..) | S::GeneratorForOf(..) | S::GeneratorForPattern(..) => return Err(fault("checkpoint", "Generator loop outside producer", s.at, true)),
+                S::GeneratorForAwait(..) | S::GeneratorForOf(..) | S::GeneratorForPattern(..) | S::GeneratorForInit(..) => return Err(fault("checkpoint", "Generator loop outside producer", s.at, true)),
                 S::ForOf(..) | S::ForOfPattern(..) | S::ForOfAssign(..) | S::ForAwaitOf(..) | S::ForIn(..) => {
+                    if self.sync_turn && matches!(s.kind, S::ForAwaitOf(..)) { return Err(fault("unsupported", "Synchronous generator calls cannot use for await", s.at, false)); }
                     let (target, mode, right, body) = s.kind.item_loop().unwrap();
                     let value = self.eval(right, env, depth + 1).await?;
                     let mut script = self.iterator_open(s, &value);
@@ -2658,6 +2676,17 @@ impl Engine {
                 function_surface::Dispatch::Bound(v) => return Ok(v),
                 function_surface::Dispatch::Call(f, args) => (f, args),
             };
+            if self.sync_turn {
+                // Inspect the resolved target, including aliases and bound calls.
+                // Never dispatch a tool, host builtin, async worker or resolver.
+                let local = match &f {
+                    V::Function(fun, ..) => !fun.asynchronous,
+                    V::Builtin(n) => matches!(n.as_str(), "Number" | "String" | "Boolean" | "Array" | "BigInt") || n.starts_with("Math.") || n.starts_with("Number."),
+                    V::Method(receiver, _) => matches!(receiver.as_ref(), V::Array(_) | V::Str(_) | V::Str16(_) | V::Num(_) | V::Collection(_) | V::CollectionIterator(_)),
+                    _ => false,
+                };
+                if !local { return Err(fault("unsupported", "Synchronous generator requires a synchronous script or local native call target", 0, false)); }
+            }
             match f {
                 V::Function(f, env, _) if f.asynchronous && !f.generator => {
                     let engine = self.clone();
@@ -2747,6 +2776,8 @@ impl Engine {
         self.step(0, depth)?;
         // PsychoScript marks the Promise statics NOT_CALLBACK and excludes namespaces.
         match executor {
+            _ if self.sync_turn => return Err(fault("unsupported", "Synchronous generator calls cannot start a Promise executor", usize::MAX, false)),
+            _ if matches!(kind, E::Construct(target, _) | E::SpreadConstruct(target, _) if !matches!(target.kind, E::Name(_))) => return Err(fault("unsupported", "Computed construction cannot start a Promise executor", usize::MAX, false)),
             V::Tool(_) if matches!(kind, E::SpreadConstruct(..)) => return Err(fault("type", "Spread construction cannot dispatch a host executor", usize::MAX, false)),
             V::Builtin(name) if name.starts_with("Promise.") => return Err(fault(
                 "type", "new Promise(...) cannot use this callable as an executor; wrap it in an arrow function, e.g. (resolve, reject) => fn(resolve, reject).", usize::MAX, false,
@@ -2860,6 +2891,20 @@ impl Engine {
             let first = args.first().cloned().unwrap_or(V::Undefined);
             match name.as_str() {
                 n if n.starts_with("#iterator:") => self.iterator_primitive(n, first, args.get(1), depth),
+                "#set:callback" => match first {
+                    V::Function(f, env, id) if classes::method(&f) && self.bound_prefix(env).is_none() =>
+                        Ok(V::Function(f, self.receiver_env(env, args.get(1).cloned().unwrap_or(V::Undefined))?, id)),
+                    V::Function(..) => Ok(first),
+                    _ => self.function_type_error("Set-like callbacks must be script functions."),
+                },
+                "#set:iterator" => match first {
+                    V::Array(id) => self.array_iterator(id, collection::Projection::Values, depth),
+                    V::CollectionIterator(_) | V::Object(_) | V::GetterRecord(_) => Ok(first),
+                    V::Generator(_) if self.is_iterator_instance(&first) => Ok(first),
+                    _ => self.function_type_error("Set-like keys must return a synchronous iterator."),
+                },
+                "#set:native" => Ok(V::Bool(matches!(first, V::CollectionIterator(_) | V::Generator(_)))),
+                "#set:noReturn" => Ok(V::Bool(matches!(first, V::CollectionIterator(_)))),
                 n if n.strip_prefix("#typed-values:").is_some_and(|c| c == "Uint8Array" || crate::members::Wide::named(c).is_some()) =>
                     self.function_type_error(&format!("{}.prototype.values called on incompatible receiver undefined.", &n["#typed-values:".len()..])),
                 n if n.starts_with("#uint8:") => Err(fault("type", "Uint8Array method requires a Uint8Array receiver", usize::MAX, false)),
@@ -5085,6 +5130,7 @@ async fn execute_inner(
     }
     let deadline = start.checked_add(limits.wall_clock).unwrap_or(start);
     let engine = Engine {
+        sync_turn: false,
         raw_reasons,
         class_defs: program.classes.clone(),
         computed_methods: program.methods.clone(),
@@ -5250,6 +5296,7 @@ async fn execute_inner(
 
 impl Engine {
     fn tool(&self, path: String, args: Vec<V>) -> R<V> {
+        if self.sync_turn { return Err(fault("unsupported", "Synchronous generator calls cannot dispatch tools", 0, false)); }
         if args.len() > 1 {
             return Err(fault(
                 "type",

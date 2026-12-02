@@ -568,7 +568,7 @@ impl Engine {
         }
         if crate::members::set_operation(name) {
             let Some(V::Collection(other)) = args.first() else {
-                return Err(fault("type", "Set operations require a native Set or Map operand", usize::MAX, false));
+                return Err(fault("type", "Set operations require a Set-like operand", usize::MAX, false));
             };
             return self.set_operation(&mut state, id, *other, name, depth);
         }

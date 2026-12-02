@@ -107,7 +107,8 @@ impl<'a> AsyncCode<'a> {
         // Preserve the original statement ordinals for linear checkpoints.
         // Structured sync turns use the same tape, but reject any operand
         // that could suspend, including in functions restored from the heap.
-        if body.iter().all(|stmt| Self::leaf(stmt, asynchronous)) {
+        if body.iter().all(|stmt| Self::leaf(stmt, asynchronous)
+            && !matches!(&stmt.kind, S::Bind(items) if items.iter().any(|(name,_,_)| name.starts_with("#park:")))) {
             return Some(Self::Linear(body));
         }
         let mut out = Vec::new();
@@ -360,8 +361,52 @@ impl<'a> AsyncCode<'a> {
         matches!(self, Self::Structured(_))
     }
 
+    // A parked expression owns its already evaluated operands in lexical
+    // frames. A valid heap handle alone does not prove the binding belongs to
+    // this cursor at this instruction. Walk backwards along its open scopes;
+    // closed sibling branches and abandoned try bodies are deeper and skipped.
+    fn valid_parked_operands(&self, cursor: &Cursor, envs: &[Env], busy: bool) -> bool {
+        let internal = |s: &str| s.starts_with("#park:") || s.starts_with("#operand:") || s.starts_with("#yield:");
+        let mut scope = cursor.scope();
+        let mut level = self.get(cursor.next).map_or(0, |i| i.scopes);
+        let count = |scope: usize| envs.get(scope).map(|env| env.vars.keys().filter(|name| internal(name)).count());
+        let Some(mut remaining) = count(scope) else { return false; };
+        for pc in (0..cursor.next).rev() {
+            let Some(i) = self.get(pc) else { return false; };
+            while i.scopes < level {
+                if remaining != 0 { return false; }
+                let Some(parent) = envs[scope].parent else { return false; };
+                scope = parent;
+                let Some(n) = count(scope) else { return false; };
+                remaining = n;
+                level -= 1;
+            }
+            if i.scopes != level { continue; }
+            let Op::Statement(s) = i.op else { continue; };
+            let expected = match &s.kind {
+                S::Bind(items) if items.len() == 1 => Some((&items[0].0, items[0].1)),
+                S::YieldBind(name, constant, _) if busy || pc + 1 != cursor.next => Some((name, *constant)),
+                S::YieldStarBind(name, constant, _) => Some((name, *constant)),
+                _ => None,
+            };
+            if let Some((name, constant)) = expected.filter(|(n, _)| internal(n)) {
+                if remaining == 0 || !envs[scope].vars.get(name).is_some_and(|(v, c)| *c == constant && match name.rsplit(':').next() {
+                    Some("spread") => matches!(v,V::Array(_)),
+                    Some("string") => matches!(v,V::Str(_) | V::Str16(_)),
+                    Some("first") => matches!(v,V::Bool(_)),
+                    _ => true,
+                }) { return false; }
+                remaining -= 1;
+            }
+        }
+        remaining == 0 && scope == cursor.env
+    }
+
     fn valid_position(&self, cursor: &Cursor, busy: bool, envs: &[Env], objects: usize, arrays: usize,
         valid_value: &impl Fn(&V) -> bool) -> bool {
+        // A busy linear cursor can retain its previous pull ordinal. Its live
+        // instruction belongs to the evaluator continuation, not cursor.next.
+        if (!busy || self.structured()) && !self.valid_parked_operands(cursor, envs, busy) { return false; }
         let at = self.get(cursor.next);
         let mut item_loop = at.and_then(|entry| entry.regions.item_loop);
         for (open, _) in cursor.item_loops.iter().rev() {
@@ -1630,7 +1675,7 @@ async fn ordinary_turn(
             } else {
                 step_delegate(engine, delegate, input, stmt.at, depth + 1).await?
             };
-            let adopt_delegated = !matches!(delegate, Delegate::AsyncGenerator { .. } | Delegate::CollectionIterator { .. }) && !returning;
+            let adopt_delegated = !matches!(delegate, Delegate::AsyncGenerator { .. }) && !returning;
             let script = matches!(delegate,Delegate::Script(_));
             running.sync_delegate = if done { None } else { cursor.sync_delegate() };
             let value = if asynchronous && !script {

@@ -45,6 +45,9 @@ impl Engine {
         if let Some(parent) = parent {
             self.reserve(128)?;
             self.state.lock().unwrap().prototypes.insert(id,parent);
+        } else {
+            self.reserve(128)?;
+            self.state.lock().unwrap().null_prototypes.insert(id);
         }
         if let Some(props) = args.get(1).filter(|p| !matches!(p,V::Undefined)) {
             return self.descriptor_op("Object.defineProperties",result.clone(),&[result,props.clone()],depth).await;

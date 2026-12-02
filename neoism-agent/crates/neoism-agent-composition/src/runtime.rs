@@ -26,6 +26,7 @@ mod sparse;
 mod console;
 mod integrity;
 mod prototype;
+mod realm_surface;
 mod descriptors;
 mod array_from_async;
 mod array_sort;
@@ -201,6 +202,8 @@ enum V {
     ScriptError(#[serde(deserialize_with = "script_error::saved_id")] usize),
     IteratorSymbol,
     AsyncIteratorSymbol,
+    ToPrimitiveSymbol,
+    ToStringTagSymbol,
     Undefined,
     Null,
     Bool(bool),
@@ -282,6 +285,7 @@ impl V {
 }
 #[derive(Clone, Serialize, Deserialize)]
 enum Reference {
+    Symbol(usize, getters::Symbol),
     ArrayLength(usize),
     Binding(usize, String),
     Array(usize, usize),
@@ -352,11 +356,14 @@ struct State {
     integrity: integrity::Heap,
     attributes: descriptors::Heap,
     prototypes: prototype::Links,
+    null_prototypes: std::collections::BTreeSet<usize>,
     caught_errors: std::collections::BTreeSet<usize>,
     script_errors: Vec<script_error::Entry>,
     objects: Vec<BTreeMap<String, V>>,
     getters: getters::Descriptors,
     iterator_methods: BTreeMap<usize, literal_spread::ScriptSlot>,
+    symbol_records: BTreeMap<usize, usize>,
+    literal_order: BTreeMap<usize,Vec<String>>,
     async_iterator_methods: BTreeMap<usize, literal_spread::ScriptSlot>,
     envs: Vec<Env>,
     steps: u64,
@@ -422,6 +429,7 @@ impl Drop for ExecutionGuard {
 }
 #[derive(Clone)]
 struct Engine {
+    raw_reasons: bool,
     class_defs: Arc<lower::ClassDefs>,
     computed_methods: Arc<lower::MethodDefs>,
     source: Arc<str>,
@@ -931,6 +939,7 @@ impl Engine {
             Mutation::FillArray(..) | Mutation::SpliceArray(..) => unreachable!("committed by array method dispatch"),
             Mutation::Collection(..) => unreachable!("committed by collection dispatch"),
             Mutation::Object(id, key, value) => {
+                if !s.objects[id].contains_key(&key) && s.literal_order.contains_key(&id) {self.admit(&mut s,64+key.len())?;s.literal_order.get_mut(&id).unwrap().push(key.clone());}
                 s.objects[id].insert(key, value);
             }
         }
@@ -1150,6 +1159,8 @@ impl Engine {
         }
         // New globals are fallbacks so previously saved source can still shadow them.
         match name {
+            "Infinity" => return Ok(V::Num(f64::INFINITY)),
+            "NaN" => return Ok(V::Num(f64::NAN)),
             "Iterator" | "Symbol" | "WeakMap" | "WeakSet" => return Ok(V::Builtin(name.into())),
             n if crate::members::Wide::named(n).is_some() || crate::members::error_constructor(n) => return Ok(V::Builtin(n.into())),
             "parseInt" => return Ok(V::Builtin("Number.parseInt".into())),
@@ -1393,14 +1404,19 @@ impl Engine {
             ref iter if crate::members::iterator_helper(&key) && self.is_iterator_instance(iter) => self.iterator_function(value, &key),
             V::Builtin(ref name) if name == "Symbol" && key == "iterator" => Ok(V::IteratorSymbol),
             V::Builtin(ref name) if name == "Symbol" && key == "asyncIterator" => Ok(V::AsyncIteratorSymbol),
+            V::Builtin(ref name) if name == "Symbol" && key == "toPrimitive" => Ok(V::ToPrimitiveSymbol),
+            V::Builtin(ref name) if name == "Symbol" && key == "toStringTag" => Ok(V::ToStringTagSymbol),
+            ref sym if realm_surface::symbol_name(sym).is_some() && key == "description" => self.string(realm_surface::symbol_name(sym).unwrap().into()),
+            ref sym if realm_surface::symbol_name(sym).is_some() && matches!(key.as_str(), "toString" | "valueOf") => {
+                self.reserve(key.len() + std::mem::size_of::<V>())?;
+                Ok(V::Method(Box::new(value), key))
+            }
             V::Builtin(ref n) if crate::members::error_constructor(n) && key == "isError" => Ok(V::Builtin("Error.isError".into())),
             V::ScriptError(id) => self.error_member(id, &key),
-            V::Builtin(ref n) if matches!(key.as_str(), "name" | "length") && crate::members::byte_constructor_length(n).is_some() => {
-                if key == "name" { self.string(n.clone()) }
-                else { Ok(V::Num(f64::from(crate::members::byte_constructor_length(n).unwrap()))) }
+            V::Builtin(ref n) if matches!(key.as_str(), "name" | "length") && crate::members::global_arity(n).is_some() => {
+                if key == "name" { self.string(n.strip_prefix("Number.").unwrap_or(n).to_owned()) }
+                else { Ok(V::Num(f64::from(crate::members::global_arity(n).unwrap()))) }
             }
-            V::Builtin(ref n) if n == "Function" && key == "name" => self.string("Function".into()),
-            V::Builtin(ref n) if n == "Function" && key == "length" => Ok(V::Num(1.0)),
             ref f @ V::Function(..) if self.class_site(&self.state.lock().unwrap(),f).is_some() => Ok(self.static_value(f,&key).unwrap_or(V::Undefined)),
             V::Collection(id) => self.collection_member(id, key),
             V::Function(ref f, env, _) if matches!(key.as_str(), "name" | "length") => self.function_metadata(f, env, &key),
@@ -1411,7 +1427,7 @@ impl Engine {
                 Ok(V::Method(Box::new(value), key))
             }
             V::RegExp(id) => self.regexp_property(id, &key),
-            V::ByteCodec(id) => self.codec_member(id, key),
+            V::ByteCodec(id) => self.codec_member(id, key, false),
             V::ArrayBuffer(_) if key == "slice" => {
                 self.reserve(key.len() + std::mem::size_of::<V>())?;
                 Ok(V::Method(Box::new(value), key))
@@ -1726,7 +1742,10 @@ impl Engine {
                             return Ok(None);
                         }
                         let raw = self.eval(k, env, depth + 1).await?;
-                        if matches!(raw, V::IteratorSymbol | V::AsyncIteratorSymbol) { return Ok(Some(self.iterator_member(&a,callee,matches!(raw,V::AsyncIteratorSymbol))?)); }
+                        if let Some(sym)=getters::symbol(&raw) {
+                            if let Some(h)=self.symbol_holder(&a,sym) {if let Some(f)=self.own_getter(&h,getters::symbol_name(sym))?{return Ok(Some(self.call(f,vec![a],depth+1).await?));}}
+                            return Ok(Some(self.iterator_member(&a,callee,sym)?));
+                        }
                         let key = self.text(&raw)?;
                         let receiver=self.accessor_base(&a,&key);
                         match self.own_getter(&receiver, &key)? {
@@ -1885,6 +1904,10 @@ impl Engine {
         self.member_mutation_reference(at, base, key, true)
     }
     fn member_mutation_reference(&self, at: usize, base: V, key: V, assignment: bool) -> R<Reference> {
+        if let Some(sym) = getters::symbol(&key) {
+            let (V::Object(id) | V::GetterRecord(id)) = base else { return Err(fault("security","Symbol mutation requires a script record",at,false)); };
+            return Ok(Reference::Symbol(id,sym));
+        }
         let key = self.text(&key)?;
         if blocked(&key) {
             return Err(fault("security", "Prototype mutation forbidden", at, false));
@@ -1921,6 +1944,7 @@ impl Engine {
         }
     }
     fn delete_member(&self, at: usize, depth: usize, base: V, key: V) -> R<V> {
+        if getters::symbol(&key).is_some() { return Err(fault("unsupported","Symbol deletion is not supported",at,false)); }
         if let V::Array(id) = base {
             let key = self.text(&key)?;
             if blocked(&key) { return Err(fault("security", "Prototype mutation forbidden", at, false)); }
@@ -1946,6 +1970,7 @@ impl Engine {
     fn read_reference(&self, reference: &Reference) -> R<V> {
         self.step(usize::MAX, 0)?;
         match reference {
+            Reference::Symbol(id, sym) => self.iterator_member(&self.record_value(*id),false,*sym),
             Reference::Binding(env, name) => self.get(*env, name),
             Reference::ArrayLength(id) => Ok(V::Num(self.state.lock().unwrap().arrays[*id].len() as f64)),
             Reference::Array(id, index) => {
@@ -1960,6 +1985,7 @@ impl Engine {
     }
     fn put_reference(&self, reference: Reference, value: V) -> R<()> {
         match reference {
+            Reference::Symbol(..) => Err(fault("unsupported","Symbol data writes are unsupported",0,false)),
             Reference::Binding(env, name) => self.set(env, &name, value),
             Reference::ArrayLength(id) => self.set_array_length(id, &value),
             Reference::Array(id, index) => {
@@ -1984,14 +2010,40 @@ impl Engine {
         Ok((V::Num(new), V::Num(if prefix { new } else { old })))
     }
     fn unary(&self, op: &str, v: V) -> R<V> {
+        if op == "#arguments-values" {
+            let V::Object(id)=v else{return Err(fault("type","Invalid arguments iterator receiver",0,false))};
+            let mut s=self.state.lock().unwrap();
+            if !s.iterator_methods.get(&id).is_some_and(|slot|slot.at==lower::ARGUMENTS_FACTORY){return Err(fault("type","Expected an arguments object",0,false));}
+            let len=s.objects[id].get("length").map(V::number).transpose()?.unwrap_or(0.) as usize;
+            self.charge_steps(&mut s,0,0,len as u64)?;self.admit(&mut s,len.saturating_mul(128))?;
+            let mut out=Vec::with_capacity(len);for i in 0..len{let k=i.to_string();if let Some(v)=s.objects[id].get(&k){let bytes=literal_spread::owned_clone_bytes(v);self.admit(&mut s,bytes)?;}out.push(s.objects[id].get(&k).cloned().unwrap_or(V::Undefined));}
+            drop(s);return self.array(out);
+        }
+        if op == "#spread-keys" {
+            let (V::Object(id) | V::GetterRecord(id)) = v else { return Err(fault("type", "Spread requires a script record", 0, false)); };
+            let mut keys:Vec<_>=self.literal_keys(id)?.into_iter().map(|k|V::Str(Arc::new(k))).collect();
+            // 0.1.3 reflects all four symbols but copies only the iterator pair.
+            {let s=self.state.lock().unwrap();if let Some(h)=s.symbol_records.get(&id){keys.extend(s.ordered_symbols(*h).into_iter().filter(|k|matches!(k,V::IteratorSymbol|V::AsyncIteratorSymbol)));}}
+            return self.array(keys);
+        }
         if op == "#script-call-target" { return if matches!(v, V::Function(..)) { Ok(v) } else { Err(fault("type", "Expected a script function", 0, false)) }; }
+        // Argument/expansion slots have already run. Only inspect the saved
+        // value here; the checks must never perform a lookup or dispatch.
+        if let Some(label) = op.strip_prefix("#park-call:") {
+            return if matches!(v,V::Function(..)|V::Builtin(_)|V::Method(..)|V::Resolver{..}|V::Tool(_)) {Ok(v)}
+                else {self.function_type_error(&format!("{label} is not a function."))};
+        }
+        if let Some(label) = op.strip_prefix("#park-class:") {
+            return match self.class_factory(&v) {Some(factory)=>Ok(factory), None=>self.function_type_error(&format!("{label} is not a constructor."))};
+        }
         if op == "#argument-count" {
             let count = (self.builtin_number(&v, 0)? as usize).min(10_000_000);
             self.reserve(count.saturating_mul(std::mem::size_of::<V>()))?;
             return Ok(V::Num(count as f64));
         }
         if op=="#hide-accessors" {return self.hide_accessors(v);}
-        if op=="#class-key" {let key=self.text(&v)?;if blocked(&key){return Err(fault("security","Prototype keys are forbidden",usize::MAX,false));}return self.string(key);}
+        if op == "#accessor-key" && getters::symbol(&v).is_some() { return Ok(v); }
+        if matches!(op,"#class-key" | "#accessor-key") {let key=self.text(&v)?;if blocked(&key){return Err(fault("security","Prototype keys are forbidden",usize::MAX,false));}return self.string(key);}
         if op=="#super-once" {return if matches!(v,V::Undefined){Ok(v)}else{Err(fault("type","super() already initialized this receiver",usize::MAX,false))};}
         if op=="#class-target" {return self.class_factory(&v).ok_or_else(||fault("type","Expected script class",usize::MAX,false));}
         if let V::BigInt(big) = &v {
@@ -2001,7 +2053,7 @@ impl Engine {
         }
         Ok(match op {
             "#object-result" | "#derived-result" => {
-                let primitive = matches!(v, V::Undefined | V::Null | V::IteratorSymbol | V::AsyncIteratorSymbol | V::Num(_) | V::BigInt(_) | V::Str(_) | V::Str16(_) | V::Bool(_));
+                let primitive = realm_surface::symbol_name(&v).is_some() || matches!(v, V::Undefined | V::Null | V::Num(_) | V::BigInt(_) | V::Str(_) | V::Str16(_) | V::Bool(_));
                 if op == "#derived-result" && primitive && !matches!(v,V::Undefined) { return Err(fault("type","Derived constructor must return an object or undefined",usize::MAX,false)); }
                 V::Bool(!primitive)
             }
@@ -2011,7 +2063,7 @@ impl Engine {
             "~" => V::Num(f64::from((!v.bitword()?) as i32)),
             "void" => V::Undefined,
             "typeof" => self.string(match v {
-                V::IteratorSymbol | V::AsyncIteratorSymbol => "symbol",
+                V::IteratorSymbol | V::AsyncIteratorSymbol | V::ToPrimitiveSymbol | V::ToStringTagSymbol => "symbol",
                 V::Undefined => "undefined",
                 V::Bool(_) => "boolean",
                 V::Num(_) => "number",
@@ -2033,6 +2085,13 @@ impl Engine {
     }
 
     fn binary(&self, op: &str, a: V, b: V) -> R<V> {
+        if op == "#spread-enumerable" {
+            let (V::Object(id) | V::GetterRecord(id)) = a else { return Err(fault("type", "Spread requires a script record", 0, false)); };
+            if let Some(sym)=getters::symbol(&b){let s=self.state.lock().unwrap();return Ok(V::Bool(s.symbol_records.get(&id).is_some_and(|h|s.objects[*h].contains_key(getters::symbol_name(sym)) && s.enumerable(*h,getters::symbol_name(sym)))));}
+            let key = self.text(&b)?;
+            let s = self.state.lock().unwrap();
+            return Ok(V::Bool(!blocked(&key) && s.objects[id].contains_key(&key) && s.enumerable(id,&key)));
+        }
         self.step(0, 0)?;
         if op == "instanceof" {
             if let V::Builtin(n) = &b {
@@ -2436,6 +2495,11 @@ impl Engine {
         if error.fatal {
             return Err(error);
         }
+        if self.raw_reasons {
+            if let Some(value) = error.explicit_value {
+                return Ok(value.materialize(&V::Str(error.message)));
+            }
+        }
         if let Some(ThrownValue::ScriptError(id)) = error.explicit_value { return Ok(V::ScriptError(id)); }
         let mut obj = self.caught_fields(&error.kind, &error.message, error.at, error.explicit_value)?;
         if let Some(details) = error.any_rejection {
@@ -2490,7 +2554,11 @@ impl Engine {
                 self.reserve(error.message.len().saturating_add(32))?;
                 let message = V::Str(error.message);
                 let payload = error.explicit_value.map(|value| value.materialize(&message));
-                ("rejected", "reason", message, payload)
+                if self.raw_reasons {
+                    ("rejected", "reason", payload.unwrap_or(message), None)
+                } else {
+                    ("rejected", "reason", message, payload)
+                }
             }
             Err(error) => return Err(error),
         };
@@ -2558,6 +2626,21 @@ impl Engine {
 
     fn function_env(&self, function: &Function, captured: usize, args: &[V], depth: usize) -> R<usize> {
         self.step(0, depth)?;
+        let captured = if function.arguments {
+            // Accessor dispatch supplies the receiver as a private first parameter.
+            let actual = if function.params.first().is_some_and(|p| p == "this") { args.get(1..).unwrap_or_default() } else { args };
+            let bytes = actual.iter().fold(262usize, |n,v| n.saturating_add(160).saturating_add(literal_spread::owned_clone_bytes(v)));
+            self.reserve(bytes)?;
+            let mut fields: BTreeMap<_,_> = actual.iter().enumerate().map(|(i,v)| (i.to_string(),v.clone())).collect();
+            fields.insert("length".into(), V::Num(actual.len() as f64));
+            let obj = self.object(fields)?;
+            let V::Object(id) = obj else { unreachable!() };
+            self.reserve(128)?;
+            {let mut s=self.state.lock().unwrap();let n=s.function_ids;s.function_ids+=1;s.hide_accessor(id,"length".into());s.iterator_methods.insert(id,literal_spread::ScriptSlot{at:lower::ARGUMENTS_FACTORY,env:0,id:n});}
+            let home = self.env(captured)?;
+            self.bind(home,"arguments",obj,false)?;
+            home
+        } else { captured };
         let env = self.env(captured)?;
         for (index, name) in function.params.iter().enumerate() {
             self.bind(env, name, args.get(index).cloned().unwrap_or(V::Undefined), false)?;
@@ -2678,11 +2761,12 @@ impl Engine {
     }
 
     fn has_own(&self, receiver: V, key: &V, primitive_depth: Option<usize>) -> R<bool> {
-        if matches!(key, V::IteratorSymbol | V::AsyncIteratorSymbol) && matches!(receiver, V::Object(_) | V::GetterRecord(_)) {
+        if let Some(sym)=getters::symbol(key).filter(|_|matches!(receiver, V::Object(_) | V::GetterRecord(_))) {
             let s = self.state.lock().unwrap();
             let (V::Object(id) | V::GetterRecord(id)) = receiver else { unreachable!() };
             let map = if matches!(key,V::AsyncIteratorSymbol) { &s.async_iterator_methods } else { &s.iterator_methods };
-            return Ok(prototype::chain(&s.prototypes,id).take(if primitive_depth.is_none() { prototype::MAX_CHAIN } else { 1 }).any(|i| map.contains_key(&i)));
+            let k=getters::symbol_name(sym);
+            return Ok(prototype::chain(&s.prototypes,id).take(if primitive_depth.is_none() { prototype::MAX_CHAIN } else { 1 }).any(|i| matches!(key,V::IteratorSymbol|V::AsyncIteratorSymbol) && map.contains_key(&i) || s.symbol_records.get(&i).is_some_and(|h|s.objects[*h].contains_key(k))));
         }
         if !matches!(receiver, V::Object(_) | V::GetterRecord(_) | V::Array(_) | V::ScriptError(_))
             && !(primitive_depth.is_some() && matches!(receiver, V::Str(_) | V::Bool(_) | V::Num(_) | V::BigInt(_))) {
@@ -2712,7 +2796,7 @@ impl Engine {
             }
             V::Object(id) | V::GetterRecord(id) => {
                 let s = self.state.lock().unwrap();
-                s.objects[id].contains_key(&key) || (primitive_depth.is_none() && (prototype::owner(&s.prototypes,&s.objects,id,&key).is_some() || self.inherited(&s,id,&key).is_some()))
+                s.objects[id].contains_key(&key) || (primitive_depth.is_none() && (prototype::owner(&s.prototypes,&s.objects,id,&key).is_some() || self.inherited(&s,id,&key).is_some() || s.default_record_method(id,&key)))
             }
             V::Array(id) if key == "raw" => !matches!(self.template_raw(id)?, V::Undefined),
             V::Array(id) => key == "length" || index().is_some_and(|i| { let s = self.state.lock().unwrap(); i < s.arrays[id].len() && !s.hole(id, i) }),
@@ -2776,12 +2860,16 @@ impl Engine {
             let first = args.first().cloned().unwrap_or(V::Undefined);
             match name.as_str() {
                 n if n.starts_with("#iterator:") => self.iterator_primitive(n, first, args.get(1), depth),
+                n if n.strip_prefix("#typed-values:").is_some_and(|c| c == "Uint8Array" || crate::members::Wide::named(c).is_some()) =>
+                    self.function_type_error(&format!("{}.prototype.values called on incompatible receiver undefined.", &n["#typed-values:".len()..])),
                 n if n.starts_with("#uint8:") => Err(fault("type", "Uint8Array method requires a Uint8Array receiver", usize::MAX, false)),
                 "search" => self.search(first),
                 n if crate::members::error_constructor(n) => self.script_error(n, &args, depth),
                 "Error.isError" => Ok(V::Bool(matches!(first, V::ScriptError(_)))),
                 "describe" => self.describe(first),
                 "require" => self.native_module(&first, false),
+                realm_surface::SELF => Ok(V::Undefined),
+                n if n=="#unbound-symbol-primitive" || n.strip_prefix("#record:").is_some_and(realm_surface::record_method) => self.function_type_error("Method requires a receiver"),
                 "#dynamicImport" => {
                     let result = self.native_module(&first, true);
                     if let Err(error) = &result {
@@ -2825,6 +2913,7 @@ impl Engine {
                      iteration.finish(self, depth)
                 }
                 "String" => {
+                    if let Some(name) = realm_surface::symbol_name(&first) { return self.string(format!("Symbol({name})")); }
                     if matches!(first, V::Str16(_)) { return Ok(first); }
                     if args.is_empty() {
                         self.string(String::new())
@@ -3065,6 +3154,7 @@ impl Engine {
                             let state = self.state.lock().unwrap();
                             if let Some(slot) = state.iterator_methods.get(&id) { symbols.push((slot.id, V::IteratorSymbol)); }
                             if let Some(slot) = state.async_iterator_methods.get(&id) { symbols.push((slot.id, V::AsyncIteratorSymbol)); }
+                            if let Some(h)=state.symbol_records.get(&id){symbols.extend(state.ordered_symbols(*h).into_iter().enumerate());}
                             symbols.sort_by_key(|(order, _)| *order);
                         }
                         V::Undefined | V::Null => return Err(fault("type", "Cannot enumerate symbol keys of null or undefined", usize::MAX, false)),
@@ -3111,7 +3201,7 @@ impl Engine {
                 "Object.keys" | "Object.values" | "Object.entries" => {
                     if let V::GetterRecord(id) = first {
                         let mut out = Vec::new();
-                        for key in self.object_snapshot(id)?.into_keys() {
+                        for key in self.literal_keys(id)? {
                             self.step(0,depth)?;
                             if !self.state.lock().unwrap().enumerable(id,&key) { continue; }
                             if name == "Object.keys" { out.push(self.string(key)?); continue; }
@@ -3441,6 +3531,13 @@ impl Engine {
                 "Array" => self.array_construct(args, depth),
                 "Array.of" => self.array(args),
                 "Array.fromAsync" => {
+                    let mut args = args;
+                    if let (Some(V::Function(f, env, id)), Some(receiver)) = (args.get(1), args.get(2)) {
+                        if classes::method(f) && self.bound_prefix(*env).is_none() {
+                            let captured = self.receiver_env(*env, receiver.clone())?;
+                            args[1] = V::Function(f.clone(), captured, *id);
+                        }
+                    }
                     if let Some(f) = array_from_async::script_consumer(self,&args) {
                         if native { return scheduler::start(self,f,0,args,depth,&PauseHandle::default()).await; }
                         let runner = self.clone();
@@ -3736,6 +3833,10 @@ impl Engine {
                 V::Num(value) if name == "valueOf" => Ok(V::Num(value)),
                 V::Bool(value) if name == "valueOf" => Ok(V::Bool(value)),
                 V::Bool(value) if name == "toString" => self.string(value.to_string()),
+                ref sym if realm_surface::symbol_name(sym).is_some() && name == "valueOf" => Ok(receiver),
+                ref sym if realm_surface::symbol_name(sym).is_some() && name == "toString" => self.string(format!("Symbol({})",realm_surface::symbol_name(sym).unwrap())),
+                V::Object(id) | V::GetterRecord(id) if realm_surface::record_method(&name) => self.record_intrinsic(id,&name,&first),
+                V::CollectionIterator(_) | V::Generator(_) if name == realm_surface::SELF => Ok(receiver),
                 V::BigInt(big) => self.bigint_method(big, &name, &first, depth),
                 V::Date(date) if matches!(name.as_str(), "toLocaleString" | "toLocaleDateString" | "toLocaleTimeString") => self.date_locale(date, &name, &args, depth).await,
                 V::Date(date) => self.date_method(date, &name, &args, depth),
@@ -4574,6 +4675,7 @@ fn clip(s: &mut String, limit: usize) -> bool {
 fn equal(a: &V, b: &V) -> bool {
     match (a, b) {
         (V::IteratorSymbol, V::IteratorSymbol) | (V::AsyncIteratorSymbol, V::AsyncIteratorSymbol) => true,
+        (V::ToPrimitiveSymbol,V::ToPrimitiveSymbol) | (V::ToStringTagSymbol,V::ToStringTagSymbol) => true,
         (V::Builtin(a), V::Builtin(b)) => a == b,
         (V::Undefined, V::Undefined) | (V::Null, V::Null) => true,
         (V::Bool(a), V::Bool(b)) => a == b,
@@ -4911,6 +5013,7 @@ async fn execute_inner(
     let run_id = suspended.is_some().then(|| {
         saved.as_ref().and_then(|saved| saved.run_id).unwrap_or_else(uuid::Uuid::new_v4)
     });
+    let raw_reasons = saved.as_ref().is_none_or(checkpoint::Snapshot::raw_reasons);
     let (state, host_workers) = if let Some(mut saved) = saved {
         if !saved.compatible(&catalog, &limits, body, &program.getters, &program.methods, &program.classes) {
             result.error = Some(lower::diagnostic(
@@ -4937,9 +5040,12 @@ async fn execute_inner(
             integrity: Default::default(),
             attributes: Default::default(),
             prototypes: Default::default(),
+            null_prototypes: Default::default(),
             objects: Vec::new(),
             getters: Default::default(),
             iterator_methods: Default::default(),
+            symbol_records: Default::default(),
+            literal_order: Default::default(),
             async_iterator_methods: Default::default(),
             caught_errors: std::collections::BTreeSet::new(),
             script_errors: Vec::new(),
@@ -4979,6 +5085,7 @@ async fn execute_inner(
     }
     let deadline = start.checked_add(limits.wall_clock).unwrap_or(start);
     let engine = Engine {
+        raw_reasons,
         class_defs: program.classes.clone(),
         computed_methods: program.methods.clone(),
         source: program.source.clone(),

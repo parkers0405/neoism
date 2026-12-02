@@ -17,6 +17,7 @@ impl ToolHost for NoHost {
 }
 fn engine() -> Engine {
     Engine {
+        raw_reasons: true,
         source: Arc::from(""),
         host: Arc::new(NoHost),
         catalog: Arc::new(vec![]),

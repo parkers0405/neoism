@@ -107,6 +107,8 @@ impl E {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Function {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub arguments: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     pub params: Vec<String>,
@@ -121,6 +123,27 @@ pub(crate) struct Function {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+// Snapshot the source at this operand, not when the containing record finishes.
+// Member reads use normal call frames, so a suspended getter is never replayed.
+fn snapshot_spread(source: Expr) -> Expr {
+    let at = source.at;
+    let expr = |kind| Expr { at, kind };
+    let stmt = |kind| Stmt { at, kind };
+    let name = |k: &str| expr(E::Name(k.into()));
+    let member = |k| expr(E::Member(Box::new(name(k)), Box::new(name("#key"))));
+    let keys = expr(E::Unary("#spread-keys".into(), Box::new(name("#src"))));
+    let live = expr(E::Binary("#spread-enumerable".into(), Box::new(name("#src")), Box::new(name("#key"))));
+    let len = expr(E::Member(Box::new(name("#out")),Box::new(expr(E::Literal("length".into())))));
+    let append = expr(E::Member(Box::new(name("#out")),Box::new(len)));
+    let copy = stmt(S::Expr(expr(E::Assign(Box::new(append), "=".into(), Box::new(expr(E::Array(vec![name("#key"),member("#src")])))))));
+    let function = Function { name: String::new(), arguments: false, params: vec!["#src".into()], asynchronous: false, generator: false, parameter_patterns: None, body: vec![
+        stmt(S::Bind(vec![("#out".into(), true, Some(expr(E::Array(vec![]))))])),
+        stmt(S::ForOf("#key".into(), true, keys, Box::new(stmt(S::If(live, Box::new(copy), None))))),
+        stmt(S::Return(Some(name("#out")))),
+    ] };
+    expr(E::Call(Box::new(expr(E::Function(Arc::new(function)))), vec![source]))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -201,6 +224,9 @@ pub(crate) fn generator_expression(e: &Expr, visit: &mut impl FnMut(usize) -> bo
         E::Elision => true,
         E::Literal(v) => !v.is_array() && !v.is_object(),
         E::Name(_) | E::TypeofName(_) | E::BigInt(_) => true,
+        // Template conversion is VM-local and cannot invoke a script or host
+        // hook. Tagged templates are calls and do not take this path.
+        E::Template {quasis,substitutions} => quasis.len().checked_sub(1) == Some(substitutions.len()) && substitutions.iter().all(|e|expr(e,visit)),
         E::Array(items) | E::Sequence(items) | E::KeyedGetterObject(items) => items.iter().all(|e| expr(e, visit)),
         E::Object(items) | E::GetterObject(items) => items.iter().all(|(_, e)| expr(e, visit)),
         E::Unary(_, e) | E::Update(e, _, _) | E::Chain(e) => expr(e, visit),
@@ -980,6 +1006,7 @@ pub(crate) fn parse(code: &str, limits: &Limits) -> Result<CompiledProgram, Diag
         class_defs: Default::default(),
         getters: Vec::new(),
         computed_methods: MethodDefs::default(),
+        argument_reads: 0,
     };
     let mut body = Vec::new();
     let mut module_objects = BTreeSet::new();
@@ -1057,7 +1084,7 @@ pub(crate) fn iterator_library() -> &'static (Arc<Function>, MethodDefs) {
         assert!(parsed.errors.is_empty());
         let mut lower = Lower { code: &code, max_depth: 64, required_depth: 0, nodes: 0, max_nodes: 10000,
             class_names: Default::default(), class_defs: Default::default(), control: Default::default(),
-            getters: vec![], computed_methods: Default::default() };
+            getters: vec![], computed_methods: Default::default(), argument_reads: 0 };
         let stmt = lower.stmt(&parsed.program.body[0], 1).expect("iterator library must lower");
         let S::Expr(Expr { kind: E::Function(f), .. }) = stmt.kind else { unreachable!() };
         (f,lower.computed_methods)
@@ -1105,6 +1132,7 @@ pub(crate) struct MethodDefs {
     pub callbacks: BTreeMap<usize, Arc<Function>>,
 }
 struct Lower<'a> {
+    argument_reads: usize,
     class_defs: ClassDefs,
     class_names: BTreeSet<String>,
     getters: Vec<(String, Arc<Function>)>,
@@ -1115,6 +1143,23 @@ struct Lower<'a> {
     nodes: u64,
     max_nodes: u64,
     control: Control,
+}
+
+// These two source-independent script callbacks are registered only in programs
+// which use an implicit arguments binding. They never resolve a host callable.
+pub(crate) const ARGUMENTS_FACTORY: usize = usize::MAX - 2;
+fn arguments_iterator(defs:&mut MethodDefs) {
+    if defs.slots.contains_key(&ARGUMENTS_FACTORY){return;}
+    let at=ARGUMENTS_FACTORY;
+    let e=|kind|Expr{at,kind};let s=|kind|Stmt{at,kind};
+    let name=|n:&str|e(E::Name(n.into()));let literal=|n:&str|e(E::Literal(n.into()));
+    let mem=|a,b|e(E::Member(Box::new(a),Box::new(b)));
+    let function=|name:&str,body|Arc::new(Function{name:name.into(),arguments:false,params:vec![],body,asynchronous:false,generator:false,parameter_patterns:None});
+    let done=e(E::Binary(">=".into(),Box::new(name("#i")),Box::new(mem(name("#items"),literal("length")))));
+    let result=|v:Option<Expr>|{let mut fields=vec![("done".into(),e(E::Literal(v.is_none().into())))];if let Some(v)=v{fields.push(("value".into(),v));}Box::new(s(S::Return(Some(e(E::Object(fields))))))};
+    let next=function("next",vec![s(S::If(done,result(None),None)),*result(Some(mem(name("#items"),e(E::Update(Box::new(name("#i")),true,false)))))]);
+    let factory=function("argumentsValues",vec![s(S::Bind(vec![("#method".into(),true,None)])),s(S::Bind(vec![("#items".into(),true,Some(e(E::Unary("#arguments-values".into(),Box::new(name("#receiver")))))),("#i".into(),false,Some(e(E::Literal(0.into()))))])),s(S::Return(Some(e(E::Object(vec![("next".into(),e(E::Function(next.clone())))])))))]);
+    defs.callbacks.insert(at+1,next);defs.callbacks.insert(at,factory.clone());defs.slots.insert(at,factory);
 }
 
 #[derive(Default)]
@@ -1505,6 +1550,7 @@ impl Lower<'_> {
             )
         })?;
         self.in_function(|lower| {
+            let before = lower.argument_reads;
             lower.control.var_names = Some(BTreeSet::new());
             lower.control.getter = getter;
             lower.control.ordinary_receiver = !getter && !f.generator;
@@ -1530,7 +1576,10 @@ impl Lower<'_> {
             };
             lower.hoist_vars(&mut body, &params, f.span.start as usize);
             if method || lower.control.receiver_used { body.insert(0, Stmt { at: class.map_or(f.span.start as usize,|(_,_,pos)|pos), kind: S::Bind(vec![("#method".into(), true, None)]) }); }
+            let arguments=std::mem::replace(&mut lower.argument_reads,before)!=before;
+            if arguments {arguments_iterator(&mut lower.computed_methods);}
             Ok(Arc::new(Function {
+                arguments,
                 name: f.id.as_ref().map(|id| id.name.to_string()).unwrap_or_default(),
                 params,
                 body,
@@ -1557,9 +1606,10 @@ impl Lower<'_> {
         body.map(Box::new)
     }
 
-    fn generator_header(&mut self, expr: &js::Expression<'_>, depth: usize, asynchronous: bool) -> Result<Expr, Diagnostic> {
-        let lowered = self.expr(expr, depth)?;
-        if !asynchronous && !generator_expression(&lowered, &mut |_| true) {
+    fn generator_header(&mut self, expr: &js::Expression<'_>, depth: usize, asynchronous: bool, prefix: &mut Vec<Stmt>) -> Result<Expr, Diagnostic> {
+        let start = prefix.len();
+        let lowered = self.yielding_operand(expr, depth, prefix)?;
+        if !asynchronous && (!prefix[start..].iter().all(yield_operands::call_free) || !generator_expression(&lowered, &mut |_| true)) {
             return self.err(expr.span(), "Synchronous generator headers require call-free expressions");
         }
         Ok(lowered)
@@ -1570,22 +1620,26 @@ impl Lower<'_> {
     // neither catch nor finally needs to replay the completed left operand.
     fn yielding_operand(&mut self, e: &js::Expression<'_>, depth: usize, prefix: &mut Vec<Stmt>) -> Result<Expr, Diagnostic> {
         let at = e.span().start as usize;
-        if !self.code[at..e.span().end as usize].contains("yield") { return self.expr(e, depth); }
+        if !yield_operands::contains(e, 128) { return self.expr(e, depth); }
         match e {
             js::Expression::ParenthesizedExpression(p) => {
                 self.guard(e.span(), depth)?;
                 self.yielding_operand(&p.expression, depth + 1, prefix)
             }
-            js::Expression::YieldExpression(y) if !y.delegate => {
+            js::Expression::YieldExpression(y) => {
                 self.guard(y.span, depth)?;
                 let value = y.argument.as_ref().map(|arg| self.yielding_operand(arg, depth + 1, prefix)).transpose()?;
                 let name = format!("#yield:{at}");
-                prefix.push(Stmt { at, kind: S::YieldBind(name.clone(), true, value) });
+                let kind = if y.delegate {
+                    S::YieldStarBind(name.clone(), true, value.ok_or_else(|| diagnostic(self.code, at, "syntax", "Missing yield* operand"))?)
+                } else { S::YieldBind(name.clone(), true, value) };
+                prefix.push(Stmt { at, kind });
                 Ok(Expr { at, kind: E::Name(name) })
             }
-            js::Expression::BinaryExpression(b) if matches!(b.operator.as_str(), "+"|"-"|"*"|"/"|"%"|"**"|"==="|"!=="|"<"|"<="|">"|">="|"|"|"^"|"&"|"<<"|">>"|">>>") => {
+            js::Expression::BinaryExpression(b) => {
                 self.guard(b.span, depth)?;
                 let mut left = self.yielding_operand(&b.left, depth + 1, prefix)?;
+                if b.operator.as_str() == "in" && matches!(&left.kind, E::Literal(serde_json::Value::String(s)) if blocked(s)) { return self.err(b.span, "Prototype member access is forbidden"); }
                 let split = prefix.len();
                 let right = self.yielding_operand(&b.right, depth + 1, prefix)?;
                 if split != prefix.len() {
@@ -1607,7 +1661,7 @@ impl Lower<'_> {
             if let js::Statement::VariableDeclaration(v) = stmt {
                 if matches!(v.kind, js::VariableDeclarationKind::Const | js::VariableDeclarationKind::Let) && v.declarations.len() == 1 {
                     let d = &v.declarations[0];
-                    if let Some(init) = d.init.as_ref().filter(|e| !matches!(e,js::Expression::YieldExpression(_)) && self.code[e.span().start as usize..e.span().end as usize].contains("yield")) {
+                    if let Some(init) = d.init.as_ref().filter(|e| match e { js::Expression::YieldExpression(y) => !y.delegate && y.argument.as_ref().is_some_and(|a| yield_operands::contains(a,128)), _ => yield_operands::contains(e,128) }) {
                         if matches!(d.id.kind, js::BindingPatternKind::BindingIdentifier(_)) {
                             self.guard(v.span, depth)?;
                             let start = out.len();
@@ -1642,11 +1696,11 @@ impl Lower<'_> {
             }
         }
         let operand = match stmt {
-            js::Statement::ExpressionStatement(s) if !matches!(&s.expression, js::Expression::YieldExpression(y) if y.delegate) => Some((&s.expression, false)),
+            js::Statement::ExpressionStatement(s) if !matches!(&s.expression, js::Expression::YieldExpression(y) if y.delegate || !y.argument.as_ref().is_some_and(|e| yield_operands::contains(e,128))) => Some((&s.expression, false)),
             js::Statement::ThrowStatement(s) => Some((&s.argument, true)),
             _ => None,
         };
-        if let Some((e, throw)) = operand.filter(|(e,_)| self.code[e.span().start as usize..e.span().end as usize].contains("yield")) {
+        if let Some((e, throw)) = operand.filter(|(e,_)| yield_operands::contains(e,128)) {
             self.guard(stmt.span(), depth)?;
             let mut prefix = Vec::new();
             let result = self.yielding_operand(e, depth + 1, &mut prefix)?;
@@ -1658,6 +1712,7 @@ impl Lower<'_> {
         {
             // Recurse only through supported control structures. In particular,
             // arbitrary yield expressions still fail closed.
+            let mut header_prefix = Vec::new();
             let kind = match stmt {
                 js::Statement::BlockStatement(b) => {
                     self.guard(stmt.span(), depth)?;
@@ -1665,9 +1720,13 @@ impl Lower<'_> {
                 }
                 js::Statement::IfStatement(i) => {
                     self.guard(stmt.span(), depth)?;
-                    Some(S::If(self.generator_header(&i.test, depth + 1, asynchronous)?,
+                    let mut prefix = Vec::new();
+                    let test = self.yielding_operand(&i.test, depth + 1, &mut prefix)?;
+                    if !asynchronous && (!prefix.iter().all(yield_operands::call_free) || !generator_expression(&test,&mut |_|true)) { return self.err(i.span,"Generator tests require call-free operands"); }
+                    let kind = S::If(test,
                         Box::new(self.generator_stmt(&i.consequent, depth + 1, asynchronous)?),
-                        i.alternate.as_ref().map(|s| self.generator_stmt(s, depth + 1, asynchronous).map(Box::new)).transpose()?))
+                        i.alternate.as_ref().map(|s| self.generator_stmt(s, depth + 1, asynchronous).map(Box::new)).transpose()?);
+                    if prefix.is_empty() { Some(kind) } else { prefix.push(Stmt { at:i.span.start as usize, kind }); Some(S::Block(prefix)) }
                 }
                 js::Statement::TryStatement(t) => {
                     self.guard(stmt.span(), depth)?;
@@ -1692,22 +1751,67 @@ impl Lower<'_> {
                 }
                 js::Statement::WhileStatement(w) => {
                     self.guard(stmt.span(), depth)?;
-                    Some(S::While(self.generator_header(&w.test, depth + 1, asynchronous)?, self.generator_loop_body(&w.body, depth + 1, asynchronous)?))
+                    let mut prefix = Vec::new();
+                    let test = self.yielding_operand(&w.test, depth + 1, &mut prefix)?;
+                    if !asynchronous && (!prefix.iter().all(yield_operands::call_free) || !generator_expression(&test,&mut |_|true)) { return self.err(w.span,"Generator tests require call-free operands"); }
+                    let body = self.generator_loop_body(&w.body, depth + 1, asynchronous)?;
+                    if prefix.is_empty() { Some(S::While(test,body)) } else {
+                        // Continue must re-enter the test with a fresh set of slots.
+                        let at = w.span.start as usize;
+                        prefix.push(Stmt { at, kind:S::If(test,body,Some(Box::new(Stmt { at,kind:S::Break }))) });
+                        Some(S::While(Expr { at,kind:E::Literal(true.into()) },Box::new(Stmt { at,kind:S::Block(prefix) })))
+                    }
                 }
                 js::Statement::DoWhileStatement(w) => {
                     self.guard(stmt.span(), depth)?;
                     let body = self.generator_loop_body(&w.body, depth + 1, asynchronous)?;
-                    Some(S::DoWhile(self.generator_header(&w.test, depth + 1, asynchronous)?, body))
+                    let mut check = Vec::new();
+                    let test = self.generator_header(&w.test, depth + 1, asynchronous,&mut check)?;
+                    if check.is_empty() { Some(S::DoWhile(test, body)) } else {
+                        let at = w.span.start as usize;
+                        check.push(yield_operands::stop_if_false(test));
+                        let mut turn = vec![yield_operands::after_first(w.span,check,&mut header_prefix)];
+                        turn.push(*body);
+                        Some(S::While(Expr {at,kind:E::Literal(true.into())},Box::new(Stmt {at,kind:S::Block(turn)})))
+                    }
                 }
                 js::Statement::ForStatement(f) => {
                     self.guard(stmt.span(), depth)?;
-                    let init = self.for_init(f.init.as_ref(), depth)?;
+                    let at = f.span.start as usize;
+                    let init = match f.init.as_ref() {
+                        Some(js::ForStatementInit::VariableDeclaration(v)) if v.declarations.iter().any(|d|d.init.as_ref().is_some_and(|x|yield_operands::contains(x,128))) => {
+                            let [d] = v.declarations.as_slice() else { return self.err(v.span,"A parked for declaration requires one identifier"); };
+                            if !matches!(v.kind,js::VariableDeclarationKind::Let|js::VariableDeclarationKind::Const) {return self.err(v.span,"A parked for declaration requires let or const");}
+                            let name = self.binding(&d.id)?;
+                            let value = self.generator_header(d.init.as_ref().unwrap(),depth+1,asynchronous,&mut header_prefix)?;
+                            Some(Box::new(Stmt {at,kind:S::Bind(vec![(name,v.kind==js::VariableDeclarationKind::Const,Some(value))])}))
+                        }
+                        Some(x) if x.as_expression().is_some_and(|e|yield_operands::contains(e,128)) => {
+                            let value = self.generator_header(x.to_expression(),depth+1,asynchronous,&mut header_prefix)?;
+                            Some(Box::new(Stmt {at,kind:S::Expr(value)}))
+                        }
+                        _ => self.for_init(f.init.as_ref(), depth)?,
+                    };
                     if !asynchronous && init.as_ref().is_some_and(|stmt| !generator_statement(stmt, &mut |_| true)) {
                         return self.err(f.span, "Synchronous generator for initializers require simple declarations or call-free expressions");
                     }
-                    let test = f.test.as_ref().map(|e| self.generator_header(e, depth + 1, asynchronous)).transpose()?;
-                    let update = f.update.as_ref().map(|e| self.generator_header(e, depth + 1, asynchronous)).transpose()?;
-                    Some(S::For(init, test, update, self.generator_loop_body(&f.body, depth + 1, asynchronous)?))
+                    let mut check = Vec::new(); let mut advance = Vec::new();
+                    let test = f.test.as_ref().map(|e| self.generator_header(e, depth + 1, asynchronous,&mut check)).transpose()?;
+                    let update = f.update.as_ref().map(|e| self.generator_header(e, depth + 1, asynchronous,&mut advance)).transpose()?;
+                    let body = self.generator_loop_body(&f.body, depth + 1, asynchronous)?;
+                    if check.is_empty() && advance.is_empty() { Some(S::For(init,test,update,body)) } else {
+                        // The ordinary For tape still allocates/clones lexical bindings
+                        // before the update, including on a continue through finally.
+                        let mut turn = Vec::new();
+                        if let Some(v) = update {
+                            advance.push(Stmt {at:v.at,kind:S::Expr(v)});
+                            turn.push(yield_operands::after_first(f.span,advance,&mut header_prefix));
+                        }
+                        turn.append(&mut check);
+                        if let Some(v) = test { turn.push(yield_operands::stop_if_false(v)); }
+                        turn.push(*body);
+                        Some(S::For(init,None,None,Box::new(Stmt {at,kind:S::Block(turn)})))
+                    }
                 }
                 js::Statement::ForOfStatement(f) if !f.r#await || asynchronous => {
                     self.guard(f.span, depth)?;
@@ -1725,7 +1829,7 @@ impl Lower<'_> {
                     if !pattern.generator_loop_names(&mut |_| true) {
                         return self.err(binding.id.span(), "Generator loop patterns require call-free defaults and computed keys");
                     }
-                    let source = self.generator_header(&f.right, depth + 1, asynchronous)?;
+                    let source = self.generator_header(&f.right, depth + 1, asynchronous,&mut header_prefix)?;
                     let constant = decl.kind == js::VariableDeclarationKind::Const;
                     let body = self.generator_loop_body(&f.body, depth + 1, asynchronous)?;
                     Some(if let Pattern::Name(name) = pattern {
@@ -1757,7 +1861,7 @@ impl Lower<'_> {
                         return self.err(f.span, "Generator for-in requires one const/let identifier without an initializer");
                     }
                     let name = self.binding(&binding.id)?;
-                    let source = self.generator_header(&f.right, depth + 1, asynchronous)?;
+                    let source = self.generator_header(&f.right, depth + 1, asynchronous,&mut header_prefix)?;
                     let body = self.generator_loop_body(&f.body, depth + 1, asynchronous)?;
                     Some(S::ForIn(Pattern::Name(name), PatternMode::Declare(decl.kind == js::VariableDeclarationKind::Const), source, body))
                 }
@@ -1772,7 +1876,11 @@ impl Lower<'_> {
                 _ => None,
             };
             if let Some(kind) = kind {
-                return Ok(Stmt { at: stmt.span().start as usize, kind });
+                let at = stmt.span().start as usize;
+                let end = Stmt { at, kind };
+                if header_prefix.is_empty() {return Ok(end);}
+                header_prefix.push(end);
+                return Ok(Stmt { at,kind:S::Block(header_prefix) });
             }
         }
         if let js::Statement::VariableDeclaration(decl) = stmt {
@@ -2202,6 +2310,29 @@ impl Lower<'_> {
         Ok(Expr { at: span.start as usize, kind })
     }
 
+    fn tag_site(&mut self, tagged: &js::TaggedTemplateExpression<'_>, depth: usize) -> Result<(bool,Expr),Diagnostic> {
+        let direct_raw = matches!(&tagged.tag, js::Expression::StaticMemberExpression(m) if !m.optional && m.property.name.as_str() == "raw" && matches!(&m.object, js::Expression::Identifier(id) if id.name.as_str() == "String"));
+        let at = tagged.quasi.span.start as usize;
+        self.guard(tagged.quasi.span, depth + 1)?;
+        self.guard(tagged.quasi.span, depth + 2)?;
+        let mut segments = Vec::new();
+        let mut site = Vec::new();
+        for quasi in &tagged.quasi.quasis {
+            self.guard(quasi.span, depth + 3)?;
+            let raw = quasi.value.raw.replace("\r\n", "\n").replace('\r', "\n");
+            if direct_raw { segments.push(Expr {at:quasi.span.start as usize,kind:E::Literal(raw.into())}); }
+            else {
+                if quasi.lone_surrogates { return self.err(quasi.span, "Lone surrogates in template literals are unsupported"); }
+                site.push((quasi.value.cooked.as_ref().map(ToString::to_string),raw));
+            }
+        }
+        let kind = if direct_raw { E::Object(vec![("raw".into(), Expr { at, kind: E::Array(segments) })]) } else {
+            self.computed_methods.template_sites.insert(at);
+            E::TemplateSite(site)
+        };
+        Ok((direct_raw,Expr {at,kind}))
+    }
+
     fn expr(&mut self, e: &js::Expression<'_>, depth: usize) -> Result<Expr, Diagnostic> {
         self.guard(e.span(), depth)?;
         let kind = match e {
@@ -2233,36 +2364,17 @@ impl Lower<'_> {
                 E::Template { quasis, substitutions }
             }
             js::Expression::TaggedTemplateExpression(tagged) => {
-                let direct_raw = matches!(&tagged.tag, js::Expression::StaticMemberExpression(m) if !m.optional && m.property.name.as_str() == "raw" && matches!(&m.object, js::Expression::Identifier(id) if id.name.as_str() == "String"));
                 let tag = self.expr(&tagged.tag, depth + 1)?;
-                let at = tagged.quasi.span.start as usize;
-                self.guard(tagged.quasi.span, depth + 1)?;
-                self.guard(tagged.quasi.span, depth + 2)?;
-                let mut segments = Vec::with_capacity(tagged.quasi.quasis.len());
-                let mut site = Vec::new();
-                for quasi in &tagged.quasi.quasis {
-                    self.guard(quasi.span, depth + 3)?;
-                    if !direct_raw {
-                        if quasi.lone_surrogates { return self.err(quasi.span, "Lone surrogates in template literals are unsupported"); }
-                        site.push((quasi.value.cooked.as_ref().map(ToString::to_string), quasi.value.raw.replace("\r\n", "\n").replace('\r', "\n")));
-                        continue;
-                    }
-                    segments.push(Expr {
-                        at: quasi.span.start as usize,
-                        kind: E::Literal(quasi.value.raw.replace("\r\n", "\n").replace('\r', "\n").into()),
-                    });
-                }
-                let template = if direct_raw { E::Object(vec![("raw".into(), Expr { at, kind: E::Array(segments) })]) } else {
-                    self.computed_methods.template_sites.insert(at);
-                    E::TemplateSite(site)
-                };
-                let mut args = vec![Expr { at, kind: template }];
+                let mut args = vec![self.tag_site(tagged,depth)?.1];
                 for expr in &tagged.quasi.expressions {
                     args.push(self.expr(expr, depth + 1)?);
                 }
                 E::Call(Box::new(tag), args)
             }
-            js::Expression::Identifier(i) => E::Name(i.name.to_string()),
+            js::Expression::Identifier(i) => {
+                if i.name.as_str() == "arguments" { self.argument_reads += 1; }
+                E::Name(i.name.to_string())
+            },
             js::Expression::ThisExpression(_) if self.control.derived_cell => E::Name("#derived-this".into()),
             js::Expression::ThisExpression(_) if self.control.class_receiver => E::Name("#receiver".into()),
             js::Expression::ThisExpression(_) if self.control.ordinary_receiver => { self.control.receiver_used = true; E::Name("#receiver".into()) }
@@ -2341,10 +2453,7 @@ impl Lower<'_> {
                         out.push(ObjectOperand::Static(key, value));
                     }
                 }
-                if getters && spread {
-                    return self.err(o.span, "Spread in accessor literals is unsupported");
-                }
-                if computed && getters {
+                if (computed || spread) && getters {
                     let mut entries = Vec::new();
                     for item in out {
                         match item {
@@ -2352,9 +2461,12 @@ impl Lower<'_> {
                                 entries.push(Expr { at: value.at, kind: E::Literal(key.into()) });
                                 entries.push(value);
                             }
-                            ObjectOperand::Key(key) => entries.push(Expr { at: key.at, kind: E::Unary("#class-key".into(), Box::new(key)) }),
+                            ObjectOperand::Key(key) => entries.push(Expr { at: key.at, kind: E::Unary("#accessor-key".into(), Box::new(key)) }),
                             ObjectOperand::Value(value) => entries.push(value),
-                            ObjectOperand::Spread(_) => unreachable!(),
+                            ObjectOperand::Spread(source) => {
+                                entries.push(Expr { at: source.at, kind: E::Literal(serde_json::Value::Null) });
+                                entries.push(snapshot_spread(source));
+                            }
                         }
                     }
                     E::KeyedGetterObject(entries)
@@ -2482,7 +2594,7 @@ impl Lower<'_> {
                 let (params, parameter_patterns) = lower.params(&f.params, depth + 1)?;
                 lower.hoist_vars(&mut body, &params, f.span.start as usize);
                 used = lower.control.receiver_used;
-                Ok(E::Function(Arc::new(Function { name: String::new(), params, body, asynchronous: f.r#async, generator: false, parameter_patterns })))
+                Ok(E::Function(Arc::new(Function { arguments: false, name: String::new(), params, body, asynchronous: f.r#async, generator: false, parameter_patterns })))
                 })?;
                 self.control.receiver_used |= used;
                 arrow
@@ -2497,7 +2609,7 @@ impl Lower<'_> {
                     // The private scope, not the surrounding declaration, owns the self-reference.
                     let body = vec![Stmt { at, kind: S::Bind(vec![(name.into(), true, Some(Expr { at, kind: E::Function(function) }))]) },
                         Stmt { at, kind: S::Return(Some(Expr { at, kind: E::Name(name.into()) })) }];
-                    E::Call(Box::new(Expr { at, kind: E::Function(Arc::new(Function { name: String::new(), params: vec![], body, asynchronous: false, generator: false, parameter_patterns: None })) }), vec![])
+                    E::Call(Box::new(Expr { at, kind: E::Function(Arc::new(Function { arguments: false, name: String::new(), params: vec![], body, asynchronous: false, generator: false, parameter_patterns: None })) }), vec![])
                 } else { E::Function(function) }
             }
             js::Expression::YieldExpression(_) => return self.err(e.span(), "Yield requires a standalone generator statement or the entire initializer of a single let/const identifier"),

@@ -106,8 +106,8 @@ async fn main() {
             break;
         }
         for await (const n of alias) out.push(n);
-        try { for await (const n of rejecting()) out.push(n); } catch (e) { out.push(e.value); }
-        try { for await (const n of rejectedYield()) out.push(n); } catch (e) { out.push(e.value); }
+        try { for await (const n of rejecting()) out.push(n); } catch (e) { out.push(e); }
+        try { for await (const n of rejectedYield()) out.push(n); } catch (e) { out.push(e); }
         for await (const n of busy) out.push(n);
         return [lazy, turns, out];
     "#;
@@ -335,7 +335,7 @@ async fn main() {
         resolve(1);
         const results = await Promise.all([a, b, c, d]);
         const rejected = bad.next(), after = bad.next();
-        const failure = await rejected.catch(e => e.value);
+        const failure = await rejected.catch(e => e);
         const mixed = producer();
         const one = (await mixed.next()).value, rest = [];
         for await (const x of mixed) rest.push(x);
@@ -393,7 +393,7 @@ async fn main() {
         let bytes = suspended(start_durable_with_pause(&code, host.clone(), limits.clone(), cancel(), &pause).await);
         validate_checkpoint(&bytes, &host.catalog(), &limits).unwrap();
         let mut snapshot: Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(snapshot["format"].as_str().unwrap().ends_with("/12"));
+        assert!(snapshot["format"].as_str().unwrap().ends_with("/12+raw-reasons"));
         let pending = snapshot["heap"]["promises"].as_array_mut().unwrap().iter_mut()
             .find(|slot| slot["Native"]["GeneratorPull"]["previous"].is_number()).unwrap();
         pending["Native"]["GeneratorPull"]["previous"] = Value::Null;

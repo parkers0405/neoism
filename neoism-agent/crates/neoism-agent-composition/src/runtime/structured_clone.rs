@@ -49,7 +49,7 @@ impl Engine {
                 return Ok(V::Array(id));
             }
             Id::Object(i) => {
-                if s.iterator_methods.contains_key(&i) || s.async_iterator_methods.contains_key(&i) { return Err(unsupported()); }
+                if s.iterator_methods.contains_key(&i) || s.async_iterator_methods.contains_key(&i) || s.symbol_records.contains_key(&i) { return Err(unsupported()); }
                 let n = s.objects[i].len();
                 self.charge_steps(s, 0, depth, n as u64)?;
                 let bytes = s.objects[i].keys().fold(n.saturating_mul(256), |a,k| a.saturating_add(k.len()));

@@ -4,7 +4,13 @@
 
 For subsequent **measured behavioral coverage** see [the data-only differential](data-differential.md). Its overlay compares both engines on the same inputs and lists still-unobserved inventory keys; it does not replace the source classifications below.
 
+For the separate **product** rows, use the [server and SDK evidence](../../../docs/composition-product-audit.md), including the live SDK HTTP lifecycle and the clock-triggered unattended operator workflow. Those witnesses supersede the product rows' original proposed next checks for the specific cases they exercise.
+
+The [non-byte follow-up](nonbyte-differential.md) measures the 240 residual non-byte keys separately, including native metadata reads and their own property descriptors.
+
 ## What to assign next
+
+For computed accessor literals and ordinary function `arguments`, see the [focused runner comparison and checkpoint evidence](accessor-arguments.md). It supersedes the initial missing-syntax classification for those two surfaces.
 
 | Work item | Evidence and acceptance check |
 |---|---|
@@ -13,7 +19,8 @@ For subsequent **measured behavioral coverage** see [the data-only differential]
 | Captured **console API** | `examples/console_smoke.rs` checks captured reference lines, caps and checkpoint state. Timers use elapsed VM steps rather than a host clock. See the crate README for rendering and state limits. |
 | Regression check: **script functions** | `reference_smoke <0.1.3-runner> functions-only` compares receiver mutation, forwarded and pre-bound arguments, repeated binding, script and constructor `name`/`length`, and catchable `TypeError` for both `Function(...)` and `new Function(...)`. The durable check validates saved bound arguments and detects replay. These rows do not imply prototype reflection, native/host callable forwarding, or dynamic evaluation. |
 | Address **reflection** on specific holders | Check symbol identity separately from string keys; do not infer descriptor behavior from successful member reads. |
-| Pick up **syntax beyond happy-path fixtures** | `var`, block-scoped `using`, user tags other than `String.raw`, computed object accessors, spread in `super(...)`, and nested `yield` each have a positive installed-reference witness and a SillyScript rejection path in the second TSV. Private class fields and static blocks failed on the reference too; don't open parity work for them. |
+| Regression check: **nested generator operands** | `nested_yield_smoke <0.1.3-runner>` compares ordinary and durable execution of three fixtures. `nested_yield.js` yields trace `AA!wBF!zw`; rebinding the receiver leaves the original object at 8 and the replacement at 80. `yield_positions.js` yields trace `smtt`; mutating the spread array after the pull still produces `20:ok`, and the iteration closures and captured tag return `[0,1,"10raw!"]`. `yield_position_errors.js` compares caught messages and intervening pulls for a bad method, constructor and spread. The runner also tries a missing callee/constructor binding and a non-array spread snapshot. See the syntax TSV for limits. |
+| Pick up **syntax beyond happy-path fixtures** | Consult the individual decisions and witnesses in the second TSV. Private class fields and static blocks failed on the reference too; don't open parity work for them. |
 | Check **product discoverability** without widening authority | Server compose metadata lists the three VM-native modules; the separately versioned bundled Tool Composition help still needs that correction. Separately exercise production session isolation, MCP structured results, job/pause controls and reauthorization after restart. |
 
 ## Reproduce without a build

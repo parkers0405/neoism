@@ -77,7 +77,7 @@ async fn main() {
             try { parse('1', cb); } catch (e) { errors.push(e.kind); }
         }
         try { parse('[1,2]', (k, v) => { if (k === '0') throw existing; trace.push('unexpected'); return v; }); }
-        catch (e) { errors.push(e.value === existing); }
+        catch (e) { errors.push(e === existing); }
         return [passthrough, trace, errors, joined, Object.keys(revived.a),
                 Object.hasOwn(revived, 'z'), revived.a.length, revived.a[0] === undefined,
                 JSON.stringify(revived.a), parse('false', () => undefined) === undefined,

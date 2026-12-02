@@ -220,6 +220,7 @@ impl Engine {
                 Mutation::Object(id, k.clone(), p.value.unwrap_or(V::Undefined));
             self.validate_mutation(&mut s, &mutation)?;
             if let Mutation::Object(_, key, value) = mutation {
+                if old.is_none() && s.literal_order.contains_key(&id){self.admit(&mut s,64+key.len())?;s.literal_order.get_mut(&id).unwrap().push(key.clone());}
                 s.objects[id].insert(key, value);
             }
         }
@@ -238,6 +239,10 @@ impl Engine {
         self.step(0, depth)?;
         let mut fields = BTreeMap::new();
         let (value,a)=match v {
+            V::Builtin(base) if matches!(k, "name" | "length") && crate::members::global_arity(base).is_some() =>
+                (Some(self.member(v.clone(), k.to_owned())?), Attr { configurable: true, ..LOCKED }),
+            V::Builtin(base) if matches!(base.as_str(), "Math" | "Number") && crate::members::numeric_constant(base, k).is_some() =>
+                (crate::members::numeric_constant(base, k).map(V::Num), LOCKED),
             V::Object(id)|V::GetterRecord(id)=>{
                 let s=self.state.lock().unwrap(); let Some(slot)=s.objects[*id].get(k) else{return Ok(V::Undefined)};
                 let value=if s.getters.get(id).is_some_and(|g|g.contains(k)) {
@@ -276,6 +281,14 @@ impl Engine {
     ) -> R<V> {
         let second = args.get(1).unwrap_or(&V::Undefined);
         if op == "Object.getOwnPropertyDescriptor" {
+            if let Some(sym)=getters::symbol(second) {
+                let (V::Object(id)|V::GetterRecord(id))=v else{return Err(bad("Symbol descriptor requires a script record"))};
+                let store=self.state.lock().unwrap().symbol_records.get(&id).copied();
+                if let Some(h)=store{return self.describe_slot(&self.record_value(h),getters::symbol_name(sym),depth);}
+                let slot={let s=self.state.lock().unwrap();(match sym {getters::Symbol::AsyncIterator=>&s.async_iterator_methods,getters::Symbol::Iterator=>&s.iterator_methods,_=>return Ok(V::Undefined)}).get(&id).copied()};
+                if let Some(slot)=slot{let f=self.iterator_member(&v,false,sym)?;let a=self.state.lock().unwrap().attrs(id,"");return self.object(BTreeMap::from([("value".into(),f),("enumerable".into(),V::Bool(slot.at!=lower::ARGUMENTS_FACTORY)),("writable".into(),V::Bool(a.writable)),("configurable".into(),V::Bool(a.configurable))]));}
+                return Ok(V::Undefined);
+            }
             return self.describe_slot(&v, &self.text(second)?, depth);
         }
         if op == "Object.getOwnPropertyDescriptors" {
@@ -338,6 +351,14 @@ impl Engine {
             return Err(bad("Property definition requires a script record"));
         };
         if op == "Object.defineProperty" {
+            if let Some(sym)=getters::symbol(second){
+                let store=self.state.lock().unwrap().symbol_records.get(&id).copied().ok_or_else(||bad("Symbol definition requires an existing symbol property"))?;
+                let p=self.parse_descriptor(args.get(2).unwrap_or(&V::Undefined),depth).await?;
+                if p.value.as_ref().is_some_and(|v|!getters::symbol_data(v)){return Err(prototype::denied());}
+                if self.state.lock().unwrap().level("object",id).is_some(){return Err(bad("Cannot redefine symbol on restricted record"));}
+                self.define_slot(store,getters::symbol_name(sym).into(),p)?;
+                return Ok(v);
+            }
             let k = self.text(second)?;
             guard(&k)?;
             self.define_slot(

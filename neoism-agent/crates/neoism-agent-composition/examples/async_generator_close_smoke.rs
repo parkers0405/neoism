@@ -124,7 +124,7 @@ async fn main() {
             try { yield 1; } finally { trace.push(suspend()); throw 'cleanup'; }
         }
         try { for await (const item of g()) throw thrown; }
-        catch (e) { return [e.value === thrown, trace]; }
+        catch (e) { return [e === thrown, trace]; }
     "#;
     let bytes = suspended(start_durable(source, host.clone(), limits.clone(), cancel()).await);
     validate_checkpoint(&bytes, &host.catalog(), &limits).unwrap();

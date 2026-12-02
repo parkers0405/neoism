@@ -70,8 +70,8 @@ async fn main() {
         try { new Promise(); } catch (e) { trace.push(e.kind); }
         try { new Promise(Promise.resolve); } catch (e) { trace.push(e.kind); }
         try { Promise(() => {}); } catch (e) { trace.push(e.kind); }
-        return [trace, await adoption, await thrown.catch(e => e.value === payload),
-                await rejected.catch(e => e.value), race, (await ignored) === data];
+        return [trace, await adoption, await thrown.catch(e => e === payload),
+                await rejected.catch(e => e), race, (await ignored) === data];
     "#;
     let expected = json!([["argument", "executor", "after", "type", "type", "type"],
                           4, true, "first rejection", "other", true]);
@@ -88,7 +88,7 @@ async fn main() {
         });
         trace.push('returned');
         const rejected = new Promise(() => { throw suspend(); });
-        return [trace, await adopted, await rejected.catch(e => e.value)];
+        return [trace, await adopted, await rejected.catch(e => e)];
     "#;
     let first = suspended(start_durable(source, host.clone(), limits.clone(), cancel()).await);
     validate_checkpoint(&first, &[], &limits).unwrap();

@@ -71,7 +71,7 @@ async fn main() {
         }
         try { stringify(1, () => Promise.resolve(2)); } catch (e) { errors.push(e.kind); }
         try { stringify(root, (k, v) => k === 'x' ? root : v); } catch (e) { errors.push(e.kind); }
-        try { stringify(root, () => { throw root; }); } catch (e) { errors.push(e.value === root); }
+        try { stringify(root, () => { throw root; }); } catch (e) { errors.push(e === root); }
         const epoch = new Date(0);
         return [trace, pretty, errors, stringify(undefined, (k, v) => k === '' && v === undefined),
                 stringify(root, () => undefined) === undefined,

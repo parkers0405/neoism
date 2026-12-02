@@ -18,6 +18,8 @@ const ARRAY_FROM_ASYNC_FORMAT: &str = concat!(env!("CARGO_PKG_VERSION"), "/13");
 const GENERATOR_REQUEST_FORMAT: &str = concat!(env!("CARGO_PKG_VERSION"), "/14");
 const DATE_UPDATE_SUFFIX: &str = "+date-updates";
 const RNG_SUFFIX: &str = "+rng";
+// Behavior revision, independent of the saved heap/continuation features.
+const RAW_REASONS_SUFFIX: &str = "+raw-reasons";
 // Bump when lowering changes invalidate saved source sites/continuations.
 const PROGRAM_REVISION: u32 = 1;
 type DateUpdates = BTreeMap<std::num::NonZeroUsize, Option<i64>>;
@@ -46,6 +48,12 @@ pub(super) struct SnapshotData<A, O, C, E, L, R, G, X, M, I, U, Q, B, D, H> {
     attributes: descriptors::Heap,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     prototypes: prototype::Links,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    null_prototypes: std::collections::BTreeSet<usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    symbol_records: BTreeMap<usize,usize>,
+    #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
+    literal_order: BTreeMap<usize,Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rng: Option<std::num::NonZeroU64>,
     objects: O,
@@ -128,6 +136,9 @@ pub(super) struct Snapshot<S = String, C = Vec<ToolDescriptor>, H = Heap> {
 }
 
 impl Snapshot {
+    pub(super) fn raw_reasons(&self) -> bool {
+        self.format.contains(RAW_REASONS_SUFFIX)
+    }
     fn valid_integrity(&self) -> bool {
         let h = &self.heap;
         if self.format.contains("+integrity") != !h.integrity.is_empty() { return false; }
@@ -155,8 +166,11 @@ impl Snapshot {
         let format = format.strip_suffix("+templates").unwrap_or(format);
         let format = format.strip_suffix("+integrity").unwrap_or(format);
         let format = format.strip_suffix("+attrs").unwrap_or(format);
+        let format = format.strip_suffix("+order").unwrap_or(format);
+        let format = format.strip_suffix("+symbols").unwrap_or(format);
         let format = format.strip_suffix("+proto").unwrap_or(format);
-        format.strip_suffix("+console").unwrap_or(format)
+        let format = format.strip_suffix("+console").unwrap_or(format);
+        format.strip_suffix(RAW_REASONS_SUFFIX).unwrap_or(format)
     }
 
     // The regex extension adds a heap arena but uses the same continuation and
@@ -175,6 +189,11 @@ impl Snapshot {
             && self.format.contains("+console") == !self.heap.console.empty()
             && self.heap.console.valid(self.heap.steps, self.heap.allocated)
             && self.valid_prototypes(methods)
+            && self.format.contains("+symbols") == !self.heap.symbol_records.is_empty()
+            && self.heap.symbol_records.len() <= self.heap.allocated / 128
+            && self.valid_symbol_records(methods)
+            && self.format.contains("+order") == !self.heap.literal_order.is_empty()
+            && self.valid_literal_order()
             && self.format.contains("+templates") == !self.heap.template_sites.is_empty()
             && {
                 let mut ids = std::collections::BTreeSet::new();
@@ -240,7 +259,8 @@ impl Snapshot {
 
     fn valid_prototypes(&self, methods: &lower::MethodDefs) -> bool {
         let h = &self.heap;
-        if self.format.contains("+proto") != !h.prototypes.is_empty() || h.prototypes.len() > h.allocated / 128 { return false; }
+        if self.format.contains("+proto") != (!h.prototypes.is_empty() || !h.null_prototypes.is_empty()) || h.prototypes.len().saturating_add(h.null_prototypes.len()) > h.allocated / 128 { return false; }
+        if !h.null_prototypes.iter().all(|i| *i<h.objects.len() && !h.prototypes.contains_key(i) && !h.instances.contains_key(i) && !h.caught_errors.contains(i)) {return false;}
         if h.prototypes.is_empty() { return true; }
         let mut parents = std::collections::BTreeSet::new();
         let private: std::collections::BTreeSet<_> = h.envs.iter().flat_map(|e| &e.vars).filter_map(|(k,(v,_))| match v {
@@ -260,6 +280,33 @@ impl Snapshot {
             V::SetterSlot {..} => h.getters.get(&i).is_some_and(|g| g.contains(k)),
             _ => self.valid_job_value(v,self.limits.max_depth),
         }))
+    }
+
+    fn valid_literal_order(&self)->bool {
+        let mut budget=self.heap.allocated;
+        self.heap.literal_order.iter().all(|(id,keys)|{
+            let Some(left)=budget.checked_sub(128) else{return false};budget=left;
+            self.heap.objects.get(*id).is_some_and(|fields|keys.len()==fields.len() && keys.iter().all(|k|{
+                let Some(left)=budget.checked_sub(64+k.len()) else{return false};budget=left;fields.contains_key(k) && !blocked(k)
+            }) && keys.iter().collect::<std::collections::BTreeSet<_>>().len()==keys.len())
+        })
+    }
+    fn valid_symbol_records(&self, methods:&lower::MethodDefs)->bool {
+        let h=&self.heap;
+        if h.symbol_records.is_empty(){return true;}
+        let mut private=std::collections::BTreeSet::new();
+        let functions:std::collections::BTreeSet<_>=methods.callbacks.values().filter_map(|f|bounded_json(f,MAX_CHECKPOINT_BYTES).ok()).collect();
+        h.symbol_records.iter().all(|(&owner,&store)| {
+            owner < store && private.insert(store) && h.getters.contains_key(&owner) && h.literal_order.contains_key(&store)
+                && !h.symbol_records.contains_key(&store) && !h.prototypes.contains_key(&store)
+                && !h.instances.contains_key(&store) && !h.caught_errors.contains(&owner) && !h.caught_errors.contains(&store)
+                && h.objects.get(store).is_some_and(|fields| !fields.is_empty() && fields.iter().all(|(k,v)| {
+                    getters::SYMBOLS.iter().any(|s|getters::symbol_name(*s)==k) && (h.getters.get(&store).is_some_and(|g|g.contains(k))
+                        || getters::symbol_data(v) && self.valid_job_value(v,self.limits.max_depth) && match v {
+                            V::Function(f,..)=>bounded_json(f,MAX_CHECKPOINT_BYTES).is_ok_and(|b|functions.contains(&b)), _=>true
+                        })
+                }))
+        })
     }
 
     fn valid_classes(&self, defs: &lower::ClassDefs) -> bool {
@@ -375,7 +422,7 @@ impl Snapshot {
                     V::SetterSlot { get, set } => valid(true) && get.as_ref().is_none_or(|g| g.1 == set.1 && g.2 != set.2 && valid(false)),
                     _ => valid(false),
                 }
-            }) && object.iter().all(|(key, v)| !matches!(v, V::Function(f, ..) if getters::script(f)) || keys.contains(key))
+            }) // Reflected getter functions may also be stored as ordinary data.
         })
     }
 
@@ -431,13 +478,13 @@ impl Snapshot {
         let (arrays, objects) = (self.heap.arrays.len(), self.heap.objects.len());
         let slots = self.heap.generators.as_deref().unwrap_or_default();
         let mut pull_owners = continuation::PullOwners {
-            methods, iterator_methods: &self.heap.iterator_methods,
+            methods, symbols: &self.heap.symbol_records, iterator_methods: &self.heap.iterator_methods,
             async_iterator_methods: &self.heap.async_iterator_methods,
             heap: continuation::PullHeap { slots, arrays, promises: self.heap.promises.len(),
                 iterators: self.heap.collection_iterators.as_deref().unwrap_or_default(),
                 allocated: self.heap.allocated, steps: self.heap.steps, max_depth: self.limits.max_depth.min(64) },
             envs: self.heap.envs.len(), function_ids: self.heap.function_ids,
-            arrays: &self.heap.arrays, objects: &self.heap.objects, claimed: Default::default(), async_pulls: Default::default(),
+             arrays: &self.heap.arrays, objects: &self.heap.objects, claimed: Default::default(), async_pulls: Default::default(), collection_waits: Default::default(),
             regex: self.heap.regex.as_ref(),
             getter_keys: &self.heap.getters, scopes: &self.heap.envs,
             prototypes: &self.heap.prototypes,
@@ -589,7 +636,7 @@ impl Snapshot {
                                                   | continuation::AsyncPullPhase::AsyncDelegateReturn(slot)
                                                   | continuation::AsyncPullPhase::GeneratorItemPull(slot)
                                                   | continuation::AsyncPullPhase::GeneratorItemClose(slot) if slot <= id)
-                                            && pull_owners.claim_delegate(*generator, cursor, active.index, &active.phase, *depth)
+                                             && pull_owners.claim_delegate(*generator, Some(id), cursor, active.index, &active.phase, *depth)
                                            && match &active.phase {
                                                 continuation::AsyncPullPhase::Statement(frames) => pull_owners.producer(cursor, active.index, frames),
                                                _ => true,
@@ -654,6 +701,8 @@ impl Snapshot {
                 !matches!(promise, SavedPromise::Native(scheduler::Work::GeneratorPull { delegate_owner: Some(_), .. }))
                     || pull_owners.async_pulls.contains_key(&id)
             })
+            && pull_owners.heap.iterators.iter().map(|cursor| cursor.delegate_waits.len()).sum::<usize>() == pull_owners.collection_waits.len()
+            && pull_owners.collection_waits.len() <= self.heap.allocated / 128
             && slots.iter().enumerate().all(|(id, slot)| !matches!(slot, generator::Slot::AsyncBusy(_)) || pull_owners.claimed.contains(&id))
             && (!matches!(format, PENDING_FORMAT | JOB_FORMAT | REPLAY_FORMAT | REACTION_FORMAT | SELECTION_FORMAT | QUEUED_FORMAT)
             || ((format != JOB_FORMAT || native > 0)
@@ -673,7 +722,7 @@ impl Snapshot {
         let h = &self.heap;
         for _ in 0..max_depth {
             match value {
-                V::Method(receiver, name) if matches!(receiver.as_ref(), V::CollectionIterator(_)) && name != "next" => return false,
+                V::Method(receiver, name) if matches!(receiver.as_ref(), V::CollectionIterator(_)) && !matches!(name.as_str(),"next" | realm_surface::SELF) => return false,
                 V::Method(receiver, name) if matches!(receiver.as_ref(), V::Url(_)) && !crate::members::url_method(name) => return false,
                 V::Method(receiver, name) if !blocked(name) => value = receiver,
                 V::Method(..) => return false,
@@ -744,11 +793,14 @@ impl Snapshot {
             integrity: h.integrity,
             attributes: h.attributes,
             prototypes: h.prototypes,
+            null_prototypes: h.null_prototypes,
             caught_errors: h.caught_errors,
             script_errors: h.script_errors,
             objects: h.objects,
             getters: h.getters,
             iterator_methods: h.iterator_methods,
+            symbol_records: h.symbol_records,
+            literal_order: h.literal_order,
             async_iterator_methods: h.async_iterator_methods,
             instances: h.instances,
             envs: h.envs,
@@ -893,8 +945,11 @@ pub(super) fn capture(
             REPLAY_FORMAT
         };
     let mut format = format.to_owned();
+    if engine.raw_reasons { format.push_str(RAW_REASONS_SUFFIX); }
     if !state.console.empty() { format.push_str("+console"); }
-    if !state.prototypes.is_empty() { format.push_str("+proto"); }
+    if !state.prototypes.is_empty() || !state.null_prototypes.is_empty() { format.push_str("+proto"); }
+    if !state.symbol_records.is_empty() { format.push_str("+symbols"); }
+    if !state.literal_order.is_empty() { format.push_str("+order"); }
     if !state.attributes.is_empty() { format.push_str("+attrs"); }
     if !state.integrity.is_empty() { format.push_str("+integrity"); }
     if !state.template_sites.is_empty() { format.push_str("+templates"); }
@@ -920,9 +975,12 @@ pub(super) fn capture(
             integrity: state.integrity.clone(),
             attributes: state.attributes.clone(),
             prototypes: state.prototypes.clone(),
+            null_prototypes: state.null_prototypes.clone(),
             objects: &state.objects,
             getters: state.getters.clone(),
             iterator_methods: state.iterator_methods.clone(),
+            symbol_records: state.symbol_records.clone(),
+            literal_order: state.literal_order.clone(),
             async_iterator_methods: state.async_iterator_methods.clone(),
             instances: state.instances.clone(),
             caught_errors: &state.caught_errors,
@@ -983,6 +1041,7 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, ()> {
     }
     if highest_error.is_some_and(|id| id >= heap.script_errors.len()) { return Err(()); }
     if !getter_links.valid(&heap.getters, &heap.objects) { return Err(()); }
+    if heap.symbol_records.values().any(|id|!getter_links.private(*id) || heap.prototypes.values().any(|p|p==id)){return Err(());}
     if !codec_links.valid(heap.byte_codecs.as_ref(), heap.allocated, saved.limits.max_data_bytes) {
         return Err(());
     }

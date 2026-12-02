@@ -13,6 +13,7 @@ fn function(at: usize, params: Vec<String>, body: Vec<Stmt>) -> Expr {
     expr(
         at,
         E::Function(Arc::new(Function {
+            arguments: false,
             name: String::new(),
             params,
             body,
@@ -270,6 +271,7 @@ impl Lower<'_> {
                                 params.insert(0, "#receiver".into());
                                 let body = l.list(&m.value.body.as_ref().unwrap().statements, depth + 1)?;
                                 Ok(Arc::new(Function {
+                                    arguments: false,
                                     name: String::new(),
                                     params,
                                     body,

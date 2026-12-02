@@ -15,6 +15,7 @@ async fn main() {
     check("async_iterator_protocol.js",include_str!("fixtures/async_iterator_protocol.js"),trace,json!([trace,"object4",[7,9],"symbol",false])).await;
     check("async_iterator_consumer.js",include_str!("fixtures/async_iterator_consumer.js"),"anmnaner",json!([["object0"],"anmnaner",6])).await;
     check("async_iterator_failures.js",include_str!("fixtures/async_iterator_failures.js"),"vcvn",json!(["vcvn",[3,3,3]])).await;
+    check("from_async_receiver.js",include_str!("fixtures/from_async_receiver.js"),"nn",json!([[11],[12],12,"nn"])).await;
 }
 
 async fn check(name: &str, source: &str, trace: &str, oracle: Value) {

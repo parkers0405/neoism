@@ -1030,7 +1030,7 @@ async fn advance_generator_pull(
         let index = cursor.next;
         (cursor, index, None)
     };
-    match continuation::pull_async_generator(engine, generator, cursor, index, phase, depth, resume_value, pause, false, input).await {
+    match continuation::pull_async_generator(engine, generator, Some(id), cursor, index, phase, depth, resume_value, pause, false, input).await {
         Ok(AsyncPull::Yield(value, cursor)) => {
             generator::finish_async(engine, generator, Some(cursor));
             generator::result(engine, value, false).map(Ok)
@@ -1201,7 +1201,7 @@ mod tests {
         let fresh = Arc::new(Host::default());
         let result = finished(resume_durable_with_value(&bytes, &json!("ignored"), fresh.clone(), Limits::default(), cancel()).await);
         assert_eq!(result.value, json!([
-            {"status": "fulfilled", "value": 21}, {"status": "rejected", "reason": "oops", "value": "oops"},
+            {"status": "fulfilled", "value": 21}, {"status": "rejected", "reason": "oops"},
             {"status": "fulfilled", "value": "plain"}
         ]));
         assert_eq!(result.logs, vec![String::from("prefix"), String::from("suffix")]);
@@ -1225,7 +1225,7 @@ mod tests {
         let bytes = suspended(start_durable_with_pause(code, host.clone(), Limits::default(), cancel(), &pause).await);
         assert_eq!(host.starts.load(Ordering::Relaxed), 1);
         let mut snapshot: Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(snapshot["format"].as_str().unwrap().ends_with("/7"));
+        assert!(snapshot["format"].as_str().unwrap().ends_with("/7+raw-reasons"));
         let items = &mut snapshot["heap"]["promises"][2]["Native"]["Select"]["selection"]["items"];
         assert_eq!(items[0], json!({"Waiting": {"Promise": 0}}));
         assert_eq!(items[1]["Rejected"]["message"], json!("second"));
@@ -1470,7 +1470,7 @@ mod tests {
                     console.log('before await'); const value = await tools.demo.open({});
                     throw 'override ' + value;
                 })
-                .catch(error => error.message);";
+                .catch(error => error);";
         let pause = PauseHandle::default();
         let host = Arc::new(Host { pause: Some(pause.clone()), ..Host::default() });
         let bytes = suspended(start_durable_with_pause(code, host.clone(), Limits::default(), cancel(), &pause).await);

@@ -36,10 +36,37 @@ impl ScriptSlot {
 }
 
 impl Engine {
-    pub(super) fn iterator_member(&self, receiver: &V, callee: bool, asynchronous: bool) -> R<V> {
-        let V::Object(id) = receiver else { return Err(fault("unsupported", "Symbol lookup requires an ordinary record", usize::MAX, false)); };
+    pub(super) fn iterator_member(&self, receiver: &V, callee: bool, symbol: getters::Symbol) -> R<V> {
+        if !matches!(receiver,V::Object(_) | V::GetterRecord(_)) {
+            if let Some(v)=self.well_known_member(receiver,&getters::symbol_value(symbol),callee)? { return Ok(v); }
+        }
+        let asynchronous=symbol==getters::Symbol::AsyncIterator;
+        if matches!(receiver,V::CollectionIterator(_) | V::Generator(_)) {
+            let is_async = matches!(receiver,V::Generator(id) if self.state.lock().unwrap().generators.get(*id).is_some_and(|g|g.is_async()));
+            if is_async != asynchronous { return Ok(V::Undefined); }
+            self.reserve(64)?;
+            return Ok(if callee { V::Method(Box::new(receiver.clone()),realm_surface::SELF.into()) } else { V::Builtin(realm_surface::SELF.into()) });
+        }
+        if matches!(receiver, V::SearchParams(web_url::ParamsId::Headers(_))) && !asynchronous {
+            return self.member(receiver.clone(), "entries".into());
+        }
+        if let V::ByteCodec(id) = receiver {
+            // Only typed views have a sync iterator. Reuse their budgeted live
+            // values cursor or its shared unbound function when extracted.
+            if asynchronous || self.state.lock().unwrap().byte_codecs.elements(*id).is_none() {
+                return Ok(V::Undefined);
+            }
+            return self.class_member(receiver.clone(), "values".into(), callee);
+        }
+        let (V::Object(id)|V::GetterRecord(id)) = receiver else { return Err(fault("unsupported", "Symbol lookup requires an ordinary record", usize::MAX, false)); };
+        if let Some(h)=self.symbol_holder(receiver,symbol) {
+            let k=getters::symbol_name(symbol);
+            let (V::Object(i)|V::GetterRecord(i))=h else{unreachable!()};
+            if self.is_accessor(i,k){return Ok(V::Undefined);}
+            return Ok(self.state.lock().unwrap().objects[i].get(k).cloned().unwrap_or(V::Undefined));
+        }
         let state = self.state.lock().unwrap();
-        let slots = if asynchronous { &state.async_iterator_methods } else { &state.iterator_methods };
+        let slots = match symbol {getters::Symbol::Iterator=>&state.iterator_methods,getters::Symbol::AsyncIterator=>&state.async_iterator_methods,_=>return Ok(V::Undefined)};
         let Some(slot) = prototype::chain(&state.prototypes,*id).find_map(|i| slots.get(&i)) else { return Ok(V::Undefined); };
         if !slot.valid(&self.computed_methods.slots, state.envs.len(), state.function_ids) { return Err(fault("checkpoint", "Invalid script method slot", usize::MAX, true)); }
         let (f,env,id)=(self.computed_methods.slots[&slot.at].clone(),slot.env,slot.id);
@@ -128,6 +155,9 @@ impl Draft {
             (Data::Array(out), E::SpreadArray(items) | E::SpreadCall(_, items, _) | E::SpreadConstruct(_, items)) => {
                 if items[self.next].0 {
                     let V::Array(id) = value else {
+                        if matches!(value,V::Null|V::Undefined|V::Bool(_)|V::Num(_)|V::BigInt(_)) {
+                            return engine.function_type_error("Spread requires a synchronous iterable.");
+                        }
                         return Err(fault("type", "Array spread requires an array", at, false));
                     };
                     // Check and copy under one lock so concurrent source mutation

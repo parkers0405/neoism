@@ -25,7 +25,7 @@ fn array_like_adapter() -> Arc<Function> {
         let more = expr(E::Binary("<".into(), Box::new(index()), Box::new(name("count"))));
         let append = expr(E::Assign(Box::new(member("items", index())), "=".into(), Box::new(member("list", index()))));
         let call = expr(E::SpreadCall(Box::new(unary("#script-call-target", name("target"))), vec![(true, name("items"))], None));
-        Arc::new(Function { name: String::new(), params: vec!["target".into(), "list".into()], asynchronous: false, generator: false, parameter_patterns: None,
+        Arc::new(Function { arguments: false, name: String::new(), params: vec!["target".into(), "list".into()], asynchronous: false, generator: false, parameter_patterns: None,
             body: vec![bind("count", unary("#argument-count", len)), bind("items", expr(E::Array(vec![]))), stmt(S::While(more, Box::new(stmt(S::Expr(append))))), stmt(S::Return(Some(call)))] })
     }).clone()
 }
@@ -72,6 +72,15 @@ impl Engine {
     }
 
     pub(super) fn prepare_function_helper(&self, callee: V, mut args: Vec<V>) -> R<Dispatch> {
+        if let V::Method(r, k) = &callee {
+            if matches!(r.as_ref(),V::Object(_) | V::GetterRecord(_)) && k=="toLocaleString" {
+                let target=self.class_member(r.as_ref().clone(),"toString".into(),true)?;
+                if !matches!(&target,V::Function(..)) && !matches!(&target,V::Method(_,k) if k=="toString") {
+                    return self.function_type_error("Expected a script toString method");
+                }
+                return Ok(Dispatch::Call(target,Vec::new()));
+            }
+        }
         if !matches!(&callee, V::Method(r, k) if matches!(r.as_ref(), V::Function(..)) && helper(k)) { return Ok(Dispatch::Call(callee, args)); }
         let V::Method(target, key) = callee else { unreachable!() };
         let V::Function(f, home, id) = *target else { unreachable!() };

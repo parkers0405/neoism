@@ -550,6 +550,10 @@ impl Check<'_> {
                 let mut closure = self.clone_env(env, expr.at)?;
                 closure.forget_mutable();
                 self.scope(&mut closure, expr.at)?;
+                if function.arguments {
+                    self.bind(&mut closure, "arguments", Ty::Object, false, expr.at)?;
+                    self.scope(&mut closure, expr.at)?;
+                }
                 if let Some(parameters) = &function.parameter_patterns {
                     for pattern in &parameters.items {
                         self.pattern(pattern, &mut closure, false, expr.at, depth + 1)?;
@@ -610,7 +614,7 @@ impl Check<'_> {
                                 format!("Statically unsupported member: {key}"),
                             ));
                         }
-                        if matches!(class, Receiver::Builtin(base) if members::byte_constructor_length(base).is_some()) && matches!(key.as_str(), "name" | "length") {
+                        if matches!(class, Receiver::Builtin(base) if members::has_global_metadata(base)) && matches!(key.as_str(), "name" | "length") {
                             if key == "name" { Ty::String } else { Ty::Number }
                         } else if matches!(class, Receiver::WeakMap | Receiver::WeakSet) && !members::collection_method(class, key) {
                             Ty::Undefined
@@ -931,6 +935,9 @@ impl Check<'_> {
                 match op.as_str() {
                     "typeof" => Ty::String,
                     "#class-target" => Ty::Function,
+                    op if op.starts_with("#park-class:") => Ty::Function,
+                    op if op.starts_with("#park-call:") => match operand { Ty::Function | Ty::Builtin(_) | Ty::Unknown => operand, _ => Ty::Unknown },
+                    "#spread-keys" => Ty::Array,
                     "!" => Ty::Bool,
                     "void" => Ty::Undefined,
                     "-" | "~" if matches!(operand, Ty::BigInt | Ty::Unknown) => operand,

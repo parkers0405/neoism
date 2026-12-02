@@ -80,12 +80,12 @@ async fn main() {
         const [plain, plainAsync, plainBuiltin] = await Promise.all([promise, ignored, builtin]);
         const [bad, good] = await Promise.allSettled([rejected, promise]);
         let all, race, any;
-        try { await Promise.all([rejected]); } catch (e) { all = e.value === raw; }
-        try { await Promise.race([rejected]); } catch (e) { race = e.value === raw; }
+        try { await Promise.all([rejected]); } catch (e) { all = e === raw; }
+        try { await Promise.race([rejected]); } catch (e) { race = e === raw; }
         try { await Promise.any([rejected, {then: () => { throw 'second'; }}]); }
         catch (e) { any = e.kind === 'aggregate' && e.errors[0].value === raw && e.errors[1].value === 'second'; }
         return [plain === raw, plainAsync === ignored, plainBuiltin === builtin,
-            bad.value === raw, typeof bad.reason === 'string', good.value === raw,
+            bad.reason === raw, !Object.hasOwn(bad, 'value'), good.value === raw,
             (await Promise.any([promise])) === raw, (await Promise.race([promise])) === raw, all, race, any, calls];
     "#;
     let expected = json!([true, true, true, true, true, true, true, true, true, true, true, 0]);

@@ -52,11 +52,7 @@ async fn explicit_values_keep_identity_through_statement_and_promise_finally() {
                 payload.n = 2;
             }
         } catch (e) {
-            let deletion;
-            try { delete e.value; } catch (blocked) { deletion = blocked.kind; }
-            const alias = e.value;
-            statement = [e.kind, e.message, e.line > 0, e.column > 0,
-                         alias === payload, alias.n, deletion, String(e)];
+            statement = [e === payload, e.n, String(e)];
         }
 
         const list = [payload];
@@ -66,15 +62,15 @@ async fn explicit_values_keep_identity_through_statement_and_promise_finally() {
             list.push(3);
         });
         const observed = await Promise.race([Promise.all([forwarded])]).then(null, e =>
-            [e.kind, e.message, e.line, e.column, e.value === list, e.value.length]);
+            [e === list, e.length]);
 
         async function fail() { throw payload; }
         async function adopt() { return fail(); }
         const adopted = adopt();
-        const caught = await adopted.catch(e => e.value === payload);
+        const caught = await adopted.catch(e => e === payload);
         const settled = await Promise.allSettled([adopted, rejected, Promise.reject()]);
         let primitive;
-        try { throw false; } catch ({kind, message, value}) { primitive = [kind, message, value]; }
+        try { throw false; } catch (e) { primitive = e; }
         let internal;
         try { throw Math; } catch (e) { internal = [e.kind, Object.hasOwn(e, 'value')]; }
         const any = Promise.any([rejected, Promise.reject()]);
@@ -84,9 +80,9 @@ async fn explicit_values_keep_identity_through_statement_and_promise_finally() {
             e.errors[0].truncated, Object.hasOwn(e.errors[1], 'value'), e.errors[1].value === undefined]);
         const nested = await Promise.any([any]).catch(e =>
             [e.errors[0].kind, e.errors[0].truncated, Object.hasOwn(e.errors[0], 'errors')]);
-        return [statement, observed, caught, settled[0].reason, settled[0].value === payload,
-                settled[1].value === list, Object.hasOwn(settled[2], 'value'),
-                settled[2].value === undefined, primitive, internal, aggregate, nested];
+        return [statement, observed, caught, settled[0].reason === payload,
+                settled[1].reason === list, Object.hasOwn(settled[2], 'value'),
+                Object.hasOwn(settled[2], 'reason') && settled[2].reason === undefined, primitive, internal, aggregate, nested];
     "#;
     let host = Arc::new(NoTools);
     let limits = Limits::default();
@@ -95,9 +91,8 @@ async fn explicit_values_keep_identity_through_statement_and_promise_finally() {
     ).await;
     assert!(plain.ok, "{plain:?}");
     assert_eq!(plain.value, json!([
-        ["throw", "[object Object]", true, true, true, 2, "unsupported", "throw: [object Object]"],
-        ["reject", "[object Array]", null, null, true, 2], true, "[object Object]", true,
-        true, true, true, ["throw", "false", false], ["type", false],
+        [true, 2, "[object Object]"], [true, 2], true, true,
+        true, false, true, false, ["type", false],
         ["aggregate", false, true, false, true, true], ["aggregate", true, false]
     ]));
 

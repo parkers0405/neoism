@@ -217,6 +217,26 @@ pub(crate) fn error_constructor(name: &str) -> bool {
     matches!(name, "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "AggregateError" | "EvalError" | "URIError")
 }
 
+/// Inert global function metadata, not dispatchable `Base.member` handles.
+pub(crate) fn global_arity(base: &str) -> Option<u8> {
+    Some(match base {
+        "Headers" | "Iterator" | "Map" | "Set" | "Symbol" | "URLSearchParams" | "WeakMap" | "WeakSet" => 0,
+        "Array" | "BigInt" | "Boolean" | "Function" | "Number" | "Object" | "Promise" | "String" | "URL" |
+        "atob" | "btoa" | "decodeURI" | "decodeURIComponent" | "encodeURI" | "encodeURIComponent" |
+        "isFinite" | "isNaN" | "parseFloat" | "Number.parseFloat" | "require" | "structuredClone" => 1,
+        name if error_constructor(name) => 1,
+        "RegExp" | "parseInt" | "Number.parseInt" => 2,
+        "Date" => 7,
+        _ => return byte_constructor_length(base),
+    })
+}
+
+/// Preflight merges some native globals by their call result type. Their arities
+/// need not match, but all have inert string names and numeric lengths.
+pub(crate) fn has_global_metadata(base: &str) -> bool {
+    global_arity(base).is_some() || matches!(base,"base64Codec" | "uriCodec" | "numberParser" | "numberPredicate")
+}
+
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Wide { Uint16Array, Uint32Array, Int32Array, Float32Array, Float64Array }
 
@@ -322,7 +342,7 @@ pub(crate) fn allowed(receiver: Receiver, key: &str) -> bool {
         Receiver::WideArray => Wide::method(key) || matches!(key, "buffer" | "length" | "byteLength" | "byteOffset" | "BYTES_PER_ELEMENT") || byte_index(key),
         Receiver::Uint8Array => matches!(key, "buffer" | "length" | "byteLength" | "byteOffset" | "BYTES_PER_ELEMENT" | "at" | "slice" | "subarray" | "toReversed" | "toSorted" | "with" | "includes" | "indexOf" | "lastIndexOf" | "keys" | "values" | "entries" | "join" | "toString" | "toHex" | "toBase64") || byte_index(key),
         Receiver::Builtin(base) => builtin_member(base, key) || numeric_constant(base, key).is_some()
-            || (matches!(key, "name" | "length") && byte_constructor_length(base).is_some()),
+            || (matches!(key, "name" | "length") && has_global_metadata(base)),
         Receiver::RegExp => regexp_method(key) || matches!(key, "source" | "flags" | "lastIndex") || regexp_flag(key).is_some(),
         Receiver::Date => date_setter(key).is_some() || matches!(key, "toISOString" | "toString" | "toUTCString" | "toGMTString" | "toDateString" | "toTimeString" | "toLocaleDateString" | "toLocaleTimeString" | "toLocaleString" | "getTime" | "valueOf" | "toJSON"
             | "getUTCFullYear" | "getUTCMonth" | "getUTCDate" | "getUTCDay" | "getUTCHours"

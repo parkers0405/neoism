@@ -8,7 +8,7 @@ Examples: `realm_collections.js` checks callback receiver identity, hit versus m
 
 ## Differences
 
-* `Boolean.prototype.toString` and `valueOf`: `true.toString()` returns `"true"` on the reference and `false.valueOf()` returns `false`. Both are `unsupported` in the measured VM's static preflight. These are data-only gaps, not authority limits. The driver reproduces each independently, detects unexpected diagnostics, and will credit matching results automatically after a fix. `boolean-receiver.patch` is an **unapplied** candidate for the shared member table, preflight, and dispatch. `git apply --check` passed; it has not been compiled or runtime-verified. Coordinate with the shared-file owners before applying, then rerun with `--require-parity` on a newly linked VM.
+* `Boolean.prototype.toString` and `valueOf` were rejected by static preflight at the original measurement. Both were fixed in `371eed0f`; the rebuilt `realm_eval` returned `["true",false]` for `return [true.toString(), false.valueOf()];`, matching the reference observations.
 * Local Date methods: at timestamp zero under `TZ=America/New_York`, `[getTimezoneOffset(),getHours()]` is `[300,19]` on the reference and `[0,0]` on SillyScript; both return `1970-01-01T00:00:00.000Z`. The driver requires this witness and compares the broader calendar fixtures under `TZ=UTC`. This is the documented fixed-UTC authority boundary, not a reason to read host zone data. `Date` matches in the overlay mean **explicit input, shared zone only**.
 * Unsafe integer literals are independently rejected at preflight. `Number.isSafeInteger(2**53)` observes the predicate without trying to return the unsafe integer across the JSON boundary. No claim of equivalent source admission or JSON transport.
 

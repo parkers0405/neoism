@@ -24,6 +24,6 @@ const marker = {x: 1};
 try { 'a'.replaceAll(/a/, () => 'X'); } catch (e) { errors.push(e.kind); }
 try { 'a'.replace(/a/, async () => 'X'); } catch (e) { errors.push(e.kind); }
 try { 'a'.replace(/a/, String); } catch (e) { errors.push(e.kind); }
-try { 'aa'.replace(/a/g, () => { throw marker; }); } catch (e) { errors.push(e.value === marker); }
+try { 'aa'.replace(/a/g, () => { throw marker; }); } catch (e) { errors.push(e === marker); }
 return [seen, result, global.lastIndex, hit, miss, sticky.lastIndex, single,
         plain.lastIndex, zero, anchored, unchanged, errors, 'ab'.replace(/(a)/, '<$1>')];

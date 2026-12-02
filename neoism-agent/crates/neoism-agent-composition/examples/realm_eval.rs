@@ -1,6 +1,6 @@
 //! Data-only differential adapter: evaluate one fixture from stdin in a fresh VM.
 use futures::future::BoxFuture;
-use neoism_agent_composition::{execute, Limits, ToolDescriptor, ToolHost};
+use neoism_agent_composition::{execute, start_durable, validate_checkpoint, resume_durable_with_value, DurableOutcome, ExecutionResult, Limits, ToolDescriptor, ToolHost};
 use serde_json::Value;
 use std::{io::{self, Read}, sync::{Arc, atomic::AtomicBool}};
 
@@ -16,7 +16,45 @@ impl ToolHost for Empty {
 async fn main() {
     let mut source = String::new();
     io::stdin().read_to_string(&mut source).unwrap();
-    let result = execute(&source, Arc::new(Empty), Limits::default(), Arc::new(AtomicBool::new(false))).await;
+    let result = if std::env::args().nth(1).as_deref() == Some("--byte-receivers") {
+        checkpoint_receivers(&source).await
+    } else { execute(&source, Arc::new(Empty), Limits::default(), Arc::new(AtomicBool::new(false))).await };
     if !result.ok { eprintln!("{:?}", result.error); std::process::exit(1); }
     println!("{}", result.value);
+}
+
+async fn checkpoint_receivers(source: &str) -> ExecutionResult {
+    let source = format!("const encoderSentinel=new TextEncoder();\n{}", source.replace("/* checkpoint */", "suspend()"));
+    let limits = Limits::default();
+    let host = Arc::new(Empty);
+    let cancel = || Arc::new(AtomicBool::new(false));
+    let mut outcome = start_durable(&source, host.clone(), limits.clone(), cancel()).await;
+    let mut pauses = 0;
+    while let DurableOutcome::Suspended(saved) = outcome {
+        validate_checkpoint(&saved, &[], &limits).unwrap();
+        let mut bad: Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(bad["heap"]["byte_codecs"][0], "Encoder");
+        assert!(replace_pending_receiver(&mut bad), "no saved direct values method");
+        assert!(validate_checkpoint(&serde_json::to_vec(&bad).unwrap(), &[], &limits).is_err());
+        pauses += 1;
+        outcome = resume_durable_with_value(&saved, &Value::Null, host.clone(), limits.clone(), cancel()).await;
+    }
+    let DurableOutcome::Finished(result) = outcome else { unreachable!() };
+    assert!(result.ok, "{:?}", result.error);
+    assert_eq!(pauses, 12);
+    result
+}
+
+fn replace_pending_receiver(v: &mut Value) -> bool {
+    if let Some(m) = v.get_mut("Method").and_then(Value::as_array_mut) {
+        if m.len() == 2 && m[1] == "values" && m[0].get("ByteCodec").is_some() {
+            m[0]["ByteCodec"] = 0.into();
+            return true;
+        }
+    }
+    match v {
+        Value::Object(o) => o.values_mut().any(replace_pending_receiver),
+        Value::Array(a) => a.iter_mut().any(replace_pending_receiver),
+        _ => false,
+    }
 }

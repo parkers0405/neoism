@@ -153,6 +153,7 @@ fn finish_loop_close(prior: R<Flow>, result: R<()>) -> R<Flow> {
 pub(super) enum AsyncPullPhase {
     AsyncDelegate(usize),
     AsyncDelegateReturn(usize),
+    CollectionDelegate { cursor: usize, promise: usize },
     ItemAwait(usize),
     GeneratorItemPull(usize),
     GeneratorItemClose(usize),
@@ -603,14 +604,15 @@ impl Operand {
         self.json_reviver.is_some() || self.json_replacer.is_some() || self.regex_replacement.is_some()
     }
 
-    fn valid_accessor(&self, links: &prototype::Links, objects: &[BTreeMap<String, V>], descriptors: &getters::Descriptors, scopes: &[Env], write: bool) -> bool {
-        let [receiver @ (V::Object(id) | V::GetterRecord(id)), V::Str(key), tail @ ..] = self.values.as_slice() else { return false; };
-        let Some(holder) = prototype::owner(links,objects,*id,key) else { return false; };
+    fn valid_accessor(&self, symbols:&BTreeMap<usize,usize>, links: &prototype::Links, objects: &[BTreeMap<String, V>], descriptors: &getters::Descriptors, scopes: &[Env], write: bool) -> bool {
+        let [receiver @ (V::Object(id) | V::GetterRecord(id)), raw, tail @ ..] = self.values.as_slice() else { return false; };
+        let (holder,key)=if let Some(s)=getters::symbol(raw){(getters::symbol_store(links,symbols,objects,*id,s),getters::symbol_name(s))}else if let V::Str(k)=raw{(prototype::owner(links,objects,*id,k),k.as_str())}else{return false};
+        let Some(holder)=holder else{return false};
         if tail.len() != usize::from(write) { return false; }
         if self.reference.is_some() || self.waiting.is_some() || self.array.is_some() || self.has_closure_callback()
             || self.promise_try.is_some() || self.promise_executor.is_some() || self.spread.is_some() || self.assignment.is_some()
-            || !descriptors.get(&holder).is_some_and(|keys| keys.contains(key.as_str())) { return false; }
-        let Some((function, captured, _)) = objects[holder].get(key.as_str()).and_then(|slot| getters::callback(slot,write)) else { return false; };
+            || !descriptors.get(&holder).is_some_and(|keys| keys.contains(key)) { return false; }
+        let Some((function, captured, _)) = objects[holder].get(key).and_then(|slot| getters::callback(slot,write)) else { return false; };
         let Some(active) = &self.activation else { return self.completed.is_some(); };
         let Some(Frame::List { id: 0, env, .. }) = active.frames.first() else { return false; };
         self.completed.is_none() && scopes.get(*env).is_some_and(|scope| scope.parent == Some(captured)
@@ -807,12 +809,12 @@ fn restore_operands<'a>(
             // A captured accessor read uses the target's ordinary member-call
             // continuation, not another evaluation of its receiver and key.
             (E::Assign(target, _, _), None, Some(3)) | (E::Update(target, ..), None, Some(2)) => {
-                let Reference::Object(id,key) = frame.reference.as_ref()? else { return None; };
+                let reference=frame.reference.as_ref()?;
                 let read = stack.get(level + 1)?;
                 if !frame.values.is_empty() || !matches!(target.kind,E::Member(..))
                     || matches!(&expr.kind,E::Assign(_,op,_) if op == "=")
-                    || !matches!(read.values.as_slice(), [V::Object(receiver) | V::GetterRecord(receiver),V::Str(name)] if receiver == id && name.as_str() == key)
-                    || !read.valid_accessor(&state.prototypes,&state.objects,&state.getters,&state.envs,false) { return None; }
+                    || !matches!(read.values.as_slice(), [V::Object(r) | V::GetterRecord(r),k] if match reference { Reference::Object(id,key)=>id==r && matches!(k,V::Str(s) if s.as_str()==key),Reference::Symbol(id,s)=>id==r && getters::symbol(k)==Some(*s),_=>false })
+                    || !read.valid_accessor(&state.symbol_records,&state.prototypes,&state.objects,&state.getters,&state.envs,false) { return None; }
                 expr = target;
                 depth += 1;
             }
@@ -823,9 +825,9 @@ fn restore_operands<'a>(
             (_, None, None) => {
                 if level + 1 != stack.len() || !(checkpoint::is_suspend(expr)
                     || ((frame.activation.is_some() || frame.array.is_some() || frame.has_closure_callback() || frame.promise_try.is_some() || frame.completed.is_some()) && expr.kind.is_call())
-                    || (matches!(expr.kind, E::Member(..) | E::ChainMember(..)) && frame.valid_accessor(&state.prototypes,&state.objects, &state.getters, &state.envs,false))
+                    || (matches!(expr.kind, E::Member(..) | E::ChainMember(..)) && frame.valid_accessor(&state.symbol_records,&state.prototypes,&state.objects, &state.getters, &state.envs,false))
                     || (matches!(&expr.kind, E::Assign(t,..) | E::Update(t,..) if matches!(t.kind,E::Member(..)))
-                        && frame.valid_accessor(&state.prototypes,&state.objects, &state.getters, &state.envs,true) && valid_saved_value(&frame.values[2],state,max_depth))
+                        && frame.valid_accessor(&state.symbol_records,&state.prototypes,&state.objects, &state.getters, &state.envs,true) && valid_saved_value(&frame.values[2],state,max_depth))
                     || (expr.kind.is_construct() && (frame.promise_executor.is_some()
                         || frame.valid_class_construct(&state.envs)
                         || matches!(frame.completed, Some(V::Promise(slot)) if slot < state.promises.len())))
@@ -1004,7 +1006,7 @@ pub(super) async fn resume_function(
 pub(super) fn valid_saved_value(mut value: &V, state: &State, max_depth: usize) -> bool {
     for _ in 0..max_depth {
         match value {
-            V::Method(receiver, name) if matches!(receiver.as_ref(), V::CollectionIterator(_)) && name != "next" => return false,
+            V::Method(receiver, name) if matches!(receiver.as_ref(), V::CollectionIterator(_)) && !matches!(name.as_str(),"next" | realm_surface::SELF) => return false,
             V::Method(receiver, name) if matches!(receiver.as_ref(), V::Url(_)) && !crate::members::url_method(name) => return false,
             V::Method(receiver, name) if !blocked(name) => value = receiver,
             V::Method(..) => return false,
@@ -1033,6 +1035,7 @@ fn valid_parameter_operand(operand: &Operand, state: &State, max_depth: usize) -
         Some(Reference::Binding(env, name)) => *env < state.envs.len() && !lower::reserved(name) && !blocked(name),
         Some(Reference::Array(id, index)) => *id < state.arrays.len() && *index < u32::MAX as usize,
         Some(Reference::Object(id, key)) => *id < state.objects.len() && !blocked(key),
+        Some(Reference::Symbol(id,_)) => *id < state.objects.len(),
         Some(Reference::UrlProperty(id, key)) => state.urls.contains(*id) && crate::members::url_setter(key),
         Some(Reference::RegExpIndex(id)) => state.regex.contains(*id),
         Some(Reference::ByteIndex(id, _)) => state.byte_codecs.elements(*id).is_some(),
@@ -1229,8 +1232,7 @@ async fn expression(
                 let base = frame.values.pop().unwrap();
                 let reference = engine.member_reference(target.at, base, key)?;
                 if !matches!(&expr.kind,E::Assign(_,op,_) if op == "=") {
-                    if let Some((base,key)) = engine.accessor_target(&reference) {
-                        let key = engine.string(key.to_owned())?;
+                    if let Some((base,key)) = engine.accessor_target(&reference)? {
                         frame.reference = Some(reference);
                         let mut path = frame.path.clone();
                         path.push(if matches!(expr.kind,E::Update(..)) { 2 } else { 3 });
@@ -1298,28 +1300,27 @@ async fn expression(
             E::Member(..) | E::ChainMember(..) => {
                 let base = values.next().unwrap();
                 let raw = values.next().unwrap();
-                if matches!(raw, V::IteratorSymbol | V::AsyncIteratorSymbol) {
-                    engine.iterator_member(&base,member_callee,matches!(raw,V::AsyncIteratorSymbol))
-                } else {
-                    let key = engine.text(&raw)?;
-                    let receiver=engine.accessor_base(&base,&key);
-                    if let Some(getter) = engine.own_getter(&receiver, &key)? {
+                let sym=getters::symbol(&raw);
+                let key=if let Some(s)=sym{getters::symbol_name(s).to_owned()}else{engine.text(&raw)?};
+                let receiver=if sym.is_some(){base.clone()}else{engine.accessor_base(&base,&key)};
+                let holder=match sym{Some(s)=>engine.symbol_holder(&base,s),None=>Some(receiver.clone())};
+                let getter=holder.map(|h|engine.own_getter(&h,&key)).transpose()?.flatten();
+                if let Some(getter) = getter {
                         let base=receiver;
                         match start_call(engine, getter, vec![base.clone()], expr.at, depth + 1, pause, root_turn).await? {
                             Call::Value(value) if scheduler::has_owner(engine) => {
-                                frame.values = vec![base, engine.string(key)?];
+                                frame.values = vec![base, if sym.is_some(){raw}else{engine.string(key)?}];
                                 frame.completed = Some(value);
                                 return Ok(suspend_expression(expr.at, stack, sites, scheduler::Stop::Parked));
                             }
                             Call::Value(value) => Ok(value),
                             Call::Suspend { state, at, stop, .. } => {
-                                frame.values = vec![base, engine.string(key)?];
+                                frame.values = vec![base, if sym.is_some(){raw}else{engine.string(key)?}];
                                 frame.save_call(state);
                                 return Ok(suspend_expression(at, stack, sites, stop));
                             }
                         }
-                } else { engine.class_member(base, key, member_callee) }
-                }
+                } else if let Some(s)=sym {engine.iterator_member(&base,member_callee,s)}else{ engine.class_member(base, key, member_callee) }
             }
             E::Construct(..) | E::SpreadConstruct(..) | E::Call(..) | E::ChainCall(..) | E::SpreadCall(..) => {
                 let callee = values.next().unwrap();
@@ -1402,11 +1403,11 @@ async fn expression(
                     };
                     let reference = frame.reference.take().ok_or_else(|| fault("checkpoint", "Missing SillyScript assignment reference", expr.at, true))?;
                     if let Some((setter, base)) = engine.setter_for(&reference)? {
-                        let Reference::Object(_, key) = reference else { unreachable!() };
+                        let key=match reference{Reference::Object(_,k)=>engine.string(k)?,Reference::Symbol(_,s)=>getters::symbol_value(s),_=>unreachable!()};
                         match start_call(engine, setter, vec![base.clone(),value], expr.at, depth + 1, pause, root_turn).await? {
                             Call::Value(_) if !scheduler::has_owner(engine) => (),
                             call => {
-                                frame.values = vec![base,engine.string(key)?,returned];
+                                frame.values = vec![base,key,returned];
                                 let (at, stop) = match call {
                                     Call::Value(_) => { frame.completed = Some(V::Undefined); (expr.at,scheduler::Stop::Parked) },
                                     Call::Suspend { state, at, stop, .. } => { frame.save_call(state); (at,stop) },
@@ -1531,7 +1532,7 @@ pub(super) enum AsyncPull {
 }
 
 pub(super) async fn pull_async_generator(
-    engine: &Engine, id: usize, mut cursor: generator::Cursor, mut index: usize, mut phase: Option<AsyncPullPhase>,
+    engine: &Engine, id: usize, pull: Option<usize>, mut cursor: generator::Cursor, mut index: usize, mut phase: Option<AsyncPullPhase>,
     depth: usize, resume_value: &Value, pause: &PauseHandle, root_turn: bool, input: generator::Resume,
 ) -> R<AsyncPull> {
     use generator::{AsyncCode, Control};
@@ -1624,7 +1625,7 @@ pub(super) async fn pull_async_generator(
                 Err(error) => return Err(error),
             }
         };
-        match async_producer_turn(engine, id, entry, stmt.as_ref(), &mut cursor, &mut index, phase.take(), delegate_input.take(),
+        match async_producer_turn(engine, id, pull, entry, stmt.as_ref(), &mut cursor, &mut index, phase.take(), delegate_input.take(),
             depth, resume_value, pause, root_turn, structured).await {
             Ok(Some(AsyncPull::Done(value))) => match code.return_value(engine, &mut cursor, entry, value, depth)? {
                 Control::Next(next) => index = next,
@@ -1666,7 +1667,7 @@ fn await_item_request(engine: &Engine, owner: usize, child: usize, cursor: &mut 
 }
 
 async fn async_producer_turn(
-    engine: &Engine, id: usize, entry: generator::Instruction<'_>, stmt: &Stmt, cursor: &mut generator::Cursor,
+    engine: &Engine, id: usize, pull: Option<usize>, entry: generator::Instruction<'_>, stmt: &Stmt, cursor: &mut generator::Cursor,
     next: &mut usize, saved: Option<AsyncPullPhase>, input: Option<generator::DelegateInput>, depth: usize,
     resume_value: &Value, pause: &PauseHandle, root_turn: bool, structured: bool,
 ) -> R<Option<AsyncPull>> {
@@ -1703,11 +1704,20 @@ async fn async_producer_turn(
         };
         let stepped = match &saved {
             Some(AsyncPullPhase::Delegated { promise, delegate, done }) => Some((*promise, *delegate, *done)),
+            Some(AsyncPullPhase::CollectionDelegate { cursor: shared, promise }) => {
+                let delegate = generator::Delegate::CollectionIterator { id: *shared };
+                let link = collection::DelegateWait { pull, index, promise: *promise };
+                if cursor.delegate != Some(delegate) || engine.state.lock().unwrap().collection_iterators
+                    .get(*shared).and_then(|c| c.delegate_waits.get(&id)) != Some(&link) {
+                    return Err(fault("checkpoint", "Invalid collection delegate wait", stmt.at, true));
+                }
+                Some((*promise, delegate, false))
+            }
             _ => None,
         };
         let value = match saved {
             Some(AsyncPullPhase::Value(value)) => value,
-            Some(AsyncPullPhase::Delegated { .. } | AsyncPullPhase::AsyncDelegate(_) | AsyncPullPhase::AsyncDelegateReturn(_)) => V::Undefined,
+            Some(AsyncPullPhase::Delegated { .. } | AsyncPullPhase::CollectionDelegate { .. } | AsyncPullPhase::AsyncDelegate(_) | AsyncPullPhase::AsyncDelegateReturn(_)) => V::Undefined,
             None if cursor.delegate.is_some() => V::Undefined,
             saved => {
                 let saved = saved.map(|phase| match phase {
@@ -1789,8 +1799,6 @@ async fn async_producer_turn(
                 None => {
                     let mut delegate = delegate.ok_or_else(|| fault("checkpoint", "Missing delegation operand", stmt.at, true))?;
                     match generator::step_delegate(engine, &mut delegate, input, stmt.at, depth + 1).await {
-                        // A shared cursor has no per-delegate progress to validate in a parked wait.
-                        Ok((value, done)) if matches!(delegate, generator::Delegate::CollectionIterator { .. }) => (value, delegate, done),
                         Ok((value, done)) => match scheduler::adopt_thenable(engine, value, wait_depth, true) {
                             Ok(value) => (value, delegate, done),
                             Err(error) => {
@@ -1806,16 +1814,30 @@ async fn async_producer_turn(
                 }
             };
             let Some(result) = await_ready(engine, &value, wait_depth, pause, root_turn) else {
-                if matches!(delegate, generator::Delegate::CollectionIterator { .. }) {
-                    return Err(fault("unsupported", "Durable yield* cannot wait on a pending promise from a shared cursor; use for await...of", stmt.at, false));
-                }
                 let V::Promise(promise) = value else { unreachable!("only promises can wait") };
-                park(cursor);
+                let phase = if let generator::Delegate::CollectionIterator { id: shared } = delegate {
+                    debug_assert!(!done);
+                    if stepped.is_none() {
+                        engine.reserve(128)?;
+                        engine.state.lock().unwrap().collection_iterators[shared].delegate_waits
+                            .insert(id, collection::DelegateWait { pull, index, promise });
+                    }
+                    cursor.next = index;
+                    cursor.delegate = Some(delegate);
+                    generator::park_busy(engine, id, cursor);
+                    AsyncPullPhase::CollectionDelegate { cursor: shared, promise }
+                } else {
+                    park(cursor);
+                    AsyncPullPhase::Delegated { promise, delegate, done }
+                };
                 return Ok(Some(AsyncPull::Suspended {
-                    index, phase: AsyncPullPhase::Delegated { promise, delegate, done },
+                    index, phase,
                     at: stmt.at, depth: depth + 1, stop: scheduler::Stop::Wait(value, wait_depth),
                 }));
             };
+            if let (Some(_), generator::Delegate::CollectionIterator { id: shared }) = (stepped, delegate) {
+                engine.state.lock().unwrap().collection_iterators[shared].delegate_waits.remove(&id);
+            }
             let value = result.map_err(|mut error| {
                 if !done { generator::close_delegate(engine, Some(delegate)); }
                 error.at.get_or_insert(stmt.at);
@@ -1863,6 +1885,7 @@ impl AsyncPullPhase {
     pub(super) fn waiting_promise(&self) -> Option<usize> {
         match self {
             Self::Value(V::Promise(id)) | Self::Delegated { promise: id, .. } | Self::AsyncDelegate(id)
+            | Self::CollectionDelegate { promise: id, .. }
             | Self::AsyncDelegateReturn(id) | Self::ItemAwait(id) | Self::GeneratorItemPull(id) | Self::GeneratorItemClose(id) => Some(*id),
             _ => None,
         }
@@ -1928,6 +1951,10 @@ pub(super) fn valid_async_pull(cursor: &generator::Cursor, index: usize, phase: 
                             |prior| delegate.follows(prior))
                 }
         }
+        AsyncPullPhase::CollectionDelegate { cursor: shared, promise } => stmt.kind.delegated_yield().is_some()
+            && matches!(prior, Some(generator::Delegate::CollectionIterator { id }) if id == *shared)
+            && heap.iterators.get(*shared).is_some_and(collection::Cursor::has_advanced)
+            && *promise < heap.promises && depth + 2 < heap.max_depth,
         AsyncPullPhase::AsyncDelegate(promise) | AsyncPullPhase::AsyncDelegateReturn(promise) => stmt.kind.delegated_yield().is_some()
             && matches!(prior, Some(generator::Delegate::AsyncGenerator { .. }))
             && *promise < heap.promises && depth + 2 < heap.max_depth,
@@ -1946,6 +1973,7 @@ pub(super) fn valid_producer_frames(frames: &[Frame], env: usize, depth: usize) 
 // Walk saved call stacks without restoring them or attaching host work. A busy
 // producer must have exactly one owner, including loops inside nested calls.
 pub(super) struct PullOwners<'a> {
+    pub(super) symbols: &'a BTreeMap<usize,usize>,
     pub(super) methods: &'a lower::MethodDefs,
     pub(super) iterator_methods: &'a BTreeMap<usize,literal_spread::ScriptSlot>,
     pub(super) async_iterator_methods: &'a BTreeMap<usize,literal_spread::ScriptSlot>,
@@ -1961,6 +1989,7 @@ pub(super) struct PullOwners<'a> {
     pub(super) valid_value: &'a dyn Fn(&V) -> bool,
     pub(super) claimed: BTreeSet<usize>,
     pub(super) async_pulls: BTreeMap<usize, (usize, usize, usize, bool)>, // promise -> (owner, child, depth, return)
+    pub(super) collection_waits: std::collections::BTreeSet<(usize, usize)>, // (cursor, generator)
 }
 
 impl PullOwners<'_> {
@@ -1999,8 +2028,13 @@ impl PullOwners<'_> {
         } else if scope.parent != Some(captured) || (getter && !matches!(scope.vars.get("this"),Some((v,_)) if equal(v,receiver))) { return false; }
         self.frames(&f.body,frames)
     }
-    pub(super) fn claim_delegate(&mut self, owner: usize, cursor: &generator::Cursor, index: usize,
+    pub(super) fn claim_delegate(&mut self, owner: usize, pull: Option<usize>, cursor: &generator::Cursor, index: usize,
         phase: &AsyncPullPhase, depth: usize) -> bool {
+        if let AsyncPullPhase::CollectionDelegate { cursor: shared, promise } = *phase {
+            let expected = collection::DelegateWait { pull, index, promise };
+            return self.heap.iterators.get(shared).and_then(|c| c.delegate_waits.get(&owner)) == Some(&expected)
+                && self.collection_waits.insert((shared, owner));
+        }
         let child_delegate = || match cursor.delegate {
             Some(generator::Delegate::AsyncGenerator { id }) => Some(id),
             _ => None,
@@ -2038,7 +2072,7 @@ impl PullOwners<'_> {
                     || !closing.as_ref().is_none_or(|close| close.valid(cursor, *index, &program, &frames[..position - 1],
                         self.arrays.len(), self.objects.len(), self.valid_value))
                     || !self.claimed.insert(*generator)
-                    || !self.claim_delegate(*generator, cursor, *index, phase, depth + 1)
+                     || !self.claim_delegate(*generator, None, cursor, *index, phase, depth + 1)
                 {
                     return false;
                 }
@@ -2066,7 +2100,7 @@ impl PullOwners<'_> {
                     operand.activation.as_ref().is_none_or(|a| {
                         if matches!(operand.values.as_slice(),[V::Function(marker,env,_) ] if marker.body.first().is_some_and(|s|self.scopes.get(*env).is_some_and(|scope|scope.vars.contains_key(&format!("#decl:{}",s.at))))) && !operand.valid_class_construct(self.scopes){return false;}
                         let write = getters::setter(&a.function);
-                        ((!getters::script(&a.function) && !write) || (operand.valid_accessor(self.prototypes,self.objects, self.getter_keys, self.scopes,write)
+                        ((!getters::script(&a.function) && !write) || (operand.valid_accessor(self.symbols,self.prototypes,self.objects, self.getter_keys, self.scopes,write)
                             && (!write || (self.valid_value)(&operand.values[2])))) && self.frames(&a.function.body, &a.frames)
                     })
                         && operand.array.as_ref().and_then(|a| a.callback.as_deref()).is_none_or(|call| self.call(call))
@@ -2708,7 +2742,7 @@ fn drive_statements<'a>(
                 let mut cursor = generator::busy_cursor(engine, generator)?;
                 cursor.loop_close_origin = closing.as_ref().map(|close| close.origin);
                 let input = if closing.is_some() { generator::Resume::Return(V::Undefined) } else { generator::Resume::Next(None) };
-                match pull_async_generator(engine, generator, cursor, index, phase, depth + 1, resume_value, pause, root_turn, input).await {
+                 match pull_async_generator(engine, generator, None, cursor, index, phase, depth + 1, resume_value, pause, root_turn, input).await {
                     Ok(AsyncPull::Yield(item, mut cursor)) => {
                         cursor.loop_close_origin = None;
                         generator::finish_async(engine, generator, Some(cursor));

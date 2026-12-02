@@ -6,7 +6,7 @@ async function* nested() {
     } finally {
         try { throw 'local'; }
         finally {
-            try { yield 2; } catch (e) { trace.push(e.value); }
+            try { yield 2; } catch (e) { trace.push(e); }
             trace.push('nested cleanup');
             return 'override';
         }
@@ -28,7 +28,7 @@ async function* jumps() {
 async function* fault() {
     try {
         try { throw 'body fault'; } finally { yield 30; }
-    } catch (e) { trace.push(e.value); return 'caught'; }
+    } catch (e) { trace.push(e); return 'caught'; }
     finally { yield 31; }
 }
 async function* overriddenJump() {

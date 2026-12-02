@@ -262,7 +262,7 @@ async fn main() {
     for (drive, expected) in [
         ("const first = await it.next(), done = it.return(10), next = it.next(); return [first.value, (await done).value, (await done).done, (await next).value, effects];", json!([1, 7, false, 11, 1])),
         ("const seen = []; for await (const item of it) { seen.push(item); break; } return [seen, (await it.next()).value, effects];", json!([[1], 101, 1])),
-        ("const first = await it.next(); let reason; try { await it.throw('payload'); } catch (e) { reason = e.value; } return [first.value, reason, (await it.next()).done, effects];", json!([1, "payload", true, 1])),
+        ("const first = await it.next(); let reason; try { await it.throw('payload'); } catch (e) { reason = e; } return [first.value, reason, (await it.next()).done, effects];", json!([1, "payload", true, 1])),
     ] {
         let source = format!(r#"
             let effects = 0;
@@ -288,7 +288,7 @@ async fn main() {
         async function* child() { try { yield 2; } finally { yield 3; } }
         async function* g(source) {
             try { const end = yield* source; trace.push(end === undefined ? 'child done' : end); return 5; }
-            catch (e) { trace.push(e.value); return 6; }
+            catch (e) { trace.push(e); return 6; }
             finally { try { yield* [7]; } finally { trace.push('outer'); } }
         }
         const s = g(sync());
@@ -486,7 +486,7 @@ async fn main() {
             try {
                 try { for await (const item of [Promise.reject('item')]) yield item; }
                 finally { yield 'cleanup'; }
-            } catch (e) { yield e.value; }
+            } catch (e) { yield e; }
             try { for (const item of unsupported()) yield item; }
             catch (e) { yield e.kind; }
             try { for await (const item of Promise.resolve([1])) yield item; }
@@ -557,7 +557,7 @@ async fn main() {
         async function* child() { try { yield 1; yield 2; } finally { trace.push('close'); } }
         async function* outer(source) {
             try { for await (const item of source) yield item; }
-            catch (e) { yield e.value; }
+            catch (e) { yield e; }
             finally { trace.push('outer'); }
         }
         const a = outer(child()), b = outer(child()), c = outer(child());
@@ -678,7 +678,7 @@ async fn main() {
         values.push((await closing).value, (await queued).done, chain.next().done, leaf1.next().done);
         const leaf2 = leaf(), other = g(leaf2);
         await other.next();
-        try { await other.throw('abrupt'); } catch (e) { values.push(e.value); }
+        try { await other.throw('abrupt'); } catch (e) { values.push(e); }
         values.push(leaf2.next().done, (await other.next()).done);
         const blocked = Promise.withResolvers(), entered = Promise.withResolvers();
         async function* looping() { entered.resolve(); yield* [blocked.promise, 9]; yield 4; }
@@ -734,10 +734,10 @@ async fn main() {
     }
 
     let catch_delegate = r#"
-        function* child() { try { yield 1; } catch (e) { throw e.value + ':child'; } }
+        function* child() { try { yield 1; } catch (e) { throw e + ':child'; } }
         async function* relay(source) {
             try { const result = yield* source; yield result; }
-            catch (e) { yield (suspend(), e.value + ':outer'); }
+            catch (e) { yield (suspend(), e + ':outer'); }
         }
         const it = relay(child()), a = it.next(), b = it.throw('failure'), c = it.next();
         return [(await a).value, (await b).value, (await c).done];
@@ -752,7 +752,7 @@ async fn main() {
         async function* g() { yield suspend(); yield 'wrong'; }
         const it = g(), a = it.next(), b = it.return(6), c = it.throw('reason'), d = it.next();
         let reason;
-        try { await c; } catch (e) { reason = e.value; }
+        try { await c; } catch (e) { reason = e; }
         return [(await a).value, (await b).value, reason, (await d).done];
     "#;
     let bytes = suspended(start_durable(queued, host.clone(), limits.clone(), cancel()).await);
@@ -828,11 +828,11 @@ async fn main() {
         for await (const n of items(chain)) { values.push(n); break; }
         values.push(child.next().done, chain.next().done);
         const bad = leaf(Promise.reject('item'), 0), badChain = relay(bad);
-        try { await items(badChain).next(); } catch (e) { values.push(e.value); }
+        try { await items(badChain).next(); } catch (e) { values.push(e); }
         values.push(bad.next().done, badChain.next().done);
         function* ending(end) { return end; }
         try { for await (const n of items(ending(Promise.reject('end')))) values.push(n); }
-        catch (e) { values.push(e.value); }
+        catch (e) { values.push(e); }
         const asyncChild = items([99]);
         values.push((await items(asyncChild).next()).value);
         values.push((await asyncChild.next()).value);

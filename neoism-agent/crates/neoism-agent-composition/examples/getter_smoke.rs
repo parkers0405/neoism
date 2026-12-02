@@ -45,7 +45,7 @@ async fn main() {
     let DurableOutcome::Finished(r) = result else { panic!("getter replayed") };
     assert!(r.ok, "{:?}", r.error);
     assert_eq!(r.value, json!([17,1]));
-    let source = "let calls=0; const o={ get x(){ calls++; suspend(); throw 'after'; } }; try { o.x; } catch(e){ return [calls,e.value]; }";
+    let source = "let calls=0; const o={ get x(){ calls++; suspend(); throw 'after'; } }; try { o.x; } catch(e){ return [calls,e]; }";
     let DurableOutcome::Suspended(bytes) = start_durable(source, host.clone(), limits.clone(), cancel()).await else { panic!("expected pause before throw") };
     let DurableOutcome::Finished(r) = resume_durable_with_value(&bytes, &Value::Null, host.clone(), limits.clone(), cancel()).await else { panic!("replayed throwing getter") };
     assert_eq!(r.value, json!([1,"after"]), "{:?}", r.error);
@@ -76,7 +76,7 @@ async fn main() {
     }
     let DurableOutcome::Finished(r) = outcome else { panic!("setter replayed") };
     assert_eq!(r.value,json!([true,true,1,1,"undefined"]),"{:?}",r.error);
-    let source = "let n=0; const o={set x(v){n++; suspend(); throw v;}}; try{o.x=9;}catch(e){return [n,e.value];}";
+    let source = "let n=0; const o={set x(v){n++; suspend(); throw v;}}; try{o.x=9;}catch(e){return [n,e];}";
     let DurableOutcome::Suspended(bytes) = start_durable(source,host.clone(),limits.clone(),cancel()).await else { panic!("missing setter pause") };
     let DurableOutcome::Finished(r) = resume_durable_with_value(&bytes,&Value::Null,host.clone(),limits.clone(),cancel()).await else { panic!("setter replayed") };
     assert_eq!(r.value,json!([1,9]),"{:?}",r.error);
@@ -109,9 +109,9 @@ async fn main() {
         const o={get x(){trace+='g';throw 1;},set x(v){trace+='s';}};
         const p={get x(){trace+='p';return 2;},set x(v){trace+='s';throw 3;}};
         function rhs(){trace+='r';throw 2;}
-        try{o.x+=rhs();}catch(e){trace+=e.value;}
-        try{p.x*=rhs();}catch(e){trace+=e.value;}
-        try{p.x++;}catch(e){trace+=e.value;}
+        try{o.x+=rhs();}catch(e){trace+=e;}
+        try{p.x*=rhs();}catch(e){trace+=e;}
+        try{p.x++;}catch(e){trace+=e;}
         return trace;
     "#;
     let r = execute(source,host.clone(),limits.clone(),cancel()).await;

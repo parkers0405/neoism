@@ -88,7 +88,7 @@ async fn finally_case(host: &Arc<NoHost>, limits: &Limits) {
         }
         const values = [];
         try { for await (const value of g()) values.push(value); }
-        catch (e) { values.push(e.value); }
+        catch (e) { values.push(e); }
         return values;
     "#;
     let mut bytes = suspended(start_durable(loop_owner, host.clone(), limits.clone(), cancel()).await);
@@ -161,7 +161,7 @@ async fn sync_finally_case(host: &Arc<NoHost>, limits: &Limits) {
         }
         function* caught() {
             try { try { const sent = yield 6; } finally { yield 7; } }
-            catch (e) { return e.value; }
+            catch (e) { return e; }
         }
         const raw = Promise.resolve(8), it = g(raw), early = g(9), asyncLoop = g(9), t = caught();
         const values = [it.next().value, it.return(raw).value, it.next().value, it.next().value === raw, it.next().done];
@@ -254,7 +254,7 @@ async fn async_for_of_case(host: &Arc<NoHost>, limits: &Limits) {
             try { for (const x of Promise.resolve([1])) yield x; }
             catch (error) { yield error.kind; }
             try { for (const x of await Promise.reject('no source')) yield x; }
-            catch (error) { yield error.value; }
+            catch (error) { yield error; }
         }
         const it = g();
         return [(await it.next()).value, (await it.next()).value, (await it.next()).done];
@@ -287,7 +287,7 @@ async fn omitted_binding_case(host: &Arc<NoHost>, limits: &Limits) {
             try { throw 'outer'; } catch (error) {
                 try { const sent = yield 1; }
                 catch {
-                    yield (trace.push(error.value), suspend());
+                    yield (trace.push(error), suspend());
                     return 'caught';
                 } finally { yield (trace.push('finally'), suspend()); }
             }
@@ -353,11 +353,11 @@ async fn main() {
                 const unbound = yield (trace.push('protected'), suspend());
                 trace.push('wrong');
             } catch (error) {
-                trace.push(error.value === reason);
+                trace.push(error === reason);
                 yield (trace.push('handler'), suspend());
             }
             try { yield (trace.push('rejecting'), Promise.reject('rejected')); }
-            catch (error) { return error.value; }
+            catch (error) { return error; }
         }
         const it = g(), first = it.next(), second = it.throw(reason), third = it.next();
         return [(await first).value, (await second).value, (await third).value, trace];
@@ -379,7 +379,7 @@ async fn main() {
         const trace = [];
         async function* g() {
             try { yield (trace.push('once'), suspend(), Promise.reject('operand')); }
-            catch (error) { yield error.value; }
+            catch (error) { yield error; }
         }
         for await (const item of g()) trace.push(item);
         return trace;
@@ -395,8 +395,8 @@ async fn main() {
             catch (error) { yield error.kind; }
         }
         const out = [], unstarted = g(false), active = g(true), returning = g(false);
-        try { await unstarted.throw('early'); } catch (e) { out.push(e.value); }
-        try { await unstarted.throw('closed'); } catch (e) { out.push(e.value); }
+        try { await unstarted.throw('early'); } catch (e) { out.push(e); }
+        try { await unstarted.throw('closed'); } catch (e) { out.push(e); }
         out.push((await active.next()).value);
         out.push((await active.throw('delegate')).value);
         out.push((await active.next()).done);

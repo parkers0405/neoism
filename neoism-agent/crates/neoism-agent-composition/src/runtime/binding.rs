@@ -409,6 +409,7 @@ impl<'a> Walk<'a> {
 
 fn valid_member_reference(reference: &Reference, state: &State) -> bool {
     match reference {
+        Reference::Symbol(id,_) => *id < state.objects.len(),
         Reference::ArrayLength(id) => *id < state.arrays.len(),
         Reference::Array(id, index) => *id < state.arrays.len() && *index < u32::MAX as usize,
         Reference::Object(id, key) => state.objects.get(*id).is_some() && !blocked(key) && key.len() <= state.allocated,

@@ -49,6 +49,7 @@ impl State {
             self.check_delete("object", id, key)?;
             self.clear_attrs(id,key);
             self.objects[id].remove(key);
+            if let Some(order)=self.literal_order.get_mut(&id){order.retain(|k|k!=key);}
             if let Some(names) = self.getters.get_mut(&id) { names.remove(key); }
         }
         Ok(())
@@ -96,7 +97,7 @@ impl Engine {
         let result = match v {
             V::Object(_) | V::GetterRecord(_) => {
                 let fields = s.objects[id].len();
-                let symbols = s.iterator_methods.contains_key(&id) || s.async_iterator_methods.contains_key(&id);
+                let symbols = s.iterator_methods.contains_key(&id) || s.async_iterator_methods.contains_key(&id) || s.symbol_records.contains_key(&id);
                 self.charge_steps(&mut s,0,0,fields as u64)?;
                 !symbols && s.objects[id].keys().all(|k| { let a=s.attrs(id,k); !a.configurable && (!frozen || !a.writable || s.getters.get(&id).is_some_and(|g| g.contains(k))) })
             }

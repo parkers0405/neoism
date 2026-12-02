@@ -140,7 +140,7 @@ async fn caught_error_text_keeps_json_origin_and_primitive_coercion() {
     assert_eq!(host.calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         value(run("try{throw 'x';}catch(e){console.log(e);return String(e);}").await),
-        json!("throw: x")
+        json!("x")
     );
 }
 #[tokio::test]

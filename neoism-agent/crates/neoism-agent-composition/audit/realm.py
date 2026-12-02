@@ -51,8 +51,9 @@ def classification(owner, key):
     if (owner, key) == ('Array.prototype', 'toLocaleString') or (
             owner == 'Date.prototype' and key in ('toLocaleString', 'toLocaleDateString', 'toLocaleTimeString')):
         return 'implemented', 'examples/fixtures/reference_date_array_locale.js (fixed default zone UTC)'
-    if (owner, key) == ('Object', 'getOwnPropertySymbols') or (
-            owner == 'Date.prototype' and key in ('getYear', 'setYear')):
+    if (owner, key) == ('Object', 'getOwnPropertySymbols'):
+        return 'implemented', 'examples/iterator_symbol_smoke.rs (own VM symbol slots, identity and ordering)'
+    if owner == 'Date.prototype' and key in ('getYear', 'setYear'):
         return MISSING, 'src/members.rs::{allowed,builtin_member,array_method}'
     if (owner, key) in {('Array', 'isArray'), ('Array', 'of'), ('Number', 'isFinite')}:
         return 'implemented', 'src/runtime.rs (Array.isArray / Array.of / Number.isFinite dispatch)'

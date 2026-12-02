@@ -471,10 +471,17 @@ impl Engine {
         })
     }
 
-    pub(super) fn codec_member(&self, id: usize, key: String) -> R<V> {
+    pub(super) fn codec_member(&self, id: usize, key: String, callee: bool) -> R<V> {
         let mut state = self.state.lock().unwrap();
         let entry = state.byte_codecs.0.get(id).ok_or_else(invalid_handle)?;
         if entry.has_method(&key) {
+            if !callee && key == "values" {
+                // Extraction carries a family identity only, never a heap id. A
+                // pending direct call instead retains the validated Method below.
+                let family = state.byte_codecs.wide(id).map_or("Uint8Array", |k| k.name());
+                self.admit(&mut state, family.len() + "#typed-values:".len())?;
+                return Ok(V::Builtin(format!("#typed-values:{family}")));
+            }
             self.admit(&mut state, key.len() + std::mem::size_of::<V>())?;
             return Ok(V::Method(Box::new(V::ByteCodec(id)), key));
         }

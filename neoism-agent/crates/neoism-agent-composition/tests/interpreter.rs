@@ -282,8 +282,8 @@ async fn sillyscript_resumes_mid_template_without_replaying_effects_or_coercions
     let host = Arc::new(Host::default());
     let limits = Limits::default();
     let cancel = Arc::new(AtomicBool::new(false));
-    let source = "try { throw 'original'; } catch (e) {
-        return `a=${await tools.test.echo(6)}, b=${e}, resumed=${suspend()}, changed=${e.message = 'updated'}, c=${await tools.test.echo(9)}`;
+    let source = "try { throw {message:'original'}; } catch (e) {
+        return `a=${await tools.test.echo(6)}, b=${e.message}, resumed=${suspend()}, changed=${e.message = 'updated'}, c=${await tools.test.echo(9)}`;
     }";
     let DurableOutcome::Suspended(bytes) = start_durable(source, host.clone(), limits.clone(), cancel.clone()).await
     else { panic!("expected suspension inside the template") };
@@ -292,7 +292,7 @@ async fn sillyscript_resumes_mid_template_without_replaying_effects_or_coercions
     let DurableOutcome::Finished(result) = resume_durable_with_value(&bytes, &json!(7), resumed.clone(), limits, cancel).await
     else { panic!("expected the template to finish") };
     assert_eq!(result.tool_calls.len(), 2);
-    assert_eq!(value(result), json!("a=6, b=throw: original, resumed=7, changed=updated, c=9"));
+    assert_eq!(value(result), json!("a=6, b=original, resumed=7, changed=updated, c=9"));
     assert_eq!(resumed.started.load(Ordering::SeqCst), 1);
 }
 
@@ -574,7 +574,7 @@ async fn computed_bindings_use_the_common_walker_and_reject_converted_prototype_
         for (let {['i']: i} = {i: 0}; i < 2; i++) values.push(() => i);
         const result = values.map(f => f());
         for (const {['n']: n} of [{n: 2}]) result.push(read('n', {n}));
-        try { throw 'oops'; } catch ({['message']: message, ...rest}) {
+        try { throw {message:'oops', kind:'custom'}; } catch ({['message']: message, ...rest}) {
             result.push(message, rest.kind);
         }
         let defaults = 0;
@@ -582,7 +582,7 @@ async fn computed_bindings_use_the_common_walker_and_reject_converted_prototype_
         catch ({kind}) { result.push(kind, defaults); }
         return result;
     "#;
-    assert_eq!(value(run(source).await), json!([0, 1, 2, "oops", "throw", "security", 0]));
+    assert_eq!(value(run(source).await), json!([0, 1, 2, "oops", "custom", "security", 0]));
 }
 
 #[tokio::test]
@@ -737,8 +737,8 @@ async fn computed_object_key_and_partial_literal_survive_value_suspension() {
     let source = r#"
         const defaults = {copied: 1, later: 0};
         let reads = 0;
-        const key = (error) => { reads++; return error; };
-        try { throw 'before'; } catch (error) {
+        const key = (error) => { reads++; return error.message; };
+        try { throw {message:'before'}; } catch (error) {
             const change = () => {
                 error.message = 'after';
                 defaults.copied = 9;
@@ -754,7 +754,7 @@ async fn computed_object_key_and_partial_literal_survive_value_suspension() {
     else { panic!("expected suspension in the computed property's value") };
     let DurableOutcome::Finished(result) = resume_durable_with_value(&bytes, &json!(7), host, limits, cancel).await
     else { panic!("expected the object literal to finish") };
-    assert_eq!(value(result), json!({"copied": 1, "throw: before": 7, "true": 4, "later": 5, "reads": 1}));
+    assert_eq!(value(result), json!({"copied": 1, "before": 7, "true": 4, "later": 5, "reads": 1}));
 }
 
 #[tokio::test]
@@ -899,7 +899,7 @@ async fn sillyscript_resumes_loop_and_catch_without_repeating_completed_calls() 
             }
         } catch (error) {
             suspend();
-            return [total, error.message, closures.map(f => f())];
+            return [total, error, closures.map(f => f())];
         }";
     let DurableOutcome::Suspended(mut bytes) = start_durable(code, host.clone(), limits.clone(), cancel.clone()).await
     else { panic!("expected initial suspension") };
@@ -936,9 +936,9 @@ async fn destructured_catch_rejects_unsafe_patterns_and_invalid_defaults_before_
 }
 
 #[tokio::test]
-async fn destructured_catch_uses_the_diagnostic_and_const_catch_scope() {
+async fn destructured_catch_uses_the_payload_and_const_catch_scope() {
     let source = "let text = 'outer'; let captured;
-try { throw 'oops'; } catch ({message: text, line, column, ...rest}) {
+try { throw {message:'oops', line:2, column:7, extra:true}; } catch ({message: text, line, column, ...rest}) {
     let assigned;
     try { text = 'changed'; } catch ({kind}) { assigned = kind; }
     captured = () => [text, line, column, rest, String(rest), assigned];
@@ -949,7 +949,7 @@ return [text, captured()];";
         source, Arc::new(Host::default()), Limits::default(), Arc::new(AtomicBool::new(false)),
     ).await else { panic!("expected completion") };
     for result in [ordinary, durable] {
-        assert_eq!(value(result), json!(["outer", ["oops", 2, 7, {"kind": "throw", "value": "oops"}, "[object Object]", "binding"]]));
+        assert_eq!(value(result), json!(["outer", ["oops", 2, 7, {"extra": true}, "[object Object]", "binding"]]));
     }
 }
 
@@ -957,7 +957,7 @@ return [text, captured()];";
 async fn destructured_catch_resumes_nested_defaults_without_replay() {
     let source = r#"
         const mark = (text) => { console.log(text); return 1; };
-        try { console.log('try'); throw 'oops'; }
+        try { console.log('try'); throw {message:'oops', extra:7}; }
         catch ({message, line, column, rows: [first = mark(message) + suspend(), , ...tail] = [undefined, 1, 2, 3],
                 next = first + suspend(), ...rest}) {
             console.log('body');
@@ -979,7 +979,7 @@ async fn destructured_catch_resumes_nested_defaults_without_replay() {
         let DurableOutcome::Finished(result) = resume_durable_with_value(&bytes, &json!(20), host, limits, cancel).await
         else { panic!("expected completion") };
         assert_eq!(result.logs, logs);
-        assert_eq!(value(result), json!(["oops", 11, [2, 3], 31, {"kind": "throw", "value": "oops"}]));
+        assert_eq!(value(result), json!(["oops", 11, [2, 3], 31, {"extra": 7}]));
     }
 }
 
@@ -1003,9 +1003,9 @@ async fn destructured_catch_faults_leave_the_handler_and_unwind_finally() {
     }
 
     let source = r#"
-        const fail = () => { throw 'replacement'; };
+        const fail = () => { throw {message:'replacement', kind:'custom'}; };
         try {
-            try { throw 'original'; }
+            try { throw {}; }
             catch ({missing = suspend() + fail()}) { console.log('body'); }
             finally { console.log('cleanup'); suspend(); }
         } catch ({message, kind}) { return [message, kind]; }
@@ -1017,7 +1017,7 @@ async fn destructured_catch_faults_leave_the_handler_and_unwind_finally() {
     let DurableOutcome::Finished(result) = resume_durable(&bytes, host, limits, cancel).await
     else { panic!("expected outer catch to finish") };
     assert_eq!(result.logs, ["cleanup"]);
-    assert_eq!(value(result), json!(["replacement", "throw"]));
+    assert_eq!(value(result), json!(["replacement", "custom"]));
 }
 
 #[tokio::test]
@@ -1025,7 +1025,7 @@ async fn destructured_catch_skips_handler_and_cleanup_after_fatal_default_fault(
     let source = r#"
         const burn = () => { while (true) {} };
         try {
-            try { throw 'original'; }
+            try { throw {}; }
             catch ({missing = suspend() + burn()}) { console.log('body'); }
             finally { console.log('cleanup'); }
         } catch { console.log('outer catch'); }
@@ -1048,7 +1048,7 @@ async fn finally_uses_its_own_scope_and_abrupt_cleanup_overrides_prior_completio
         const events = [];
         function preserve() {
             try { throw 'try'; }
-            catch (error) { events.push(error.message); return 7; }
+            catch (error) { events.push(error); return 7; }
             finally { const error = 'cleanup'; events.push(error); }
         }
         function replaceThrow() {
@@ -1060,7 +1060,7 @@ async fn finally_uses_its_own_scope_and_abrupt_cleanup_overrides_prior_completio
         for (const i of [1, 2]) {
             try { break; } finally { events.push(i); continue; }
         }
-        try { replaceReturn(); } catch (error) { events.push(error.message); }
+        try { replaceReturn(); } catch (error) { events.push(error); }
         try {} finally { events.push('normal'); }
         return [preserve(), replaceThrow(), events];
     "#).await;
@@ -1108,7 +1108,7 @@ async fn finally_resumes_once_with_the_original_return_reference() {
 #[tokio::test]
 async fn finally_checkpoints_preserve_throw_break_and_continue_and_can_override() {
     let cases = [
-        ("try { try { throw 'original'; } finally { suspend(); } } catch (e) { return [e.kind, e.message]; }", false, json!(["throw", "original"])),
+        ("try { try { throw 'original'; } finally { suspend(); } } catch (e) { return e; }", false, json!("original")),
         ("let n = 0; for (const i of [1, 2]) { try { break; } finally { n += i; suspend(); } n += 10; } return n;", false, json!(1)),
         ("let n = 0; for (const i of [1]) { try { continue; } finally { n += i; suspend(); } n += 10; } return n;", false, json!(1)),
         ("try { throw 'caught'; } catch { suspend(); return 1; } finally { suspend(); return 2; }", true, json!(2)),
@@ -1200,7 +1200,7 @@ async fn for_await_of_awaits_items_before_binding_in_both_modes() {
         let caught;
         const trace = [];
         try { for await (assigned of [reject(), 50]) trace.push('body'); }
-        catch (error) { caught = error.message; }
+        catch (error) { caught = error; }
         finally { trace.push('finally'); }
         let nonArray;
         try { for await (const n of item([1])) trace.push(n); }
@@ -1514,14 +1514,14 @@ async fn delete_removes_only_own_properties_and_preserves_guards() {
         const blocked = remove(alias, 'proto' + 'type');
         const array = remove(root.items, '0');
         const capability = remove(Math, 'abs');
-        try { throw 'original'; } catch (err) {
+        try { throw {message:'original'}; } catch (err) {
             return [present, removed, absent, 'drop' in alias, alias, trace,
                     blocked, array, root.items, capability, remove(err, 'message'), String(err)];
         }
     "#;
     assert_eq!(value(run(code).await), json!([
         true, true, true, false, {"keep": 3}, ["base", "key"],
-        "security", "unsupported", [4], "security", "unsupported", "throw: original"
+        "security", "unsupported", [4], "security", true, "[object Object]"
     ]));
 }
 
@@ -1647,7 +1647,7 @@ async fn sillyscript_resumes_nested_bound_array_callback_and_propagates_its_thro
         function second(x) { trace.push(x + 10); throw suspend(); }
         function unreachable(x) { trace.push(x + 100); return x; }
         try { return [first, second, unreachable].map(inner); }
-        catch (error) { return [error.message, trace]; }";
+        catch (error) { return [error, trace]; }";
     let outcome = start_durable(source, host.clone(), limits.clone(), cancel.clone()).await;
     let DurableOutcome::Suspended(bytes) = outcome else { panic!("expected a nested callback checkpoint") };
     let outcome = resume_durable_with_value(&bytes, &json!("stop"), host, limits, cancel).await;
@@ -1705,7 +1705,7 @@ async fn discovery_and_errors() {
     assert_eq!(r[0]["status"], "fulfilled");
     assert_eq!(r[1]["status"], "rejected");
     assert_eq!(
-        value(run("try {throw 'ouch';}catch(e){return e.message;}").await),
+        value(run("try {throw 'ouch';}catch(e){return e;}").await),
         json!("ouch")
     );
     assert!(!run("return tools.test.unavailable({});").await.ok);

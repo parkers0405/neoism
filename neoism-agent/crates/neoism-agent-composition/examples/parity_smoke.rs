@@ -122,7 +122,7 @@ async fn main() {
                 a.reduceRight((n, x) => 10 * n + x, 3), output === undefined, trace, outOfRange,
                 previous, next, keys, ' a '.trimStart(), ' a '.trimEnd(), yielded, cursor.next().done,
                 Array.isArray(yielded), Array.isArray({length: 0}), Array.of(3),
-                adopted !== work, await adopted, await rejected.catch(e => e.value), await wrapped,
+                adopted !== work, await adopted, await rejected.catch(e => e), await wrapped,
                 [1, [2, [3]]].flat(2), [[4]].flat(0), a.toSpliced(-2, 1, 8, 9),
                 a.toSpliced(1), a.toSpliced(1, undefined, 4), a.toSpliced(),
                 'x'.padStart(4, 'ab'), 'x'.padEnd(3), '\uFEFFx '.trimLeft(), ' x '.trimRight(),

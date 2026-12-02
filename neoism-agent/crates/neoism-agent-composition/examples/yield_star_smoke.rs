@@ -102,7 +102,7 @@ async fn main() {
         const first = outer.next().value;
         suspend();
         let reason;
-        try { stop('closed'); } catch (error) { reason = error.value; }
+        try { stop('closed'); } catch (error) { reason = error; }
         return [first, reason, outer.next().done, child.next().done];
     "#;
     let DurableOutcome::Suspended(snapshot) = start_durable(terminate, host.clone(), limits.clone(), cancel()).await else {
@@ -130,7 +130,7 @@ async fn main() {
         }
         const throwing = relay(leaf());
         out.push(throwing.next().value);
-        try { throwing.next(); } catch (e) { out.push(e.value); }
+        try { throwing.next(); } catch (e) { out.push(e); }
         out.push(throwing.next().done);
         const untouched = leaf();
         function* dormant() { yield 5; yield* untouched; }

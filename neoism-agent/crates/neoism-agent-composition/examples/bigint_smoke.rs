@@ -83,8 +83,8 @@ async fn main() {
         try {
             try { throw -42n; }
             finally { suspend(); }
-        } catch (error) { caught = error.value; }
-        const reason = (await Promise.allSettled([rejected]))[0].value;
+        } catch (error) { caught = error; }
+        const reason = (await Promise.allSettled([rejected]))[0].reason;
         return [caught === -42n, reason === 9007199254740993n];
     "#;
     let DurableOutcome::Suspended(payload_checkpoint) = start_durable(payloads, host.clone(), limits.clone(), cancel.clone()).await else {

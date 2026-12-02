@@ -316,6 +316,11 @@ impl Engine {
             return Ok(s.objects[holder][key].clone());
         }
         let inherited = self.inherited(&s, id, key);
+        if inherited.is_none() && s.default_record_method(id,key) {
+            drop(s);
+            self.reserve(key.len()+16)?;
+            return Ok(V::Builtin(format!("#record:{key}")));
+        }
         Ok(inherited.unwrap_or(V::Undefined))
     }
     pub(super) fn receiver_env(&self, captured: usize, receiver: V) -> R<usize> {
@@ -326,6 +331,11 @@ impl Engine {
 
     // Resolve before arguments run; extracting the member returns the shared closure.
     pub(super) fn class_member(&self, receiver: V, key: String, callee: bool) -> R<V> {
+        if callee && key == "values" {
+            if let V::ByteCodec(id) = receiver {
+                return self.codec_member(id, key, true);
+            }
+        }
         if !callee && crate::members::iterator_helper(&key) && self.is_iterator_instance(&receiver) {
             self.reserve(key.len() + 24)?;
             return Ok(V::Builtin(format!("#iterator:unbound:{key}")));
@@ -353,6 +363,14 @@ impl Engine {
             return self.member(receiver, key);
         }
         let value = self.member(receiver.clone(), key.clone())?;
+        if matches!(receiver,V::Object(_) | V::GetterRecord(_)) {
+            if let V::Builtin(n)=&value {
+                if let Some(k)=n.strip_prefix("#record:").filter(|k| realm_surface::record_method(k)) {
+                    self.reserve(k.len()+64)?;
+                    return Ok(V::Method(Box::new(receiver),k.to_owned()));
+                }
+            }
+        }
         if matches!(receiver, V::Function(..)) && matches!(&value, V::Builtin(n) if n.starts_with("#fn:")) {
             self.reserve(64)?;
             return Ok(V::Method(Box::new(receiver), key));

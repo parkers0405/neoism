@@ -35,6 +35,16 @@ pub(super) struct Cursor {
     projection: Projection,
     // Reaching the last slot isn't exhaustion until a pull observes no item.
     position: Option<usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) delegate_waits: BTreeMap<usize, DelegateWait>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DelegateWait {
+    pub(super) pull: Option<usize>,
+    pub(super) index: usize,
+    pub(super) promise: usize,
 }
 
 impl Cursor {
@@ -355,7 +365,7 @@ impl Heap {
                         Target::Params(_) | Target::Bytes { .. } | Target::Regex { .. } => return Some(1),
                     },
                     V::Method(receiver, name) if matches!(receiver.as_ref(), V::CollectionIterator(_)) => {
-                        if !crate::members::allowed(Receiver::CollectionIterator, name) { return None; }
+                        if name != realm_surface::SELF && !crate::members::allowed(Receiver::CollectionIterator, name) { return None; }
                         return self.visit(receiver, depth);
                     }
                     V::Method(receiver, name) if matches!(receiver.as_ref(), V::Collection(_)) => {
@@ -740,7 +750,7 @@ impl Engine {
     fn new_cursor(&self, state: &mut State, target: Target, projection: Projection) -> R<usize> {
         self.admit(state, ITERATOR_BYTES)?;
         let id = state.collection_iterators.len();
-        state.collection_iterators.push(Cursor { target, projection, position: Some(0) });
+        state.collection_iterators.push(Cursor { target, projection, position: Some(0), delegate_waits: BTreeMap::new() });
         Ok(id)
     }
 
@@ -803,12 +813,13 @@ impl Engine {
     pub(super) fn collection_iterator_advance(&self, id: usize, depth: usize) -> R<Option<V>> {
         self.step(0, depth)?;
         let mut state = self.state.lock().unwrap();
-        let cursor = state.collection_iterators.get(id).ok_or_else(bad_handle)?.clone();
+        let cursor = state.collection_iterators.get(id).ok_or_else(bad_handle)?;
         let Some(mut position) = cursor.position else { return Ok(None); };
-        let item = match cursor.target {
-            Target::Collection(id) => self.collection_pull(&mut state, id, &mut position, cursor.projection, depth)?,
+        let projection = cursor.projection;
+        let item = match cursor.target.clone() {
+            Target::Collection(id) => self.collection_pull(&mut state, id, &mut position, projection, depth)?,
             Target::Params(id) => {
-                let item = self.params_pull(&mut state, id, position, cursor.projection, depth)?;
+                let item = self.params_pull(&mut state, id, position, projection, depth)?;
                 position += usize::from(item.is_some());
                 item
             }
@@ -818,7 +829,7 @@ impl Engine {
                     let key = V::Num(position as f64);
                     let value = V::Num(byte);
                     position += 1;
-                    match cursor.projection {
+                    match projection {
                         Projection::Keys => (key, None),
                         Projection::Values => (value, None),
                         Projection::Entries => (key, Some(value)),
@@ -829,7 +840,7 @@ impl Engine {
                 state.arrays.get(array).ok_or_else(bad_handle)?.get(position).map(|value| {
                     let key = V::Num(position as f64);
                     position += 1;
-                    match cursor.projection {
+                    match projection {
                         Projection::Keys => (key, None),
                         Projection::Values => (value.clone(), None),
                         Projection::Entries => (key, Some(value.clone())),

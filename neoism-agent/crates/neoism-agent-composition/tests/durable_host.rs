@@ -377,7 +377,7 @@ async fn queued_first_dispatch_uses_original_input_and_current_host_mode_and_per
         initial.clone(), limits.clone(), cancel(),
     ).await);
     let saved: Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(saved["format"].as_str().unwrap().ends_with("/8"));
+    assert!(saved["format"].as_str().unwrap().ends_with("/8+raw-reasons"));
     assert_eq!(saved["heap"]["promises"][0]["Queued"]["record"], 0);
     assert_eq!(initial.ordinary.load(Ordering::Relaxed), 0);
     assert!(initial.attempts.lock().unwrap().is_empty());

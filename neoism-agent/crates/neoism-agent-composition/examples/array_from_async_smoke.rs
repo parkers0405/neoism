@@ -76,8 +76,8 @@ async fn main() {
         const thenable = {then: () => trace.push('unexpected')};
         return [await mapped, trace, await consumed, cursor.next().done,
                 await copied, await from('a😀'), await from(new Map([['a', 1]])),
-                await failed.catch(e => e.value === payload),
-                await badInput.catch(e => e.value === rejected),
+                await failed.catch(e => e === payload),
+                await badInput.catch(e => e === rejected),
                 await noMapper.catch(e => e.kind), await noSource.catch(e => e.kind),
                 (await from([thenable]))[0] === thenable, await from([])];
     "#;
@@ -118,8 +118,8 @@ async fn main() {
         const rejection = Promise.reject(payload);
         function* rejected() { yield rejection; yield 900; }
         const delegate = inner(), closing = outer(delegate), badInput = rejected();
-        const failed = await Array.fromAsync(closing, () => Promise.reject(payload)).catch(e => e.value === payload);
-        const inputFailed = await Array.fromAsync(badInput).catch(e => e.value === payload);
+        const failed = await Array.fromAsync(closing, () => Promise.reject(payload)).catch(e => e === payload);
+        const inputFailed = await Array.fromAsync(badInput).catch(e => e === payload);
         const intact = inner();
         const badMapper = await Array.fromAsync(intact, 0).catch(e => e.kind);
         const start = Promise.withResolvers();
@@ -145,12 +145,12 @@ async fn main() {
         async function* rejectedReturn() { yield 1; return Promise.reject(payload); }
         async function* closeAsync() { yield 1; yield 900; }
         const raised = rejectedReturn(), closed = closeAsync();
-        const pullFailed = await Array.fromAsync(raised).catch(e => e.value === payload);
-        const mapFailed = await Array.fromAsync(closed, () => { throw payload; }).catch(e => e.value === payload);
+        const pullFailed = await Array.fromAsync(raised).catch(e => e === payload);
+        const mapFailed = await Array.fromAsync(closed, () => { throw payload; }).catch(e => e === payload);
         const pending = Promise.withResolvers();
         async function* shared() { yield 1; yield pending.promise; yield 3; }
         const alias = shared();
-        const failedWithAlias = Array.fromAsync(alias, () => { throw payload; }).catch(e => e.value === payload);
+        const failedWithAlias = Array.fromAsync(alias, () => { throw payload; }).catch(e => e === payload);
         const aliasPull = alias.next();
         const aliasFailure = await failedWithAlias;
         pending.resolve(2);

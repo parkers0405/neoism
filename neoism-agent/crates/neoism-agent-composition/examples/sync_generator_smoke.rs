@@ -150,7 +150,7 @@ async fn main() {
         "for (let i = 0; i < 1; i += probe()) yield i;",
         "for (let i = 0; [0][probe()]; i++) yield i;",
         "for (const i of probe()) yield i;",
-        "for (const [i] of [[0]]) yield i;",
+        "for (const [i = Math.abs(0)] of [[]]) yield i;",
         "let i; for (i of [0]) yield i;",
         "for (var i of [0]) yield i;",
         "for (const i in [0]) yield i;",

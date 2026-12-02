@@ -247,6 +247,11 @@ impl Iteration {
                     Value::Bool(b) => Output::Bool(b),
                     Value::Number(n) => Output::Number(n.as_f64().unwrap()),
                     Value::String(s) => { engine.reserve(s.len())?; Output::String(s) }
+                    Value::Object(entries) if matches!(value, V::ScriptError(_)) => {
+                        Output::Object(entries.into_iter().map(|(k, v)| match v {
+                            Value::String(s) => (k, Output::String(s)), _ => unreachable!("Error projection contains only text"),
+                        }).collect())
+                    }
                     _ => unreachable!(),
                 })
             }

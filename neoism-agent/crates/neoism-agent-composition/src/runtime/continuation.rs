@@ -60,6 +60,7 @@ impl<'a> Program<'a> {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) enum Frame {
+    ScriptLoop { id: usize, env: usize, depth: usize, phase: script_iterator::Phase, pending: Option<ScriptPending>, close: Option<R<Flow>> },
     List { id: usize, next: usize, env: usize, depth: usize },
     Loop { id: usize, initial: usize, env: usize, depth: usize, items: Option<usize>, index: usize },
     Catch { id: usize, env: usize, depth: usize },
@@ -107,6 +108,9 @@ pub(super) enum Frame {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub(super) enum ScriptPending { Running(Vec<Frame>), Ready(V) }
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LoopClose {
     origin: usize,
@@ -116,14 +120,19 @@ pub(super) struct LoopClose {
 impl LoopClose {
     fn valid(&self, cursor: &generator::Cursor, index: usize, program: &Program<'_>, outer: &[Frame],
         arrays: usize, objects: usize, valid_value: &dyn Fn(&V) -> bool) -> bool {
-        cursor.valid_loop_close(self.origin, index) && match &self.prior {
+        cursor.valid_loop_close(self.origin, index) && valid_close_prior(&self.prior,program,outer,arrays,objects,valid_value)
+    }
+}
+
+fn valid_close_prior(prior: &R<Flow>, program: &Program<'_>, outer: &[Frame], arrays: usize, objects: usize, valid_value: &dyn Fn(&V)->bool) -> bool {
+        match prior {
             Err(error) => !error.fatal && error.valid_payload(arrays, objects),
             Ok(Flow::Break) => true,
             Ok(Flow::Return(value)) => valid_value(value),
             Ok(Flow::BreakTo(at) | Flow::ContinueTo(at)) => outer.iter().any(|frame| {
-                let id = match (&self.prior, frame) {
+                let id = match (prior, frame) {
                     (Ok(Flow::BreakTo(_)), Frame::Label { id }) => *id,
-                    (Ok(Flow::ContinueTo(_)), Frame::Loop { id, .. } | Frame::GeneratorLoop { id, .. }
+                    (Ok(Flow::ContinueTo(_)), Frame::Loop { id, .. } | Frame::ScriptLoop { id, .. } | Frame::GeneratorLoop { id, .. }
                         | Frame::CollectionLoop { id, .. } | Frame::CollectionIteratorLoop { id, .. }) => *id,
                     _ => return false,
                 };
@@ -131,7 +140,6 @@ impl LoopClose {
             }),
             Ok(Flow::Next(_) | Flow::Continue) => false,
         }
-    }
 }
 
 fn finish_loop_close(prior: R<Flow>, result: R<()>) -> R<Flow> {
@@ -576,6 +584,20 @@ impl Operand {
         self.json_reviver.is_some() || self.json_replacer.is_some() || self.regex_replacement.is_some()
     }
 
+    fn valid_accessor(&self, objects: &[BTreeMap<String, V>], descriptors: &getters::Descriptors, scopes: &[Env], write: bool) -> bool {
+        let [V::GetterRecord(id), V::Str(key), tail @ ..] = self.values.as_slice() else { return false; };
+        if tail.len() != usize::from(write) { return false; }
+        if self.reference.is_some() || self.waiting.is_some() || self.array.is_some() || self.has_closure_callback()
+            || self.promise_try.is_some() || self.promise_executor.is_some() || self.spread.is_some() || self.assignment.is_some()
+            || !descriptors.get(id).is_some_and(|keys| keys.contains(key.as_str())) { return false; }
+        let Some((function, captured, _)) = objects.get(*id).and_then(|obj| obj.get(key.as_str())).and_then(|slot| getters::callback(slot,write)) else { return false; };
+        let Some(active) = &self.activation else { return self.completed.is_some(); };
+        let Some(Frame::List { id: 0, env, .. }) = active.frames.first() else { return false; };
+        self.completed.is_none() && scopes.get(*env).is_some_and(|scope| scope.parent == Some(captured)
+            && matches!(scope.vars.get("this"), Some((V::GetterRecord(receiver), _)) if receiver == id))
+            && bounded_json(function, MAX_CHECKPOINT_BYTES).is_ok_and(|expected| bounded_json(&active.function, expected.len()) == Ok(expected))
+    }
+
     fn exclusive_closure_callback(&self) -> bool {
         self.values.is_empty() && self.reference.is_none() && self.activation.is_none()
             && self.waiting.is_none() && self.completed.is_none() && self.array.is_none()
@@ -617,11 +639,10 @@ fn resumable_expr(stmt: &Stmt, producer: bool) -> Option<&Expr> {
 fn child(expr: &Expr, index: usize) -> Option<&Expr> {
     match &expr.kind {
         E::Array(items) | E::Sequence(items) | E::Template { substitutions: items, .. } => items.get(index),
-        E::Object(items) => items.get(index).map(|(_, value)| value),
+        E::Object(items) | E::GetterObject(items) => items.get(index).map(|(_, value)| value),
         E::SpreadArray(_) | E::SpreadObject(_) | E::ComputedObject(_) => expr.kind.draft_child(index),
-        E::Call(callee, _) | E::ChainCall(callee, _, _) | E::SpreadCall(callee, _, _) | E::Construct(callee, _) if index == 0 => Some(callee),
-        E::Construct(_, args) => args.get(index - 1),
-        E::Call(..) | E::ChainCall(..) | E::SpreadCall(..) => expr.kind.call_argument(index - 1).map(|(_, arg)| arg),
+        E::Call(callee, _) | E::ChainCall(callee, _, _) | E::SpreadCall(callee, _, _) | E::Construct(callee, _) | E::SpreadConstruct(callee, _) if index == 0 => Some(callee),
+        E::Construct(..) | E::SpreadConstruct(..) | E::Call(..) | E::ChainCall(..) | E::SpreadCall(..) => expr.kind.call_argument(index - 1).map(|(_, arg)| arg),
         E::Await(value) | E::Unary(_, value) | E::Chain(value) if index == 0 => Some(value),
         E::Assign(_, _, value) if index == 0 => Some(value),
         E::DestructureAssign(_, value) if index == 0 => Some(value),
@@ -643,7 +664,8 @@ fn member_part(target: &Expr, index: usize) -> Option<&Expr> {
 fn needs_continuation(expr: &Expr) -> bool {
     // Chain steps must return a short-circuit outcome, not the fallback
     // evaluator's already-normalized undefined.
-    expr.kind.is_chain_step() || expr.kind.is_call() || matches!(expr.kind, E::Construct(..) | E::Await(..) | E::DestructureAssign(..))
+    expr.kind.is_chain_step() || expr.kind.is_call() || expr.kind.is_construct() || matches!(expr.kind, E::Member(..) | E::Await(..) | E::DestructureAssign(..))
+        || matches!(&expr.kind, E::Assign(target,..) | E::Update(target,..) if matches!(target.kind,E::Member(..)))
         || (0..).map_while(|index| child(expr, index)).any(needs_continuation)
 }
 
@@ -678,16 +700,37 @@ fn restore_operands<'a>(
         }
         let valid_spread = match (&expr.kind, &frame.spread) {
             (E::SpreadArray(_) | E::SpreadObject(_) | E::ComputedObject(_), Some(draft)) => {
-                frame.values.is_empty() && next_child == Some(draft.next()) && draft.valid(&expr.kind)
+                frame.values.is_empty() && next_child == Some(draft.next()) && draft.valid(&expr.kind, state)
             }
-            (E::SpreadCall(..), Some(draft)) => {
-                frame.values.len() == 1 && next_child == Some(frame.next_child()) && draft.valid(&expr.kind)
+            (E::SpreadCall(..) | E::SpreadConstruct(..), Some(draft)) => {
+                frame.values.len() == 1 && next_child == Some(frame.next_child()) && draft.valid(&expr.kind, state)
             }
-            (E::SpreadCall(..), None) => frame.values.is_empty() && matches!(next_child, Some(0) | None),
+            (E::SpreadCall(..) | E::SpreadConstruct(..), None) => frame.values.is_empty() && matches!(next_child, Some(0) | None),
             (E::SpreadArray(_) | E::SpreadObject(_) | E::ComputedObject(_), None) | (_, Some(_)) => false,
             _ => true,
         };
         if !valid_spread { return None; }
+
+        // A suspended member mutation is either collecting its LHS, reading
+        // the captured accessor, evaluating the RHS, or finishing the setter.
+        // Do not let a malformed child path reinterpret a value as a reference.
+        if matches!(&expr.kind, E::Assign(t,..) | E::Update(t,..) if matches!(t.kind,E::Member(..))) {
+            if !valid_parameter_operand(frame, state, max_depth) { return None; }
+            if let Some(index) = next_child {
+                if frame.activation.is_some() || frame.completed.is_some() || frame.waiting.is_some()
+                    || frame.array.is_some() || frame.has_closure_callback() { return None; }
+                let valid = match (&expr.kind, index) {
+                    (E::Assign(_,op,_), 0) => frame.reference.is_some() && frame.values.len() == usize::from(op != "=")
+                        && !frame.values.first().is_some_and(|old| skips_assignment(op,old)),
+                    (E::Assign(..), 1 | 2) => frame.reference.is_none() && frame.values.len() == index - 1,
+                    (E::Update(..), 0 | 1) => frame.reference.is_none() && frame.values.len() == index,
+                    // Checked against the actual child and descriptor below.
+                    (E::Assign(..), 3) | (E::Update(..), 2) => true,
+                    _ => false,
+                };
+                if !valid || matches!(frame.reference,Some(Reference::Binding(..))) { return None; }
+            }
+        }
 
         let mut site = OperandSite::new(expr, depth);
         if frame.array.as_ref().is_some_and(|array| !array.iteration.valid_collection_cursor(state, array.callback.is_some())) {
@@ -703,7 +746,7 @@ fn restore_operands<'a>(
             return None;
         }
         if let Some(executor) = &frame.promise_executor {
-            if !matches!(expr.kind, E::Construct(..)) || next_child.is_some()
+            if !expr.kind.is_construct() || next_child.is_some()
                 || executor.slot >= state.promises.len() || !frame.values.is_empty()
                 || frame.reference.is_some() || frame.activation.is_some() || frame.array.is_some()
                 || frame.completed.is_some() || frame.waiting.is_some()
@@ -740,6 +783,18 @@ fn restore_operands<'a>(
                 depth += 1;
             }
             (E::DestructureAssign(..), ..) | (_, Some(_), _) => return None,
+            // A captured accessor read uses the target's ordinary member-call
+            // continuation, not another evaluation of its receiver and key.
+            (E::Assign(target, _, _), None, Some(3)) | (E::Update(target, ..), None, Some(2)) => {
+                let Reference::Object(id,key) = frame.reference.as_ref()? else { return None; };
+                let read = stack.get(level + 1)?;
+                if !frame.values.is_empty() || !matches!(target.kind,E::Member(..))
+                    || matches!(&expr.kind,E::Assign(_,op,_) if op == "=")
+                    || !matches!(read.values.as_slice(), [V::GetterRecord(receiver),V::Str(name)] if receiver == id && name.as_str() == key)
+                    || !read.valid_accessor(&state.objects,&state.getters,&state.envs,false) { return None; }
+                expr = target;
+                depth += 1;
+            }
             (_, None, Some(index)) => {
                 expr = child(expr, index)?;
                 depth += 1;
@@ -747,7 +802,10 @@ fn restore_operands<'a>(
             (_, None, None) => {
                 if level + 1 != stack.len() || !(checkpoint::is_suspend(expr)
                     || ((frame.activation.is_some() || frame.array.is_some() || frame.has_closure_callback() || frame.promise_try.is_some() || frame.completed.is_some()) && expr.kind.is_call())
-                    || (matches!(expr.kind, E::Construct(..)) && (frame.promise_executor.is_some()
+                    || (matches!(expr.kind, E::Member(..) | E::ChainMember(..)) && frame.valid_accessor(&state.objects, &state.getters, &state.envs,false))
+                    || (matches!(&expr.kind, E::Assign(t,..) | E::Update(t,..) if matches!(t.kind,E::Member(..)))
+                        && frame.valid_accessor(&state.objects, &state.getters, &state.envs,true) && valid_saved_value(&frame.values[2],state,max_depth))
+                    || (expr.kind.is_construct() && (frame.promise_executor.is_some()
                         || matches!(frame.completed, Some(V::Promise(slot)) if slot < state.promises.len())))
                     || (matches!(frame.waiting, Some(V::Promise(_))) && matches!(expr.kind, E::Await(..))))
                 {
@@ -803,6 +861,7 @@ fn for_of_item<'a>(previous: &'a Frame, id: usize, depth: usize, state: &'a Stat
                 Some((*env, state.arrays.get(*items)?.get(index.checked_sub(1)?)?))
             }
         Frame::GeneratorLoop { id: loop_id, env, depth: loop_depth, item: Some(item), .. }
+        | Frame::ScriptLoop { id: loop_id, env, depth: loop_depth, phase: script_iterator::Phase::Body(_,_,item), .. }
         | Frame::CollectionLoop { id: loop_id, env, depth: loop_depth, item: Some(item), .. }
         | Frame::CollectionIteratorLoop { id: loop_id, env, depth: loop_depth, item: Some(item), .. }
             if *loop_id == id && *loop_depth == depth => Some((*env, item)),
@@ -927,7 +986,8 @@ pub(super) fn valid_saved_value(mut value: &V, state: &State, max_depth: usize) 
             V::Method(receiver, name) if !blocked(name) => value = receiver,
             V::Method(..) => return false,
             V::Array(id) => return *id < state.arrays.len(),
-            V::Object(id) => return *id < state.objects.len(),
+            V::Object(id) => return *id < state.objects.len() && !state.getters.contains_key(id),
+            V::GetterRecord(id) => return state.getters.contains_key(id),
             V::Promise(id) => return *id < state.promises.len(),
             V::Resolver { slot, .. } => return *slot < state.promises.len(),
             V::Generator(id) => return *id < state.generators.len(),
@@ -951,6 +1011,7 @@ fn valid_parameter_operand(operand: &Operand, state: &State, max_depth: usize) -
         Some(Reference::Object(id, key)) => *id < state.objects.len() && !blocked(key),
         Some(Reference::UrlProperty(id, key)) => state.urls.contains(*id) && crate::members::url_setter(key),
         Some(Reference::RegExpIndex(id)) => state.regex.contains(*id),
+        Some(Reference::ByteIndex(id, _)) => state.byte_codecs.bytes(*id).is_some(),
     };
     valid_reference && operand.values.iter().chain(&operand.waiting).chain(&operand.completed)
         .all(|value| valid_saved_value(value, state, max_depth))
@@ -1049,6 +1110,7 @@ async fn expression(
             }).unwrap_or(depth);
             engine.from_json(value, import_depth)?
         };
+        let value = if matches!(site.expr.kind, E::Assign(..) | E::Update(..)) { leaf.values.pop().expect("validated setter result") } else { value };
         stack.pop();
         sites.pop();
         (stack, sites, Some(Some(value)))
@@ -1056,6 +1118,7 @@ async fn expression(
         (vec![Operand::new(vec![])], vec![OperandSite::new(root, depth)], None)
     };
     while let Some(frame) = stack.last_mut() {
+        let member_callee = frame.path.last() == Some(&0) && sites.iter().rev().nth(1).is_some_and(|parent| parent.expr.kind.is_call());
         let site = sites.last_mut().unwrap();
         let expr = site.expr;
         let depth = site.depth;
@@ -1121,7 +1184,7 @@ async fn expression(
                 (0..).map_while(|index| child(expr, index)).count()
             };
             engine.reserve(slots.saturating_mul(128).saturating_add(64))?;
-            if !matches!(expr.kind, E::SpreadCall(..)) {
+            if !matches!(expr.kind, E::SpreadCall(..) | E::SpreadConstruct(..)) {
                 frame.spread = SpreadDraft::new(&expr.kind);
             }
             if let E::Assign(target, op, _) = &expr.kind {
@@ -1136,12 +1199,25 @@ async fn expression(
                 }
             }
         }
-        if let E::Assign(target, op, _) = &expr.kind {
+        if let E::Assign(target, ..) | E::Update(target, ..) = &expr.kind {
             if frame.reference.is_none() && frame.values.len() == 2 {
                 let key = frame.values.pop().unwrap();
                 let base = frame.values.pop().unwrap();
                 let reference = engine.member_reference(target.at, base, key)?;
-                if op != "=" {
+                if !matches!(&expr.kind,E::Assign(_,op,_) if op == "=") {
+                    if let Some((base,key)) = engine.accessor_target(&reference) {
+                        let key = engine.string(key.to_owned())?;
+                        frame.reference = Some(reference);
+                        let mut path = frame.path.clone();
+                        path.push(if matches!(expr.kind,E::Update(..)) { 2 } else { 3 });
+                        let mut read = Operand::new(path);
+                        read.values.push(base);
+                        engine.step(target.at, depth + 1)?;
+                        stack.push(read);
+                        sites.push(OperandSite::new(target, depth + 1));
+                        result = Some(Some(key));
+                        continue;
+                    }
                     frame.values.push(engine.read_reference(&reference)?);
                 }
                 frame.reference = Some(reference);
@@ -1158,7 +1234,7 @@ async fn expression(
             let remaining = (1..).map_while(|index| child(expr, index)).count();
             engine.reserve(remaining.saturating_mul(128))?;
         }
-        if count == 1 && matches!(expr.kind, E::SpreadCall(..)) && frame.spread.is_none() {
+        if count == 1 && matches!(expr.kind, E::SpreadCall(..) | E::SpreadConstruct(..)) && frame.spread.is_none() {
             frame.spread = SpreadDraft::new(&expr.kind);
         }
         let next = match &expr.kind {
@@ -1167,6 +1243,7 @@ async fn expression(
             E::Assign(..) if frame.reference.is_none() => Some(count + 1),
             E::Assign(_, op, _) if count == 1 && skips_assignment(op, &frame.values[0]) => None,
             E::Assign(_, op, _) => (count == usize::from(op != "=")).then_some(0),
+            E::Update(..) if frame.reference.is_some() => None,
             E::Binary(op, ..) if count == 1 && ((op == "&&" && !frame.values[0].truthy())
                 || (op == "||" && frame.values[0].truthy())
                 || (op == "??" && !matches!(frame.values[0], V::Null | V::Undefined))) => None,
@@ -1194,17 +1271,42 @@ async fn expression(
                 }
             }
             E::Chain(..) => Ok(values.next().unwrap()),
-            E::Member(..) | E::ChainMember(..) => engine.member(values.next().unwrap(), engine.text(&values.next().unwrap())?),
-            E::Construct(..) | E::Call(..) | E::ChainCall(..) | E::SpreadCall(..) => {
+            E::Member(..) | E::ChainMember(..) => {
+                let base = values.next().unwrap();
+                let raw = values.next().unwrap();
+                if matches!(raw, V::IteratorSymbol) {
+                    engine.iterator_member(&base,member_callee)
+                } else {
+                    let key = engine.text(&raw)?;
+                    if let Some(getter) = engine.own_getter(&base, &key)? {
+                        match start_call(engine, getter, vec![base.clone()], expr.at, depth + 1, pause, root_turn).await? {
+                            Call::Value(value) if scheduler::has_owner(engine) => {
+                                frame.values = vec![base, engine.string(key)?];
+                                frame.completed = Some(value);
+                                return Ok(suspend_expression(expr.at, stack, sites, scheduler::Stop::Parked));
+                            }
+                            Call::Value(value) => Ok(value),
+                            Call::Suspend { state, at, stop, .. } => {
+                                frame.values = vec![base, engine.string(key)?];
+                                frame.save_call(state);
+                                return Ok(suspend_expression(at, stack, sites, stop));
+                            }
+                        }
+                } else { engine.class_member(base, key, member_callee) }
+                }
+            }
+            E::Construct(..) | E::SpreadConstruct(..) | E::Call(..) | E::ChainCall(..) | E::SpreadCall(..) => {
                 let callee = values.next().unwrap();
-                let call = if matches!(&expr.kind, E::Construct(..)) && matches!(&callee, V::Builtin(name) if name == "Date") {
+                if let Some(draft) = frame.spread.take() { values = draft.finish_arguments().into_iter(); }
+                let call = if expr.kind.is_construct() && matches!(&callee, V::Builtin(name) if name == "Date") {
                     engine.date_construct(values.as_slice(), depth + 1).map(Call::Value)
-                } else if matches!(&expr.kind, E::Construct(..)) && matches!(&callee, V::Builtin(name) if name == "Array") {
+                } else if expr.kind.is_construct() && matches!(&callee, V::Builtin(name) if name == "Array") {
                     engine.array_construct(values.collect(), depth + 1).map(Call::Value)
-                } else if let E::Construct(_, args) = &expr.kind {
+                } else if expr.kind.is_construct() {
+                    let argc = values.len();
                     let first = values.next().unwrap_or(V::Undefined);
                     if matches!(&callee, V::Builtin(name) if name == "Promise") {
-                        match engine.prepare_promise_executor(&first, depth + 1) {
+                        match engine.prepare_promise_executor(&expr.kind, &first, depth + 1) {
                             Ok((slot, args)) => {
                                 let outcome = start_call(engine, first, Vec::from(args), expr.at, depth + 2, pause, root_turn).await;
                                 finish_promise_executor(engine, slot, outcome)
@@ -1213,14 +1315,10 @@ async fn expression(
                         }
                     } else {
                         // Other native constructors cannot suspend a script turn.
-                        engine.construct(callee, first, values.next().unwrap_or(V::Undefined), args.len(), depth + 1).await.map(Call::Value)
+                        engine.construct(callee, first, values.next().unwrap_or(V::Undefined), values.next().unwrap_or(V::Undefined), argc, depth + 1).await.map(Call::Value)
                     }
                 } else {
-                    let args = match frame.spread.take() {
-                        Some(draft) => draft.finish_arguments(),
-                        None => values.collect(),
-                    };
-                    start_call(engine, callee, args, expr.at, depth + 1, pause, root_turn).await
+                    start_call(engine, callee, values.collect(), expr.at, depth + 1, pause, root_turn).await
                 };
                 match call {
                     Ok(Call::Value(value)) => Ok(value),
@@ -1247,28 +1345,45 @@ async fn expression(
             E::Delete(..) => engine.delete_member(expr.at, depth, values.next().unwrap(), values.next().unwrap()),
             E::Array(_) => engine.array(values.collect()),
             E::Object(pairs) => engine.object(pairs.iter().map(|(key, _)| key.clone()).zip(values).collect()),
+            E::GetterObject(pairs) => engine.getter_record(pairs.iter().map(|(key, _)| key.clone()).zip(values)),
             E::SpreadArray(_) | E::SpreadObject(_) | E::ComputedObject(_) => {
                 frame.spread.take().expect("active literal draft").finish(engine)
             }
-            E::Assign(_, op, _) => {
+            E::Assign(..) | E::Update(..) => {
                 let first = values.next().unwrap();
-                if skips_assignment(op, &first) {
+                if matches!(&expr.kind,E::Assign(_,op,_) if skips_assignment(op,&first)) {
                     Ok(first)
                 } else {
-                    let value = if op == "=" { first } else { engine.assignment_value(op, first, values.next().unwrap())? };
+                    let (value, returned) = match &expr.kind {
+                        E::Update(_,increment,prefix) => engine.update_values(first,*increment,*prefix)?,
+                        E::Assign(_,op,_) => {
+                            let value = if op == "=" { first } else { engine.assignment_value(op, first, values.next().unwrap())? };
+                            (value.clone(),value)
+                        }
+                        _ => unreachable!(),
+                    };
                     let reference = frame.reference.take().ok_or_else(|| fault("checkpoint", "Missing SillyScript assignment reference", expr.at, true))?;
-                    engine.put_reference(reference, value.clone())?;
-                    Ok(value)
+                    if let Some((setter, base)) = engine.setter_for(&reference)? {
+                        let Reference::Object(_, key) = reference else { unreachable!() };
+                        match start_call(engine, setter, vec![base.clone(),value], expr.at, depth + 1, pause, root_turn).await? {
+                            Call::Value(_) if !scheduler::has_owner(engine) => (),
+                            call => {
+                                frame.values = vec![base,engine.string(key)?,returned];
+                                let (at, stop) = match call {
+                                    Call::Value(_) => { frame.completed = Some(V::Undefined); (expr.at,scheduler::Stop::Parked) },
+                                    Call::Suspend { state, at, stop, .. } => { frame.save_call(state); (at,stop) },
+                                };
+                                return Ok(suspend_expression(at, stack, sites, stop));
+                            }
+                        }
+                    } else { engine.put_reference(reference, value)?; }
+                    Ok(returned)
                 }
-            }
-            E::Update(target, increment, prefix) => {
-                let reference = engine.member_reference(target.at, values.next().unwrap(), values.next().unwrap())?;
-                engine.update_reference(reference, *increment, *prefix)
             }
             _ => unreachable!(),
         };
         let value = value.map_err(|mut error| { error.at.get_or_insert(expr.at); error })?;
-        if (expr.kind.is_call() || (matches!(expr.kind, E::Construct(..)) && matches!(value, V::Promise(_))))
+        if (expr.kind.is_call() || (expr.kind.is_construct() && matches!(value, V::Promise(_))))
             && scheduler::has_owner(engine)
         {
             frame.completed = Some(value);
@@ -1417,7 +1532,7 @@ pub(super) async fn pull_async_generator(
             index += 1;
             continue;
         }
-        if let generator::Op::NextItem { name, constant, end, await_item: true } = entry.op {
+        if let generator::Op::NextItem { binding, constant, end, await_item: true } = entry.op {
             let site_depth = depth + entry.nesting + 1;
             let wait_depth = site_depth + 1;
             let item = if let Some(child) = cursor.async_items() {
@@ -1443,7 +1558,10 @@ pub(super) async fn pull_async_generator(
                         return Ok(AsyncPull::Suspended { index, phase: AsyncPullPhase::ItemAwait(slot),
                             at: entry.at, depth: site_depth, stop: scheduler::Stop::Wait(item, wait_depth) });
                     };
-                    result.and_then(|value| cursor.bind_item(engine, name, constant, value))
+                    match result {
+                        Ok(value) => cursor.bind_item(engine, binding, constant, value, entry.at, site_depth).await,
+                        Err(error) => Err(error),
+                    }
                 }
                 Err(error) => Err(error),
             };
@@ -1623,7 +1741,15 @@ async fn async_producer_turn(
                 None => {
                     let mut delegate = delegate.ok_or_else(|| fault("checkpoint", "Missing delegation operand", stmt.at, true))?;
                     match generator::step_delegate(engine, &mut delegate, input, stmt.at, depth + 1).await {
-                        Ok((value, done)) => (value, delegate, done),
+                        // A shared cursor has no per-delegate progress to validate in a parked wait.
+                        Ok((value, done)) if matches!(delegate, generator::Delegate::CollectionIterator { .. }) => (value, delegate, done),
+                        Ok((value, done)) => match scheduler::adopt_thenable(engine, value, wait_depth, true) {
+                            Ok(value) => (value, delegate, done),
+                            Err(error) => {
+                                if !done { generator::close_delegate(engine, Some(delegate)); }
+                                return Err(error);
+                            }
+                        },
                         Err(error) => {
                             generator::close_delegate(engine, cursor.delegate);
                             return Err(error);
@@ -1632,6 +1758,9 @@ async fn async_producer_turn(
                 }
             };
             let Some(result) = await_ready(engine, &value, wait_depth, pause, root_turn) else {
+                if matches!(delegate, generator::Delegate::CollectionIterator { .. }) {
+                    return Err(fault("unsupported", "Durable yield* cannot wait on a pending promise from a shared cursor; use for await...of", stmt.at, false));
+                }
                 let V::Promise(promise) = value else { unreachable!("only promises can wait") };
                 park(cursor);
                 return Ok(Some(AsyncPull::Suspended {
@@ -1653,6 +1782,8 @@ async fn async_producer_turn(
             *next = index + 1;
             return Ok(None);
         }
+        // A resumed operand already holds the adopted promise.
+        let value = scheduler::adopt_thenable(engine, value, wait_depth, true)?;
         let Some(value_result) = await_ready(engine, &value, wait_depth, pause, root_turn) else {
             park(cursor);
             return Ok(Some(AsyncPull::Suspended {
@@ -1743,8 +1874,6 @@ pub(super) fn valid_async_pull(cursor: &generator::Cursor, index: usize, phase: 
                     matches!(*delegate, Delegate::SyncGenerator { id } if matches!(heap.slots.get(id), Some(generator::Slot::Done)))
                         && prior.is_none_or(|prior| prior == *delegate)
                 } else {
-                    // No native collection projection can yield a top-level promise:
-                    // Map/Set reject promise entries, and params yield strings or pairs.
                     !matches!(delegate, Delegate::CollectionIterator { .. } | Delegate::AsyncGenerator { .. })
                         && delegate.valid(heap.slots, heap.arrays, heap.iterators, heap.allocated, heap.steps)
                         && prior.map_or(!matches!(delegate, Delegate::Array { next_index, .. } if *next_index != 1),
@@ -1769,11 +1898,15 @@ pub(super) fn valid_producer_frames(frames: &[Frame], env: usize, depth: usize) 
 // Walk saved call stacks without restoring them or attaching host work. A busy
 // producer must have exactly one owner, including loops inside nested calls.
 pub(super) struct PullOwners<'a> {
+    pub(super) methods: &'a lower::MethodDefs,
+    pub(super) iterator_methods: &'a BTreeMap<usize,literal_spread::ScriptSlot>,
     pub(super) heap: PullHeap<'a>,
     pub(super) envs: usize,
     pub(super) function_ids: usize,
     pub(super) arrays: &'a [Vec<V>],
     pub(super) objects: &'a [BTreeMap<String, V>],
+    pub(super) getter_keys: &'a getters::Descriptors,
+    pub(super) scopes: &'a [Env],
     pub(super) regex: Option<&'a regex::Heap>,
     pub(super) valid_value: &'a dyn Fn(&V) -> bool,
     pub(super) claimed: BTreeSet<usize>,
@@ -1781,6 +1914,36 @@ pub(super) struct PullOwners<'a> {
 }
 
 impl PullOwners<'_> {
+    fn script_phase(&mut self, p: &script_iterator::Phase, pending: Option<&ScriptPending>, closing: bool, depth: usize) -> bool {
+        use script_iterator::Phase::*;
+        if matches!(p,ReturnMethod(_) | Return(..)) != closing { return false; }
+        let record = |v: &V| matches!(v,V::Object(id) | V::GetterRecord(id) if *id < self.objects.len());
+        let method = |slot: &literal_spread::ScriptSlot| slot.valid(&self.methods.callbacks,self.envs,self.function_ids)
+            && self.methods.callbacks.get(&slot.at).is_some_and(|f| !getters::script(f) && !getters::setter(f));
+        let (receiver, call, key) = match p {
+            Open(r @ V::Object(id),s) if self.iterator_methods.get(id).is_some_and(|f| (f.at,f.env,f.id)==(s.at,s.env,s.id)) && method(s) => (r,Some(s),None),
+            Next(r,s) | Return(r,s) if record(r) && method(s) => (r,Some(s),None),
+            NextMethod(r) if record(r) => (r,None,Some("next")), ReturnMethod(r) if record(r) => (r,None,Some("return")),
+            Done(r,s,v) | Value(r,s,v) if record(r) && method(s) && record(v) => (v,None,Some(if matches!(p,Done(..)) { "done" } else { "value" })),
+            Body(r,s,v) => return record(r) && method(s) && (self.valid_value)(v) && pending.is_none(),
+            _ => return false,
+        };
+        let frames = match pending { Some(ScriptPending::Running(f)) => f, Some(ScriptPending::Ready(v)) => return (self.valid_value)(v), None => return false };
+        let (f,captured,getter) = if let Some(s)=call { (self.methods.callbacks[&s.at].clone(),s.env,false) } else {
+            let V::GetterRecord(id)=receiver else { return false; };
+            let k=key.unwrap();
+            let Some((f,e,_))=self.objects[*id].get(k).and_then(|v| getters::callback(v,false)) else { return false; };
+            if !self.getter_keys.get(id).is_some_and(|keys| keys.contains(k)) { return false; }
+            (f.clone(),e,true)
+        };
+        let env = match frames.first() { Some(Frame::List { id:0,env,depth:d,.. }) if *d==depth+3 => *env,
+            Some(Frame::Parameters { env,depth:d,.. }) if *d==depth+2 => *env, _ => return false };
+        let Some(scope)=self.scopes.get(env) else { return false; };
+        if classes::method(&f) {
+            if !scope.parent.and_then(|e| self.scopes.get(e)).is_some_and(|e| e.parent==Some(captured) && matches!(e.vars.get("#receiver"),Some((v,true)) if equal(v,receiver))) { return false; }
+        } else if scope.parent != Some(captured) || (getter && !matches!(scope.vars.get("this"),Some((v,_)) if equal(v,receiver))) { return false; }
+        self.frames(&f.body,frames)
+    }
     pub(super) fn claim_delegate(&mut self, owner: usize, cursor: &generator::Cursor, index: usize,
         phase: &AsyncPullPhase, depth: usize) -> bool {
         let child_delegate = || match cursor.delegate {
@@ -1826,7 +1989,14 @@ impl PullOwners<'_> {
                 }
             }
         }
-        frames.iter().all(|frame| match frame {
+        frames.iter().enumerate().all(|(pos,frame)| match frame {
+            Frame::ScriptLoop { id, env, depth, phase, pending, close } => {
+                let program = Program::new(body);
+                program.nodes.get(*id).is_some_and(|(stmt,_)| script_iterator::eligible(stmt)) && *env < self.envs && *depth < self.heap.max_depth
+                    && (matches!(phase,script_iterator::Phase::Body(..)) == (pos+1 < frames.len()))
+                    && close.as_ref().is_none_or(|prior| valid_close_prior(prior,&program,&frames[..pos],self.arrays.len(),self.objects.len(),self.valid_value))
+                    && self.script_phase(phase,pending.as_ref(),close.is_some(),*depth)
+            }
             Frame::AsyncGeneratorPull { generator, index, phase: Some(AsyncPullPhase::Statement(frames)), .. } => {
                 let generator::Slot::AsyncBusy(cursor) = &self.heap.slots[*generator] else { unreachable!() };
                 self.producer(cursor, *index, frames)
@@ -1837,7 +2007,11 @@ impl PullOwners<'_> {
             | Frame::Parameters { pending: Some(ParameterBinding { stack, .. }), .. }
             | Frame::Switch { phase: SwitchPhase::Discriminant(Some(stack)) | SwitchPhase::Case { stack: Some(stack), .. }, .. } => {
                 stack.iter().enumerate().all(|(index, operand)| {
-                    operand.activation.as_ref().is_none_or(|a| self.frames(&a.function.body, &a.frames))
+                    operand.activation.as_ref().is_none_or(|a| {
+                        let write = getters::setter(&a.function);
+                        ((!getters::script(&a.function) && !write) || (operand.valid_accessor(self.objects, self.getter_keys, self.scopes,write)
+                            && (!write || (self.valid_value)(&operand.values[2])))) && self.frames(&a.function.body, &a.frames)
+                    })
                         && operand.array.as_ref().and_then(|a| a.callback.as_deref()).is_none_or(|call| self.call(call))
                         && (!operand.has_closure_callback() || (index + 1 == stack.len() && operand.exclusive_closure_callback()))
                         && operand.json_reviver.as_ref().is_none_or(|a| self.reviver(a))
@@ -1942,7 +2116,7 @@ fn drive_statements<'a>(
                                 Ok(Flow::BreakTo(at) | Flow::ContinueTo(at)) => frames[..position].iter().any(|frame| {
                                     let id = match (prior, frame) {
                                         (Ok(Flow::BreakTo(_)), Frame::Label { id })
-                                        | (Ok(Flow::ContinueTo(_)), Frame::Loop { id, .. } | Frame::GeneratorLoop { id, .. } | Frame::CollectionLoop { id, .. } | Frame::CollectionIteratorLoop { id, .. }) => *id,
+                                        | (Ok(Flow::ContinueTo(_)), Frame::Loop { id, .. } | Frame::ScriptLoop { id, .. } | Frame::GeneratorLoop { id, .. } | Frame::CollectionLoop { id, .. } | Frame::CollectionIteratorLoop { id, .. }) => *id,
                                         _ => return false,
                                     };
                                     program.nodes.get(id).is_some_and(|(stmt, _)| stmt.at == *at)
@@ -1988,6 +2162,9 @@ fn drive_statements<'a>(
                      && program.nodes.get(id).and_then(|(stmt, _)| resumable_expr(stmt, producer)).is_some_and(|root| {
                          restore_operands(root, stack, depth + 1, &state, engine.limits.max_depth).is_some()
                     }),
+                Frame::ScriptLoop { id, env, depth, ref phase, ref pending, .. } => valid_env(env) && valid_depth(depth)
+                    && program.nodes.get(id).is_some_and(|(stmt,_)| script_iterator::eligible(stmt))
+                    && (if matches!(phase,script_iterator::Phase::Body(..)) { pending.is_none() && position+1 < frames.len() } else { pending.is_some() && position+1 == frames.len() }),
                 Frame::Loop { id, initial, env, depth, items, index } => valid_env(initial)
                     && valid_env(env) && valid_depth(depth)
                     && program.nodes.get(id).is_some_and(|(stmt, _)| match stmt.kind {
@@ -2330,6 +2507,55 @@ fn drive_statements<'a>(
                     other => other,
                 }
             }
+            Frame::ScriptLoop { id, env, depth, mut phase, mut pending, mut close } => {
+                use script_iterator::{Phase,Action};
+                let at = program.nodes[id].0.at;
+                if let Phase::Body(r,f,_) = phase {
+                    match flow.map(|v| v.at_loop(at)) {
+                        Ok(Flow::Continue | Flow::Next(_)) => phase = Phase::Next(r,f),
+                        Err(e) if e.fatal => { flow=Err(e); continue; }
+                        prior => { close=Some(prior); phase=Phase::ReturnMethod(r); }
+                    }
+                }
+                let result = async {
+                    engine.step(at,depth)?;
+                    if let Some(ScriptPending::Ready(v)) = &pending { return Ok(Call::Value(v.clone())); }
+                    match engine.iterator_action(&phase)? {
+                        Action::Value(v) => Ok(Call::Value(v)),
+                        Action::Call(slot,r,getter) => {
+                            if let Some(ScriptPending::Running(frames)) = pending.take() {
+                                let f = engine.computed_methods.callbacks.get(&slot.at).ok_or_else(|| fault("checkpoint","Invalid iterator activation",at,true))?.clone();
+                                let result = resume_function(engine,&f,frames,depth+2,resume_value,pause,root_turn).await?;
+                                function_call(f,result)
+                            } else {
+                                let (f,args) = engine.iterator_callable(&slot,r,getter)?;
+                                start_call(engine,f,args,at,depth+1,pause,root_turn).await
+                            }
+                        }
+                    }
+                }.await;
+                let advanced = match result {
+                    Ok(Call::Suspend { state: CallState::Function(a), at, depth: site_depth, stop }) => {
+                        frames.push(Frame::ScriptLoop { id,env,depth,phase,pending: Some(ScriptPending::Running(a.frames)),close });
+                        return Ok(Drive::Suspended { frames,at,depth:site_depth,stop });
+                    }
+                    Ok(Call::Suspend { .. }) => unreachable!("only script functions enter iterator callbacks"),
+                    Ok(Call::Value(v)) if scheduler::has_owner(engine) => {
+                        frames.push(Frame::ScriptLoop { id,env,depth,phase,pending: Some(ScriptPending::Ready(v)),close });
+                        return Ok(Drive::Suspended { frames,at,depth,stop:scheduler::Stop::Parked });
+                    }
+                    Ok(Call::Value(v)) => engine.iterator_advance(phase,v), Err(e) => Err(e),
+                };
+                match advanced {
+                    Ok(Some(phase)) => {
+                        let item = matches!(phase,Phase::Body(..));
+                        frames.push(Frame::ScriptLoop { id,env,depth,phase,pending:None,close });
+                        if item { frames.push(Frame::ForOfItem { id,depth,adopted:None }); }
+                        empty()
+                    }
+                    other => { let result=other.map(|_| ()); if let Some(prior)=close { finish_loop_close(prior,result) } else { result.and_then(|_| empty()) } }
+                }
+            }
             Frame::GeneratorLoop { id, env, depth, generator, .. } => {
                 let (stmt, _) = program.nodes[id];
                 match flow.map(|flow| flow.at_loop(stmt.at)) {
@@ -2505,6 +2731,15 @@ fn drive_statements<'a>(
                             let V::SearchParams(target) = value else { unreachable!() };
                             let iterator = engine.params_iterator(target, collection::Projection::Entries, depth + 1)?;
                             frames.push(Frame::CollectionIteratorLoop { id, env, depth, iterator, item: None });
+                        }
+                        Header::Source if matches!(value, V::ByteCodec(_)) && !matches!(stmt.kind, S::ForIn(..)) => {
+                            let V::ByteCodec(target) = value else { unreachable!() };
+                            let iterator = engine.byte_cursor(target, collection::Projection::Values, depth + 1)?;
+                            frames.push(Frame::CollectionIteratorLoop { id, env, depth, iterator, item: None });
+                        }
+                        Header::Source if engine.iterator_open(stmt,&value).is_some() && !producer => {
+                            let phase = engine.iterator_open(stmt,&value).unwrap();
+                            frames.push(Frame::ScriptLoop { id,env,depth,phase,pending:None,close:None });
                         }
                         Header::Source => {
                             let items = engine.item_snapshot(&stmt.kind, value, stmt.at, depth)?;

@@ -1,6 +1,54 @@
 use super::{fault, Engine, R, V};
 use num_bigint::BigUint;
 
+pub(super) fn pow(base: f64, exponent: f64) -> f64 {
+    if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) { return f64::NAN; }
+    if exponent.abs() == 0.5 {
+        let root = if base == 0.0 || base.is_infinite() { base.abs() } else { base.sqrt() };
+        return if exponent > 0.0 { root } else { root.recip() };
+    }
+    if exponent.fract() == 0.0 && (0.0..=1000.0).contains(&exponent) {
+        let (mut n, mut factor, mut result) = (exponent as u32, base, 1.0);
+        while n != 0 {
+            if n & 1 != 0 { result *= factor; }
+            n >>= 1;
+            factor *= factor;
+        }
+        return result;
+    }
+    base.powf(exponent)
+}
+
+pub(super) fn hypot(values: &[f64]) -> f64 {
+    if values.iter().any(|v| v.is_infinite()) { return f64::INFINITY; }
+    if values.iter().any(|v| v.is_nan()) { return f64::NAN; }
+    match values {
+        [] => 0.0,
+        [a] => a.abs(),
+        [a, b] => a.hypot(*b),
+        [a, b, c] => {
+            let scale = a.abs().max(b.abs()).max(c.abs());
+            if scale == 0.0 { return 0.0; }
+            let (a, b, c) = (a / scale, b / scale, c / scale);
+            scale * (a * a + b * b + c * c).sqrt()
+        }
+        _ => {
+            let (mut scale, mut sum) = (0.0_f64, 0.0_f64);
+            for &value in values {
+                if value.abs() > scale {
+                    let ratio = scale / value;
+                    sum = sum.mul_add(ratio * ratio, 1.0);
+                    scale = value.abs();
+                } else if scale != 0.0 {
+                    let ratio = value / scale;
+                    sum = ratio.mul_add(ratio, sum);
+                }
+            }
+            scale * sum.sqrt()
+        }
+    }
+}
+
 impl Engine {
     pub(super) fn number_to_string(&self, value: f64, radix: &V, depth: usize) -> R<V> {
         let radix = if matches!(radix, V::Undefined) { 10.0 } else { self.builtin_number(radix, depth)?.trunc() };
@@ -11,7 +59,44 @@ impl Engine {
             return self.number_significant(value, &V::Undefined, false, depth);
         }
         if value.fract() != 0.0 {
-            return Err(fault("unsupported", "Nondecimal Number formatting requires an integer", usize::MAX, false));
+            self.reserve(8192)?;
+            let radix = radix as u32;
+            let magnitude = value.abs();
+            let mut integer = magnitude as u64;
+            // In units of 2^-1075 even half the smallest binary64 spacing is integral.
+            let fixed = |x: f64| {
+                let (m, e) = binary_parts(x);
+                BigUint::from(m) << (1075 + e) as usize
+            };
+            let one = BigUint::from(1u8) << 1075usize;
+            let mask = &one - 1u8;
+            let exact = fixed(magnitude);
+            let mut lo = (&exact - fixed(f64::from_bits(magnitude.to_bits() - 1))) >> 1usize;
+            let mut hi = (fixed(f64::from_bits(magnitude.to_bits() + 1)) - &exact) >> 1usize;
+            let mut rem = &exact & &mask;
+            let mut digits = Vec::<u8>::new();
+            let mut odd = integer & 1 != 0;
+            loop {
+                self.step(0, depth)?;
+                let twice = &rem << 1usize;
+                let up = twice > one || (twice == one && odd);
+                if up && &rem + &hi > one {
+                    while digits.last() == Some(&((radix - 1) as u8)) { digits.pop(); }
+                    if let Some(d) = digits.last_mut() { *d += 1; } else { integer += 1; }
+                    break;
+                }
+                if !up && rem < lo { while digits.last() == Some(&0) { digits.pop(); } break; }
+                rem *= radix;
+                let d = (&rem >> 1075usize).to_u32_digits().first().copied().unwrap_or(0) as u8;
+                digits.push(d);
+                odd = (radix % 2 == 1 && odd) ^ (d % 2 == 1);
+                rem &= &mask;
+                lo *= radix; hi *= radix;
+            }
+            let mut output = BigUint::from(integer).to_str_radix(radix);
+            if value < 0.0 { output.insert(0, '-'); }
+            if !digits.is_empty() { output.push('.'); output.extend(digits.into_iter().map(|d| char::from_digit(d.into(), radix).unwrap())); }
+            return self.string(output);
         }
         self.reserve(4096)?;
         let (significand, exponent) = binary_parts(value);

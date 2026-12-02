@@ -70,7 +70,7 @@ pub(super) enum Op<'a> {
     IterationScope(&'a Stmt, bool), // true for the first iteration
     OpenItems(&'a Expr, ItemSource),
     CloseItems(usize),
-    NextItem { name: &'a str, constant: bool, end: usize, await_item: bool },
+    NextItem { binding: BindingTarget<'a>, constant: bool, end: usize, await_item: bool },
     EnterBlock,
     ExitBlock,
     Catch(Option<&'a str>), // Entered only by fault routing, never by normal execution.
@@ -82,7 +82,7 @@ pub(super) enum Op<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum ItemSource { Native, SyncGenerator, AsyncOrSyncGenerator }
+pub(super) enum ItemSource { Native, OwnKeys, SyncGenerator, AsyncOrSyncGenerator }
 
 struct LoopJumps {
     pending: Vec<(usize, bool)>,
@@ -270,9 +270,15 @@ impl<'a> AsyncCode<'a> {
                 if bindings.is_some() { out.push(header(Op::ExitBlock)); }
                 out.push(head(Op::ExitBlock));
             }
-            S::GeneratorForAwait(name, constant, source, body) | S::GeneratorForOf(name, constant, source, body)
-                if valid_catch_name(name) && valid_expr(source) && (asynchronous || matches!(stmt.kind, S::GeneratorForOf(..))) => {
-                let await_item = matches!(stmt.kind, S::GeneratorForAwait(..));
+            S::GeneratorForAwait(..) | S::GeneratorForOf(..) | S::GeneratorForPattern(..) => {
+                let (binding, PatternMode::Declare(constant), source, body) = stmt.kind.item_loop()? else { return None; };
+                let await_item = matches!(stmt.kind, S::GeneratorForAwait(..) | S::GeneratorForPattern(_, _, true, ..));
+                let valid_binding = match binding {
+                    BindingTarget::Name(name) => valid_catch_name(name),
+                    BindingTarget::Pattern(pattern) => pattern.generator_loop_names(&mut |_| true)
+                        && (asynchronous || !lower::generator_features(std::slice::from_ref(body)).1),
+                };
+                if !valid_binding || !valid_expr(source) || (await_item && !asynchronous) { return None; }
                 let mode = if await_item { ItemSource::AsyncOrSyncGenerator } else { ItemSource::SyncGenerator };
                 let open = out.len();
                 out.push(instruction(Op::OpenItems(source, mode)));
@@ -282,7 +288,7 @@ impl<'a> AsyncCode<'a> {
                 let inside = Regions { protected: Some(region), ..items };
                 let next = out.len();
                 let head = |op| Instruction { scopes: scopes + 1, regions: inside, ..instruction(op) };
-                out.push(head(Op::NextItem { name, constant: *constant, end: 0, await_item }));
+                out.push(head(Op::NextItem { binding, constant, end: 0, await_item }));
                 let mut jumps = LoopJumps { pending: Vec::new() };
                 Self::emit(out, body, nesting + 1, scopes + 2, inside, Some(&mut jumps), asynchronous)?;
                 out.push(Instruction { scopes: scopes + 2, ..head(Op::ExitBlock) });
@@ -299,26 +305,29 @@ impl<'a> AsyncCode<'a> {
                 let after = out.len();
                 out[skip].op = Op::Jump(after);
                 out[region].op = Op::FinallyRegion { cleanup, after };
-                out[next].op = Op::NextItem { name, constant: *constant, end: exhausted, await_item };
+                out[next].op = Op::NextItem { binding, constant, end: exhausted, await_item };
                 for (pc, continuing) in jumps.pending {
                     out[pc].op = Op::LoopJump { target: if continuing { next } else { after }, unwind: 0 };
                 }
             }
             S::ForOf(name, constant, source, body)
             | S::ForAwaitOf(lower::Pattern::Name(name), PatternMode::Declare(constant), source, body)
-                if valid_catch_name(name) && valid_expr(source) && (asynchronous || matches!(stmt.kind, S::ForOf(..))) => {
+            | S::ForIn(lower::Pattern::Name(name), PatternMode::Declare(constant), source, body)
+                if valid_catch_name(name) && valid_expr(source) && (asynchronous || !matches!(stmt.kind, S::ForAwaitOf(..))) => {
                 let await_item = matches!(stmt.kind, S::ForAwaitOf(..));
+                let binding = BindingTarget::Name(name);
                 let open = out.len();
-                out.push(instruction(Op::OpenItems(source, ItemSource::Native)));
+                let mode = if matches!(stmt.kind, S::ForIn(..)) { ItemSource::OwnKeys } else { ItemSource::Native };
+                out.push(instruction(Op::OpenItems(source, mode)));
                 let inside = Regions { item_loop: Some(open), ..regions };
                 let next = out.len();
-                out.push(Instruction { regions: inside, ..instruction(Op::NextItem { name, constant: *constant, end: 0, await_item }) });
+                out.push(Instruction { regions: inside, ..instruction(Op::NextItem { binding, constant: *constant, end: 0, await_item }) });
                 let mut jumps = LoopJumps { pending: Vec::new() };
                 Self::emit(out, body, nesting + 1, scopes + 1, inside, Some(&mut jumps), asynchronous)?;
                 out.push(Instruction { regions: inside, scopes: scopes + 1, ..instruction(Op::ExitBlock) });
                 out.push(Instruction { regions: inside, ..instruction(Op::Jump(next)) });
                 let end = out.len();
-                out[next].op = Op::NextItem { name, constant: *constant, end, await_item };
+                out[next].op = Op::NextItem { binding, constant: *constant, end, await_item };
                 for (pc, continuing) in jumps.pending {
                     out[pc].op = Op::LoopJump { target: if continuing { next } else { end }, unwind: out[pc].scopes - scopes };
                 }
@@ -421,8 +430,12 @@ impl<'a> AsyncCode<'a> {
             if let Some(open) = item_loop {
                 let Some(head) = self.item_head(open) else { return false; };
                 if level == head.scopes + 1 {
-                    let Op::NextItem { name, constant, .. } = head.op else { return false; };
-                    if !envs.get(active).and_then(|scope| scope.vars.get(name)).is_some_and(|(_, flag)| *flag == constant) {
+                    let Op::NextItem { binding, constant, .. } = head.op else { return false; };
+                    let mut has_binding = |name: &str| envs.get(active).and_then(|scope| scope.vars.get(name)).is_some_and(|(_, flag)| *flag == constant);
+                    if !match binding {
+                        BindingTarget::Name(name) => has_binding(name),
+                        BindingTarget::Pattern(pattern) => pattern.generator_loop_names(&mut has_binding),
+                    } {
                         return false;
                     }
                     item_loop = self.get(open).and_then(|entry| entry.regions.item_loop);
@@ -450,7 +463,7 @@ impl<'a> AsyncCode<'a> {
     }
 
     fn item_head(&self, open: usize) -> Option<Instruction<'a>> {
-        let offset = match self.get(open)?.op { Op::OpenItems(_, ItemSource::Native) => 1, _ => 2 };
+        let offset = match self.get(open)?.op { Op::OpenItems(_, ItemSource::Native | ItemSource::OwnKeys) => 1, _ => 2 };
         self.get(open + offset)
     }
 
@@ -542,7 +555,7 @@ impl<'a> AsyncCode<'a> {
                 cursor.open_items(engine, owner, source, index, entry.at, depth, allow_generator)?;
                 Ok(Control::Next(index + 1))
             }
-            Op::NextItem { name, constant, end, await_item } => {
+            Op::NextItem { binding, constant, end, await_item } => {
                 let depth = depth + entry.nesting + 1;
                 let item = if let Some(child) = cursor.async_items() {
                     park_busy(engine, owner, cursor);
@@ -559,7 +572,7 @@ impl<'a> AsyncCode<'a> {
                     let value = scheduler::adopt_thenable(engine, value, depth + 1, false)?;
                     engine.resolve(value, depth + 1).await?
                 } else { value };
-                cursor.bind_item(engine, name, constant, value)?;
+                cursor.bind_item(engine, binding, constant, value, entry.at, depth + 1).await?;
                 Ok(Control::Next(index + 1))
             }
             Op::CloseItems(open) => {
@@ -719,14 +732,20 @@ impl Cursor {
         Ok((!done).then_some(value))
     }
 
-    pub(super) fn bind_item(&mut self, engine: &Engine, name: &str, constant: bool, value: V) -> R<()> {
+    pub(super) async fn bind_item(&mut self, engine: &Engine, target: BindingTarget<'_>, constant: bool, value: V, at: usize, depth: usize) -> R<()> {
         let scope = engine.env(self.scope())?;
-        engine.bind(scope, name, value, constant)?;
+        match target {
+            BindingTarget::Name(name) => engine.bind(scope, name, value, constant)?,
+            BindingTarget::Pattern(pattern) => engine.apply_pattern(pattern, scope, value, PatternMode::Declare(constant), at, depth).await?,
+        }
         self.set_scope(scope);
         Ok(())
     }
     pub(super) fn open_items(&mut self, engine: &Engine, owner: usize, source: V, index: usize, at: usize, depth: usize, mode: ItemSource) -> R<()> {
-        let items = if let V::Generator(id) = source {
+        let items = if matches!(mode, ItemSource::OwnKeys) {
+            let keys = engine.own_key_snapshot(source, at, depth)?;
+            delegate_from(engine, engine.array(keys)?, at, depth, false)?
+        } else if let V::Generator(id) = source {
             match (mode, is_async(engine, id)?) {
                 (ItemSource::AsyncOrSyncGenerator, true) => Delegate::AsyncGenerator { id },
                 (ItemSource::SyncGenerator | ItemSource::AsyncOrSyncGenerator, false) => {
@@ -895,8 +914,9 @@ fn invalid() -> Fault {
     fault("checkpoint", "Invalid SillyScript generator state", 0, true)
 }
 
-pub(super) fn valid_slots(slots: &[Slot], envs: &[Env], arrays: usize, objects: usize, iterators: &[collection::Cursor], allocated: usize, steps: u64,
+pub(super) fn valid_slots(slots: &[Slot], envs: &[Env], array_heap: &[Vec<V>], objects: usize, iterators: &[collection::Cursor], allocated: usize, steps: u64,
     valid_value: impl Fn(&V) -> bool) -> bool {
+    let arrays = array_heap.len();
     slots.len() <= MAX_GENERATORS
         && slots.len() * SLOT_BYTES <= allocated
         && slots.iter().all(|slot| match slot {
@@ -915,6 +935,12 @@ pub(super) fn valid_slots(slots: &[Slot], envs: &[Env], arrays: usize, objects: 
                     })
                     && valid_position
                     && cursor.item_loops.iter().all(|(open, items)| {
+                        if cursor.instruction(*open).is_some_and(|entry| matches!(entry.op, Op::OpenItems(_, ItemSource::OwnKeys))) {
+                            return matches!(*items, Delegate::Array { id, next_index }
+                                if array_heap.get(id).is_some_and(|keys| next_index <= keys.len()
+                                    && keys.iter().all(|key| matches!(key, V::Str(_)))))
+                                && items.valid(slots, arrays, iterators, allocated, steps);
+                        }
                         match *items {
                             Delegate::SyncGenerator { id } => cursor.instruction(*open).is_some_and(|entry|
                                 matches!(entry.op, Op::OpenItems(_, ItemSource::SyncGenerator | ItemSource::AsyncOrSyncGenerator)))
@@ -1334,7 +1360,7 @@ pub(super) async fn advance(engine: &Engine, id: usize, depth: usize, asynchrono
     advance_impl(engine, id, depth, asynchronous, false, 0, Resume::Next(None)).await
 }
 
-pub(super) async fn advance_direct(engine: &Engine, id: usize, request: Request, depth: usize) -> R<V> {
+pub(super) async fn advance_direct(engine: &Engine, id: usize, slot: usize, request: Request, depth: usize) -> R<V> {
     match request {
         Request::Next | Request::NextValue(_) | Request::Throw(_) => {
             let input = request.into_resume().ok_or_else(invalid)?;
@@ -1344,8 +1370,10 @@ pub(super) async fn advance_direct(engine: &Engine, id: usize, request: Request,
         Request::Return(value) => {
             if !return_needs_injection(engine, id) {
                 close_direct(engine, id, depth)?;
+                let value = scheduler::adopt_async_return(engine, slot, value, depth, false)?;
                 return result(engine, engine.resolve(value, depth).await?, true);
             }
+            let value = scheduler::adopt_async_return(engine, slot, value, depth, false)?;
             let input = return_input(engine.resolve(value, depth).await);
             let (value, done) = advance_impl(engine, id, depth, true, true, 0, input).await?;
             result(engine, value, done)
@@ -1581,8 +1609,14 @@ async fn ordinary_turn(
             } else {
                 step_delegate(engine, delegate, input, stmt.at, depth + 1).await?
             };
+            let adopt_delegated = !matches!(delegate, Delegate::AsyncGenerator { .. } | Delegate::CollectionIterator { .. }) && !returning;
             running.sync_delegate = if done { None } else { cursor.sync_delegate() };
-            let value = if asynchronous { engine.resolve(value, depth + 2).await? } else { value };
+            let value = if asynchronous {
+                let value = if adopt_delegated {
+                    scheduler::adopt_thenable(engine, value, depth + 2, false)?
+                } else { value };
+                engine.resolve(value, depth + 2).await?
+            } else { value };
             if !done {
                 return Ok(Some((value, false)));
             }
@@ -1624,13 +1658,19 @@ async fn ordinary_turn(
                 Some(expr) => engine.eval(expr, cursor.scope(), depth + 2).await?,
                 None => V::Undefined,
             };
-            let value = if asynchronous { engine.resolve(value, depth + 2).await? } else { value };
+            let value = if asynchronous {
+                let value = scheduler::adopt_thenable(engine, value, depth + 2, false)?;
+                engine.resolve(value, depth + 2).await?
+            } else { value };
             return Ok(Some((value, false)));
         }
         match engine.stmt(stmt, cursor.scope(), depth + 1).await? {
             Flow::Next(_) => {}
             Flow::Return(value) => {
-                let value = if asynchronous { engine.resolve(value, depth + 2).await? } else { value };
+                let value = if asynchronous {
+                    let value = scheduler::adopt_thenable(engine, value, depth + 2, false)?;
+                    engine.resolve(value, depth + 2).await?
+                } else { value };
                 return Ok(Some((value, true)));
             }
             _ => return Err(invalid()),

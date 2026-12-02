@@ -13,6 +13,12 @@ const MAX_TEXT: usize = MAX_BITS as usize + 2;
 pub(crate) struct Big(Arc<BigInt>);
 
 impl Big {
+    pub(super) fn buffer_bits(&self, signed: bool) -> Option<u64> {
+        if signed { self.0.to_i64().map(|n| n as u64) } else { self.0.to_u64() }
+    }
+    pub(super) fn from_buffer(bits: u64, signed: bool) -> Self {
+        Self(Arc::new(if signed { BigInt::from(bits as i64) } else { BigInt::from(bits) }))
+    }
     pub(crate) fn literal(decimal: &str) -> Option<Self> {
         // Oxc returns decimal digits even for non-decimal literals. Its input
         // token was already bounded by the pre-Oxc lexical run guard.

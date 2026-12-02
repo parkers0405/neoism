@@ -165,7 +165,7 @@ async fn main() {
         "[a]$-[a]$", ".a.b.", "aa-c-$1c", true, true, true, 9, [2, 1, true, 0],
         "bc", false, true, true, "b", true, "", 98, "(?:)", "\\/[/]", "iu", true, false,
         true, false, true, false, false, 0, 5, -2, -1, true, true, true, true, true, true,
-        2, 1, 2, 3, -1, -47, 5, 2, 25, 1, true, 9007199254740991_i64, true, true, true, true,
+        2, 1, 3, 3, -1, -47, 5, 2, 25, 1, true, 9007199254740991_i64, true, true, true, true,
         true, true, true, true, true, true, 4, 1, true, true, [4, 3, 2], true, [[0, "a"], [1, "🌻"]],
         55356, 57147, 120, true, true, false, true, false, true, "left-2nullundefined",
         true, true, true, true, [1, 1, 9, 3], [2, 3], [], true, [1, 8, 9, 10, 4], "[a]$-a", ".ab", "abc",

@@ -436,6 +436,8 @@ pub(super) fn settle_resolver(engine: &Engine, slot: usize, reject: bool, value:
         commit(engine, slot, tx, Err(fault("type", "Chaining cycle detected for promise #<Promise>", usize::MAX, false)))?;
     } else if matches!(value, V::Promise(_)) {
         follow_resolver(engine, slot, tx, value, depth)?;
+    } else if matches!(value, V::GetterRecord(_)) {
+        commit(engine, slot, tx, Err(getters::unsupported()))?;
     } else if let Some(callback) = thenable_callback(engine, &value) {
         match queue_thenable(engine, callback, Some(root), hop_depth + 1, engine.parked.is_some()) {
             Ok(next) => follow_resolver(engine, slot, tx, next, hop_depth)?,
@@ -479,6 +481,7 @@ pub(super) fn adopt_thenable(engine: &Engine, value: V, depth: usize, native: bo
 }
 
 fn adopt_thenable_for(engine: &Engine, value: V, root: Option<usize>, depth: usize, native: bool) -> R<V> {
+    if matches!(value, V::GetterRecord(_)) { return Err(getters::unsupported()); }
     if let Some(callback) = thenable_callback(engine, &value) {
         return queue_thenable(engine, callback, root, depth, native);
     }
@@ -742,7 +745,7 @@ fn queue_pull(engine: &Engine, generator: usize, request: Request, depth: usize,
                         _ => {}
                     }
                 }
-                generator::advance_direct(&runner, generator, request, depth).await
+                generator::advance_direct(&runner, generator, id, request, depth).await
             }.await;
             let _ = settle_generator_pull(&runner, id, generator, tx, outcome);
         });
@@ -887,7 +890,7 @@ async fn advance(engine: &Engine, id: usize, job: Job, value: &Value, pause: &Pa
             outcome => outcome,
         },
         Work::GeneratorPull { generator, previous, depth, active, request, delegate_owner } => {
-            return match advance_generator_pull(engine, generator, previous, depth, active, request, delegate_owner, value, pause).await {
+            return match advance_generator_pull(engine, id, generator, previous, depth, active, request, delegate_owner, value, pause).await {
                 Ok(Err(work)) => commit(engine, id, job.tx, Ok(Err(work))),
                 Ok(Ok(value)) => settle_generator_pull(engine, id, generator, job.tx, Ok(value)),
                 Err(error) => settle_generator_pull(engine, id, generator, job.tx, Err(error)),
@@ -909,7 +912,7 @@ async fn advance(engine: &Engine, id: usize, job: Job, value: &Value, pause: &Pa
 }
 
 async fn advance_generator_pull(
-    engine: &Engine, generator: usize, previous: Option<usize>, depth: usize, active: Option<PullActivation>,
+    engine: &Engine, id: usize, generator: usize, previous: Option<usize>, depth: usize, active: Option<PullActivation>,
     request: Request, delegate_owner: Option<usize>, resume_value: &Value, pause: &PauseHandle,
 ) -> R<Result<V, Work>> {
     use continuation::AsyncPull;
@@ -926,7 +929,7 @@ async fn advance_generator_pull(
             Request::Return(value) => {
                  let injected = generator::return_needs_injection(engine, generator);
                 if !injected { generator::close_direct(engine, generator, depth)?; }
-                (value, injected)
+                (adopt_async_return(engine, id, value, depth, true)?, injected)
             }
             Request::AwaitReturn(slot) => (V::Promise(slot), false),
             Request::AwaitInjectedReturn(slot) => (V::Promise(slot), true),

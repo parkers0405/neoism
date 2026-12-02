@@ -24,8 +24,11 @@ enum Ty<'a> {
     TextEncoder,
     TextDecoder,
     Uint8Array,
+    ArrayBuffer,
+    NodeBuffer,
     Url,
     SearchParams,
+    Headers,
     Map,
     Set,
     CollectionIterator,
@@ -275,6 +278,12 @@ impl Check<'_> {
             }
             S::Bind(_) | S::Destructure(..) => {
                 for (target, constant, expr) in stmt.kind.declarations() {
+                    if let (BindingTarget::Name(name), Some(function @ Expr { kind: E::Function(_), .. })) = (&target, expr) {
+                        // A closure reads this binding when called, after initialization.
+                        self.bind(env, name, Ty::Function, constant, stmt.at)?;
+                        self.expr(function, env, depth + 1)?;
+                        continue;
+                    }
                     let ty = if let Some(expr) = expr {
                         self.expr(expr, env, depth + 1)?
                     } else {
@@ -362,7 +371,7 @@ impl Check<'_> {
                 env.scopes.pop();
                 env.forget_mutable();
             }
-            S::ForOf(..) | S::ForOfPattern(..) | S::ForOfAssign(..) | S::ForAwaitOf(..) | S::ForIn(..) => {
+            S::ForOf(..) | S::ForOfPattern(..) | S::ForOfAssign(..) | S::ForAwaitOf(..) | S::ForIn(..) | S::GeneratorForPattern(..) => {
                 let (target, mode, right, body) = stmt.kind.item_loop().unwrap();
                 self.expr(right, env, depth + 1)?;
                 env.forget_mutable();
@@ -452,6 +461,8 @@ impl Check<'_> {
         self.step(expr.at, depth)?;
         let mut may_skip = false;
         let ty = match &expr.kind {
+            E::TypeofName(_) => Ty::String,
+            E::ClassInstance(_) => Ty::Object,
             E::Literal(value) => match value {
                 serde_json::Value::String(_) => Ty::String,
                 serde_json::Value::Number(_) => Ty::Number,
@@ -462,6 +473,14 @@ impl Check<'_> {
             E::BigInt(_) => Ty::BigInt,
             E::RegExp(..) => Ty::RegExp,
             E::Name(name) => match name.as_str() {
+                n if members::error_constructor(n) && !env.scopes.iter().any(|scope| scope.contains_key(n)) => Ty::Builtin("Error"),
+                "require" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("require"),
+                "#dynamicImport" => Ty::Builtin("#dynamicImport"),
+                "#import:TextEncoder" => Ty::Builtin("TextEncoder"),
+                "#import:TextDecoder" => Ty::Builtin("TextDecoder"),
+                "#import:URL" => Ty::Builtin("URL"),
+                "#import:URLSearchParams" => Ty::Builtin("URLSearchParams"),
+                "#import:atob" | "#import:btoa" => Ty::Builtin("base64Codec"),
                 "tools" => Ty::Tools,
                 "undefined" => Ty::Undefined,
                 "String" => Ty::Builtin("String"),
@@ -473,8 +492,11 @@ impl Check<'_> {
                 "TextEncoder" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("TextEncoder"),
                 "TextDecoder" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("TextDecoder"),
                 "Uint8Array" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("Uint8Array"),
+                "ArrayBuffer" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("ArrayBuffer"),
+                "Buffer" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("Buffer"),
                 "URL" => Ty::Builtin("URL"),
                 "URLSearchParams" => Ty::Builtin("URLSearchParams"),
+                "Headers" => Ty::Builtin("Headers"),
                 "Map" => Ty::Builtin("Map"),
                 "Set" => Ty::Builtin("Set"),
                 "JSON" => Ty::Builtin("JSON"),
@@ -485,6 +507,7 @@ impl Check<'_> {
                 "Promise" => Ty::Builtin("Promise"),
                 "search" => Ty::Builtin("search"),
                 "encodeURI" | "decodeURI" | "encodeURIComponent" | "decodeURIComponent" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("uriCodec"),
+                "structuredClone" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("structuredClone"),
                 "atob" | "btoa" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("base64Codec"),
                 "parseInt" | "parseFloat" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("numberParser"),
                 "isNaN" | "isFinite" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("numberPredicate"),
@@ -502,7 +525,7 @@ impl Check<'_> {
                 }
                 Ty::String
             }
-            E::Object(values) => {
+            E::Object(values) | E::GetterObject(values) => {
                 for (_, value) in values {
                     self.expr(value, env, depth + 1)?;
                 }
@@ -554,8 +577,11 @@ impl Check<'_> {
                         Ty::TextEncoder => Some(Receiver::TextEncoder),
                         Ty::TextDecoder => Some(Receiver::TextDecoder),
                         Ty::Uint8Array => Some(Receiver::Uint8Array),
+                        Ty::ArrayBuffer => Some(Receiver::ArrayBuffer),
+                        Ty::NodeBuffer => Some(Receiver::NodeBuffer),
                         Ty::Url => Some(Receiver::Url),
                         Ty::SearchParams => Some(Receiver::SearchParams),
+                        Ty::Headers => Some(Receiver::Headers),
                         Ty::Map => Some(Receiver::Map),
                         Ty::Set => Some(Receiver::Set),
                         Ty::CollectionIterator => Some(Receiver::CollectionIterator),
@@ -572,7 +598,8 @@ impl Check<'_> {
                             ));
                         }
                         if (key == "length" && matches!(class, Receiver::Array | Receiver::String))
-                            || (class == Receiver::Uint8Array && matches!(key.as_str(), "length" | "byteLength" | "byteOffset" | "BYTES_PER_ELEMENT"))
+                            || (matches!(class, Receiver::Uint8Array | Receiver::NodeBuffer) && matches!(key.as_str(), "length" | "byteLength" | "byteOffset" | "BYTES_PER_ELEMENT"))
+                            || (class == Receiver::ArrayBuffer && key == "byteLength")
                             || (key == "size" && matches!(class, Receiver::Map | Receiver::Set | Receiver::SearchParams))
                             || (class == Receiver::RegExp && key == "lastIndex")
                             || matches!(class, Receiver::Builtin(base) if members::numeric_constant(base, key).is_some())
@@ -584,6 +611,8 @@ impl Check<'_> {
                             Ty::String
                         } else if class == Receiver::Url && key == "searchParams" {
                             Ty::SearchParams
+                        } else if matches!(class, Receiver::Uint8Array | Receiver::NodeBuffer) && key == "buffer" {
+                            Ty::ArrayBuffer
                         } else if (class == Receiver::TextDecoder && matches!(key.as_str(), "fatal" | "ignoreBOM"))
                             || (class == Receiver::RegExp && members::regexp_flag(key).is_some()) {
                             Ty::Bool
@@ -609,26 +638,31 @@ impl Check<'_> {
                     Ty::Unknown
                 }
             }
-            E::Construct(callee, args) => {
+            E::Construct(callee, _) | E::SpreadConstruct(callee, _) => {
                 let ty = self.expr(callee, env, depth + 1)?;
                 let result = match ty {
+                    Ty::Builtin(n) if members::error_constructor(n) => Ty::Unknown,
                     Ty::Builtin("Array") => Ty::Array,
+                    Ty::Builtin("structuredClone") => Ty::Unknown,
                     Ty::Builtin("Object") => Ty::Unknown,
                     Ty::Builtin("Map") => Ty::Map,
                     Ty::Builtin("Set") => Ty::Set,
                     Ty::Builtin("RegExp") => Ty::RegExp,
-                    Ty::Builtin("Date") if !args.is_empty() => Ty::Date,
+                    Ty::Builtin("Date") if expr.kind.call_argument(0).is_some() => Ty::Date,
                     Ty::Builtin("TextEncoder") => Ty::TextEncoder,
                     Ty::Builtin("TextDecoder") => Ty::TextDecoder,
                     Ty::Builtin("Uint8Array") => Ty::Uint8Array,
+                    Ty::Builtin("ArrayBuffer") => Ty::ArrayBuffer,
+                    Ty::Builtin("Buffer") => Ty::NodeBuffer,
                     Ty::Builtin("URL") => Ty::Url,
                     Ty::Builtin("URLSearchParams") => Ty::SearchParams,
+                    Ty::Builtin("Headers") => Ty::Headers,
                     Ty::Builtin("Date") => return Err(diagnostic(self.code, expr.at, "unsupported", "Date construction requires explicit arguments")),
                     Ty::Builtin("Promise") => Ty::Unknown,
                     Ty::Unknown if matches!(&callee.kind, E::Name(name) if env.scopes.iter().any(|scope| scope.contains_key(name.as_str()))) => Ty::Unknown,
                     _ => return Err(diagnostic(self.code, expr.at, "unsupported", "Only supported native constructors and their local aliases can be constructed with 'new'")),
                 };
-                for arg in args {
+                for (_, arg) in (0..).map_while(|i| expr.kind.call_argument(i)) {
                     self.expr(arg, env, depth + 1)?;
                 }
                 if result == Ty::Unknown {
@@ -658,6 +692,8 @@ impl Check<'_> {
                     Ty::Builtin("Number") => Ty::Number,
                     Ty::Builtin("numberParser") => Ty::Number,
                     Ty::Builtin("numberPredicate") => Ty::Bool,
+                    Ty::Builtin("require") => Ty::Object,
+                    Ty::Builtin("#dynamicImport") => Ty::Unknown,
                     Ty::Builtin("Boolean") => Ty::Bool,
                     Ty::Builtin("BigInt") => Ty::BigInt,
                     Ty::Method(Receiver::Number, "toFixed" | "toExponential" | "toPrecision" | "toString") => Ty::String,
@@ -665,10 +701,29 @@ impl Check<'_> {
                     Ty::Method(Receiver::BigInt, "toString") => Ty::String,
                     Ty::Method(Receiver::BigInt, "valueOf") => Ty::BigInt,
                     Ty::Builtin("RegExp") => Ty::RegExp,
-                    Ty::Builtin("TextEncoder" | "TextDecoder" | "Uint8Array") => Ty::Unknown, // Catchable requires-new fault.
-                    Ty::Method(Receiver::TextEncoder, "encode") | Ty::Method(Receiver::Uint8Array, "slice" | "toReversed" | "toSorted" | "with")
+                    Ty::Builtin("TextEncoder" | "TextDecoder" | "Uint8Array" | "ArrayBuffer") => Ty::Unknown, // Catchable requires-new fault.
+                    Ty::Method(Receiver::Builtin("ArrayBuffer"), "isView") => Ty::Bool,
+                    Ty::Method(Receiver::ArrayBuffer, "slice") => Ty::ArrayBuffer,
+                    Ty::Method(Receiver::Builtin("Buffer"), "byteLength") => Ty::Number,
+                    Ty::Method(Receiver::Builtin("Buffer"), "from" | "alloc" | "allocUnsafe" | "allocUnsafeSlow" | "of")
+                    | Ty::Builtin("Buffer") | Ty::Method(Receiver::Builtin("Buffer"), "copyBytesFrom" | "concat")
+                    | Ty::Method(Receiver::NodeBuffer, "fill" | "swap16" | "swap32" | "swap64" | "slice" | "subarray") => Ty::NodeBuffer,
+                    Ty::Method(Receiver::NodeBuffer, "toString" | "toHex" | "toBase64" | "join") => Ty::String,
+                    Ty::Method(Receiver::NodeBuffer, "toJSON") => Ty::Object,
+                    Ty::Method(Receiver::NodeBuffer, "equals") => Ty::Bool,
+                    Ty::Method(Receiver::NodeBuffer, "includes") => Ty::Bool,
+                    Ty::Method(Receiver::NodeBuffer, "keys" | "values" | "entries") => Ty::CollectionIterator,
+                    Ty::Method(Receiver::NodeBuffer, "at") => Ty::Unknown,
+                    Ty::Method(Receiver::NodeBuffer, name) if name.starts_with("readBig") => Ty::BigInt,
+                    Ty::Method(Receiver::NodeBuffer, name) if members::buffer_extra(name) => Ty::Number,
+                    Ty::Method(Receiver::Builtin("Buffer"), "compare") => Ty::Number,
+                    Ty::Method(Receiver::Builtin("Buffer"), "fromHex" | "fromBase64") => Ty::Uint8Array,
+                    Ty::Method(Receiver::NodeBuffer, "toSorted" | "with" | "toReversed") => Ty::Uint8Array,
+                    Ty::Method(Receiver::Builtin("Buffer"), "isBuffer" | "isEncoding") => Ty::Bool,
+                    Ty::Method(Receiver::TextEncoder, "encode") | Ty::Method(Receiver::Uint8Array, "slice" | "subarray" | "toReversed" | "toSorted" | "with")
                     | Ty::Method(Receiver::Builtin("Uint8Array"), "from" | "of" | "fromHex" | "fromBase64") => Ty::Uint8Array,
                     Ty::Method(Receiver::Uint8Array, "includes") => Ty::Bool,
+                    Ty::Method(Receiver::TextEncoder, "encodeInto") => Ty::Object,
                     Ty::Method(Receiver::Uint8Array, "indexOf" | "lastIndexOf") => Ty::Number,
                     Ty::Method(Receiver::TextDecoder, "decode") | Ty::Method(Receiver::Uint8Array, "join" | "toString" | "toHex" | "toBase64") => Ty::String,
                     Ty::Method(Receiver::Uint8Array, "at") => Ty::Unknown,
@@ -685,6 +740,10 @@ impl Check<'_> {
                     Ty::Method(Receiver::Builtin("URL"), "parse") => Ty::Unknown, // URL or null.
                     Ty::Method(Receiver::Url, "toString" | "toJSON") => Ty::String,
                     Ty::Method(Receiver::SearchParams, "toString") => Ty::String,
+                    Ty::Method(Receiver::Headers, "getSetCookie") => Ty::Array,
+                    Ty::Method(Receiver::Headers, "has") => Ty::Bool,
+                    Ty::Method(Receiver::Headers, "get") | Ty::Builtin("Headers") => Ty::Unknown,
+                    Ty::Method(Receiver::Headers, "append" | "set" | "delete") => Ty::Undefined,
                     Ty::Method(Receiver::SearchParams, "has") => Ty::Bool,
                     Ty::Method(Receiver::SearchParams, "getAll") => Ty::Array,
                     Ty::Method(Receiver::SearchParams, "get") => Ty::Unknown, // String or null.
@@ -700,11 +759,11 @@ impl Check<'_> {
                     Ty::Method(Receiver::Set, "isSubsetOf" | "isSupersetOf" | "isDisjointFrom") => Ty::Bool,
                     Ty::Method(Receiver::Map | Receiver::Set, "has" | "delete") => Ty::Bool,
                     Ty::Method(Receiver::Map | Receiver::Set, "clear") => Ty::Undefined,
-                    Ty::Method(Receiver::Map | Receiver::Set | Receiver::SearchParams, "forEach") => {
+                    Ty::Method(Receiver::Map | Receiver::Set | Receiver::SearchParams | Receiver::Headers, "forEach") => {
                         env.forget_mutable();
                         Ty::Undefined
                     }
-                    Ty::Method(Receiver::Array | Receiver::Map | Receiver::Set | Receiver::SearchParams | Receiver::Uint8Array, "keys" | "values" | "entries") => Ty::CollectionIterator,
+                    Ty::Method(Receiver::Array | Receiver::Map | Receiver::Set | Receiver::SearchParams | Receiver::Headers | Receiver::Uint8Array, "keys" | "values" | "entries") => Ty::CollectionIterator,
                     Ty::Method(Receiver::CollectionIterator, "next") => {
                         env.forget_mutable();
                         Ty::Object
@@ -846,6 +905,7 @@ impl Check<'_> {
                 let right = self.expr(right, env, depth + 1)?;
                 match op.as_str() {
                     "+" if left == Ty::String || right == Ty::String => Ty::String,
+                    op if op.starts_with("#super-method:") => Ty::Unknown,
                     "+" | "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" => {
                         if left == Ty::Unknown || right == Ty::Unknown { Ty::Unknown }
                         else if left == Ty::BigInt && right == Ty::BigInt { Ty::BigInt }

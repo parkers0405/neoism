@@ -17,6 +17,62 @@ impl ToolHost for NoTools {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let reference = std::env::args_os().nth(1);
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("headers-only")) {
+        compare("reference_headers.js", include_str!("fixtures/reference_headers.js"), json!(["function","object","[object Headers]","z","z",[["a","7",true],["z","À, two",true],["set-cookie","a=1",true],["set-cookie","b=2",true]],7,"a=1, b=2",["a=1","b=2"],["c=3"],"À, two",null,false,["7","À, two"],[["b","true"]]]), reference.as_deref()).await;
+        let host = Arc::new(NoTools);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let DurableOutcome::Suspended(bytes) = start_durable(include_str!("fixtures/headers_durable.js"), host.clone(), Limits::default(), cancel.clone()).await else { panic!("expected Headers checkpoint"); };
+        for invalid in [json!([]), json!([[["Bad","x"]]]), json!([[["a","x\ny"]]])] {
+            let mut snap: Value = serde_json::from_slice(&bytes).unwrap();
+            snap["heap"]["headers"] = invalid;
+            assert!(neoism_agent_composition::validate_checkpoint(&serde_json::to_vec(&snap).unwrap(), &[], &Limits::default()).is_err());
+        }
+        let DurableOutcome::Finished(result) = neoism_agent_composition::resume_durable_with_value(&bytes, &Value::Null, host, Limits::default(), cancel).await else { panic!("unexpected second pause"); };
+        assert_eq!(result.value, json!([true,["z","one"],["one","a","b"],"one, ",["set-cookie","new"],true]), "{:?}", result.error);
+        return;
+    }
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("named-only")) {
+        compare("reference_named_function.js", include_str!("fixtures/reference_named_function.js"), json!([24,"outside","undefined"]), reference.as_deref()).await;
+        return;
+    }
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("rng-only")) {
+        let host = Arc::new(NoTools);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let script = "const first = Math.random(); suspend(); return [first >= 0 && first < 1, Math.random()];";
+        let DurableOutcome::Suspended(bytes) = start_durable(script, host.clone(), Limits::default(), cancel.clone()).await else { panic!("expected random checkpoint"); };
+        let mut snap: Value = serde_json::from_slice(&bytes).unwrap();
+        let mut rng = snap["heap"]["rng"].as_u64().unwrap();
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        snap["heap"].as_object_mut().unwrap().remove("rng");
+        assert!(neoism_agent_composition::validate_checkpoint(&serde_json::to_vec(&snap).unwrap(), &[], &Limits::default()).is_err());
+        let DurableOutcome::Finished(result) = neoism_agent_composition::resume_durable_with_value(&bytes, &Value::Null, host, Limits::default(), cancel).await else { panic!("unexpected second pause"); };
+        assert_eq!(result.value, json!([true, (rng >> 11) as f64 / (1u64 << 53) as f64]), "{:?}", result.error);
+        return;
+    }
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("number-only")) { compare_numbers(reference.as_deref()).await; return; }
+    if std::env::args_os().nth(2).as_deref() != Some(std::ffi::OsStr::new("imports-only")) {
+        compare("reference_utf16_search.js", include_str!("fixtures/reference_utf16_search.js"), json!([3,4,1,6,2,true,false,true,false,true,true,"b🌻","🌻","b","","🌻🌻","b","b",[6,"b",["0","1"],["0","1","length"],true,["🌻"],true,["0","1"]]]), reference.as_deref()).await;
+        compare("reference_regex_units.js", include_str!("fixtures/reference_regex_units.js"), json!([57147,1,2,"string",1,true,true,true,"🌻","x"]), reference.as_deref()).await;
+        let host = Arc::new(NoTools);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let DurableOutcome::Suspended(bytes) = start_durable("const s = '🌻'[1]; const t = '🌻'; suspend(); return [s.charCodeAt(0), t.at(0) + s];", host.clone(), Limits::default(), cancel.clone()).await else { panic!("expected string checkpoint"); };
+        let DurableOutcome::Finished(result) = neoism_agent_composition::resume_durable_with_value(&bytes, &Value::Null, host.clone(), Limits::default(), cancel.clone()).await else { panic!("unexpected second pause"); };
+        assert_eq!(result.value, json!([57147,"🌻"]), "{:?}", result.error);
+        for script in [include_str!("fixtures/reference_regex_offset.js"), "return JSON.stringify({x:'🌻'[1]});"] {
+            let result = execute(script, host.clone(), Limits::default(), cancel.clone()).await;
+            assert!(!result.ok && format!("{:?}",result.error).contains("surrogate"), "{:?}",result.error);
+        }
+        if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("numeric-and-utf16")) { compare_numbers(reference.as_deref()).await; return; }
+        if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("utf16-search-only")) { return; }
+    }
+    compare("reference_native_imports.js", include_str!("fixtures/reference_native_imports.js"), json!([2,"ok","/a","b2s=",true,true,true,42,true,true,true]), reference.as_deref()).await;
+    let module_checkpoint = "import util from 'util'; const p = import('node:util'); suspend(); return (await p).default === require('util') && require('util') === util;";
+    let host = Arc::new(NoTools);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let DurableOutcome::Suspended(bytes) = start_durable(module_checkpoint, host.clone(), Limits::default(), cancel.clone()).await else { panic!("expected module checkpoint"); };
+    let DurableOutcome::Finished(result) = neoism_agent_composition::resume_durable_with_value(&bytes, &Value::Null, host, Limits::default(), cancel).await else { panic!("unexpected second pause"); };
+    assert_eq!(result.value, json!(true), "{:?}", result.error);
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("imports-only")) { return; }
     let expected = json!({
         "edited": [4, 8, 1], "removed": [3, 2], "words": ["x", "Y"],
         "groups": [[1, [1, 3]], [0, [2, 4]]], "union": [2, 1, 3],
@@ -56,10 +112,14 @@ async fn main() {
             3, [1, 2, 3], ["2"], [], true, true, false, false, {}, {}, true, true, true,
             ["0", "1"], ["a", "b"], [["0", "a"], ["1", "b"]], [], "1,,,end", "", 255, -1.5, 3,
             "1,,2,3||4,5", "1,2,3", 127803, 57147, 120, true, "abab", ""]), reference.as_deref()).await;
+    compare_numbers(reference.as_deref()).await;
+}
+
+async fn compare_numbers(reference: Option<&std::ffi::OsStr>) {
     compare("reference_number.js", include_str!("fixtures/reference_number.js"),
         json!([0, 0, 32, 5, 9, true, 125, true, true, true, true, true, false, true, false, false, true,
             "ff", "-1", "ff", "1.25", "1.3e+2", "1.3e+2", 255, 3, 123,
-            "\u{1f33b}", "\u{1f33b}", "abax", "x"]), reference.as_deref()).await;
+            "\u{1f33b}", "\u{1f33b}", "abax", "x", 32, 0, true, true, true, -64, 7, 5, 2, 3, true, "-1100.101", "0.11111111111111111111111111111111112", 1076]), reference).await;
 }
 
 async fn compare(fixture: &str, script: &str, expected: Value, reference: Option<&std::ffi::OsStr>) {

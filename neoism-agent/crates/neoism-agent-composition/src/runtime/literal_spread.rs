@@ -11,6 +11,35 @@ pub(super) struct Draft {
     // A computed value can suspend after the key has already been converted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_key: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pending_iterator: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    iterator: Option<ScriptSlot>,
+}
+
+// A symbol slot is separate from all script/JSON string properties. A saved
+// method identifies a script expression in the parsed source, never a host path.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ScriptSlot { pub(super) at: usize, pub(super) env: usize, pub(super) id: usize }
+
+impl ScriptSlot {
+    pub(super) fn valid(&self, defs: &BTreeMap<usize, Arc<Function>>, envs: usize, ids: usize) -> bool {
+        self.env < envs && self.id < ids && defs.contains_key(&self.at)
+    }
+}
+
+impl Engine {
+    pub(super) fn iterator_member(&self, receiver: &V, callee: bool) -> R<V> {
+        let V::Object(id) = receiver else { return Err(fault("unsupported", "Symbol lookup requires an ordinary record", usize::MAX, false)); };
+        let state = self.state.lock().unwrap();
+        let Some(slot) = state.iterator_methods.get(id) else { return Ok(V::Undefined); };
+        if !slot.valid(&self.computed_methods.slots, state.envs.len(), state.function_ids) { return Err(fault("checkpoint", "Invalid script method slot", usize::MAX, true)); }
+        let (f,env,id)=(self.computed_methods.slots[&slot.at].clone(),slot.env,slot.id);
+        drop(state);
+        let env = if callee && classes::method(&f) { self.receiver_env(env,receiver.clone())? } else { env };
+        Ok(V::Function(f,env,id))
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -35,27 +64,32 @@ pub(super) fn owned_clone_bytes(value: &V) -> usize {
 impl Draft {
     pub(super) fn new(kind: &E) -> Option<Self> {
         let data = match kind {
-            E::SpreadArray(_) | E::SpreadCall(..) => Data::Array(Vec::new()),
+            E::SpreadArray(_) | E::SpreadCall(..) | E::SpreadConstruct(..) => Data::Array(Vec::new()),
             E::SpreadObject(_) | E::ComputedObject(_) => Data::Object(BTreeMap::new()),
             _ => return None,
         };
-        Some(Self { next: 0, data, pending_key: None })
+        Some(Self { next: 0, data, pending_key: None, pending_iterator: false, iterator: None })
     }
 
     pub(super) fn next(&self) -> usize {
         self.next
     }
 
-    pub(super) fn valid(&self, kind: &E) -> bool {
+    pub(super) fn valid(&self, kind: &E, state: &State) -> bool {
         kind.draft_child(self.next).is_some()
+            && self.iterator.as_ref().is_none_or(|slot| {
+                slot.env < state.envs.len() && slot.id < state.function_ids
+                    && matches!(kind, E::ComputedObject(items) if items[..self.next].iter().any(|item|
+                        matches!(item, ObjectOperand::Value(expr) if expr.at == slot.at && matches!(&expr.kind, E::Function(f) if !f.asynchronous && !f.generator))))
+            })
             && match (&self.pending_key, kind) {
                 (key, E::ComputedObject(items)) if matches!(items.get(self.next), Some(ObjectOperand::Value(_))) => {
-                    key.as_ref().is_some_and(|key| !blocked(key))
+                    if self.pending_iterator { key.is_none() } else { key.as_ref().is_some_and(|key| !blocked(key)) }
                 }
-                (key, _) => key.is_none(),
+                (key, _) => key.is_none() && !self.pending_iterator,
             }
             && match (&self.data, kind) {
-                (Data::Array(_), E::SpreadArray(_) | E::SpreadCall(..)) => true,
+                (Data::Array(_), E::SpreadArray(_) | E::SpreadCall(..) | E::SpreadConstruct(..)) => true,
                 (Data::Object(values), E::SpreadObject(_) | E::ComputedObject(_)) => !values.keys().any(|k| blocked(k)),
                 _ => false,
             }
@@ -71,7 +105,7 @@ impl Draft {
     ) -> R<()> {
         engine.step(at, depth)?;
         match (&mut self.data, kind) {
-            (Data::Array(out), E::SpreadArray(items) | E::SpreadCall(_, items, _)) => {
+            (Data::Array(out), E::SpreadArray(items) | E::SpreadCall(_, items, _) | E::SpreadConstruct(_, items)) => {
                 if items[self.next].0 {
                     let V::Array(id) = value else {
                         return Err(fault("type", "Array spread requires an array", at, false));
@@ -101,6 +135,18 @@ impl Draft {
             }
             (Data::Object(out), E::ComputedObject(items)) => {
                 match &items[self.next] {
+                    ObjectOperand::Key(_) if matches!(value, V::IteratorSymbol) => {
+                        engine.reserve(128)?;
+                        self.pending_iterator = true;
+                    }
+                    ObjectOperand::Value(expr) if self.pending_iterator => {
+                        let V::Function(f, env, id) = value else { return Err(fault("type", "Iterator slot requires an own script method literal", at, false)); };
+                        if !engine.computed_methods.slots.contains_key(&expr.at) || f.asynchronous || f.generator {
+                            return Err(fault("unsupported", "Iterator slot requires a synchronous script method literal", at, false));
+                        }
+                        self.iterator = Some(ScriptSlot { at: expr.at, env, id });
+                        self.pending_iterator = false;
+                    }
                     ObjectOperand::Static(key, _) => insert_static(engine, out, key, value, at)?,
                     ObjectOperand::Spread(_) => copy_object(engine, out, value, at, depth)?,
                     ObjectOperand::Key(_) => {
@@ -131,7 +177,16 @@ impl Draft {
     pub(super) fn finish(self, engine: &Engine) -> R<V> {
         match self.data {
             Data::Array(values) => engine.array(values),
-            Data::Object(values) => engine.object(values),
+            Data::Object(values) => {
+                let object = engine.object(values)?;
+                if let Some(slot) = self.iterator {
+                    let V::Object(id) = object else { unreachable!() };
+                    let mut state = engine.state.lock().unwrap();
+                    if !slot.valid(&engine.computed_methods.slots, state.envs.len(), state.function_ids) { return Err(fault("checkpoint", "Invalid computed method", usize::MAX, true)); }
+                    state.iterator_methods.insert(id, slot);
+                }
+                Ok(object)
+            }
         }
     }
 

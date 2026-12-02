@@ -123,12 +123,15 @@ enum Key<'a> {
     Num(u64),
     BigInt(&'a super::bigint::Big),
     Str(&'a str),
+    Str16(&'a [u16]),
     Array(usize),
     Object(usize),
     Collection(usize),
     RegExp(usize),
     Date(super::date::Date),
+    ScriptError(usize),
     ByteCodec(usize),
+    ArrayBuffer(usize),
     Url(usize),
     SearchParams(web_url::ParamsId),
 }
@@ -143,12 +146,15 @@ fn key(value: &V) -> Option<Key<'_>> {
         V::Num(n) => Key::Num(n.to_bits()),
         V::BigInt(n) => Key::BigInt(n),
         V::Str(s) => Key::Str(s),
+        V::Str16(s) => Key::Str16(s),
         V::Array(id) => Key::Array(*id),
         V::Object(id) => Key::Object(*id),
         V::Collection(id) => Key::Collection(*id),
         V::RegExp(id) => Key::RegExp(*id),
         V::Date(date) => Key::Date(*date),
+        V::ScriptError(id) => Key::ScriptError(*id),
         V::ByteCodec(id) => Key::ByteCodec(*id),
+        V::ArrayBuffer(id) => Key::ArrayBuffer(*id),
         V::Url(id) => Key::Url(*id),
         V::SearchParams(id) => Key::SearchParams(*id),
         // Direct entries are data, not executable values or work/iterator handles.
@@ -159,6 +165,7 @@ fn key(value: &V) -> Option<Key<'_>> {
 fn retained(value: &V) -> usize {
     match value {
         V::Str(s) => s.len(),
+        V::Str16(s) => s.len().saturating_mul(2),
         V::BigInt(n) => n.bits().div_ceil(8) as usize,
         _ => 0,
     }
@@ -173,6 +180,24 @@ fn bad_handle() -> Fault {
 }
 
 impl Heap {
+    pub(super) fn clone_table(engine: &Engine, state: &mut State, id: usize, depth: usize) -> R<(V, Vec<(V,V)>)> {
+        let source = &state.collections.0[id];
+        let (kind, len, slots) = (source.kind, source.len, source.slots.len());
+        engine.charge_steps(state, 0, depth, slots as u64)?;
+        engine.admit(state, TABLE_BYTES.saturating_add(len.saturating_mul(2 * SLOT_BYTES)))?;
+        let entries = state.collections.0[id].slots.iter().flatten().cloned().collect();
+        let copy = state.collections.0.len();
+        state.collections.0.push(Table { kind, slots: Vec::with_capacity(len), len: 0 });
+        Ok((V::Collection(copy), entries))
+    }
+
+    pub(super) fn append_cloned(engine: &Engine, state: &mut State, id: usize, k: V, v: V) -> R<()> {
+        engine.admit(state, retained(&k).saturating_add(retained(&v)))?;
+        let table = &mut state.collections.0[id];
+        table.slots.push(Some((k,v)));
+        table.len += 1;
+        Ok(())
+    }
     pub(super) fn valid_url_values(&self, valid: impl Fn(&V) -> bool) -> bool {
         self.0.iter().flat_map(|table| table.slots.iter().flatten())
             .all(|(key, value)| valid(key) && valid(value))
@@ -228,6 +253,7 @@ impl Heap {
     pub(super) fn valid(
         &self, allocated: usize, arrays: &[Vec<V>], objects: &[BTreeMap<String, V>],
         envs: &[Env], regex: Option<&regex::Heap>, max_depth: usize, iterators: &[Cursor],
+        errors: &[script_error::Entry],
     ) -> bool {
         let mut bytes = self.0.len().saturating_mul(TABLE_BYTES)
             .saturating_add(cursor_bytes(iterators.len()));
@@ -255,7 +281,8 @@ impl Heap {
             iterators: &'a [Cursor],
             arrays: &'a [Vec<V>],
             objects: &'a [BTreeMap<String, V>],
-            heights: [Vec<u8>; 3], // zero = unseen, MAX = on the current path
+            errors: &'a [script_error::Entry],
+            heights: [Vec<u8>; 4], // zero = unseen, MAX = on the current path
             limit: usize,
         }
         impl Graph<'_> {
@@ -263,8 +290,10 @@ impl Heap {
                 if depth >= self.limit { return None; }
                 let (arena, id) = match value {
                     V::Array(id) => (0, *id),
-                    V::Object(id) => (1, *id),
+                    V::Object(id) | V::GetterRecord(id) => (1, *id),
                     V::Collection(id) => (2, *id),
+                    V::ScriptError(id) => (3, *id),
+                    V::Method(receiver, _) if matches!(receiver.as_ref(), V::ScriptError(_)) => return self.visit(receiver, depth),
                     // As with a bound method, the handle retains its target without
                     // adding a data-container level of its own.
                     V::CollectionIterator(id) => match self.iterators.get(*id)?.target {
@@ -297,6 +326,10 @@ impl Heap {
                 match arena {
                     0 => for v in &self.arrays[id] { edge(self, v)?; },
                     1 => for v in self.objects[id].values() { edge(self, v)?; },
+                    3 => {
+                        if let Some(v) = &self.errors[id].cause { edge(self, v)?; }
+                        if let Some(id) = self.errors[id].errors { edge(self, &V::Array(id))?; }
+                    }
                     _ => for (k, v) in self.collections.0[id].slots.iter().flatten() {
                         edge(self, k)?;
                         if matches!(self.collections.0[id].kind, Kind::Map) { edge(self, v)?; }
@@ -308,11 +341,12 @@ impl Heap {
         }
         let mut graph = Graph {
             collections: self, iterators, arrays, objects, limit: max_depth.min(64),
-            heights: [vec![0; arrays.len()], vec![0; objects.len()], vec![0; self.0.len()]],
+            errors, heights: [vec![0; arrays.len()], vec![0; objects.len()], vec![0; self.0.len()], vec![0; errors.len()]],
         };
         (0..arrays.len()).all(|id| graph.visit(&V::Array(id), 0).is_some())
             && (0..objects.len()).all(|id| graph.visit(&V::Object(id), 0).is_some())
             && (0..self.0.len()).all(|id| graph.visit(&V::Collection(id), 0).is_some())
+            && (0..errors.len()).all(|id| graph.visit(&V::ScriptError(id), 0).is_some())
             && envs.iter().flat_map(|env| env.vars.values()).all(|(v, _)| graph.visit(v, 0).is_some())
     }
 }
@@ -658,10 +692,14 @@ impl Engine {
     }
 
     pub(super) fn bytes_iterator(&self, id: usize, projection: Projection, depth: usize) -> R<V> {
+        self.byte_cursor(id, projection, depth).map(V::CollectionIterator)
+    }
+
+    pub(super) fn byte_cursor(&self, id: usize, projection: Projection, depth: usize) -> R<usize> {
         self.step(0, depth)?;
         let mut state = self.state.lock().unwrap();
-        if state.byte_codecs.bytes(id).is_none() { return Err(bad_handle()); }
-        self.new_cursor(&mut state, Target::Bytes { bytes: id }, projection).map(V::CollectionIterator)
+        if state.byte_codecs.bytes(id).is_none() { return Err(fault("type", "Expected iterable Uint8Array bytes", usize::MAX, false)); }
+        self.new_cursor(&mut state, Target::Bytes { bytes: id }, projection)
     }
 
     pub(super) fn array_iterator(&self, id: usize, projection: Projection, depth: usize) -> R<V> {

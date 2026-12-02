@@ -382,6 +382,46 @@ async fn main() {
     expect(finished(resume_durable_with_value(&bytes, &json!(7), host.clone(), limits.clone(), cancel()).await),
         json!([7,8,true,1]));
 
+    let thenable_completions = r#"
+        let calls = 0, operands = 0;
+        function record(value) {
+            operands++;
+            return {then: resolve => { calls++; PAUSE; resolve(value); }};
+        }
+        async function* g() { const sent = yield record(7); return record(sent); }
+        const it = g();
+        const first = await it.next(), last = await it.next(9);
+        return [first.value, first.done, last.value, last.done, operands, calls];
+    "#;
+    let expected = json!([7,false,9,true,2,2]);
+    expect(execute(&thenable_completions.replace("PAUSE", "void 0"), host.clone(), limits.clone(), cancel()).await, expected.clone());
+    let bytes = suspended(start_durable(&thenable_completions.replace("PAUSE", "suspend()"), host.clone(), limits.clone(), cancel()).await);
+    let bytes = suspended(resume_durable_with_value(&bytes, &Value::Null, host.clone(), limits.clone(), cancel()).await);
+    expect(finished(resume_durable_with_value(&bytes, &Value::Null, host.clone(), limits.clone(), cancel()).await), expected);
+
+    let delegated_thenables = r#"
+        let calls = 0;
+        function record(value) { return {then: resolve => { calls++; PAUSE; resolve(value); }}; }
+        const first = record(7), completion = record(8);
+        function* child() { yield first; return completion; }
+        async function* outer() {
+            try { const result = yield* child(); yield result; }
+            finally { calls += 10; }
+        }
+        const it = outer();
+        const a = await it.next(), b = await it.next(), c = await it.return(record(9));
+        return [a.value, b.value, c.value, c.done, calls];
+    "#;
+    let expected = json!([7,8,9,true,13]);
+    expect(execute(&delegated_thenables.replace("PAUSE", "void 0"), host.clone(), limits.clone(), cancel()).await, expected.clone());
+    let mut bytes = suspended(start_durable(&delegated_thenables.replace("PAUSE", "suspend()"), host.clone(), limits.clone(), cancel()).await);
+    for _ in 0..2 {
+        validate_checkpoint(&bytes, &host.catalog(), &limits).unwrap();
+        bytes = suspended(resume_durable_with_value(&bytes, &Value::Null, host.clone(), limits.clone(), cancel()).await);
+    }
+    validate_checkpoint(&bytes, &host.catalog(), &limits).unwrap();
+    expect(finished(resume_durable_with_value(&bytes, &Value::Null, host.clone(), limits.clone(), cancel()).await), expected);
+
     let live_collections = r#"
         const map = new Map([['first', 1], ['removed', 2]]);
         const set = new Set([4]);
@@ -401,6 +441,44 @@ async fn main() {
     let bytes = suspended(start_durable(live_collections, host.clone(), limits.clone(), cancel()).await);
     expect(finished(resume_durable_with_value(&bytes, &Value::Null, host.clone(), limits.clone(), cancel()).await),
         json!([[ ["first",1],4 ], [["added",3]], [5,["x","1"],["y","2"]]]));
+
+    let pattern_loops = r#"
+        const rows = [[{n: 7}, 8, 9], [{}, 11]], key = 'n';
+        let defaults = 0;
+        function* sync() {
+            for (const [{[key]: n = 10 + defaults++}, ...tail] of rows) yield [n, tail];
+        }
+        async function* asyncRows() {
+            for await (let [{[key]: n = 20 + defaults++}, ...tail] of rows) yield [n, tail];
+        }
+        const a = sync(), b = asyncRows();
+        const first = [a.next().value, (await b.next()).value];
+        suspend();
+        return [first, Array.from(a), await Array.fromAsync(b), defaults];
+    "#;
+    let bytes = suspended(start_durable(pattern_loops, host.clone(), limits.clone(), cancel()).await);
+    expect(finished(resume_durable_with_value(&bytes, &Value::Null, host.clone(), limits.clone(), cancel()).await),
+        json!([[[7, [8, 9]], [7, [8, 9]]], [[10, [11]]], [[21, [11]]], 2]));
+
+    let own_keys = r#"
+        const row = {a: 1, b: 2};
+        function* sync() { for (const key in row) yield key; }
+        async function* asyncKeys() { for (let key in await Promise.resolve(row)) yield key; }
+        const a = sync(), b = asyncKeys();
+        const first = [a.next().value, (await b.next()).value];
+        suspend();
+        delete row.b;
+        row.c = 3;
+        return [first, Array.from(a), await Array.fromAsync(b)];
+    "#;
+    let bytes = suspended(start_durable(own_keys, host.clone(), limits.clone(), cancel()).await);
+    let mut invalid_keys: Value = serde_json::from_slice(&bytes).unwrap();
+    let cursor = &invalid_keys["heap"]["generators"][0]["Ready"]["item_loops"][0][1]["Array"];
+    let keys = cursor["id"].as_u64().unwrap() as usize;
+    invalid_keys["heap"]["arrays"][keys][1] = json!("Undefined");
+    assert!(validate_checkpoint(&serde_json::to_vec(&invalid_keys).unwrap(), &host.catalog(), &limits).is_err());
+    expect(finished(resume_durable_with_value(&bytes, &Value::Null, host.clone(), limits.clone(), cancel()).await),
+        json!([["a", "a"], ["b"], ["b"]]));
 
     let rejected_items = r#"
         async function* unsupported() { yield 9; }
@@ -908,6 +986,18 @@ async fn main() {
         assert_eq!(host.starts.load(Ordering::SeqCst), 1);
         assert_eq!(host.attaches.load(Ordering::SeqCst), 1);
     }
+
+    let pending_cursor = r#"
+        const {promise} = Promise.withResolvers();
+        const cursor = [promise, 7].values();
+        async function* relay() {
+            try { yield* cursor; } catch (error) { yield error.kind; }
+        }
+        const iter = relay();
+        return [(await iter.next()).value, cursor.next().value, (await iter.next()).done];
+    "#;
+    expect(finished(start_durable(pending_cursor, host.clone(), limits.clone(), cancel()).await),
+        json!(["unsupported", 7, true]));
 
     // Park after a collection is exhausted and the next delegate is waiting.
     // Cover both owners and reject a forged phase even with an in-bounds cursor.

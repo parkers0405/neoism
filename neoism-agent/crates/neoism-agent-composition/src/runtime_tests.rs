@@ -33,6 +33,7 @@ fn engine() -> Engine {
             byte_codecs: byte_codec::Heap::default(),
             arrays: vec![],
             caught_errors: std::collections::BTreeSet::new(),
+            script_errors: Vec::new(),
             objects: vec![],
             envs: vec![Env {
                 parent: None,
@@ -52,6 +53,7 @@ fn engine() -> Engine {
             date_updates: Default::default(),
             urls: web_url::Heap::default(),
             search_params: web_url::ParamsHeap::default(),
+            headers: Default::default(),
             collections: collection::Heap::default(),
             collection_iterators: Vec::new(),
             pending_host_calls: BTreeMap::new(),

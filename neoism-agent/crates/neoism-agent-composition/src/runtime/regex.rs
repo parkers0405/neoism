@@ -48,6 +48,13 @@ pub(super) struct Heap {
 }
 
 impl Heap {
+    pub(super) fn clone_handle(state: &mut State, engine: &Engine, id: usize) -> R<V> {
+        engine.admit(state, COMPILE_BYTES)?;
+        let spec = state.regex.specs[id].clone();
+        let copy = state.regex.specs.len();
+        state.regex.specs.push(spec); // Immutable pattern; new lastIndex defaults to zero.
+        Ok(V::RegExp(copy))
+    }
     pub(super) fn contains(&self, id: usize) -> bool {
         id < self.specs.len()
     }
@@ -569,7 +576,7 @@ impl Engine {
     }
 
     pub(super) fn regexp_set_last_index(&self, id: usize, value: &V) -> R<()> {
-        let n = if matches!(value, V::Undefined) { f64::NAN } else { value.number()? };
+        let n = if matches!(value, V::Str(_) | V::Undefined) { self.builtin_number(value, 0)? } else { value.number()? };
         let mut state = self.state.lock().unwrap();
         if !state.regex.contains(id) { return Err(fault("checkpoint", "Invalid RegExp assignment target", usize::MAX, true)); }
         if n.to_bits() == 0 {
@@ -947,6 +954,23 @@ impl Engine {
         let (re, capture_count, names) = self.regexp_matcher(&spec, &input, capture, depth)?;
         let mut cache = re.create_cache();
         let search = self.regexp_input(&spec, &input, id);
+        // A start inside a pair has no PikeVM byte offset. PsychoScript
+        // consumes the trailing unit, not the preceding Unicode scalar.
+        if let (None, Some(id)) = (&search, id) {
+            let start = self.regexp_last_index(id).trunc().max(0.0) as usize;
+            if let Some(unit @ 0xdc00..=0xdfff) = input.encode_utf16().nth(start) {
+                if spec.source.as_str() != "." || spec.flags.contains('d') { return Err(unsupported()); }
+                self.regexp_set_last_index(id, &V::Num((start + 1) as f64))?;
+                if !capture { return Ok(V::Bool(true)); }
+                let value = self.unit_string([unit].into_iter(), 1)?;
+                let result = self.array(vec![value])?;
+                let V::Array(slot) = result else { unreachable!() };
+                self.state.lock().unwrap().regex.matches.insert(slot, MatchData {
+                    index: start, input, groups: BTreeMap::new(), indices: None, index_view: None,
+                });
+                return Ok(result);
+            }
+        }
         if method == "search" {
             let found = search.and_then(|search| re.find(&mut cache, search));
             self.step(0, depth)?;

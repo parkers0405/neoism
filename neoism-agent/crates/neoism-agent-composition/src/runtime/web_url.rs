@@ -3,6 +3,7 @@ use super::*;
 use collection::Projection;
 use std::cell::Cell;
 use url::{form_urlencoded, quirks, Url};
+pub(super) mod headers;
 
 const MAX_URL_BYTES: usize = 16 * 1024;
 const MAX_BLOB_ORIGIN_HOPS: usize = 8;
@@ -17,6 +18,7 @@ type Pairs = Vec<(String, String)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) enum ParamsId {
+    Headers(#[serde(deserialize_with = "saved_headers")] usize),
     Owned(#[serde(deserialize_with = "saved_params")] usize),
     // A linked view has no second copy of the query or independent handle to
     // reconcile at restore. Its identity is the owning URL's arena slot.
@@ -26,6 +28,7 @@ pub(super) enum ParamsId {
 impl ParamsId {
     pub(super) fn valid(self, state: &State) -> bool {
         match self {
+            Self::Headers(id) => id < state.headers.0.len(),
             Self::Owned(id) => id < state.search_params.0.len(),
             Self::Linked(id) => state.urls.contains(id),
         }
@@ -33,7 +36,7 @@ impl ParamsId {
 
     pub(super) fn max_position(self) -> usize {
         match self {
-            Self::Owned(_) => MAX_PARAMS_LIST_BYTES / 2,
+            Self::Owned(_) | Self::Headers(_) => MAX_PARAMS_LIST_BYTES / 2,
             Self::Linked(_) => MAX_URL_BYTES.div_ceil(2),
         }
     }
@@ -72,6 +75,7 @@ impl ParamsHeap {
 // a VM handle. Only maxima are needed because these arenas are dense.
 #[derive(Default)]
 pub(super) struct SavedLinks {
+    headers: Option<usize>,
     regex: Option<usize>,
     url: Option<usize>,
     params: Option<usize>,
@@ -98,19 +102,21 @@ impl SavedLinks {
     }
 
     pub(super) fn valid(
-        &self, urls: Option<&Heap>, params: Option<&ParamsHeap>, iterators: usize, allocated: usize, limit: usize,
+        &self, urls: Option<&Heap>, params: Option<&ParamsHeap>, headers: Option<&headers::Heap>, iterators: usize, allocated: usize, limit: usize,
     ) -> bool {
         self.url.is_none_or(|id| urls.is_some_and(|arena| arena.contains(id)))
+            && self.headers.is_none_or(|id| headers.is_some_and(|arena| id < arena.0.len()))
             && self.params.is_none_or(|id| params.is_some_and(|arena| id < arena.0.len()))
             && self.iterator.is_none_or(|id| id < iterators)
-            && (urls.is_none() && params.is_none() && iterators == 0 || allocated <= limit)
+            && (urls.is_none() && params.is_none() && headers.is_none() && iterators == 0 || allocated <= limit)
             && allocated.checked_sub(collection::cursor_bytes(iterators)).and_then(|remaining| {
                 match params {
                     Some(arena) if !arena.is_empty() => arena.remaining(remaining),
                     Some(_) => None,
                     None => Some(remaining),
                 }
-            }).is_some_and(|remaining| urls.is_none_or(|urls| urls.valid(remaining)))
+            }).and_then(|remaining| match headers { Some(h) => h.remaining(remaining), None => Some(remaining) })
+            .is_some_and(|remaining| urls.is_none_or(|urls| urls.valid(remaining)))
     }
 }
 
@@ -144,6 +150,10 @@ fn saved_params<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Erro
     saved_id(d, |links| &mut links.params)
 }
 
+fn saved_headers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    saved_id(d, |links| &mut links.headers)
+}
+
 pub(super) fn saved_iterator<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
     saved_id(d, |links| &mut links.iterator)
 }
@@ -153,6 +163,7 @@ pub(super) fn saved_method<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(Bo
     let mut root = receiver.as_ref();
     while let V::Method(inner, _) = root { root = inner; }
     let valid = match root {
+        V::SearchParams(ParamsId::Headers(_)) => matches!(receiver.as_ref(), V::SearchParams(ParamsId::Headers(_))) && crate::members::headers_method(&name),
         V::Url(_) => matches!(receiver.as_ref(), V::Url(_)) && crate::members::url_method(&name),
         V::SearchParams(_) => matches!(receiver.as_ref(), V::SearchParams(_)) && crate::members::search_params_method(&name),
         V::CollectionIterator(_) => matches!(receiver.as_ref(), V::CollectionIterator(_)) && name == "next",
@@ -393,6 +404,7 @@ fn pair_error() -> Fault {
 impl Engine {
     fn params_text(&self, value: &V, depth: usize) -> R<String> {
         let text = match value {
+            V::SearchParams(ParamsId::Headers(_)) => "[object Headers]".to_owned(),
             V::Str(s) if s.len() > MAX_PARAMS_INPUT_BYTES => return Err(params_limit()),
             V::Str(_) | V::Undefined | V::Null | V::Bool(_) | V::Num(_) | V::BigInt(_) | V::Object(_) => self.text(value)?,
             V::Url(id) => self.url_href(*id)?,
@@ -418,6 +430,7 @@ impl Engine {
 
     pub(super) fn params_snapshot(&self, state: &mut State, id: ParamsId, depth: usize) -> R<Pairs> {
         match id {
+            ParamsId::Headers(id) => self.headers_snapshot(state, id, depth),
             ParamsId::Owned(id) => {
                 let pairs = state.search_params.0.get(id).ok_or_else(bad_params)?;
                 let size = list_size(pairs);
@@ -445,6 +458,15 @@ impl Engine {
             })
         };
         match target {
+            ParamsId::Headers(id) => {
+                let rows = state.headers.0.get(id).ok_or_else(bad_params)?;
+                let Some((k,v)) = rows.get(position) else { return Ok(None) };
+                let size = k.len() + v.len();
+                self.charge_steps(state, 0, depth, 1 + size as u64)?;
+                self.admit(state, size + PAIR_OVERHEAD)?;
+                let (k,v) = &state.headers.0[id][position];
+                Ok(project(k,v))
+            }
             ParamsId::Owned(id) => {
                 let pairs = state.search_params.0.get(id).ok_or_else(bad_params)?;
                 let Some((key, value)) = pairs.get(position) else { return Ok(None); };
@@ -480,7 +502,7 @@ impl Engine {
         Ok(form_urlencoded::Serializer::new(String::with_capacity(3 * size)).extend_pairs(pairs).finish())
     }
 
-    pub(super) fn search_params_create(&self, init: V, depth: usize) -> R<V> {
+    pub(super) fn search_params_create(&self, init: V, depth: usize, headers: bool) -> R<V> {
         self.step(0, depth)?;
         let mut pairs = Vec::new();
         let mut size = 0;
@@ -504,6 +526,7 @@ impl Engine {
         match init {
             V::Undefined => {}
             V::Str(_) | V::Null | V::Num(_) | V::Bool(_) => {
+                if headers { return Err(headers::bad_init()); }
                 let text = self.params_text(&init, depth)?;
                 let input = text.strip_prefix('?').unwrap_or(&text);
                 pairs = self.params_parse(&mut self.state.lock().unwrap(), input, depth)?;
@@ -522,8 +545,11 @@ impl Engine {
             V::CollectionIterator(id) => {
                 while let Some(item) = self.collection_iterator_advance(id, depth)? { push_pair(item)?; }
             }
+            _ if headers => return Err(headers::bad_init()),
             _ => return Err(fault("type", "URLSearchParams requires a query string, native record, native pairs, or URLSearchParams", usize::MAX, false)),
         }
+        if headers { return self.finish_headers(pairs, depth); }
+        if pairs.iter().any(|(k,v)| k.len() > MAX_PARAMS_INPUT_BYTES || v.len() > MAX_PARAMS_INPUT_BYTES) { return Err(params_limit()); }
         let mut state = self.state.lock().unwrap();
         self.admit(&mut state, list_storage(list_size(&pairs), pairs.len()))?;
         let id = state.search_params.0.len();
@@ -532,9 +558,15 @@ impl Engine {
     }
 
     pub(super) fn search_params_member(&self, id: ParamsId, key: String) -> R<V> {
+        if matches!(id, ParamsId::Headers(_)) {
+            if !crate::members::headers_method(&key) { return Err(fault("unsupported", "Unsupported Headers member", usize::MAX, false)); }
+            self.reserve(key.len() + std::mem::size_of::<V>())?;
+            return Ok(V::Method(Box::new(V::SearchParams(id)), key));
+        }
         if key == "size" {
             let mut state = self.state.lock().unwrap();
             let size = match id {
+                ParamsId::Headers(_) => unreachable!(),
                 ParamsId::Owned(id) => state.search_params.0.get(id).ok_or_else(bad_params)?.len(),
                 ParamsId::Linked(id) => {
                     let url = state.urls.0.get(id).ok_or_else(bad_params)?.0.clone();
@@ -562,6 +594,7 @@ impl Engine {
         if let Some(projection) = projection {
             return self.params_iterator(id, projection, depth).map(V::CollectionIterator);
         }
+        if let ParamsId::Headers(id) = id { return self.headers_call(id, name, args, depth); }
         self.step(0, depth)?;
         let needed = match name {
             "append" | "set" => 2,
@@ -621,6 +654,7 @@ impl Engine {
         let size = list_size(&pairs);
         if size > MAX_PARAMS_LIST_BYTES { return Err(params_limit()); }
         match id {
+            ParamsId::Headers(_) => unreachable!(),
             ParamsId::Owned(id) => state.search_params.0[id] = pairs,
             ParamsId::Linked(id) => {
                 let text = self.params_encode(&mut state, &pairs, depth)?;

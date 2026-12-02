@@ -306,7 +306,7 @@ impl Iteration {
         if bytes {
             Engine::codec_size(engine.state.lock().unwrap().arrays[array].len())?;
             if !mapping {
-                return engine.codec_construct("Uint8Array", &V::Array(array), &V::Undefined, depth).map(ArrayFrom::Copy);
+                return engine.codec_construct("Uint8Array", &V::Array(array), &V::Undefined, &V::Undefined, depth).map(ArrayFrom::Copy);
             }
         }
         Self::new(engine, if bytes { Method::FromBytes } else { Method::From }, array, vec![callback], depth).map(ArrayFrom::Map)

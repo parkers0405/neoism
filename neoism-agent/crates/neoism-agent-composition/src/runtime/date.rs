@@ -26,6 +26,12 @@ fn decode_millis<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>,
 }
 
 impl Date {
+    pub(super) fn clone_in(self, state: &mut State) -> R<Self> {
+        let id = state.function_ids.checked_add(1).and_then(NonZeroUsize::new)
+            .ok_or_else(|| fault("limit", "Date identity overflow", usize::MAX, true))?;
+        state.function_ids = id.get();
+        Ok(Self { id, ms: state.date_updates.get(&self.id).copied().unwrap_or(self.ms) })
+    }
     pub(super) fn valid_identity(self, last_id: usize) -> bool {
         self.id.get() <= last_id
     }

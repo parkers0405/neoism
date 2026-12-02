@@ -413,6 +413,7 @@ fn valid_member_reference(reference: &Reference, state: &State) -> bool {
         Reference::Object(id, key) => state.objects.get(*id).is_some() && !blocked(key) && key.len() <= state.allocated,
         Reference::UrlProperty(id, key) => state.urls.contains(*id) && crate::members::url_setter(key),
         Reference::RegExpIndex(id) => state.regex.contains(*id),
+        Reference::ByteIndex(id, _) => state.byte_codecs.bytes(*id).is_some(),
         Reference::Binding(..) => false,
     }
 }

@@ -23,6 +23,9 @@ use crate::mcp_events::{
 
 const MAX_MCP_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 
+#[path = "mcp_transport/credential_free.rs"]
+pub(super) mod credential_free;
+
 pub(crate) type NotificationHandler = Arc<dyn Fn(McpNotification) + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq)]

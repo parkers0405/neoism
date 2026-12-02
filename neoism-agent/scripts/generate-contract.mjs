@@ -222,6 +222,8 @@ function simpleSchemaType(schema) {
   if (Array.isArray(schema.type)) {
     return unique(schema.type.map((type) => simpleSchemaType({ ...schema, type }))).join(" | ");
   }
+  // Object keywords constrain the object branch, not the null branch.
+  if (schema.type === "null") return "null";
   if (schema.type === "array" || schema.items) return `Array<${schemaType(schema.items ?? {})}>`;
   if (schema.type === "object" || schema.properties || schema.additionalProperties !== undefined) {
     const required = new Set(schema.required ?? []);

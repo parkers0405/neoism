@@ -291,6 +291,14 @@ impl AsRef<neoism_agent_plugin_api::RegistrySnapshot> for PluginGenerationLease 
 }
 
 impl PluginGenerationLease {
+    pub(crate) fn is_retiring(&self) -> bool {
+        self.inner.retiring.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     #[cfg(test)]
     pub(crate) fn test_with_runtime_tool(
         &self,

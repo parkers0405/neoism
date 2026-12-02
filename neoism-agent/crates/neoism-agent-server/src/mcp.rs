@@ -33,6 +33,7 @@ use mcp_oauth::{
     valid_tokens_for_url,
 };
 pub(crate) use mcp_runtime::McpRuntimeManager;
+pub(crate) use mcp_transport::credential_free::CredentialFreeRemote;
 #[cfg(test)]
 use mcp_transport::parse_http_rpc_response;
 

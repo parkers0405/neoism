@@ -20736,6 +20736,686 @@
         ]
       }
     },
+    "/v2/sessions/{session_id}/compose-checkpoints": {
+      "get": {
+        "operationId": "v2.sessions.compose.listCheckpoints",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "details",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "oneOf": [
+                      {
+                        "pattern": "^[0-9a-f]{32}$",
+                        "type": "string"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "checkpointId": {
+                            "pattern": "^[0-9a-f]{32}$",
+                            "type": "string"
+                          },
+                          "mode": {
+                            "enum": [
+                              "foreground",
+                              "backgroundWait",
+                              "backgroundSession",
+                              "saveOnly"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "checkpointId",
+                          "mode"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "maxItems": 4,
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Saved checkpoint IDs in the current session workspace. With details=true, includes each checkpoint's stored mode. This does not authorize resume or read or claim snapshots."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/compose-checkpoints/{checkpoint_id}": {
+      "delete": {
+        "operationId": "v2.sessions.compose.discardCheckpoint",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "checkpoint_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Discarded a checkpoint in the current session workspace without resuming it. Returns 404 if the checkpoint is unavailable or already claimed."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/compose-jobs": {
+      "get": {
+        "operationId": "v2.sessions.compose.listJobs",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "finishedAt": {
+                        "description": "Unix milliseconds; present for terminal jobs",
+                        "type": "integer"
+                      },
+                      "jobId": {
+                        "type": "string"
+                      },
+                      "startedAt": {
+                        "description": "Unix milliseconds",
+                        "type": "integer"
+                      },
+                      "status": {
+                        "enum": [
+                          "running",
+                          "stopping",
+                          "completed",
+                          "cancelled",
+                          "error",
+                          "suspended"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "jobId",
+                      "status",
+                      "startedAt"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Jobs retained for the owning local interactive session, newest first, under the same control scope as job detail. Returns an empty array if no jobs are retained. Does not return results, errors, or checkpoint IDs.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/compose-jobs/{job_id}": {
+      "delete": {
+        "operationId": "v2.sessions.compose.stopJob",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "checkpointId": {
+                      "description": "Present on suspended jobs even if the bounded result was omitted. Only checkpoints made in backgroundWait or backgroundSession mode support detached resume, using that same mode.",
+                      "pattern": "^[0-9a-f]{32}$",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "finishedAt": {
+                      "type": "integer"
+                    },
+                    "jobId": {
+                      "type": "string"
+                    },
+                    "result": {
+                      "properties": {
+                        "metadata": {},
+                        "output": {
+                          "type": "string"
+                        },
+                        "title": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "title",
+                        "output"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "resultOmitted": {
+                      "type": "boolean"
+                    },
+                    "startedAt": {
+                      "type": "integer"
+                    },
+                    "status": {
+                      "enum": [
+                        "running",
+                        "stopping",
+                        "completed",
+                        "cancelled",
+                        "error",
+                        "suspended"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "jobId",
+                    "status",
+                    "startedAt"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Request cooperative cancellation of a local background composition. Poll until terminal; already completed jobs are unchanged."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      },
+      "get": {
+        "operationId": "v2.sessions.compose.job",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "checkpointId": {
+                      "description": "Present on suspended jobs even if the bounded result was omitted. Only checkpoints made in backgroundWait or backgroundSession mode support detached resume, using that same mode.",
+                      "pattern": "^[0-9a-f]{32}$",
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "finishedAt": {
+                      "type": "integer"
+                    },
+                    "jobId": {
+                      "type": "string"
+                    },
+                    "result": {
+                      "properties": {
+                        "metadata": {},
+                        "output": {
+                          "type": "string"
+                        },
+                        "title": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "title",
+                        "output"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "resultOmitted": {
+                      "type": "boolean"
+                    },
+                    "startedAt": {
+                      "type": "integer"
+                    },
+                    "status": {
+                      "enum": [
+                        "running",
+                        "stopping",
+                        "completed",
+                        "cancelled",
+                        "error",
+                        "suspended"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "jobId",
+                    "status",
+                    "startedAt"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Read the status and bounded result of a local background composition. Returns 404 after expiration, eviction, restart, or loss of ownership."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/compose/{run_id}/pause": {
+      "get": {
+        "operationId": "v2.sessions.compose.pauseStatus",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "description": "Foreground metadata.composition.runId, or the job ID in a restartable background acknowledgment's pauseUrl. Not a tool call ID or checkpoint ID.",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "active": {
+                      "const": true,
+                      "type": "boolean"
+                    },
+                    "pendingTools": {
+                      "description": "Running tool calls without a checkpoint representation, in call order. Empty does not imply the run can suspend immediately.",
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "path": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "path"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 4,
+                      "type": "array"
+                    },
+                    "requested": {
+                      "description": "Whether a pause request is currently armed.",
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "active",
+                    "requested",
+                    "pendingTools"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Live pause status on a local agent server, under the same session and control scope as POST. Does not request a pause. Returns 404 once the run is no longer registered."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      },
+      "post": {
+        "operationId": "v2.sessions.compose.pause",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "description": "Foreground metadata.composition.runId, or the job ID in a restartable background acknowledgment's pauseUrl. Not a tool call ID or checkpoint ID.",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Pause requested on a local agent server. This does not cancel or approve pending tools and does not guarantee suspension. On suspension the compose result contains a checkpointId."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v2/sessions/{session_id}/context": {
       "get": {
         "operationId": "v2.sessions.context",

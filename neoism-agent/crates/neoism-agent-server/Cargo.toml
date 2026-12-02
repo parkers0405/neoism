@@ -34,7 +34,7 @@ notify = "8.2.0"
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_yaml.workspace = true
 sha2.workspace = true
 sqlx.workspace = true

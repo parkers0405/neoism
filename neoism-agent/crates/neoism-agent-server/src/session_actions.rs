@@ -19,7 +19,7 @@ use crate::{
     now_millis, publish_idle_if_no_run, slug, user_model_from_model_ref,
 };
 
-const SUBTASK_COMPLETION_SYSTEM_MARKER: &str =
+pub(crate) const SUBTASK_COMPLETION_SYSTEM_MARKER: &str =
     "Agent runtime notification: background subagent completion.";
 const SUBTASK_RESULT_INLINE_CHARS: usize = 32_000;
 const SUBTASK_COMPLETION_EXTRA_KEY: &str = "subtaskCompletion";

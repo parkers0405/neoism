@@ -117,6 +117,18 @@ const participants = await client.sessions.participants(sessionId);
 await client.sessions.releaseControl(sessionId, lease.revision);
 ```
 
+## Tool composition jobs and checkpoints
+
+Use `client.sessions.compose` to inspect or stop an accepted compose job, request a pause for a run that exposes a pause URL, or discover checkpoints after a server restart:
+
+```ts
+const compose = client.sessions.compose;
+const jobs = await compose.listJobs(sessionId);
+const checkpoints = await compose.listCheckpoints(sessionId, { details: true });
+```
+
+Use `compose.job(sessionId, jobId)` for an individual result and `compose.stopJob(sessionId, jobId)` to request cancellation. `compose.pause(sessionId, runId)` and `compose.pauseStatus(sessionId, runId)` use the run ID from the pause URL. Checkpoint details report the stored mode, not authorization: `foreground`, `backgroundWait`, and `backgroundSession` use their respective `compose` resume modes in an authorized turn, while `saveOnly` cannot be resumed. `compose.discardCheckpoint(sessionId, checkpointId)` removes the checkpoint without cancelling any provider work it references.
+
 The package exports capability-gated clients for agents, commands, providers,
 skills, goals, LSP, MCP, PTY, semantic search, subagents, VCS, and workflows.
 `client.operations` remains the complete generated protocol escape hatch.

@@ -26,7 +26,30 @@ pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
             ToolOwner::Workspace, owner,
             "compose",
             crate::tool_composition::DESCRIPTION,
-            object_required(&[("code", "string")], &["code"]),
+            json!({
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string"},
+                    "handoffAfterMs": {"type": "integer", "minimum": 1, "maximum": 60000, "description": "Opt in on user request to a soft foreground cutoff in milliseconds. Use only in a fresh local interactive root turn with the exact compose_background / local_interactive grant. From the first call, use only the turn's base permissions without prompts. If still running at the cutoff and a job slot is available, the same execution moves to a scoped job URL. Omit other modes and resume."},
+                    "durable": {"type": "boolean", "description": "Enable SillyScript checkpoints on a local agent. Await outstanding work, then use suspend() in an expression statement, single-binding initializer, return expression or if condition. Blocks, loops and try/catch can contain these statements. Use only when the user wants to pause for later."},
+                    "background": {"type": "boolean", "description": "Detach this local interactive composition only when the user asks for background execution and compose_background / local_interactive is explicitly allowed. Child calls must already be allowed by the turn's base permissions. Returns a job URL immediately; completion is a session event, not a new turn. With explicit durable: true, script suspend() saves a detached checkpoint that can be listed or discarded but cannot be resumed."},
+                    "backgroundWait": {"type": "boolean", "const": true, "description": "Explicit durable background mode with only tools.neoism.durable_wait_until. Use only on user request in a fresh local interactive root turn with exact compose_background and durable_wait_until grants. Set to true on both start and resume; omit background and durable. The acknowledgment includes a job URL and a live pause URL."},
+                    "backgroundSession": {"type": "boolean", "const": true, "description": "Explicit durable background mode with only tools.neoism.durable_wait_until and tools.neoism.read_session_title({}). The latter returns the owning session's title (up to 1024 UTF-8 bytes) as output. Requires the same grants as backgroundWait plus an exact read_session_title / owned_session allow in both the base turn and stored session. Use on user request in a fresh local interactive root turn. Set to true on both start and resume; omit other modes."},
+                    "resume": {"type": "string", "description": "Single-use checkpoint ID from this conversation. For detached resume set only the checkpoint's original restart mode (backgroundWait or backgroundSession); omit the mode for foreground resume. Omit code, durable, background and input."},
+                    "resumeValue": {"description": "Optional JSON data returned by the suspended suspend() call. Defaults to null."},
+                    "input": {"description": "Optional JSON (up to 64 KiB), exposed as the const binding input. Supply only with code, never with resume."}
+                },
+                "oneOf": [
+                    {"required": ["code"], "not": {"anyOf": [{"required": ["resume"]}, {"required": ["resumeValue"]}]}},
+                    {"required": ["resume"], "not": {"anyOf": [{"required": ["code"]}, {"required": ["durable"]}, {"required": ["input"]}, {"required": ["background"]}]}}
+                ],
+                "allOf": [
+                    {"if": {"required": ["backgroundWait"]}, "then": {"not": {"anyOf": [{"required": ["background"]}, {"required": ["backgroundSession"]}, {"required": ["durable"]}]}}},
+                    {"if": {"required": ["backgroundSession"]}, "then": {"not": {"anyOf": [{"required": ["background"]}, {"required": ["durable"]}]}}},
+                    {"if": {"required": ["handoffAfterMs"]}, "then": {"required": ["code"], "not": {"anyOf": [{"required": ["background"]}, {"required": ["backgroundWait"]}, {"required": ["backgroundSession"]}, {"required": ["durable"]}]}}}
+                ],
+                "additionalProperties": false
+            }),
             stateful_handler,
         ),
         tool(
@@ -671,17 +694,18 @@ mod tests {
         let tools = definitions(ToolOwner::Workspace);
         let compose = tools.iter().find(|tool| tool.id == "compose").unwrap();
         assert_eq!(compose.description, crate::tool_composition::DESCRIPTION);
-        assert_eq!(compose.parameters["required"], json!(["code"]));
+        assert_eq!(compose.parameters["oneOf"][0]["required"], json!(["code"]));
+        assert_eq!(compose.parameters["oneOf"][1]["required"], json!(["resume"]));
         for required in [
             "small Promise.all batches",
-            "independent known native/MCP tool calls, not serial awaits",
-            "Discover unknown signatures synchronously with search(",
-            "skip discovery for known signatures",
-            "Await dependencies before follow-up calls",
-            "never parallelize conflicting mutations",
-            "avoid redundant reads or polling",
+            "native, plugin, custom and MCP tools",
+            "Discover exact callable paths with search(",
+            "keep bracket notation when shown",
+            "Await dependent calls",
+            "never conflicting mutations",
+            "without a model round trip",
             "Native file tools first still applies",
-            "No ambient filesystem, process or network",
+            "no ambient filesystem, process or network",
         ] {
             assert!(compose.description.contains(required), "missing {required}");
         }

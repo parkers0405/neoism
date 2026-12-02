@@ -13,6 +13,21 @@ impl AppState {
 }
 
 impl SessionStore {
+    /// Detached work may only be handed off by a fresh claimed interactive turn.
+    pub(crate) async fn fresh_interactive_prompt_claim(&self, session_id: &str, run_id: &str) -> anyhow::Result<bool> {
+        let rows = self.db.fetch_all(
+            "SELECT COALESCE(json_extract(request_json, '$.system'), '') AS system, COALESCE(json_extract(request_json, '$.messageId'), '') AS message_id FROM session_run_claims WHERE session_id = ? AND run_id = ? AND attempts = 0",
+            vec![text(session_id), text(run_id)],
+        ).await?;
+        let Some(row) = rows.first() else { return Ok(false) };
+        let message_id = row.get_str("message_id")?;
+        let system = row.get_str("system")?;
+        Ok(!message_id.is_empty()
+            && !message_id.starts_with("msg_workflow_")
+            && !system.starts_with(crate::session_actions::SUBTASK_COMPLETION_SYSTEM_MARKER)
+            && !system.starts_with(crate::background_job::BACKGROUND_TASK_COMPLETION_SYSTEM_MARKER))
+    }
+
     /// Write-ahead intent for the existing prompt loop. The original request
     /// and retry budget survive replacement runs until terminal settlement.
     pub(crate) async fn claim_prompt_run(
@@ -115,6 +130,7 @@ mod tests {
     async fn restart_claim_survives_handoff_and_shutdown_until_terminal_commit() {
         let (store, session, request) = setup().await;
         store.claim_prompt_run(&session, "old", &request).await.unwrap();
+        assert!(store.fresh_interactive_prompt_claim(&session, "old").await.unwrap());
         store.suspend_prompt_runs().await.unwrap();
         store.finish_run("old", "interrupted", None).await.unwrap();
         store.prepare_run_recovery().await.unwrap();
@@ -122,6 +138,7 @@ mod tests {
         assert!(already_saved);
         assert_eq!(saved.message_id, request.message_id);
         store.claim_prompt_run(&session, "resumed", &saved).await.unwrap();
+        assert!(!store.fresh_interactive_prompt_claim(&session, "resumed").await.unwrap());
         store.handoff_prompt_admission(&id, &session, "resumed").await.unwrap();
         // An old run's delayed cleanup cannot release its successor's claim.
         store.finish_run("old", "completed", None).await.unwrap();

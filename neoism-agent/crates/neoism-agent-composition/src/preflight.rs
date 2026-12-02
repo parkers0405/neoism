@@ -1,7 +1,7 @@
 //! Small, conservative receiver preflight over the already-owned AST. Not a JS
 //! type system: host data, object properties and user-function results stay unknown.
 use crate::{
-    lower::{diagnostic, Expr, Stmt, E, S},
+    lower::{diagnostic, BindingKey, BindingTarget, Expr, Pattern, PatternMode, Stmt, E, S},
     members::{self, Receiver},
     Diagnostic, Limits,
 };
@@ -14,10 +14,21 @@ enum Ty<'a> {
     Array,
     Object,
     Number,
+    BigInt,
     Bool,
     Null,
     Undefined,
     Function,
+    RegExp,
+    Date,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    Url,
+    SearchParams,
+    Map,
+    Set,
+    CollectionIterator,
     Tools,
     Builtin(&'static str),
     Method(Receiver, &'a str),
@@ -160,6 +171,74 @@ impl Check<'_> {
         }
         Ok(())
     }
+    fn pattern<'a>(
+        &mut self,
+        pattern: &'a Pattern,
+        env: &mut Env<'a>,
+        constant: bool,
+        at: usize,
+        depth: usize,
+    ) -> Result<(), Diagnostic> {
+        self.walk_pattern(pattern, env, PatternMode::Declare(constant), at, depth)
+    }
+    fn walk_pattern<'a>(
+        &mut self,
+        pattern: &'a Pattern,
+        env: &mut Env<'a>,
+        mode: PatternMode,
+        at: usize,
+        depth: usize,
+    ) -> Result<(), Diagnostic> {
+        self.step(at, depth)?;
+        if let Some((target, init)) = pattern.member_target() {
+            self.expr(target, env, depth + usize::from(init.is_some()))?;
+            if let Some(init) = init {
+                self.expr(init, env, depth + 1)?;
+                env.forget_mutable();
+            }
+            return Ok(());
+        }
+        match pattern {
+            Pattern::Name(name) => match mode {
+                PatternMode::Declare(constant) => self.bind(env, name, Ty::Unknown, constant, at)?,
+                PatternMode::Assign => env.set(name, Ty::Unknown),
+            },
+            Pattern::Object(properties) | Pattern::ObjectRest(properties, _) => {
+                for (_, child) in properties {
+                    self.walk_pattern(child, env, mode, at, depth + 1)?;
+                }
+            }
+            Pattern::ComputedObject(properties, _) => {
+                for (key, child) in properties {
+                    if let BindingKey::Computed(expr) = key {
+                        self.expr(expr, env, depth + 1)?;
+                    }
+                    self.walk_pattern(child, env, mode, at, depth + 1)?;
+                }
+            }
+            Pattern::Array(items) | Pattern::ArrayRest(items, _) => {
+                for item in items {
+                    if let Some(child) = item {
+                        self.walk_pattern(child, env, mode, at, depth + 1)?;
+                    } else {
+                        self.step(at, depth + 1)?;
+                    }
+                }
+            }
+            Pattern::Default(child, expr) => {
+                self.expr(expr, env, depth + 1)?;
+                // The initializer may supply a value, so don't propagate facts
+                // from just the path that evaluates the default.
+                env.forget_mutable();
+                self.walk_pattern(child, env, mode, at, depth + 1)?;
+            }
+            Pattern::Member(_) => unreachable!("handled above"),
+        }
+        if let Some(rest) = pattern.rest() {
+            self.walk_pattern(rest, env, mode, at, depth + 1)?;
+        }
+        Ok(())
+    }
     fn stmt<'a>(
         &mut self,
         stmt: &'a Stmt,
@@ -168,23 +247,43 @@ impl Check<'_> {
     ) -> Result<(), Diagnostic> {
         self.step(stmt.at, depth)?;
         match &stmt.kind {
-            S::Empty | S::Break | S::Continue => {}
-            S::Expr(expr) | S::Throw(expr) => {
+            S::Empty | S::Break | S::Continue | S::BreakTo(_) | S::ContinueTo(_) => {}
+            S::Label(body) => {
+                self.stmt(body, env, depth + 1)?;
+                // A break can skip assignments inside the body.
+                env.forget_mutable();
+            }
+            S::Expr(expr) | S::Throw(expr) | S::YieldStar(expr) => {
                 self.expr(expr, env, depth + 1)?;
             }
-            S::Return(expr) => {
+            S::Return(expr) | S::Yield(expr) => {
                 if let Some(expr) = expr {
                     self.expr(expr, env, depth + 1)?;
                 }
             }
-            S::Bind(bindings) => {
-                for (name, constant, expr) in bindings {
+            S::YieldBind(name, constant, expr) => {
+                if let Some(expr) = expr {
+                    self.expr(expr, env, depth + 1)?;
+                }
+                env.forget_mutable();
+                self.bind(env, name, Ty::Unknown, *constant, stmt.at)?;
+            }
+            S::YieldStarBind(name, constant, expr) => {
+                self.expr(expr, env, depth + 1)?;
+                env.forget_mutable();
+                self.bind(env, name, Ty::Unknown, *constant, stmt.at)?;
+            }
+            S::Bind(_) | S::Destructure(..) => {
+                for (target, constant, expr) in stmt.kind.declarations() {
                     let ty = if let Some(expr) = expr {
                         self.expr(expr, env, depth + 1)?
                     } else {
                         Ty::Undefined
                     };
-                    self.bind(env, name, ty, *constant, stmt.at)?;
+                    match target {
+                        BindingTarget::Name(name) => self.bind(env, name, ty, constant, stmt.at)?,
+                        BindingTarget::Pattern(pattern) => self.pattern(pattern, env, constant, stmt.at, depth + 1)?,
+                    }
                 }
             }
             S::Block(body) => {
@@ -210,6 +309,34 @@ impl Check<'_> {
                 self.stmt(body, env, depth + 1)?;
                 env.forget_mutable();
             }
+            S::DoWhile(test, body) => {
+                env.forget_mutable();
+                self.stmt(body, env, depth + 1)?;
+                self.expr(test, env, depth + 1)?;
+                env.forget_mutable();
+            }
+            S::Switch(discriminant, cases) => {
+                self.expr(discriminant, env, depth + 1)?;
+                self.scope(env, stmt.at)?;
+                env.forget_mutable();
+                // Labels run before any case body. Analyze even those skipped at runtime.
+                for case in cases {
+                    self.step(case.at, depth + 1)?;
+                    if let Some(test) = &case.test {
+                        self.expr(test, env, depth + 2)?;
+                    }
+                }
+                for case in cases {
+                    self.scope(env, case.at)?;
+                    self.list(&case.body, env, depth + 1)?;
+                    // Entry at a later label may skip earlier declarations, even consts.
+                    let locals = env.scopes.pop().unwrap();
+                    for (name, (_, constant)) in locals {
+                        env.scopes.last_mut().unwrap().insert(name, (Ty::Unknown, constant));
+                    }
+                }
+                env.scopes.pop();
+            }
             S::For(init, test, update, body) => {
                 self.scope(env, stmt.at)?;
                 if let Some(init) = init {
@@ -226,26 +353,58 @@ impl Check<'_> {
                 env.scopes.pop();
                 env.forget_mutable();
             }
-            S::ForOf(name, constant, right, body) => {
-                self.expr(right, env, depth + 1)?;
+            S::GeneratorForAwait(name, constant, source, body) | S::GeneratorForOf(name, constant, source, body) => {
+                self.expr(source, env, depth + 1)?;
                 env.forget_mutable();
                 self.scope(env, stmt.at)?;
                 self.bind(env, name, Ty::Unknown, *constant, stmt.at)?;
                 self.stmt(body, env, depth + 1)?;
                 env.scopes.pop();
+                env.forget_mutable();
             }
-            S::Try(body, name, catch) => {
+            S::ForOf(..) | S::ForOfPattern(..) | S::ForOfAssign(..) | S::ForAwaitOf(..) | S::ForIn(..) => {
+                let (target, mode, right, body) = stmt.kind.item_loop().unwrap();
+                self.expr(right, env, depth + 1)?;
+                env.forget_mutable();
+                if matches!(mode, PatternMode::Declare(_)) {
+                    self.scope(env, stmt.at)?;
+                }
+                match (target, mode) {
+                    (BindingTarget::Name(name), PatternMode::Declare(constant)) => self.bind(env, name, Ty::Unknown, constant, stmt.at)?,
+                    (BindingTarget::Pattern(pattern), _) => self.walk_pattern(pattern, env, mode, stmt.at, depth + 1)?,
+                    _ => unreachable!(),
+                }
+                self.stmt(body, env, depth + 1)?;
+                if matches!(mode, PatternMode::Declare(_)) {
+                    env.scopes.pop();
+                }
+                if matches!(stmt.kind, S::ForIn(..)) {
+                    env.forget_mutable();
+                }
+            }
+            S::Try(body, ..) | S::TryFinally(body, ..) | S::TryPattern(body, ..) => {
                 let mut branch = self.clone_env(env, stmt.at)?;
                 self.scope(&mut branch, stmt.at)?;
                 self.list(body, &mut branch, depth + 1)?;
-                let mut branch = self.clone_env(env, stmt.at)?;
-                branch.forget_mutable();
-                self.scope(&mut branch, stmt.at)?;
-                if let Some(name) = name {
-                    self.bind(&mut branch, name, Ty::Object, true, stmt.at)?;
+
+                if let Some((target, catch)) = stmt.kind.catch_handler() {
+                    let mut branch = self.clone_env(env, stmt.at)?;
+                    branch.forget_mutable();
+                    self.scope(&mut branch, stmt.at)?;
+                    match target {
+                        Some(BindingTarget::Name(name)) => self.bind(&mut branch, name, Ty::Object, true, stmt.at)?,
+                        Some(BindingTarget::Pattern(pattern)) => self.pattern(pattern, &mut branch, true, stmt.at, depth + 1)?,
+                        None => {}
+                    }
+                    self.list(catch, &mut branch, depth + 1)?;
                 }
-                self.list(catch, &mut branch, depth + 1)?;
                 env.forget_mutable();
+                if let Some(cleanup) = stmt.kind.finally_body() {
+                    self.scope(env, stmt.at)?;
+                    self.list(cleanup, env, depth + 1)?;
+                    env.scopes.pop();
+                    env.forget_mutable();
+                }
             }
         }
         Ok(())
@@ -256,8 +415,43 @@ impl Check<'_> {
         env: &mut Env<'a>,
         depth: usize,
     ) -> Result<Ty<'a>, Diagnostic> {
+        Ok(match self.expr_chain_step(expr, env, depth)? {
+            None => Ty::Undefined,
+            Some((ty, false)) => ty,
+            Some((_, true)) => Ty::Unknown,
+        })
+    }
+
+    fn chain_base<'a>(
+        &mut self, expr: &'a Expr, base: &'a Expr, env: &mut Env<'a>, depth: usize,
+    ) -> Result<Option<(Ty<'a>, bool)>, Diagnostic> {
+        let Some((ty, mut may_skip)) = self.expr_chain_step(base, env, depth + 1)? else {
+            return Ok(None);
+        };
+        if expr.kind.is_optional_step() {
+            if matches!(ty, Ty::Null | Ty::Undefined) {
+                return Ok(None);
+            }
+            if ty == Ty::Unknown {
+                may_skip = true;
+                // A key or argument might not run. Discard mutable facts once
+                // instead of splitting/cloning the environment at each step.
+                if !env.unstable {
+                    env.forget_mutable();
+                }
+            }
+        }
+        Ok(Some((ty, may_skip)))
+    }
+
+    // None is definitely skipped. Otherwise carry the type of the live path
+    // and whether short circuit is also possible, up to the chain boundary.
+    fn expr_chain_step<'a>(
+        &mut self, expr: &'a Expr, env: &mut Env<'a>, depth: usize,
+    ) -> Result<Option<(Ty<'a>, bool)>, Diagnostic> {
         self.step(expr.at, depth)?;
-        Ok(match &expr.kind {
+        let mut may_skip = false;
+        let ty = match &expr.kind {
             E::Literal(value) => match value {
                 serde_json::Value::String(_) => Ty::String,
                 serde_json::Value::Number(_) => Ty::Number,
@@ -265,17 +459,35 @@ impl Check<'_> {
                 serde_json::Value::Null => Ty::Null,
                 _ => Ty::Unknown,
             },
+            E::BigInt(_) => Ty::BigInt,
+            E::RegExp(..) => Ty::RegExp,
             E::Name(name) => match name.as_str() {
                 "tools" => Ty::Tools,
                 "undefined" => Ty::Undefined,
                 "String" => Ty::Builtin("String"),
+                "Boolean" => Ty::Builtin("Boolean"),
                 "Number" => Ty::Builtin("Number"),
+                "BigInt" => Ty::Builtin("BigInt"),
+                "RegExp" => Ty::Builtin("RegExp"),
+                "Date" => Ty::Builtin("Date"),
+                "TextEncoder" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("TextEncoder"),
+                "TextDecoder" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("TextDecoder"),
+                "Uint8Array" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("Uint8Array"),
+                "URL" => Ty::Builtin("URL"),
+                "URLSearchParams" => Ty::Builtin("URLSearchParams"),
+                "Map" => Ty::Builtin("Map"),
+                "Set" => Ty::Builtin("Set"),
                 "JSON" => Ty::Builtin("JSON"),
                 "Object" => Ty::Builtin("Object"),
+                "Array" => Ty::Builtin("Array"),
                 "Math" => Ty::Builtin("Math"),
                 "console" => Ty::Builtin("console"),
                 "Promise" => Ty::Builtin("Promise"),
                 "search" => Ty::Builtin("search"),
+                "encodeURI" | "decodeURI" | "encodeURIComponent" | "decodeURIComponent" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("uriCodec"),
+                "atob" | "btoa" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("base64Codec"),
+                "parseInt" | "parseFloat" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("numberParser"),
+                "isNaN" | "isFinite" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("numberPredicate"),
                 _ => env.get(name),
             },
             E::Array(values) => {
@@ -284,31 +496,69 @@ impl Check<'_> {
                 }
                 Ty::Array
             }
+            E::Template { substitutions, .. } => {
+                for substitution in substitutions {
+                    self.expr(substitution, env, depth + 1)?;
+                }
+                Ty::String
+            }
             E::Object(values) => {
                 for (_, value) in values {
                     self.expr(value, env, depth + 1)?;
                 }
                 Ty::Object
             }
+            E::SpreadArray(_) | E::SpreadObject(_) | E::ComputedObject(_) => {
+                for operand in (0..).map_while(|index| expr.kind.draft_child(index)) {
+                    self.expr(operand, env, depth + 1)?;
+                }
+                if matches!(expr.kind, E::SpreadArray(_)) { Ty::Array } else { Ty::Object }
+            }
             E::Function(function) => {
                 let mut closure = self.clone_env(env, expr.at)?;
                 closure.forget_mutable();
                 self.scope(&mut closure, expr.at)?;
-                for name in &function.params {
-                    self.bind(&mut closure, name, Ty::Unknown, false, expr.at)?;
+                if let Some(parameters) = &function.parameter_patterns {
+                    for pattern in &parameters.items {
+                        self.pattern(pattern, &mut closure, false, expr.at, depth + 1)?;
+                    }
+                    if let Some(name) = &parameters.rest {
+                        self.step(expr.at, depth + 1)?;
+                        self.bind(&mut closure, name, Ty::Unknown, false, expr.at)?;
+                    }
+                } else {
+                    for name in &function.params {
+                        self.bind(&mut closure, name, Ty::Unknown, false, expr.at)?;
+                    }
                 }
                 self.list(&function.body, &mut closure, depth + 1)?;
                 Ty::Function
             }
-            E::Member(base, key) => {
-                let receiver = self.expr(base, env, depth + 1)?;
+            E::Chain(step) => self.expr(step, env, depth + 1)?,
+            E::Member(base, key) | E::ChainMember(base, key, _) => {
+                let Some((receiver, skip)) = self.chain_base(expr, base, env, depth)? else {
+                    return Ok(None);
+                };
+                may_skip = skip;
                 self.expr(key, env, depth + 1)?;
                 if receiver == Ty::Tools {
                     Ty::Tools
                 } else if let E::Literal(serde_json::Value::String(key)) = &key.kind {
                     let class = match receiver {
                         Ty::String => Some(Receiver::String),
+                        Ty::Number => Some(Receiver::Number),
+                        Ty::BigInt => Some(Receiver::BigInt),
                         Ty::Array => Some(Receiver::Array),
+                        Ty::RegExp => Some(Receiver::RegExp),
+                        Ty::Date => Some(Receiver::Date),
+                        Ty::TextEncoder => Some(Receiver::TextEncoder),
+                        Ty::TextDecoder => Some(Receiver::TextDecoder),
+                        Ty::Uint8Array => Some(Receiver::Uint8Array),
+                        Ty::Url => Some(Receiver::Url),
+                        Ty::SearchParams => Some(Receiver::SearchParams),
+                        Ty::Map => Some(Receiver::Map),
+                        Ty::Set => Some(Receiver::Set),
+                        Ty::CollectionIterator => Some(Receiver::CollectionIterator),
                         Ty::Builtin(base) => Some(Receiver::Builtin(base)),
                         _ => None,
                     };
@@ -321,18 +571,30 @@ impl Check<'_> {
                                 format!("Statically unsupported member: {key}"),
                             ));
                         }
-                        if key == "length"
-                            && matches!(class, Receiver::Array | Receiver::String)
+                        if (key == "length" && matches!(class, Receiver::Array | Receiver::String))
+                            || (class == Receiver::Uint8Array && matches!(key.as_str(), "length" | "byteLength" | "byteOffset" | "BYTES_PER_ELEMENT"))
+                            || (key == "size" && matches!(class, Receiver::Map | Receiver::Set | Receiver::SearchParams))
+                            || (class == Receiver::RegExp && key == "lastIndex")
+                            || matches!(class, Receiver::Builtin(base) if members::numeric_constant(base, key).is_some())
                         {
                             Ty::Number
-                        } else if key.parse::<usize>().is_ok() {
+                        } else if (matches!(class, Receiver::TextEncoder | Receiver::TextDecoder) && key == "encoding")
+                            || (class == Receiver::RegExp && matches!(key.as_str(), "source" | "flags"))
+                            || (class == Receiver::Url && members::url_property(key)) {
+                            Ty::String
+                        } else if class == Receiver::Url && key == "searchParams" {
+                            Ty::SearchParams
+                        } else if (class == Receiver::TextDecoder && matches!(key.as_str(), "fatal" | "ignoreBOM"))
+                            || (class == Receiver::RegExp && members::regexp_flag(key).is_some()) {
+                            Ty::Bool
+                        } else if key.parse::<usize>().is_ok() || (class == Receiver::Uint8Array && members::byte_index(key)) {
                             Ty::Unknown
                         } else {
                             Ty::Method(class, key)
                         }
                     } else if matches!(
                         receiver,
-                        Ty::Number | Ty::Bool | Ty::Null | Ty::Undefined
+                         Ty::Bool | Ty::Null | Ty::Undefined
                     ) {
                         return Err(diagnostic(
                             self.code,
@@ -347,21 +609,118 @@ impl Check<'_> {
                     Ty::Unknown
                 }
             }
-            E::Call(callee, args) => {
-                let callee = self.expr(callee, env, depth + 1)?;
+            E::Construct(callee, args) => {
+                let ty = self.expr(callee, env, depth + 1)?;
+                let result = match ty {
+                    Ty::Builtin("Array") => Ty::Array,
+                    Ty::Builtin("Object") => Ty::Unknown,
+                    Ty::Builtin("Map") => Ty::Map,
+                    Ty::Builtin("Set") => Ty::Set,
+                    Ty::Builtin("RegExp") => Ty::RegExp,
+                    Ty::Builtin("Date") if !args.is_empty() => Ty::Date,
+                    Ty::Builtin("TextEncoder") => Ty::TextEncoder,
+                    Ty::Builtin("TextDecoder") => Ty::TextDecoder,
+                    Ty::Builtin("Uint8Array") => Ty::Uint8Array,
+                    Ty::Builtin("URL") => Ty::Url,
+                    Ty::Builtin("URLSearchParams") => Ty::SearchParams,
+                    Ty::Builtin("Date") => return Err(diagnostic(self.code, expr.at, "unsupported", "Date construction requires explicit arguments")),
+                    Ty::Builtin("Promise") => Ty::Unknown,
+                    Ty::Unknown if matches!(&callee.kind, E::Name(name) if env.scopes.iter().any(|scope| scope.contains_key(name.as_str()))) => Ty::Unknown,
+                    _ => return Err(diagnostic(self.code, expr.at, "unsupported", "Only supported native constructors and their local aliases can be constructed with 'new'")),
+                };
+                for arg in args {
+                    self.expr(arg, env, depth + 1)?;
+                }
+                if result == Ty::Unknown {
+                    // A Promise executor can synchronously mutate captured locals.
+                    env.forget_mutable();
+                }
+                result
+            }
+            E::Call(callee, _) | E::ChainCall(callee, _, _) | E::SpreadCall(callee, _, _) => {
+                let Some((callee, skip)) = self.chain_base(expr, callee, env, depth)? else {
+                    return Ok(None);
+                };
+                may_skip = skip;
                 let mut first = Ty::Undefined;
-                for (index,arg) in args.iter().enumerate() {
+                for (index, (spread, arg)) in (0..).map_while(|i| expr.kind.call_argument(i)).enumerate() {
                     let ty = self.expr(arg, env, depth + 1)?;
-                    if index==0 {first=ty;}
+                    if index == 0 {
+                        // The first spread might be empty, or its first entry can have any type.
+                        first = if spread { Ty::Unknown } else { ty };
+                    }
                 }
                 match callee {
+                    Ty::Builtin("Array") => Ty::Array,
+                    Ty::Builtin("Object") => Ty::Unknown,
                     Ty::Builtin("String") => Ty::String,
+                    Ty::Builtin("uriCodec" | "base64Codec") => Ty::String,
                     Ty::Builtin("Number") => Ty::Number,
+                    Ty::Builtin("numberParser") => Ty::Number,
+                    Ty::Builtin("numberPredicate") => Ty::Bool,
+                    Ty::Builtin("Boolean") => Ty::Bool,
+                    Ty::Builtin("BigInt") => Ty::BigInt,
+                    Ty::Method(Receiver::Number, "toFixed" | "toExponential" | "toPrecision" | "toString") => Ty::String,
+                    Ty::Method(Receiver::Number, "valueOf") => Ty::Number,
+                    Ty::Method(Receiver::BigInt, "toString") => Ty::String,
+                    Ty::Method(Receiver::BigInt, "valueOf") => Ty::BigInt,
+                    Ty::Builtin("RegExp") => Ty::RegExp,
+                    Ty::Builtin("TextEncoder" | "TextDecoder" | "Uint8Array") => Ty::Unknown, // Catchable requires-new fault.
+                    Ty::Method(Receiver::TextEncoder, "encode") | Ty::Method(Receiver::Uint8Array, "slice" | "toReversed" | "toSorted" | "with")
+                    | Ty::Method(Receiver::Builtin("Uint8Array"), "from" | "of" | "fromHex" | "fromBase64") => Ty::Uint8Array,
+                    Ty::Method(Receiver::Uint8Array, "includes") => Ty::Bool,
+                    Ty::Method(Receiver::Uint8Array, "indexOf" | "lastIndexOf") => Ty::Number,
+                    Ty::Method(Receiver::TextDecoder, "decode") | Ty::Method(Receiver::Uint8Array, "join" | "toString" | "toHex" | "toBase64") => Ty::String,
+                    Ty::Method(Receiver::Uint8Array, "at") => Ty::Unknown,
+                    Ty::Builtin("Date") => return Err(diagnostic(self.code, expr.at, "unsupported", "Date() would read the host clock; use new Date(value)")),
+                    Ty::Method(Receiver::Builtin("Date"), "parse" | "UTC") => Ty::Number,
+                    Ty::Method(Receiver::Date, name) if crate::members::date_setter(name).is_some() => Ty::Number,
+                    Ty::Method(Receiver::Date, "getTime" | "valueOf" | "getUTCFullYear" | "getUTCMonth" | "getUTCDate"
+                        | "getUTCDay" | "getUTCHours" | "getUTCMinutes" | "getUTCSeconds" | "getUTCMilliseconds"
+                        | "getFullYear" | "getMonth" | "getDate" | "getDay" | "getHours" | "getMinutes" | "getSeconds"
+                        | "getMilliseconds" | "getTimezoneOffset") => Ty::Number,
+                    Ty::Method(Receiver::Date, "toISOString" | "toString" | "toUTCString" | "toGMTString" | "toDateString" | "toTimeString") => Ty::String,
+                    Ty::Method(Receiver::Date, "toJSON") => Ty::Unknown,
+                    Ty::Method(Receiver::Builtin("URL"), "canParse") => Ty::Bool,
+                    Ty::Method(Receiver::Builtin("URL"), "parse") => Ty::Unknown, // URL or null.
+                    Ty::Method(Receiver::Url, "toString" | "toJSON") => Ty::String,
+                    Ty::Method(Receiver::SearchParams, "toString") => Ty::String,
+                    Ty::Method(Receiver::SearchParams, "has") => Ty::Bool,
+                    Ty::Method(Receiver::SearchParams, "getAll") => Ty::Array,
+                    Ty::Method(Receiver::SearchParams, "get") => Ty::Unknown, // String or null.
+                    Ty::Method(Receiver::SearchParams, "append" | "set" | "sort" | "delete") => Ty::Undefined,
+                    Ty::Builtin("Map" | "Set" | "Promise" | "URL" | "URLSearchParams") => Ty::Unknown, // Catchable requires-new fault.
+                    Ty::Method(Receiver::RegExp, "test") => Ty::Bool,
+                    Ty::Method(Receiver::RegExp, "toString") => Ty::String,
+                    Ty::Method(Receiver::Builtin("RegExp"), "escape") => Ty::String,
+                    Ty::Method(Receiver::RegExp, _) => Ty::Unknown,
+                    Ty::Method(Receiver::Map, "set") => Ty::Map,
+                    Ty::Method(Receiver::Set, "add") => Ty::Set,
+                    Ty::Method(Receiver::Set, "union" | "intersection" | "difference" | "symmetricDifference") => Ty::Set,
+                    Ty::Method(Receiver::Set, "isSubsetOf" | "isSupersetOf" | "isDisjointFrom") => Ty::Bool,
+                    Ty::Method(Receiver::Map | Receiver::Set, "has" | "delete") => Ty::Bool,
+                    Ty::Method(Receiver::Map | Receiver::Set, "clear") => Ty::Undefined,
+                    Ty::Method(Receiver::Map | Receiver::Set | Receiver::SearchParams, "forEach") => {
+                        env.forget_mutable();
+                        Ty::Undefined
+                    }
+                    Ty::Method(Receiver::Array | Receiver::Map | Receiver::Set | Receiver::SearchParams | Receiver::Uint8Array, "keys" | "values" | "entries") => Ty::CollectionIterator,
+                    Ty::Method(Receiver::CollectionIterator, "next") => {
+                        env.forget_mutable();
+                        Ty::Object
+                    }
+                    Ty::Method(Receiver::Map, "get" | "getOrInsert" | "getOrInsertComputed") => {
+                        // Retrieved data may expose an existing alias.
+                        env.forget_mutable();
+                        Ty::Unknown
+                    }
                     Ty::Builtin("search") => Ty::Object,
                     Ty::Method(Receiver::String, name) => match name {
-                        "indexOf" => Ty::Number,
+                        "at" | "codePointAt" | "match" => Ty::Unknown,
+                        "matchAll" => Ty::CollectionIterator,
+                        "indexOf" | "lastIndexOf" | "charCodeAt" | "search" | "localeCompare" => Ty::Number,
                         "split" => Ty::Array,
-                        "includes" | "startsWith" | "endsWith" => Ty::Bool,
+                        "includes" | "startsWith" | "endsWith" | "isWellFormed" => Ty::Bool,
                         _ => Ty::String,
                     },
                     Ty::Method(Receiver::Array, name) => {
@@ -371,25 +730,60 @@ impl Check<'_> {
                                 | "filter"
                                 | "flatMap"
                                 | "reduce"
+                                | "reduceRight"
+                                | "forEach"
                                 | "find"
                                 | "findIndex"
+                                | "findLast"
+                                | "findLastIndex"
                                 | "some"
                                 | "every"
+                                | "toSorted"
+                                | "sort"
                         ) {
                             env.forget_mutable();
                         }
                         match name {
-                            "push" | "indexOf" | "findIndex" => Ty::Number,
-                            "join" => Ty::String,
+                             "push" | "unshift" | "indexOf" | "lastIndexOf" | "findIndex" | "findLastIndex" => Ty::Number,
+                            "forEach" => Ty::Undefined,
+                            "join" | "toString" => Ty::String,
                             "includes" | "some" | "every" => Ty::Bool,
                             "map" | "filter" | "flatMap" | "slice" | "concat"
-                            | "flat" => Ty::Array,
+                               | "flat" | "toSorted" | "sort" | "toReversed" | "toSpliced" | "splice" | "with" | "reverse" | "fill" | "copyWithin" => Ty::Array,
                             _ => Ty::Unknown,
                         }
                     }
                     Ty::Method(Receiver::Builtin(base), name) => match base {
                         "Math" => Ty::Number,
+                        "Object" if name == "assign" => Ty::Object,
+                        "Array" if name == "isArray" => Ty::Bool,
+                        "Array" if name == "fromAsync" => {
+                            env.forget_mutable();
+                            Ty::Unknown
+                        }
+                        "Array" if name == "from" => {
+                            env.forget_mutable();
+                            Ty::Array
+                        }
+                        "Array" => Ty::Array,
+                        "BigInt" => Ty::BigInt,
+                        "String" => Ty::String,
+                        "Promise" if name == "withResolvers" => Ty::Object,
+                        "Promise" if name == "try" => {
+                            env.forget_mutable();
+                            Ty::Unknown
+                        }
+                        "Number" if matches!(name, "parseInt" | "parseFloat") => Ty::Number,
                         "Number" => Ty::Bool,
+                        "Object" if name == "is" || name == "hasOwn" => Ty::Bool,
+                        "Map" if name == "groupBy" => {
+                            env.forget_mutable();
+                            Ty::Map
+                        }
+                        "Object" if name == "groupBy" => {
+                            env.forget_mutable();
+                            Ty::Object
+                        }
                         "Object" => {
                             if name == "fromEntries" {
                                 Ty::Object
@@ -398,6 +792,10 @@ impl Check<'_> {
                             }
                         }
                         "JSON" if name=="stringify" => match first {Ty::Unknown=>Ty::Unknown,Ty::Undefined=>Ty::Undefined,_=>Ty::String},
+                        "JSON" if name == "parse" => {
+                            env.forget_mutable();
+                            Ty::Unknown
+                        }
                         "JSON" => Ty::Unknown,
                         _ => Ty::Unknown,
                     },
@@ -418,13 +816,27 @@ impl Check<'_> {
             }
             E::Await(value) => self.expr(value, env, depth + 1)?,
             E::Unary(op, value) => {
-                self.expr(value, env, depth + 1)?;
+                let operand = self.expr(value, env, depth + 1)?;
                 match op.as_str() {
                     "typeof" => Ty::String,
                     "!" => Ty::Bool,
                     "void" => Ty::Undefined,
+                    "-" | "~" if matches!(operand, Ty::BigInt | Ty::Unknown) => operand,
                     _ => Ty::Number,
                 }
+            }
+            E::Delete(base, key) => {
+                let receiver = self.expr(base, env, depth + 1)?;
+                self.expr(key, env, depth + 1)?;
+                if !matches!(receiver, Ty::Object | Ty::Unknown) {
+                    return Err(diagnostic(
+                        self.code,
+                        expr.at,
+                        "unsupported",
+                        "Delete requires a plain object; arrays and other values are unsupported",
+                    ));
+                }
+                Ty::Bool
             }
             E::Binary(op, left, right) => {
                 let left = self.expr(left, env, depth + 1)?;
@@ -434,7 +846,12 @@ impl Check<'_> {
                 let right = self.expr(right, env, depth + 1)?;
                 match op.as_str() {
                     "+" if left == Ty::String || right == Ty::String => Ty::String,
-                    "+" | "-" | "*" | "/" | "%" | "**" => Ty::Number,
+                    "+" | "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" => {
+                        if left == Ty::Unknown || right == Ty::Unknown { Ty::Unknown }
+                        else if left == Ty::BigInt && right == Ty::BigInt { Ty::BigInt }
+                        else { Ty::Number }
+                    }
+                    ">>>" => Ty::Number,
                     "&&" | "||" | "??" => {
                         if left == right {
                             left
@@ -444,6 +861,13 @@ impl Check<'_> {
                     }
                     _ => Ty::Bool,
                 }
+            }
+            E::Sequence(items) => {
+                let mut ty = Ty::Undefined;
+                for item in items {
+                    ty = self.expr(item, env, depth + 1)?;
+                }
+                ty
             }
             E::Conditional(test, yes, no) => {
                 self.expr(test, env, depth + 1)?;
@@ -460,11 +884,22 @@ impl Check<'_> {
             }
             E::Assign(target, op, value) => {
                 let previous = self.expr(target, env, depth + 1)?;
+                let logical = matches!(op.as_str(), "&&=" | "||=" | "??=");
+                if logical {
+                    env.forget_mutable();
+                }
                 let value = self.expr(value, env, depth + 1)?;
-                let ty = if op == "=" {
+                let ty = if logical {
+                    env.forget_mutable();
+                    if previous == value { previous } else { Ty::Unknown }
+                } else if op == "=" {
                     value
                 } else if op == "+=" && (previous == Ty::String || value == Ty::String) {
                     Ty::String
+                } else if previous == Ty::Unknown || value == Ty::Unknown {
+                    Ty::Unknown
+                } else if previous == Ty::BigInt && value == Ty::BigInt && op != ">>>=" {
+                    Ty::BigInt
                 } else {
                     Ty::Number
                 };
@@ -473,13 +908,20 @@ impl Check<'_> {
                 }
                 ty
             }
-            E::Update(target, _, _) => {
-                self.expr(target, env, depth + 1)?;
-                if let E::Name(name) = &target.kind {
-                    env.set(name, Ty::Number);
-                }
-                Ty::Number
+            E::DestructureAssign(pattern, value) => {
+                let ty = self.expr(value, env, depth + 1)?;
+                self.walk_pattern(pattern, env, PatternMode::Assign, expr.at, depth + 1)?;
+                ty
             }
-        })
+            E::Update(target, _, _) => {
+                let operand = self.expr(target, env, depth + 1)?;
+                let ty = if matches!(operand, Ty::BigInt | Ty::Unknown) { operand } else { Ty::Number };
+                if let E::Name(name) = &target.kind {
+                    env.set(name, ty);
+                }
+                ty
+            }
+        };
+        Ok(Some((ty, may_skip)))
     }
 }

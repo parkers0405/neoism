@@ -4286,15 +4286,25 @@ dependencies = [
 name = "neoism-agent-composition"
 version = "0.7.176"
 dependencies = [
+ "base64 0.22.1",
  "futures",
+ "icu_collator",
+ "icu_locale_core",
+ "num-bigint",
+ "num-traits",
  "oxc_allocator",
  "oxc_ast",
  "oxc_parser",
+ "oxc_regular_expression",
  "oxc_span",
  "oxc_syntax",
+ "regex-automata",
  "serde",
  "serde_json",
  "tokio",
+ "unicode-normalization",
+ "url",
+ "uuid",
 ]
 
 [[package]]

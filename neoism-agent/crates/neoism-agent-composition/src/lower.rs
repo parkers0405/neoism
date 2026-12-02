@@ -1,6 +1,8 @@
 use crate::{Diagnostic, Limits};
 #[path = "classes.rs"]
 mod classes;
+#[path = "yield_operands.rs"]
+mod yield_operands;
 use oxc_allocator::Allocator;
 use oxc_ast::ast as js;
 use oxc_parser::{ParseOptions, Parser};
@@ -19,11 +21,13 @@ pub(crate) enum E {
     TypeofName(String),
     ClassInstance(usize),
     Literal(serde_json::Value),
+    Elision,
     BigInt(crate::runtime::bigint::Big),
     Name(String),
     Array(Vec<Expr>),
     Object(Vec<(String, Expr)>),
     GetterObject(Vec<(String, Expr)>),
+    KeyedGetterObject(Vec<Expr>), // alternating converted key and value
     Member(Box<Expr>, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
     Await(Box<Expr>),
@@ -34,6 +38,7 @@ pub(crate) enum E {
     Update(Box<Expr>, bool, bool),
     Function(Arc<Function>),
     Template { quasis: Vec<String>, substitutions: Vec<Expr> },
+    TemplateSite(Vec<(Option<String>, String)>),
     // Only a chain's base/callee spine can propagate a skipped step. The
     // boundary turns that outcome into an ordinary undefined value.
     Chain(Box<Expr>),
@@ -102,6 +107,8 @@ impl E {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Function {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub params: Vec<String>,
     pub body: Vec<Stmt>,
     pub asynchronous: bool,
@@ -191,9 +198,10 @@ impl S {
 pub(crate) fn generator_expression(e: &Expr, visit: &mut impl FnMut(usize) -> bool) -> bool {
     use generator_expression as expr;
     visit(e.at) && match &e.kind {
+        E::Elision => true,
         E::Literal(v) => !v.is_array() && !v.is_object(),
         E::Name(_) | E::TypeofName(_) | E::BigInt(_) => true,
-        E::Array(items) | E::Sequence(items) => items.iter().all(|e| expr(e, visit)),
+        E::Array(items) | E::Sequence(items) | E::KeyedGetterObject(items) => items.iter().all(|e| expr(e, visit)),
         E::Object(items) | E::GetterObject(items) => items.iter().all(|(_, e)| expr(e, visit)),
         E::Unary(_, e) | E::Update(e, _, _) | E::Chain(e) => expr(e, visit),
         E::Member(a, b) | E::ChainMember(a, b, _) | E::Binary(_, a, b) | E::Assign(a, _, b) => {
@@ -495,6 +503,7 @@ pub(crate) fn reserved(key: &str) -> bool {
             | "String"
             | "Number"
             | "Boolean"
+            | "Function"
             | "BigInt"
             | "RegExp"
             | "Date"
@@ -586,10 +595,11 @@ struct LexicalPath {
     recursive_tokens: usize,
 }
 
-fn guard_lexical(code: &str, limits: &Limits) -> Result<(), Diagnostic> {
+fn guard_lexical(code: &str, limits: &Limits) -> Result<usize, Diagnostic> {
     const MAX_PATHS: usize = 16;
     let backticks = code.contains('`');
     let max_depth = limits.max_depth.min(64);
+    let mut required_depth = 0;
     let mut regexp_work = code.len().saturating_mul(32);
     let mut endpoints = std::collections::BTreeMap::new();
     let mut active = vec![(0, LexicalPath::default())];
@@ -641,9 +651,10 @@ fn guard_lexical(code: &str, limits: &Limits) -> Result<(), Diagnostic> {
             }
         }
         let next = path.advance(code, at, c, max_depth, backticks)?;
+        required_depth = required_depth.max(path.lexical.delimiters.len());
         enqueue(&mut active, next, path)?;
     }
-    Ok(())
+    Ok(required_depth)
 }
 
 impl LexicalPath {
@@ -780,7 +791,6 @@ impl LexicalPath {
                     "with"
                         | "export"
                         | "debugger"
-                        | "var"
                 )
             {
                 return Err(diagnostic(
@@ -899,10 +909,31 @@ mod lexical_tests {
     }
 }
 
-pub(crate) fn parse(
-    code: &str,
-    limits: &Limits,
-) -> Result<(Vec<Stmt>, usize, Vec<(String, Arc<Function>)>, MethodDefs, ClassDefs), Diagnostic> {
+/// Immutable, process-local source and lowered code. Clones share all program data.
+#[derive(Clone)]
+pub struct CompiledProgram {
+    pub(super) source: Arc<str>,
+    pub(super) body: Arc<[Stmt]>,
+    pub(super) getters: Arc<[(String, Arc<Function>)]>,
+    pub(super) methods: Arc<MethodDefs>,
+    pub(super) classes: Arc<ClassDefs>,
+    required_depth: usize,
+    nodes: u64,
+}
+
+impl CompiledProgram {
+    pub fn source(&self) -> &str { &self.source }
+
+    pub(super) fn preflight(&self, limits: &Limits) -> Result<usize, Diagnostic> {
+        source_limits(self.source(), limits)?;
+        if self.required_depth > limits.max_depth || self.nodes > limits.max_steps {
+            return Err(diagnostic(self.source(), 0, "limit", "AST depth/node limit exceeded"));
+        }
+        crate::preflight::check(self.source(), &self.body, limits)
+    }
+}
+
+fn source_limits(code: &str, limits: &Limits) -> Result<(), Diagnostic> {
     if code.len().saturating_mul(64) > limits.max_data_bytes {
         return Err(diagnostic(
             code,
@@ -914,7 +945,12 @@ pub(crate) fn parse(
     if code.len() > limits.max_source_bytes.min(64 * 1024) {
         return Err(diagnostic(code, 0, "limit", "Source length limit exceeded"));
     }
-    guard_lexical(code, limits)?;
+    Ok(())
+}
+
+pub(crate) fn parse(code: &str, limits: &Limits) -> Result<CompiledProgram, Diagnostic> {
+    source_limits(code, limits)?;
+    let required_depth = guard_lexical(code, limits)?;
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, code, SourceType::mjs())
         .with_options(ParseOptions {
@@ -936,9 +972,10 @@ pub(crate) fn parse(
     let mut lower = Lower {
         code,
         max_depth: limits.max_depth.min(64),
+        required_depth,
         nodes: 0,
         max_nodes: limits.max_steps,
-        control: Control::default(),
+        control: Control { var_names: Some(BTreeSet::new()), ..Default::default() },
         class_names: BTreeSet::new(),
         class_defs: Default::default(),
         getters: Vec::new(),
@@ -995,10 +1032,36 @@ pub(crate) fn parse(
         body.push(Stmt { at: import.span.start as usize, kind: S::Bind(bindings) });
     }
     for stmt in &parsed.program.body {
-        if !matches!(stmt, js::Statement::ImportDeclaration(_)) { body.push(lower.stmt(stmt, 1)?); }
+        if matches!(stmt, js::Statement::VariableDeclaration(v) if matches!(v.kind, js::VariableDeclarationKind::Using | js::VariableDeclarationKind::AwaitUsing)) {
+            return lower.syntax(stmt.span(), "using requires a block or function body");
+        }
+        if !matches!(stmt, js::Statement::ImportDeclaration(_)) { classes::append(&mut body,lower.stmt(stmt, 1)?); }
     }
-    let preflight_bytes = crate::preflight::check(code, &body, limits)?;
-    Ok((body, preflight_bytes, lower.getters, lower.computed_methods, lower.class_defs))
+    lower.hoist_vars(&mut body, &[], 0);
+    let library = iterator_library();
+    lower.computed_methods.slots.extend(library.1.slots.iter().map(|(at,f)| (*at,f.clone())));
+    lower.computed_methods.callbacks.extend(library.1.callbacks.iter().map(|(at,f)| (*at,f.clone())));
+    Ok(CompiledProgram { source: code.into(), body: body.into(), getters: lower.getters.into(),
+        methods: Arc::new(lower.computed_methods), classes: Arc::new(lower.class_defs),
+        required_depth: lower.required_depth, nodes: lower.nodes })
+}
+
+// Private program sites never overlap user source (capped at 64 KiB). Keeping
+// their IDs stable lets script-iterator validation recover saved symbol slots.
+pub(crate) fn iterator_library() -> &'static (Arc<Function>, MethodDefs) {
+    static LIB: std::sync::OnceLock<(Arc<Function>, MethodDefs)> = std::sync::OnceLock::new();
+    LIB.get_or_init(|| {
+        let code = " ".repeat(65537) + include_str!("runtime/iterator_helpers.js");
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &code, SourceType::mjs()).parse();
+        assert!(parsed.errors.is_empty());
+        let mut lower = Lower { code: &code, max_depth: 64, required_depth: 0, nodes: 0, max_nodes: 10000,
+            class_names: Default::default(), class_defs: Default::default(), control: Default::default(),
+            getters: vec![], computed_methods: Default::default() };
+        let stmt = lower.stmt(&parsed.program.body[0], 1).expect("iterator library must lower");
+        let S::Expr(Expr { kind: E::Function(f), .. }) = stmt.kind else { unreachable!() };
+        (f,lower.computed_methods)
+    })
 }
 pub(crate) fn native_module_exports(module: &str) -> &'static [&'static str] {
     match module { "url" => &["URL", "URLSearchParams"], "util" => &["TextEncoder", "TextDecoder"], "buffer" => &["Buffer", "atob", "btoa"], _ => &[] }
@@ -1019,6 +1082,12 @@ fn valid_target(e: &Expr, effectful_keys: bool) -> bool {
     }
 }
 pub(crate) struct ClassDef {
+    pub(crate) accessors:BTreeMap<String,Vec<(String,Arc<Function>)>>,
+    pub(crate) static_accessors:BTreeMap<String,Vec<(String,Arc<Function>)>>,
+    pub(crate) adapters:BTreeMap<String,Vec<Arc<Function>>>,
+    pub(crate) static_storage: bool,
+    pub(crate) static_methods: BTreeMap<String,(String,Arc<Function>)>,
+    pub(crate) keys: BTreeSet<String>,
     pub(crate) parent: Option<usize>,
     pub(crate) init: Arc<Function>,
     pub(crate) fields: Arc<Function>,
@@ -1030,6 +1099,8 @@ pub(crate) struct ClassDef {
 pub(crate) type ClassDefs = BTreeMap<usize, ClassDef>;
 #[derive(Default)]
 pub(crate) struct MethodDefs {
+    pub template_sites: BTreeSet<usize>,
+    pub dynamic_accessors: Vec<Arc<Function>>,
     pub slots: BTreeMap<usize, Arc<Function>>,
     pub callbacks: BTreeMap<usize, Arc<Function>>,
 }
@@ -1040,6 +1111,7 @@ struct Lower<'a> {
     computed_methods: MethodDefs,
     code: &'a str,
     max_depth: usize,
+    required_depth: usize,
     nodes: u64,
     max_nodes: u64,
     control: Control,
@@ -1047,10 +1119,14 @@ struct Lower<'a> {
 
 #[derive(Default)]
 struct Control {
+    var_names: Option<BTreeSet<String>>,
+    patterned_params: BTreeSet<String>,
     ordinary_receiver: bool,
     receiver_used: bool,
     class_receiver: bool,
+    derived_cell: bool,
     super_site: Option<usize>,
+    static_super: bool,
     getter: bool,
     labels: Vec<Label>,
     breakable: usize,
@@ -1091,6 +1167,7 @@ impl Lower<'_> {
     }
     fn guard(&mut self, span: Span, depth: usize) -> Result<(), Diagnostic> {
         self.nodes += 1;
+        self.required_depth = self.required_depth.max(depth + 1);
         if depth >= self.max_depth || self.nodes > self.max_nodes {
             return Err(diagnostic(
                 self.code,
@@ -1297,6 +1374,7 @@ impl Lower<'_> {
             } else {
                 None
             };
+            self.control.patterned_params = names;
             return Ok((Vec::new(), Some(ParameterPatterns { items, rest })));
         }
         let mut names = Vec::new();
@@ -1314,20 +1392,50 @@ impl Lower<'_> {
         list: &[js::Statement<'_>],
         depth: usize,
     ) -> Result<Vec<Stmt>, Diagnostic> {
-        list.iter().map(|s| self.stmt(s, depth + 1)).collect()
+        let mut out=Vec::with_capacity(list.len());for stmt in list{classes::append(&mut out,self.stmt(stmt,depth+1)?);}Ok(out)
     }
+    // Allocate a single mutable slot in the activation, including for declarations
+    // in unreachable blocks. Initializers stay on their original resumable paths.
+    fn hoist_vars(&mut self, body: &mut Vec<Stmt>, params: &[String], at: usize) {
+        let bindings: Vec<_> = self.control.var_names.take().into_iter().flatten()
+            .filter(|name| !params.contains(name) && !self.control.patterned_params.contains(name)).map(|name| (name, false, None)).collect();
+        if !bindings.is_empty() { body.insert(0, Stmt { at, kind: S::Bind(bindings) }); }
+    }
+
     fn vars(
         &mut self,
         v: &js::VariableDeclaration<'_>,
         depth: usize,
     ) -> Result<S, Diagnostic> {
-        if !matches!(
-            v.kind,
-            js::VariableDeclarationKind::Const | js::VariableDeclarationKind::Let
-        ) {
-            return self.err(v.span, "Only const/let declarations are supported");
+        if v.kind == js::VariableDeclarationKind::Var {
+            let mut initializers = Vec::new();
+            for d in &v.declarations {
+                let mut names = BTreeSet::new();
+                let pattern = self.pattern(&d.id, depth + 1, &mut names)?;
+                let Some(vars) = &mut self.control.var_names else { return self.err(v.span, "var unavailable in this activation"); };
+                vars.extend(names);
+                if let Some(init) = &d.init {
+                    let at = d.span.start as usize;
+                    let rhs = Box::new(self.expr(init, depth + 1)?);
+                    let kind = match pattern {
+                        Pattern::Name(name) => E::Assign(Box::new(Expr { at, kind: E::Name(name) }), "=".into(), rhs),
+                        pattern => E::DestructureAssign(Box::new(pattern), rhs),
+                    };
+                    initializers.push(Expr { at, kind });
+                }
+            }
+            return Ok(match initializers.len() {
+                0 => S::Empty,
+                1 => S::Expr(initializers.pop().unwrap()),
+                _ => S::Expr(Expr { at: v.span.start as usize, kind: E::Sequence(initializers) }),
+            });
         }
-        let constant = v.kind == js::VariableDeclarationKind::Const;
+        // PsychoScript 0.1.3 treats using (including await using) as a constant
+        // lexical binding: no implicit await, disposer lookup or host cleanup.
+        let constant = v.kind != js::VariableDeclarationKind::Let;
+        if matches!(v.kind, js::VariableDeclarationKind::Using | js::VariableDeclarationKind::AwaitUsing) && v.declarations.iter().any(|d| d.init.is_none()) {
+            return self.syntax(v.span, "Missing initializer in using declaration");
+        }
         if v.declarations.iter().any(|d| {
             !matches!(&d.id.kind, js::BindingPatternKind::BindingIdentifier(_))
         }) {
@@ -1345,14 +1453,15 @@ impl Lower<'_> {
         }
         let mut out = Vec::new();
         for d in &v.declarations {
-            out.push((
-                self.binding(&d.id)?,
-                constant,
-                d.init
-                    .as_ref()
-                    .map(|e| self.expr(e, depth + 1))
-                    .transpose()?,
-            ));
+            let name = self.binding(&d.id)?;
+            let mut init = d.init.as_ref().map(|e| self.expr(e, depth + 1)).transpose()?;
+            if let Some(Expr { at, kind: E::Function(f) }) = &mut init {
+                if f.name.is_empty() {
+                    Arc::make_mut(f).name = name.clone();
+                    if let Some(slot) = self.computed_methods.callbacks.get_mut(at) { *slot = f.clone(); }
+                }
+            }
+            out.push((name, constant, init));
         }
         Ok(S::Bind(out))
     }
@@ -1366,13 +1475,13 @@ impl Lower<'_> {
 
     fn script_function(&mut self, f: &js::Function<'_>, depth: usize, getter: bool) -> Result<Arc<Function>, Diagnostic> {
         let fun = self.function_with_receiver(f, depth, getter, false)?;
-        if !fun.generator && !fun.asynchronous { self.computed_methods.callbacks.insert(f.span.start as usize, fun.clone()); }
+        if !fun.generator { self.computed_methods.callbacks.insert(f.span.start as usize, fun.clone()); }
         Ok(fun)
     }
 
     fn protocol_property(&mut self, value: &js::Expression<'_>, depth: usize) -> Result<Expr, Diagnostic> {
         if let js::Expression::FunctionExpression(f) = value {
-            if !f.r#async && !f.generator && f.id.is_none() {
+            if !f.generator && f.id.is_none() {
                 let at = f.span.start as usize;
                 let fun = self.function_with_receiver(f, depth + 1, false, true)?;
                 self.computed_methods.callbacks.insert(at, fun.clone());
@@ -1383,6 +1492,10 @@ impl Lower<'_> {
     }
 
     fn function_with_receiver(&mut self, f: &js::Function<'_>, depth: usize, getter: bool, method: bool) -> Result<Arc<Function>, Diagnostic> {
+        self.function_in_class(f,depth,getter,method,None)
+    }
+
+    fn function_in_class(&mut self,f:&js::Function<'_>,depth:usize,getter:bool,method:bool,class:Option<(Option<usize>,bool,usize)>)->Result<Arc<Function>,Diagnostic>{
         let body = f.body.as_ref().ok_or_else(|| {
             diagnostic(
                 self.code,
@@ -1392,8 +1505,10 @@ impl Lower<'_> {
             )
         })?;
         self.in_function(|lower| {
+            lower.control.var_names = Some(BTreeSet::new());
             lower.control.getter = getter;
-            lower.control.ordinary_receiver = !getter && !f.generator && !f.r#async;
+            lower.control.ordinary_receiver = !getter && !f.generator;
+            if let Some((parent,is_static,_))=class{lower.control.class_receiver=true;lower.control.super_site=parent;lower.control.static_super=is_static;}
             let (mut params, parameter_patterns) = lower.params(&f.params, depth + 1)?;
             if getter {
                 if params.len() > 1 || parameter_patterns.is_some() || f.generator || f.r#async {
@@ -1405,8 +1520,7 @@ impl Lower<'_> {
                 if parameter_patterns.is_some() {
                     return lower.err(f.span, "Generators require plain identifier parameters");
                 }
-                let statements = body.statements.iter().map(|stmt| lower.generator_stmt(stmt, depth + 2, f.r#async))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let statements = lower.generator_list(&body.statements, depth + 2, f.r#async)?;
                 if !f.r#async && generator_features(&statements) == (true, true) {
                     return lower.err(f.span, "Synchronous generators cannot combine finally and yield*");
                 }
@@ -1414,8 +1528,10 @@ impl Lower<'_> {
             } else {
                 lower.list(&body.statements, depth + 1)?
             };
-            if method || lower.control.receiver_used { body.insert(0, Stmt { at: f.span.start as usize, kind: S::Bind(vec![("#method".into(), true, None)]) }); }
+            lower.hoist_vars(&mut body, &params, f.span.start as usize);
+            if method || lower.control.receiver_used { body.insert(0, Stmt { at: class.map_or(f.span.start as usize,|(_,_,pos)|pos), kind: S::Bind(vec![("#method".into(), true, None)]) }); }
             Ok(Arc::new(Function {
+                name: f.id.as_ref().map(|id| id.name.to_string()).unwrap_or_default(),
                 params,
                 body,
                 asynchronous: f.r#async,
@@ -1449,15 +1565,103 @@ impl Lower<'_> {
         Ok(lowered)
     }
 
+    // Split strict operands around yield into the generator's existing lexical
+    // slots. Return/throw injected by a pull then unwinds the normal try stack;
+    // neither catch nor finally needs to replay the completed left operand.
+    fn yielding_operand(&mut self, e: &js::Expression<'_>, depth: usize, prefix: &mut Vec<Stmt>) -> Result<Expr, Diagnostic> {
+        let at = e.span().start as usize;
+        if !self.code[at..e.span().end as usize].contains("yield") { return self.expr(e, depth); }
+        match e {
+            js::Expression::ParenthesizedExpression(p) => {
+                self.guard(e.span(), depth)?;
+                self.yielding_operand(&p.expression, depth + 1, prefix)
+            }
+            js::Expression::YieldExpression(y) if !y.delegate => {
+                self.guard(y.span, depth)?;
+                let value = y.argument.as_ref().map(|arg| self.yielding_operand(arg, depth + 1, prefix)).transpose()?;
+                let name = format!("#yield:{at}");
+                prefix.push(Stmt { at, kind: S::YieldBind(name.clone(), true, value) });
+                Ok(Expr { at, kind: E::Name(name) })
+            }
+            js::Expression::BinaryExpression(b) if matches!(b.operator.as_str(), "+"|"-"|"*"|"/"|"%"|"**"|"==="|"!=="|"<"|"<="|">"|">="|"|"|"^"|"&"|"<<"|">>"|">>>") => {
+                self.guard(b.span, depth)?;
+                let mut left = self.yielding_operand(&b.left, depth + 1, prefix)?;
+                let split = prefix.len();
+                let right = self.yielding_operand(&b.right, depth + 1, prefix)?;
+                if split != prefix.len() {
+                    let name = format!("#operand:{at}:{}", b.span.end);
+                    prefix.insert(split, Stmt { at, kind: S::Bind(vec![(name.clone(), true, Some(left))]) });
+                    left = Expr { at, kind: E::Name(name) };
+                }
+                Ok(Expr { at, kind: E::Binary(b.operator.as_str().into(), Box::new(left), Box::new(right)) })
+            }
+            _ => self.other_yield_operand(e, depth, prefix),
+        }
+    }
+
+    fn generator_list(&mut self, list: &[js::Statement<'_>], depth: usize, asynchronous: bool) -> Result<Vec<Stmt>, Diagnostic> {
+        let mut out = Vec::new();
+        for stmt in list {
+            // Emit the binding in the surrounding lexical scope, not a synthetic
+            // block: later statements and closures must see the initialized value.
+            if let js::Statement::VariableDeclaration(v) = stmt {
+                if matches!(v.kind, js::VariableDeclarationKind::Const | js::VariableDeclarationKind::Let) && v.declarations.len() == 1 {
+                    let d = &v.declarations[0];
+                    if let Some(init) = d.init.as_ref().filter(|e| !matches!(e,js::Expression::YieldExpression(_)) && self.code[e.span().start as usize..e.span().end as usize].contains("yield")) {
+                        if matches!(d.id.kind, js::BindingPatternKind::BindingIdentifier(_)) {
+                            self.guard(v.span, depth)?;
+                            let start = out.len();
+                            let name = self.binding(&d.id)?;
+                            let rhs = self.yielding_operand(init, depth + 1, &mut out)?;
+                            out.push(Stmt { at: v.span.start as usize, kind: S::Bind(vec![(name, v.kind == js::VariableDeclarationKind::Const, Some(rhs))]) });
+                            if !asynchronous && !out[start..].iter().all(yield_operands::call_free) { return self.err(v.span,"Generator initializer requires call-free operands"); }
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push(self.generator_stmt(stmt,depth,asynchronous)?);
+        }
+        Ok(out)
+    }
+
     fn generator_stmt(&mut self, stmt: &js::Statement<'_>, depth: usize, asynchronous: bool) -> Result<Stmt, Diagnostic> {
+        if let js::Statement::ReturnStatement(r) = stmt {
+            if let Some(arg) = &r.argument {
+                self.guard(r.span, depth)?;
+                let mut prefix = Vec::new();
+                let value = self.yielding_operand(arg, depth + 1, &mut prefix)?;
+                let at = r.span.start as usize;
+                let end = Stmt { at, kind: S::Return(Some(value)) };
+                if !asynchronous && !prefix.iter().chain(std::iter::once(&end)).all(yield_operands::call_free) {
+                    return self.err(r.span, "Synchronous generator returns require call-free operands");
+                }
+                if prefix.is_empty() { return Ok(end); }
+                prefix.push(end);
+                return Ok(Stmt { at, kind: S::Block(prefix) });
+            }
+        }
+        let operand = match stmt {
+            js::Statement::ExpressionStatement(s) if !matches!(&s.expression, js::Expression::YieldExpression(y) if y.delegate) => Some((&s.expression, false)),
+            js::Statement::ThrowStatement(s) => Some((&s.argument, true)),
+            _ => None,
+        };
+        if let Some((e, throw)) = operand.filter(|(e,_)| self.code[e.span().start as usize..e.span().end as usize].contains("yield")) {
+            self.guard(stmt.span(), depth)?;
+            let mut prefix = Vec::new();
+            let result = self.yielding_operand(e, depth + 1, &mut prefix)?;
+            let at = stmt.span().start as usize;
+            prefix.push(Stmt { at, kind: if throw { S::Throw(result) } else { S::Expr(result) } });
+            if !asynchronous && !prefix.iter().all(yield_operands::call_free) { return self.err(stmt.span(), "Generator operands require call-free expressions"); }
+            return Ok(Stmt { at, kind: S::Block(prefix) });
+        }
         {
             // Recurse only through supported control structures. In particular,
             // arbitrary yield expressions still fail closed.
             let kind = match stmt {
                 js::Statement::BlockStatement(b) => {
                     self.guard(stmt.span(), depth)?;
-                    Some(S::Block(b.body.iter().map(|s| self.generator_stmt(s, depth + 1, asynchronous))
-                        .collect::<Result<_, _>>()?))
+                    Some(S::Block(self.generator_list(&b.body, depth + 1, asynchronous)?))
                 }
                 js::Statement::IfStatement(i) => {
                     self.guard(stmt.span(), depth)?;
@@ -1469,15 +1673,15 @@ impl Lower<'_> {
                     self.guard(stmt.span(), depth)?;
                     let outer = self.control.generator_finally;
                     self.control.generator_finally |= t.finalizer.is_some();
-                    let body = t.block.body.iter().map(|s| self.generator_stmt(s, depth + 2, asynchronous)).collect::<Result<_, _>>()?;
+                    let body = self.generator_list(&t.block.body, depth + 2, asynchronous)?;
                     let catch = if let Some(handler) = &t.handler {
                         Some(CatchClause {
                             name: handler.param.as_ref().map(|param| self.binding(&param.pattern)).transpose()?,
-                            body: handler.body.body.iter().map(|s| self.generator_stmt(s, depth + 2, asynchronous)).collect::<Result<_, _>>()?,
+                            body: self.generator_list(&handler.body.body, depth + 2, asynchronous)?,
                         })
                     } else { None };
                     let kind = if let Some(cleanup) = &t.finalizer {
-                        S::TryFinally(body, catch, cleanup.body.iter().map(|s| self.generator_stmt(s, depth + 2, asynchronous)).collect::<Result<_, _>>()?)
+                        S::TryFinally(body, catch, self.generator_list(&cleanup.body, depth + 2, asynchronous)?)
                     } else if let Some(CatchClause { name, body: handler }) = catch {
                         S::Try(body, name, handler)
                     } else {
@@ -1729,6 +1933,9 @@ impl Lower<'_> {
                 let mut has_default = false;
                 for case in &switch.cases {
                     self.guard(case.span, depth + 1)?;
+                    if case.consequent.iter().any(|s| matches!(s, js::Statement::VariableDeclaration(v) if matches!(v.kind, js::VariableDeclarationKind::Using | js::VariableDeclarationKind::AwaitUsing))) {
+                        return self.syntax(case.span, "using in a switch case requires a block");
+                    }
                     if case.test.is_none() && std::mem::replace(&mut has_default, true) {
                         return Err(diagnostic(self.code, case.span.start as usize, "syntax", "Duplicate switch default"));
                     }
@@ -1746,6 +1953,16 @@ impl Lower<'_> {
             }
             js::Statement::ForOfStatement(f) => {
                 if let js::ForStatementLeft::VariableDeclaration(v) = &f.left {
+                    if v.kind == js::VariableDeclarationKind::Var && v.declarations.len() == 1 && v.declarations[0].init.is_none() {
+                        let mut names = BTreeSet::new();
+                        let pattern = self.pattern(&v.declarations[0].id, depth + 1, &mut names)?;
+                        let Some(vars) = &mut self.control.var_names else { return self.err(v.span, "var unavailable in this activation"); };
+                        vars.extend(names);
+                        let source = self.expr(&f.right, depth + 1)?;
+                        let body = Box::new(self.stmt(&f.body, depth + 1)?);
+                        let kind = if f.r#await { S::ForAwaitOf(pattern, PatternMode::Assign, source, body) } else { S::ForOfAssign(pattern, source, body) };
+                        return Ok(Stmt { at: f.span.start as usize, kind });
+                    }
                     if v.declarations.len() != 1 || !matches!(v.kind, js::VariableDeclarationKind::Const | js::VariableDeclarationKind::Let) { return self.err(f.span, "for-of requires one const/let binding"); }
                     let declaration = &v.declarations[0];
                     if declaration.init.is_some() { return self.err(f.span, "for-of bindings cannot have an initializer"); }
@@ -1787,14 +2004,19 @@ impl Lower<'_> {
             }
             js::Statement::ForInStatement(f) => {
                 let (pattern, mode) = if let js::ForStatementLeft::VariableDeclaration(v) = &f.left {
-                    if v.declarations.len() != 1 || !matches!(v.kind, js::VariableDeclarationKind::Const | js::VariableDeclarationKind::Let) {
+                    if v.declarations.len() != 1 || !matches!(v.kind, js::VariableDeclarationKind::Const | js::VariableDeclarationKind::Let | js::VariableDeclarationKind::Var) {
                         return self.err(f.span, "for-in requires one const/let identifier binding");
                     }
                     let declaration = &v.declarations[0];
                     if declaration.init.is_some() {
                         return self.err(f.span, "for-in bindings cannot have an initializer");
                     }
-                    (Pattern::Name(self.binding(&declaration.id)?), PatternMode::Declare(v.kind == js::VariableDeclarationKind::Const))
+                    let name = self.binding(&declaration.id)?;
+                    let mode = if v.kind == js::VariableDeclarationKind::Var {
+                        let Some(vars) = &mut self.control.var_names else { return self.err(v.span, "var unavailable in this activation"); };
+                        vars.insert(name.clone()); PatternMode::Assign
+                    } else { PatternMode::Declare(v.kind == js::VariableDeclarationKind::Const) };
+                    (Pattern::Name(name), mode)
                 } else {
                     let target = f.left.to_assignment_target();
                     if !matches!(target, js::AssignmentTarget::AssignmentTargetIdentifier(_)
@@ -1897,6 +2119,7 @@ impl Lower<'_> {
     fn static_member(
         &mut self, m: &js::StaticMemberExpression<'_>, depth: usize,
     ) -> Result<E, Diagnostic> {
+        if matches!(m.object,js::Expression::Super(_)){return self.super_property(m.span,Expr{at:m.span.start as usize,kind:E::Literal(m.property.name.to_string().into())},None,false);}
         if blocked(&m.property.name) {
             return self.err(m.span, "Prototype member access is forbidden");
         }
@@ -1915,6 +2138,7 @@ impl Lower<'_> {
     fn computed_member(
         &mut self, m: &js::ComputedMemberExpression<'_>, depth: usize,
     ) -> Result<E, Diagnostic> {
+        if matches!(m.object,js::Expression::Super(_)){let key=self.expr(&m.expression,depth+1)?;return self.super_property(m.span,key,None,false);}
         let key = Box::new(self.expr(&m.expression, depth + 1)?);
         if matches!(&key.kind, E::Literal(serde_json::Value::String(s)) if blocked(s)) {
             return self.err(m.span, "Prototype member access is forbidden");
@@ -1940,9 +2164,14 @@ impl Lower<'_> {
     fn call(
         &mut self, c: &js::CallExpression<'_>, depth: usize,
     ) -> Result<E, Diagnostic> {
+        if self.control.derived_cell && matches!(c.callee,js::Expression::Super(_)) {
+            let target=Box::new(Expr{at:c.span.start as usize,kind:E::Name("#super".into())});
+            return if c.arguments.iter().any(|a|matches!(a,js::Argument::SpreadElement(_))) {Ok(E::SpreadCall(target,self.spread_arguments(&c.arguments,depth)?,None))} else {Ok(E::Call(target,self.plain_class_args(c,depth)?))};
+        }
         if let js::Expression::StaticMemberExpression(m) = &c.callee {
             if matches!(m.object, js::Expression::Super(_)) { return self.super_method(c, m, depth); }
         }
+        if let js::Expression::ComputedMemberExpression(m)=&c.callee {if matches!(m.object,js::Expression::Super(_)){let key=self.expr(&m.expression,depth+1)?;let target=self.super_property(m.span,key,None,true)?;return self.super_call(c,target,depth);}}
         if c.arguments.iter().any(|arg| matches!(arg, js::Argument::SpreadElement(_))) {
             let args = self.spread_arguments(&c.arguments, depth)?;
             let callee = Box::new(self.expr(&c.callee, depth + 1)?);
@@ -2004,32 +2233,37 @@ impl Lower<'_> {
                 E::Template { quasis, substitutions }
             }
             js::Expression::TaggedTemplateExpression(tagged) => {
-                let js::Expression::StaticMemberExpression(member) = &tagged.tag else {
-                    return self.err(tagged.span, "Only String.raw tagged templates are supported");
-                };
-                if member.optional || member.property.name.as_str() != "raw"
-                    || !matches!(&member.object, js::Expression::Identifier(id) if id.name.as_str() == "String") {
-                    return self.err(tagged.span, "Only String.raw tagged templates are supported");
-                }
+                let direct_raw = matches!(&tagged.tag, js::Expression::StaticMemberExpression(m) if !m.optional && m.property.name.as_str() == "raw" && matches!(&m.object, js::Expression::Identifier(id) if id.name.as_str() == "String"));
                 let tag = self.expr(&tagged.tag, depth + 1)?;
                 let at = tagged.quasi.span.start as usize;
                 self.guard(tagged.quasi.span, depth + 1)?;
                 self.guard(tagged.quasi.span, depth + 2)?;
                 let mut segments = Vec::with_capacity(tagged.quasi.quasis.len());
+                let mut site = Vec::new();
                 for quasi in &tagged.quasi.quasis {
                     self.guard(quasi.span, depth + 3)?;
+                    if !direct_raw {
+                        if quasi.lone_surrogates { return self.err(quasi.span, "Lone surrogates in template literals are unsupported"); }
+                        site.push((quasi.value.cooked.as_ref().map(ToString::to_string), quasi.value.raw.replace("\r\n", "\n").replace('\r', "\n")));
+                        continue;
+                    }
                     segments.push(Expr {
                         at: quasi.span.start as usize,
                         kind: E::Literal(quasi.value.raw.replace("\r\n", "\n").replace('\r', "\n").into()),
                     });
                 }
-                let mut args = vec![Expr { at, kind: E::Object(vec![("raw".into(), Expr { at, kind: E::Array(segments) })]) }];
+                let template = if direct_raw { E::Object(vec![("raw".into(), Expr { at, kind: E::Array(segments) })]) } else {
+                    self.computed_methods.template_sites.insert(at);
+                    E::TemplateSite(site)
+                };
+                let mut args = vec![Expr { at, kind: template }];
                 for expr in &tagged.quasi.expressions {
                     args.push(self.expr(expr, depth + 1)?);
                 }
                 E::Call(Box::new(tag), args)
             }
             js::Expression::Identifier(i) => E::Name(i.name.to_string()),
+            js::Expression::ThisExpression(_) if self.control.derived_cell => E::Name("#derived-this".into()),
             js::Expression::ThisExpression(_) if self.control.class_receiver => E::Name("#receiver".into()),
             js::Expression::ThisExpression(_) if self.control.ordinary_receiver => { self.control.receiver_used = true; E::Name("#receiver".into()) }
             js::Expression::ThisExpression(_) if self.control.getter => E::Name("this".into()),
@@ -2039,12 +2273,15 @@ impl Lower<'_> {
                 for item in &a.elements {
                     let (spread, operand) = match item {
                         js::ArrayExpressionElement::SpreadElement(s) => (true, &s.argument),
-                        js::ArrayExpressionElement::Elision(_) => return self.err(a.span, "Array holes are unsupported"),
+                        js::ArrayExpressionElement::Elision(elision) => {
+                            values.push((false, Expr { at: elision.span.start as usize, kind: E::Elision }));
+                            continue;
+                        }
                         _ => (false, item.to_expression()),
                     };
                     values.push((spread, self.expr(operand, depth + 1)?));
                 }
-                if values.iter().any(|(spread, _)| *spread) {
+                if values.iter().any(|(spread, e)| *spread || matches!(e.kind, E::Elision)) {
                     E::SpreadArray(values)
                 } else {
                     E::Array(values.into_iter().map(|(_, value)| value).collect())
@@ -2064,15 +2301,21 @@ impl Lower<'_> {
                             continue;
                         }
                     };
-                    if p.kind != js::PropertyKind::Init && p.computed {
-                        return self.err(p.span, "Computed accessor definitions are unsupported");
-                    }
                     if p.computed {
                         let Some(key) = p.key.as_expression() else {
                             return self.err(p.span, "Unsupported computed object key");
                         };
                         computed = true;
                         out.push(ObjectOperand::Key(self.expr(key, depth + 1)?));
+                        if p.kind != js::PropertyKind::Init {
+                            getters = true;
+                            let js::Expression::FunctionExpression(f) = &p.value else { return self.err(p.span, "Expected accessor function"); };
+                            let fun = self.script_function(f, depth + 2, true)?;
+                            if fun.params.len() != 1 + usize::from(p.kind == js::PropertyKind::Set) { return self.err(f.span, "Invalid accessor arity"); }
+                            self.computed_methods.dynamic_accessors.push(fun.clone());
+                            out.push(ObjectOperand::Value(Expr { at: f.span.start as usize, kind: E::Function(fun) }));
+                            continue;
+                        }
                         let value = self.protocol_property(&p.value, depth + 1)?;
                         if let E::Function(f) = &value.kind {
                             if !f.asynchronous && !f.generator { self.computed_methods.slots.insert(value.at, f.clone()); }
@@ -2093,15 +2336,29 @@ impl Lower<'_> {
                             if function.params.len() != 1 + usize::from(p.kind == js::PropertyKind::Set) { return self.err(f.span, "Invalid accessor arity"); }
                             self.getters.push((key.clone(), function.clone()));
                             Expr { at: f.span.start as usize, kind: E::Function(function) }
-                        } else if matches!(key.as_str(), "next" | "return") { self.protocol_property(&p.value, depth + 1)? }
+                        } else if matches!(key.as_str(), "next" | "return" | "throw") { self.protocol_property(&p.value, depth + 1)? }
                         else { self.expr(&p.value, depth + 1)? };
                         out.push(ObjectOperand::Static(key, value));
                     }
                 }
-                if getters && (spread || computed) {
-                    return self.err(o.span, "Getter literals require static own properties");
+                if getters && spread {
+                    return self.err(o.span, "Spread in accessor literals is unsupported");
                 }
-                if computed {
+                if computed && getters {
+                    let mut entries = Vec::new();
+                    for item in out {
+                        match item {
+                            ObjectOperand::Static(key, value) => {
+                                entries.push(Expr { at: value.at, kind: E::Literal(key.into()) });
+                                entries.push(value);
+                            }
+                            ObjectOperand::Key(key) => entries.push(Expr { at: key.at, kind: E::Unary("#class-key".into(), Box::new(key)) }),
+                            ObjectOperand::Value(value) => entries.push(value),
+                            ObjectOperand::Spread(_) => unreachable!(),
+                        }
+                    }
+                    E::KeyedGetterObject(entries)
+                } else if computed {
                     E::ComputedObject(out)
                 } else if spread {
                     E::SpreadObject(out.into_iter().map(|item| match item {
@@ -2129,7 +2386,8 @@ impl Lower<'_> {
                 let callee = Box::new(self.expr(&c.callee, depth + 1)?);
                 let factory = match &callee.kind {
                     E::Name(name) if self.class_names.contains(name) => Some(classes::construction_target(c.span.start as usize, name)),
-                    _ => None,
+                    E::Name(_) => None,
+                    _ => Some(Box::new(Expr {at:c.span.start as usize,kind:E::Unary("#class-target".into(),callee.clone())})),
                 };
                 if c.arguments.iter().any(|arg| matches!(arg, js::Argument::SpreadElement(_))) {
                     let args = self.spread_arguments(&c.arguments, depth)?;
@@ -2141,6 +2399,7 @@ impl Lower<'_> {
                 }
             }
             js::Expression::AwaitExpression(a) => E::Await(Box::new(self.expr(&a.argument, depth+1)?)),
+            js::Expression::ClassExpression(c) => self.class_expression(c,depth+1)?,
             js::Expression::UnaryExpression(u) => {
                 let op = u.operator.as_str();
                 let operand = self.expr(&u.argument, depth + 1)?;
@@ -2176,6 +2435,10 @@ impl Lower<'_> {
             js::Expression::ConditionalExpression(c) => E::Conditional(Box::new(self.expr(&c.test, depth+1)?), Box::new(self.expr(&c.consequent, depth+1)?), Box::new(self.expr(&c.alternate, depth+1)?)),
             js::Expression::SequenceExpression(sequence) => E::Sequence(sequence.expressions.iter().map(|expr| self.expr(expr, depth + 1)).collect::<Result<_, _>>()?),
             js::Expression::AssignmentExpression(a) => {
+                let super_key=match &a.left{
+                    js::AssignmentTarget::StaticMemberExpression(m) if matches!(m.object,js::Expression::Super(_))=>Some(Expr{at:m.span.start as usize,kind:E::Literal(m.property.name.to_string().into())}),
+                    js::AssignmentTarget::ComputedMemberExpression(m) if matches!(m.object,js::Expression::Super(_))=>Some(self.expr(&m.expression,depth+1)?),_=>None};
+                if let Some(k)=super_key {if a.operator.as_str()!="="{return self.err(a.span,"Compound super assignment is unsupported");}let rhs=self.expr(&a.right,depth+1)?;return Ok(Expr{at:a.span.start as usize,kind:self.super_property(a.span,k,Some(rhs),false)?});}
                 let op = a.operator.as_str();
                 if matches!(&a.left, js::AssignmentTarget::ArrayAssignmentTarget(_) | js::AssignmentTarget::ObjectAssignmentTarget(_)) {
                     if op != "=" { return self.err(a.span, "Destructuring assignment requires ="); }
@@ -2202,15 +2465,27 @@ impl Lower<'_> {
             }
             js::Expression::ArrowFunctionExpression(f) => {
                 let receiver = self.control.class_receiver;
+                let ordinary = self.control.ordinary_receiver;
+                let mut used = false;
+                let cell = self.control.derived_cell;
                 let super_site = self.control.super_site;
-                self.in_function(|lower| {
+                let static_super=self.control.static_super;
+                let arrow = self.in_function(|lower| {
+                lower.control.var_names = Some(BTreeSet::new());
                 lower.control.super_site = super_site;
+                lower.control.static_super=static_super;
                 lower.control.class_receiver = receiver;
+                lower.control.ordinary_receiver = ordinary;
+                lower.control.derived_cell = cell;
                 let mut body = lower.list(&f.body.statements, depth+1)?;
                 if f.expression { if let Some(Stmt { kind: S::Expr(e), at }) = body.pop() { body.push(Stmt { at, kind: S::Return(Some(e)) }); } else { return lower.err(f.span, "Invalid expression arrow"); } }
                 let (params, parameter_patterns) = lower.params(&f.params, depth + 1)?;
-                Ok(E::Function(Arc::new(Function { params, body, asynchronous: f.r#async, generator: false, parameter_patterns })))
-                })?
+                lower.hoist_vars(&mut body, &params, f.span.start as usize);
+                used = lower.control.receiver_used;
+                Ok(E::Function(Arc::new(Function { name: String::new(), params, body, asynchronous: f.r#async, generator: false, parameter_patterns })))
+                })?;
+                self.control.receiver_used |= used;
+                arrow
             }
             js::Expression::FunctionExpression(f) => {
                 let function = self.function(f, depth + 1)?;
@@ -2218,17 +2493,17 @@ impl Lower<'_> {
                     let name = id.name.as_str();
                     if reserved(name) || blocked(name) { return self.err(id.span, "Reserved function name"); }
                     let at = f.span.start as usize;
-                    if !function.asynchronous && !function.generator { self.computed_methods.callbacks.insert(at, function.clone()); }
+                    if !function.generator { self.computed_methods.callbacks.insert(at, function.clone()); }
                     // The private scope, not the surrounding declaration, owns the self-reference.
                     let body = vec![Stmt { at, kind: S::Bind(vec![(name.into(), true, Some(Expr { at, kind: E::Function(function) }))]) },
                         Stmt { at, kind: S::Return(Some(Expr { at, kind: E::Name(name.into()) })) }];
-                    E::Call(Box::new(Expr { at, kind: E::Function(Arc::new(Function { params: vec![], body, asynchronous: false, generator: false, parameter_patterns: None })) }), vec![])
+                    E::Call(Box::new(Expr { at, kind: E::Function(Arc::new(Function { name: String::new(), params: vec![], body, asynchronous: false, generator: false, parameter_patterns: None })) }), vec![])
                 } else { E::Function(function) }
             }
             js::Expression::YieldExpression(_) => return self.err(e.span(), "Yield requires a standalone generator statement or the entire initializer of a single let/const identifier"),
             _ => return self.err(e.span(), "Unsupported expression (new, regex, this and imports are unavailable)"),
         };
-        if let E::Function(f) = &kind { if !f.asynchronous && !f.generator { self.computed_methods.callbacks.insert(e.span().start as usize, f.clone()); } }
+        if let E::Function(f) = &kind { if !f.generator { self.computed_methods.callbacks.insert(e.span().start as usize, f.clone()); } }
         Ok(Expr {
             at: e.span().start as usize,
             kind,

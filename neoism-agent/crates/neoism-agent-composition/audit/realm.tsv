@@ -1,0 +1,119 @@
+holder	reference_source	classification	silly_evidence_or_review_site	keys
+AggregateError	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name prototype
+AggregateError.prototype	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	constructor message name
+Array	src/builtins/array.rs	implemented	src/runtime.rs (Array.isArray / Array.of / Number.isFinite dispatch)	isArray of
+Array	src/builtins/array.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global from fromAsync length name prototype
+Array.prototype	src/builtins/array.rs	implemented	examples/fixtures/reference_date_array_locale.js (fixed default zone UTC)	toLocaleString
+Array.prototype	src/builtins/array.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	Symbol(Symbol.iterator) at concat constructor copyWithin entries every fill filter find findIndex findLast findLastIndex flat flatMap forEach includes indexOf join keys lastIndexOf length map pop push reduce reduceRight reverse shift slice some sort splice toReversed toSorted toSpliced toString unshift values with
+ArrayBuffer	src/builtins/typed.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec/wide.rs	@global isView length name prototype
+ArrayBuffer.prototype	src/builtins/typed.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec/wide.rs	byteLength constructor slice
+AsyncGenerator.prototype	src/promise.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	constructor next return throw
+AsyncGeneratorFunction.prototype	src/promise.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	prototype
+AsyncIterator.prototype	src/promise.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	Symbol(Symbol.asyncIterator)
+BigInt	src/builtins/bigint.rs	requires behavioral verification	src/members.rs; src/runtime/bigint.rs	@global asIntN asUintN length name prototype
+BigInt.prototype	src/builtins/bigint.rs	requires behavioral verification	src/members.rs; src/runtime/bigint.rs	constructor toLocaleString toString valueOf
+Boolean	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name prototype
+Boolean.prototype	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	constructor toString valueOf
+Buffer	src/builtins/buffer.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec/node_buffer.rs	@global alloc allocUnsafe allocUnsafeSlow byteLength compare concat copyBytesFrom from isBuffer isEncoding length name of poolSize prototype
+Buffer.prototype	src/builtins/buffer.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec/node_buffer.rs	compare constructor copy equals fill includes indexOf lastIndexOf readBigInt64BE readBigInt64LE readBigUInt64BE readBigUInt64LE readBigUint64BE readBigUint64LE readDoubleBE readDoubleLE readFloatBE readFloatLE readInt16BE readInt16LE readInt32BE readInt32LE readInt8 readIntBE readIntLE readUInt16BE readUInt16LE readUInt32BE readUInt32LE readUInt8 readUIntBE readUIntLE readUint16BE readUint16LE readUint32BE readUint32LE readUint8 readUintBE readUintLE slice subarray swap16 swap32 swap64 toJSON toString write writeBigInt64BE writeBigInt64LE writeBigUInt64BE writeBigUInt64LE writeBigUint64BE writeBigUint64LE writeDoubleBE writeDoubleLE writeFloatBE writeFloatLE writeInt16BE writeInt16LE writeInt32BE writeInt32LE writeInt8 writeIntBE writeIntLE writeUInt16BE writeUInt16LE writeUInt32BE writeUInt32LE writeUInt8 writeUIntBE writeUIntLE writeUint16BE writeUint16LE writeUint32BE writeUint32LE writeUint8 writeUintBE writeUintLE
+Date	src/builtins/date.rs	deliberate authority difference	README.md (host boundary and deterministic dates)	now
+Date	src/builtins/date.rs	requires behavioral verification	src/members.rs; src/runtime/date.rs	@global UTC length name parse prototype
+Date.prototype	src/builtins/date.rs	implemented	examples/fixtures/reference_date_array_locale.js (fixed default zone UTC)	toLocaleDateString toLocaleString toLocaleTimeString
+Date.prototype	src/builtins/date.rs	requires behavioral verification	src/members.rs; src/runtime/date.rs	constructor getDate getDay getFullYear getHours getMilliseconds getMinutes getMonth getSeconds getTime getTimezoneOffset getUTCDate getUTCDay getUTCFullYear getUTCHours getUTCMilliseconds getUTCMinutes getUTCMonth getUTCSeconds setDate setFullYear setHours setMilliseconds setMinutes setMonth setSeconds setTime setUTCDate setUTCFullYear setUTCHours setUTCMilliseconds setUTCMinutes setUTCMonth setUTCSeconds toDateString toGMTString toISOString toJSON toString toTimeString toUTCString valueOf
+Error	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global isError length name prototype
+Error.prototype	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	constructor message name toString
+EvalError	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name prototype
+EvalError.prototype	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	constructor message name
+Float32Array	src/builtins/typed.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec/wide.rs	@global BYTES_PER_ELEMENT from length name of prototype
+Float32Array.prototype	src/builtins/typed.rs	implemented	src/runtime/byte_codec/wide.rs::wide_method; examples/wide_array_smoke.rs	at fill reverse slice subarray
+Float32Array.prototype	src/builtins/typed.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec/wide.rs	BYTES_PER_ELEMENT Symbol(Symbol.iterator) buffer byteLength byteOffset constructor entries includes indexOf join keys lastIndexOf length set toString values
+Float64Array	src/builtins/typed.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec/wide.rs	@global BYTES_PER_ELEMENT from length name of prototype
+Float64Array.prototype	src/builtins/typed.rs	implemented	src/runtime/byte_codec/wide.rs::wide_method; examples/wide_array_smoke.rs	at fill reverse slice subarray
+Float64Array.prototype	src/builtins/typed.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec/wide.rs	BYTES_PER_ELEMENT Symbol(Symbol.iterator) buffer byteLength byteOffset constructor entries includes indexOf join keys lastIndexOf length set toString values
+Function	src/builtins/object.rs	implemented	src/runtime/function_surface.rs; examples/reference_smoke.rs functions-only (script targets)	@global length name
+Function	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	prototype
+Function.prototype	src/builtins/object.rs	implemented	src/runtime/function_surface.rs; examples/reference_smoke.rs functions-only (script targets)	apply bind call
+Function.prototype	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	arguments caller constructor length name
+Generator.prototype	src/builtins/collections.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	constructor next return throw
+GeneratorFunction.prototype	src/promise.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	prototype
+Headers	src/builtins/web.rs	requires behavioral verification	src/members.rs; src/runtime/web_url.rs	@global length name prototype
+Headers.prototype	src/builtins/web.rs	implemented	src/runtime/web_url/headers.rs::headers_call; examples/fixtures/reference_headers.js	append delete get getSetCookie has set
+Headers.prototype	src/builtins/web.rs	requires behavioral verification	src/members.rs; src/runtime/web_url.rs	Symbol(Symbol.iterator) constructor entries forEach keys values
+Infinity	src/builtins/mod.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global
+Int32Array	src/builtins/typed.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec/wide.rs	@global BYTES_PER_ELEMENT from length name of prototype
+Int32Array.prototype	src/builtins/typed.rs	implemented	src/runtime/byte_codec/wide.rs::wide_method; examples/wide_array_smoke.rs	at fill reverse slice subarray
+Int32Array.prototype	src/builtins/typed.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec/wide.rs	BYTES_PER_ELEMENT Symbol(Symbol.iterator) buffer byteLength byteOffset constructor entries includes indexOf join keys lastIndexOf length set toString values
+Iterator	src/builtins/iterator.rs	implemented	src/runtime/iterator_helpers.{rs,js}; examples/iterator_helpers_smoke.rs	@global from
+Iterator	src/builtins/iterator.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	length name prototype
+Iterator.prototype	src/builtins/iterator.rs	implemented	src/runtime/iterator_helpers.{rs,js}; examples/iterator_helpers_smoke.rs	drop every filter find flatMap forEach map reduce some take toArray
+Iterator.prototype	src/builtins/iterator.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	Symbol(Symbol.iterator) constructor next
+IteratorHelper.prototype	src/builtins/iterator.rs	implemented	src/runtime/iterator_helpers.{rs,js}; examples/iterator_helpers_smoke.rs	next return
+JSON	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global parse stringify
+Map	src/builtins/collections.rs;src/builtins/sets.rs	requires behavioral verification	src/members.rs; src/runtime/collection.rs	@global groupBy length name prototype
+Map.prototype	src/builtins/collections.rs;src/builtins/sets.rs	requires behavioral verification	src/members.rs; src/runtime/collection.rs	Symbol(Symbol.iterator) clear constructor delete entries forEach get getOrInsert getOrInsertComputed has keys set size values
+Math	src/builtins/string.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global E LN10 LN2 LOG10E LOG2E PI SQRT1_2 SQRT2 abs acos acosh asin asinh atan atan2 atanh cbrt ceil clz32 cos cosh exp expm1 f16round floor fround hypot imul log log10 log1p log2 max min pow random round sign sin sinh sqrt sumPrecise tan tanh trunc
+NaN	src/builtins/mod.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global
+Number	src/builtins/string.rs	implemented	src/runtime.rs (Array.isArray / Array.of / Number.isFinite dispatch)	isFinite
+Number	src/builtins/string.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global EPSILON MAX_SAFE_INTEGER MAX_VALUE MIN_SAFE_INTEGER MIN_VALUE NEGATIVE_INFINITY NaN POSITIVE_INFINITY isInteger isNaN isSafeInteger length name parseFloat parseInt prototype
+Number.prototype	src/builtins/string.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	constructor toExponential toFixed toLocaleString toPrecision toString valueOf
+Object	src/builtins/object.rs;src/builtins/sets.rs	confirmed missing	src/members.rs::{allowed,builtin_member,array_method}	getOwnPropertySymbols
+Object	src/builtins/object.rs;src/builtins/sets.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global assign create defineProperties defineProperty entries freeze fromEntries getOwnPropertyDescriptor getOwnPropertyDescriptors getOwnPropertyNames getPrototypeOf groupBy hasOwn is isExtensible isFrozen isSealed keys length name preventExtensions prototype seal values
+Object.prototype	src/builtins/object.rs;src/builtins/sets.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	constructor hasOwnProperty isPrototypeOf propertyIsEnumerable toLocaleString toString valueOf
+Promise	src/builtins/collections.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global all allSettled any length name prototype race reject resolve try withResolvers
+Promise.prototype	src/builtins/collections.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	catch constructor finally then
+RangeError	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name prototype
+RangeError.prototype	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	constructor message name
+ReferenceError	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name prototype
+ReferenceError.prototype	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	constructor message name
+RegExp	src/builtins/regexp.rs	requires behavioral verification	src/members.rs; src/runtime/regex.rs	@global escape length name prototype
+RegExp.prototype	src/builtins/regexp.rs	requires behavioral verification	src/members.rs; src/runtime/regex.rs	constructor dotAll exec flags global hasIndices ignoreCase lastIndex multiline source sticky test toString unicode unicodeSets
+Set	src/builtins/collections.rs;src/builtins/sets.rs	requires behavioral verification	src/members.rs; src/runtime/collection.rs	@global length name prototype
+Set.prototype	src/builtins/collections.rs;src/builtins/sets.rs	requires behavioral verification	src/members.rs; src/runtime/collection.rs	Symbol(Symbol.iterator) add clear constructor delete difference entries forEach has intersection isDisjointFrom isSubsetOf isSupersetOf keys size symmetricDifference union values
+String	src/builtins/string.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global fromCharCode fromCodePoint length name prototype raw
+String.prototype	src/builtins/string.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	Symbol(Symbol.iterator) at charAt charCodeAt codePointAt concat constructor endsWith includes indexOf isWellFormed lastIndexOf localeCompare match matchAll normalize padEnd padStart repeat replace replaceAll search slice split startsWith substr substring toLocaleLowerCase toLocaleUpperCase toLowerCase toString toUpperCase toWellFormed trim trimEnd trimLeft trimRight trimStart valueOf
+Symbol	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global asyncIterator iterator length name prototype toPrimitive toStringTag
+Symbol.prototype	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	Symbol(Symbol.toPrimitive) Symbol(Symbol.toStringTag) constructor description toString valueOf
+SyntaxError	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name prototype
+SyntaxError.prototype	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	constructor message name
+TextDecoder	src/builtins/bytes.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec.rs	@global length name prototype
+TextDecoder.prototype	src/builtins/bytes.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec.rs	constructor decode encoding fatal ignoreBOM
+TextEncoder	src/builtins/bytes.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec.rs	@global length name prototype
+TextEncoder.prototype	src/builtins/bytes.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec.rs	constructor encode encodeInto encoding
+TypeError	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name prototype
+TypeError.prototype	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	constructor message name
+URIError	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name prototype
+URIError.prototype	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	constructor message name
+URL	src/builtins/web.rs	requires behavioral verification	src/members.rs; src/runtime/web_url.rs	@global canParse length name parse prototype
+URL.prototype	src/builtins/web.rs	requires behavioral verification	src/members.rs; src/runtime/web_url.rs	constructor hash host hostname href origin password pathname port protocol search searchParams toJSON toString username
+URLSearchParams	src/builtins/web.rs	requires behavioral verification	src/members.rs; src/runtime/web_url.rs	@global length name prototype
+URLSearchParams.prototype	src/builtins/web.rs	requires behavioral verification	src/members.rs; src/runtime/web_url.rs	Symbol(Symbol.iterator) append constructor delete entries forEach get getAll has keys set size sort toString values
+Uint16Array	src/builtins/typed.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec/wide.rs	@global BYTES_PER_ELEMENT from length name of prototype
+Uint16Array.prototype	src/builtins/typed.rs	implemented	src/runtime/byte_codec/wide.rs::wide_method; examples/wide_array_smoke.rs	at fill reverse slice subarray
+Uint16Array.prototype	src/builtins/typed.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec/wide.rs	BYTES_PER_ELEMENT Symbol(Symbol.iterator) buffer byteLength byteOffset constructor entries includes indexOf join keys lastIndexOf length set toString values
+Uint32Array	src/builtins/typed.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec/wide.rs	@global BYTES_PER_ELEMENT from length name of prototype
+Uint32Array.prototype	src/builtins/typed.rs	implemented	src/runtime/byte_codec/wide.rs::wide_method; examples/wide_array_smoke.rs	at fill reverse slice subarray
+Uint32Array.prototype	src/builtins/typed.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec/wide.rs	BYTES_PER_ELEMENT Symbol(Symbol.iterator) buffer byteLength byteOffset constructor entries includes indexOf join keys lastIndexOf length set toString values
+Uint8Array	src/builtins/bytes.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec.rs	@global BYTES_PER_ELEMENT from fromBase64 fromHex length name of prototype
+Uint8Array.prototype	src/builtins/bytes.rs	implemented	src/runtime/byte_codec/uint8.rs; src/runtime/array_callbacks.rs::Iteration::uint8; examples/fixtures/uint8_instance.js	copyWithin every fill filter find findIndex findLast findLastIndex forEach map reduce reduceRight reverse set setFromBase64 setFromHex some sort
+Uint8Array.prototype	src/builtins/bytes.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec.rs	BYTES_PER_ELEMENT Symbol(Symbol.iterator) at buffer byteLength byteOffset constructor entries includes indexOf join keys lastIndexOf length slice subarray toBase64 toHex toReversed toSorted toString values with
+WeakMap	src/builtins/sets.rs	requires behavioral verification	src/members.rs; src/runtime/collection.rs	@global length name prototype
+WeakMap.prototype	src/builtins/sets.rs	requires behavioral verification	src/members.rs; src/runtime/collection.rs	constructor delete get getOrInsert getOrInsertComputed has set
+WeakSet	src/builtins/sets.rs	requires behavioral verification	src/members.rs; src/runtime/collection.rs	@global length name prototype
+WeakSet.prototype	src/builtins/sets.rs	requires behavioral verification	src/members.rs; src/runtime/collection.rs	add constructor delete has
+atob	src/builtins/bytes.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec.rs	@global length name
+btoa	src/builtins/bytes.rs	requires behavioral verification	src/members.rs; src/runtime/byte_codec.rs	@global length name
+console	src/builtins/object.rs	deliberate authority difference	src/runtime/console.rs (VM steps, not wall time)	time timeEnd timeLog
+console	src/builtins/object.rs	implemented	src/runtime/console.rs; examples/console_smoke.rs (bounded data)	@global assert count countReset debug dir error group groupCollapsed groupEnd info log table trace warn
+crypto	src/builtins/web.rs	deliberate authority difference	README.md (host boundary and deterministic dates)	@global getRandomValues randomUUID
+decodeURI	src/builtins/uri.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name
+decodeURIComponent	src/builtins/uri.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name
+encodeURI	src/builtins/uri.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name
+encodeURIComponent	src/builtins/uri.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name
+isFinite	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name
+isNaN	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name
+parseFloat	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name
+parseInt	src/builtins/object.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name
+require	src/host.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global length name
+structuredClone	src/builtins/web.rs	implemented	src/runtime/structured_clone.rs::Engine::structured_clone (inert graph subset)	@global
+structuredClone	src/builtins/web.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	length name
+undefined	src/builtins/mod.rs	requires behavioral verification	src/runtime.rs; src/members.rs (dispatch review required)	@global

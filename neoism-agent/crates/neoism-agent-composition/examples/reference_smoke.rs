@@ -17,6 +17,76 @@ impl ToolHost for NoTools {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let reference = std::env::args_os().nth(1);
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("functions-only")) {
+        let rejection = "The Function constructor is not supported; write the function inline.";
+        compare("reference_functions.js", include_str!("fixtures/reference_functions.js"), json!(["add",2,"arrow",1,"bound add",1,"bound bound add",0,4,11,18,27,30,30,"Function",1,"TypeError",rejection,"TypeError",rejection,"TypeError",30]), reference.as_deref()).await;
+        let host = Arc::new(NoTools);
+        let stop = Arc::new(AtomicBool::new(false));
+        let source = "let hits=0;function f(a,b){hits++;this.n+=a+b;return this.n+suspend();}const obj={n:0};const g=f.bind(obj,2);const list={get length(){hits++;return suspend();},0:3};return [g.apply(null,list),g.call(null,4),obj.n,hits];";
+        let mut outcome = start_durable(source,host.clone(),Limits::default(),stop.clone()).await;
+        for value in [1,1,2] {
+            let bytes = match outcome { DurableOutcome::Suspended(bytes) => bytes, DurableOutcome::Finished(r) => panic!("missing function pause: {r:?}") };
+            neoism_agent_composition::validate_checkpoint(&bytes,&[],&Limits::default()).unwrap();
+            let mut forged: Value = serde_json::from_slice(&bytes).unwrap();
+            let scope = forged["heap"]["envs"].as_array_mut().unwrap().iter_mut().find(|e| e["vars"].get("#boundArgs").is_some()).unwrap();
+            scope["vars"]["#boundArgs"][0] = json!({"Tool":"forged"});
+            assert!(neoism_agent_composition::validate_checkpoint(&serde_json::to_vec(&forged).unwrap(),&[],&Limits::default()).is_err());
+            outcome=neoism_agent_composition::resume_durable_with_value(&bytes,&json!(value),host.clone(),Limits::default(),stop.clone()).await;
+        }
+        let DurableOutcome::Finished(result) = outcome else {panic!("function call replayed")};
+        assert_eq!(result.value,json!([6,13,11,3]),"{:?}",result.error);
+        for source in ["return describe.call(null,'x');", "return search.bind(null);", "return describe.apply(null,[]);", "function f(){} return f.apply(null,{length:1e12});"] {
+            assert!(!execute(source, host.clone(), Limits::default(), stop.clone()).await.ok, "{source}");
+        }
+        println!("Function resume, limits and authority checks passed");
+        return;
+    }
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("date-array-locale-only")) {
+        compare("reference_date_array_locale.js", include_str!("fixtures/reference_date_array_locale.js"), json!([
+            "30 juin 2020", "00:02:03.456", "1.234,5,,,12.000,30. Juni 2020,true", "en,long", "Invalid Date",
+            "invalid language tag: bad_tag", "invalid time zone: Not/AZone", "dateStyle and timeStyle may not be used with other DateTimeFormat options"
+        ]), reference.as_deref()).await;
+        let host = Arc::new(NoTools);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let source = "const d = new Date(86400000); const a = [d, 1234]; const f = a.toLocaleString; d.setTime(0); suspend(); return f('en-US', {dateStyle:'short'});";
+        let limited = execute("return new Date(0).toLocaleDateString({length:1000000}, {timeZone:'UTC'});", host.clone(), Limits { max_steps: 200, ..Limits::default() }, cancel.clone()).await;
+        assert!(!limited.ok && format!("{:?}", limited.error).contains("limit"), "{:?}", limited.error);
+        let DurableOutcome::Suspended(bytes) = start_durable(source, host.clone(), Limits::default(), cancel.clone()).await else { panic!("expected locale checkpoint"); };
+        let DurableOutcome::Finished(out) = neoism_agent_composition::resume_durable_with_value(&bytes,&Value::Null,host,Limits::default(),cancel).await else { panic!("second pause"); };
+        assert_eq!(out.value,json!("1/1/70,1,234"),"{:?}",out.error);
+        return;
+    }
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("regex-sequence-only")) {
+        compare("reference_regex_sequence.js", include_str!("fixtures/reference_regex_sequence.js"), json!(["bb","a","b",3,[2,3],[3,4],5,"gv",true,["bcd"],true,57147,[1,2],2,"a<b>a<c>",-1,0,["a","b","","c",""],false,true,55356,57147,[0,1],[1,2],2]), reference.as_deref()).await;
+        let host = Arc::new(NoTools);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let source = "const re = /(?<unit>.)(?=x)/dvy; re.lastIndex=1; const m=re.exec('🌻x'); const view=m.indices; const pair = /(.)\\1/g; const it='aabb'.matchAll(pair); const first=it.next().value[0]; suspend(); return [re.lastIndex,m.groups.unit.charCodeAt(0),view.groups.unit,first,it.next().value[0]];";
+        let bytes = match start_durable(source,host.clone(),Limits::default(),cancel.clone()).await { DurableOutcome::Suspended(b) => b, DurableOutcome::Finished(out) => panic!("expected regex checkpoint: {:?}",out.error) };
+        let mut damaged: Value = serde_json::from_slice(&bytes).unwrap();
+        let unit_match = damaged["heap"]["regex"]["matches"].as_object_mut().unwrap().values_mut().find(|m| m["unit_spans"] == true).unwrap();
+        unit_match["groups"]["unit"] = json!([1,4]); // only three UTF-16 units, despite five UTF-8 bytes
+        assert!(neoism_agent_composition::validate_checkpoint(&serde_json::to_vec(&damaged).unwrap(), &[], &Limits::default()).is_err());
+        let DurableOutcome::Finished(out) = neoism_agent_composition::resume_durable_with_value(&bytes,&Value::Null,host.clone(),Limits::default(),cancel.clone()).await else { panic!("second regex pause"); };
+        assert_eq!(out.value,json!([2,57147,[1,2],"aa","bb"]),"{:?}",out.error);
+        for (script, kind) in [("return RegExp('a','uv');","syntax"),("return RegExp('a','vv');","syntax"),("return /(?=(a+)+b)/.test('aaa');","unsupported"),("const r = /(.)\\1/; return r.test('ab'.repeat(8000));","limit")] {
+            let result = execute(script,host.clone(),Limits::default(),cancel.clone()).await;
+            assert_eq!(result.error.unwrap().kind,kind,"{script}");
+        }
+        let small = Limits { max_steps: 800, ..Limits::default() };
+        let script = "const r = /(?=a)a/; return r.test('a');";
+        assert_eq!(execute(script,host.clone(),small,cancel).await.error.unwrap().kind,"limit");
+        assert_eq!(execute(script,host,Limits::default(),Arc::new(AtomicBool::new(true))).await.error.unwrap().kind,"cancelled");
+        return;
+    }
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("number-locale-only")) {
+        compare("reference_number_locale.js", include_str!("fixtures/reference_number_locale.js"), json!([
+            "12.345,679", "90,07,19,92,54,74,09,93,12,345", "००१२३", "1.00", "0", "012", "120", 102,
+            "minimumFractionDigits is out of range", "currency must be a string",
+            "Number.prototype.toLocaleString: notation \"compact\" is not supported in the Rust implementation, only \"standard\"",
+            "signDisplay must be either \"auto\", \"never\", \"always\", \"exceptZero\", or \"negative\""
+        ]), reference.as_deref()).await;
+        return;
+    }
     if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("headers-only")) {
         compare("reference_headers.js", include_str!("fixtures/reference_headers.js"), json!(["function","object","[object Headers]","z","z",[["a","7",true],["z","À, two",true],["set-cookie","a=1",true],["set-cookie","b=2",true]],7,"a=1, b=2",["a=1","b=2"],["c=3"],"À, two",null,false,["7","À, two"],[["b","true"]]]), reference.as_deref()).await;
         let host = Arc::new(NoTools);

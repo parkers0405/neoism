@@ -55,6 +55,7 @@ fn list_storage(size: usize, len: usize) -> usize {
 }
 
 impl ParamsHeap {
+    pub(super) fn contains(&self, id: usize) -> bool { id < self.0.len() }
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

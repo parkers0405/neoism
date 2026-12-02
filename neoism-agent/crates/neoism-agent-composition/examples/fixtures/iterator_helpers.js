@@ -1,0 +1,21 @@
+let trace = '';
+function* items() { try { for (const n of [1,2,3,4]) { trace += 'p' + n; yield n; } } finally { trace += 'c'; } }
+const source = items();
+const helper = source.map((x,i) => { trace += 'm' + i; /*pause*/ return x + i; });
+const before = trace;
+const savedFrom = Iterator.from, savedNext = helper.next, savedMap = helper.map;
+const alias = Iterator.from(helper);
+const first = alias.next().value;
+const one = helper.take(1);
+const more = [one.next().value];
+one.next();
+const raw = {i: 0, next(){return {value: ++this.i, done: false};}, return(){trace += 'r'; return {};}};
+const wrap = Iterator.from(raw);
+raw.next = () => ({done:true});
+const found = wrap.find((x,i) => i === 1);
+const selected = [0,1,3,0].values().drop(1).filter(n=>n>0).toArray();
+const flat = Iterator.from(selected).flatMap(n => [n,n+1]);
+const sum = flat.reduce((a,b,i) => a+b+i, 0);
+let seen = '';
+Iterator.from('a🌻').forEach((x,i) => {seen += i+x;});
+return [alias===helper,Iterator.from(source)===source,before,first,more,trace,found,sum,seen,[0].values().some(x=>x),[1].values().every(x=>x),helper.return().done,savedFrom===Iterator.from,savedNext===one.next,savedMap===source.map];

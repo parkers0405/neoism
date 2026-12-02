@@ -85,12 +85,12 @@ async fn main() {
     "#;
     let expected = json!([true, ["10", "2", "0", "1", "a", "z", ""],
         ["json", "json", "json", "unsupported", "unsupported", "unsupported", "unsupported", true],
-        "2", ["0", "1"], false, 2, true, "[null,{\"fresh\":12}]", true, "{\n  \"z\": 1,\n  \"a\": 2\n}"]);
+        "2", ["1"], false, 2, true, "[null,{\"fresh\":12}]", true, "{\n  \"z\": 1,\n  \"a\": 2\n}"]);
     expect(execute(source, host.clone(), limits.clone(), cancel()).await, expected.clone());
     expect(finished(start_durable(source, host.clone(), limits.clone(), cancel()).await), expected);
 
     let raw = execute("return JSON.parse('[1]', (k, v) => k ? undefined : v);", host.clone(), limits.clone(), cancel()).await;
-    assert!(!raw.ok, "dense undefined escaped the host JSON boundary");
+    assert!(!raw.ok, "undefined escaped the host JSON boundary");
 
     let source = r#"
         const trace = [];

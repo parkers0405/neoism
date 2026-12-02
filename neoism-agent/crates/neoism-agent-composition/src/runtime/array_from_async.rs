@@ -34,6 +34,25 @@ fn callable(value: &V) -> bool {
     }
 }
 
+/// Script iterables need the same live pull, close precedence and resumable call
+/// frames as for-await. Run a fixed intrinsic on that machine rather than
+/// snapshotting the object or implementing a second checkpoint protocol. Its
+/// operands are locals; no user text is interpolated and it needs no globals.
+pub(super) fn script_consumer(engine: &Engine, args: &[V]) -> Option<Arc<Function>> {
+    let V::Object(source) = args.first()? else { return None; };
+    if args.get(1).is_some_and(|v| !matches!(v,V::Undefined) && !callable(v)) { return None; } // normal rejected-promise path
+    let state = engine.state.lock().unwrap();
+    if !prototype::chain(&state.prototypes,*source).any(|i| state.iterator_methods.contains_key(&i) || state.async_iterator_methods.contains_key(&i)) { return None; }
+    drop(state);
+    static CONSUMER: std::sync::OnceLock<Arc<Function>> = std::sync::OnceLock::new();
+    Some(CONSUMER.get_or_init(|| {
+        let src = "return async (source, mapper) => { const out = []; for await (const item of source) { if (mapper) { out.push(await mapper(item, out.length)); } else { out.push(item); } } return out; };";
+        let program = lower::parse(src, &Limits::default()).expect("valid Array.fromAsync intrinsic");
+        let S::Return(Some(Expr { kind:E::Function(f), .. })) = &program.body[0].kind else { unreachable!() };
+        f.clone()
+    }).clone())
+}
+
 impl Job {
     pub(super) fn new(engine: &Engine, args: Vec<V>, depth: usize, native: bool) -> R<Self> {
         let mut args = args.into_iter();

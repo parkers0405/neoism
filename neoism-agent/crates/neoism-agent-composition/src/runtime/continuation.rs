@@ -60,7 +60,7 @@ impl<'a> Program<'a> {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) enum Frame {
-    ScriptLoop { id: usize, env: usize, depth: usize, phase: script_iterator::Phase, pending: Option<ScriptPending>, close: Option<R<Flow>> },
+    ScriptLoop { id: usize, env: usize, depth: usize, #[serde(default)] mode: script_iterator::Mode, phase: script_iterator::Phase, pending: Option<ScriptPending>, close: Option<R<Flow>> },
     List { id: usize, next: usize, env: usize, depth: usize },
     Loop { id: usize, initial: usize, env: usize, depth: usize, items: Option<usize>, index: usize },
     Catch { id: usize, env: usize, depth: usize },
@@ -108,7 +108,7 @@ pub(super) enum Frame {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) enum ScriptPending { Running(Vec<Frame>), Ready(V) }
+pub(super) enum ScriptPending { Running(Vec<Frame>), Ready(V), Waiting(usize) }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -293,6 +293,10 @@ async fn start_call(
     engine: &Engine, callee: V, args: Vec<V>, at: usize, depth: usize,
     pause: &PauseHandle, root_turn: bool,
 ) -> R<Call> {
+    let (callee, args) = match engine.prepare_function_helper(callee, args)? {
+        function_surface::Dispatch::Bound(v) => return Ok(Call::Value(v)),
+        function_surface::Dispatch::Call(f, args) => (f, args),
+    };
     if let V::Function(function, captured, _) = callee {
         if function.generator {
             engine.step(at, depth)?;
@@ -331,11 +335,11 @@ async fn start_call(
             let state = ReplacerActivation { iteration, frames: None };
             return drive_closure(engine, state, &Value::Null, depth + 1, pause, root_turn).await;
         }
-        if matches!(name.as_str(), "Object.groupBy" | "Map.groupBy" | "Array.from" | "Uint8Array.from") {
+        if crate::members::Wide::from_static(name).is_some() || matches!(name.as_str(), "Object.groupBy" | "Map.groupBy" | "Array.from" | "Uint8Array.from") {
             engine.step(0, depth)?;
             engine.step(0, depth + 1)?;
-            let iteration = if matches!(name.as_str(), "Array.from" | "Uint8Array.from") {
-                match array_callbacks::Iteration::from_source(engine, args, depth + 1, name == "Uint8Array.from")? {
+            let iteration = if crate::members::Wide::from_static(name).is_some() || matches!(name.as_str(), "Array.from" | "Uint8Array.from") {
+                match array_callbacks::Iteration::from_source(engine, args, depth + 1, name)? {
                     array_callbacks::ArrayFrom::Copy(value) => return Ok(Call::Value(value)),
                     array_callbacks::ArrayFrom::Map(iteration) => iteration,
                 }
@@ -387,6 +391,13 @@ async fn start_call(
             let iteration = array_callbacks::Iteration::new(engine, method, *array, args, depth + 1)?;
             let state = ArrayActivation { iteration, callback: None };
             return drive_array(engine, state, &Value::Null, depth + 1, pause, root_turn).await;
+        }
+        if let V::ByteCodec(id) = receiver.as_ref() {
+            if engine.uint8_iteration(*id, name, args.first()) {
+                engine.step(0, depth)?;
+                let iteration = array_callbacks::Iteration::uint8(engine, *id, name, &args, depth + 1)?;
+                return drive_array(engine, ArrayActivation { iteration, callback: None }, &Value::Null, depth + 1, pause, root_turn).await;
+            }
         }
         if let (V::ByteCodec(id), "toSorted", Some(callback)) = (receiver.as_ref(), name.as_str(), args.first()) {
             if !matches!(callback, V::Undefined) {
@@ -576,6 +587,14 @@ fn drive_closure<'a, I: ClosureCursor>(
 }
 
 impl Operand {
+    fn valid_class_construct(&self,envs:&[Env])->bool {
+        let ([V::Function(marker,env,n)],Some(a))=(self.values.as_slice(),&self.activation) else{return false};
+        let (Some(site),Some(scope))=(marker.body.first().map(|s|s.at),envs.get(*env)) else{return false};
+        if !matches!(scope.vars.get(&format!("#decl:{site}")),Some((V::Function(_,e,id),true)) if e==env && id==n){return false;}
+        if !matches!(a.frames.first(),Some(Frame::List{id:0,env:active,..}) if envs.get(*active).is_some_and(|s|s.parent==Some(*env))){return false;}
+        scope.vars.iter().any(|(key,v)|key.strip_prefix("#class:").is_some_and(|name|matches!(v,(V::Function(_,e,id),true) if e==env && id==n) &&
+            matches!(scope.vars.get(&format!("#new:{name}")),Some((V::Function(f,e,_),true)) if e==env && bounded_json(f,MAX_CHECKPOINT_BYTES).ok().zip(bounded_json(&a.function,MAX_CHECKPOINT_BYTES).ok()).is_some_and(|(x,y)|x==y))))
+    }
     fn new(path: Vec<usize>) -> Self {
         Self { path, values: vec![], reference: None, activation: None, waiting: None, completed: None, array: None, json_reviver: None, json_replacer: None, regex_replacement: None, promise_try: None, promise_executor: None, spread: None, assignment: None }
     }
@@ -584,17 +603,18 @@ impl Operand {
         self.json_reviver.is_some() || self.json_replacer.is_some() || self.regex_replacement.is_some()
     }
 
-    fn valid_accessor(&self, objects: &[BTreeMap<String, V>], descriptors: &getters::Descriptors, scopes: &[Env], write: bool) -> bool {
-        let [V::GetterRecord(id), V::Str(key), tail @ ..] = self.values.as_slice() else { return false; };
+    fn valid_accessor(&self, links: &prototype::Links, objects: &[BTreeMap<String, V>], descriptors: &getters::Descriptors, scopes: &[Env], write: bool) -> bool {
+        let [receiver @ (V::Object(id) | V::GetterRecord(id)), V::Str(key), tail @ ..] = self.values.as_slice() else { return false; };
+        let Some(holder) = prototype::owner(links,objects,*id,key) else { return false; };
         if tail.len() != usize::from(write) { return false; }
         if self.reference.is_some() || self.waiting.is_some() || self.array.is_some() || self.has_closure_callback()
             || self.promise_try.is_some() || self.promise_executor.is_some() || self.spread.is_some() || self.assignment.is_some()
-            || !descriptors.get(id).is_some_and(|keys| keys.contains(key.as_str())) { return false; }
-        let Some((function, captured, _)) = objects.get(*id).and_then(|obj| obj.get(key.as_str())).and_then(|slot| getters::callback(slot,write)) else { return false; };
+            || !descriptors.get(&holder).is_some_and(|keys| keys.contains(key.as_str())) { return false; }
+        let Some((function, captured, _)) = objects[holder].get(key.as_str()).and_then(|slot| getters::callback(slot,write)) else { return false; };
         let Some(active) = &self.activation else { return self.completed.is_some(); };
         let Some(Frame::List { id: 0, env, .. }) = active.frames.first() else { return false; };
         self.completed.is_none() && scopes.get(*env).is_some_and(|scope| scope.parent == Some(captured)
-            && matches!(scope.vars.get("this"), Some((V::GetterRecord(receiver), _)) if receiver == id))
+            && matches!(scope.vars.get("this"), Some((v, _)) if equal(v,receiver)))
             && bounded_json(function, MAX_CHECKPOINT_BYTES).is_ok_and(|expected| bounded_json(&active.function, expected.len()) == Ok(expected))
     }
 
@@ -638,7 +658,7 @@ fn resumable_expr(stmt: &Stmt, producer: bool) -> Option<&Expr> {
 
 fn child(expr: &Expr, index: usize) -> Option<&Expr> {
     match &expr.kind {
-        E::Array(items) | E::Sequence(items) | E::Template { substitutions: items, .. } => items.get(index),
+        E::Array(items) | E::KeyedGetterObject(items) | E::Sequence(items) | E::Template { substitutions: items, .. } => items.get(index),
         E::Object(items) | E::GetterObject(items) => items.get(index).map(|(_, value)| value),
         E::SpreadArray(_) | E::SpreadObject(_) | E::ComputedObject(_) => expr.kind.draft_child(index),
         E::Call(callee, _) | E::ChainCall(callee, _, _) | E::SpreadCall(callee, _, _) | E::Construct(callee, _) | E::SpreadConstruct(callee, _) if index == 0 => Some(callee),
@@ -705,6 +725,7 @@ fn restore_operands<'a>(
             (E::SpreadCall(..) | E::SpreadConstruct(..), Some(draft)) => {
                 frame.values.len() == 1 && next_child == Some(frame.next_child()) && draft.valid(&expr.kind, state)
             }
+            (E::SpreadConstruct(..),None) if next_child.is_none() && frame.activation.is_some() => frame.valid_class_construct(&state.envs),
             (E::SpreadCall(..) | E::SpreadConstruct(..), None) => frame.values.is_empty() && matches!(next_child, Some(0) | None),
             (E::SpreadArray(_) | E::SpreadObject(_) | E::ComputedObject(_), None) | (_, Some(_)) => false,
             _ => true,
@@ -790,8 +811,8 @@ fn restore_operands<'a>(
                 let read = stack.get(level + 1)?;
                 if !frame.values.is_empty() || !matches!(target.kind,E::Member(..))
                     || matches!(&expr.kind,E::Assign(_,op,_) if op == "=")
-                    || !matches!(read.values.as_slice(), [V::GetterRecord(receiver),V::Str(name)] if receiver == id && name.as_str() == key)
-                    || !read.valid_accessor(&state.objects,&state.getters,&state.envs,false) { return None; }
+                    || !matches!(read.values.as_slice(), [V::Object(receiver) | V::GetterRecord(receiver),V::Str(name)] if receiver == id && name.as_str() == key)
+                    || !read.valid_accessor(&state.prototypes,&state.objects,&state.getters,&state.envs,false) { return None; }
                 expr = target;
                 depth += 1;
             }
@@ -802,10 +823,11 @@ fn restore_operands<'a>(
             (_, None, None) => {
                 if level + 1 != stack.len() || !(checkpoint::is_suspend(expr)
                     || ((frame.activation.is_some() || frame.array.is_some() || frame.has_closure_callback() || frame.promise_try.is_some() || frame.completed.is_some()) && expr.kind.is_call())
-                    || (matches!(expr.kind, E::Member(..) | E::ChainMember(..)) && frame.valid_accessor(&state.objects, &state.getters, &state.envs,false))
+                    || (matches!(expr.kind, E::Member(..) | E::ChainMember(..)) && frame.valid_accessor(&state.prototypes,&state.objects, &state.getters, &state.envs,false))
                     || (matches!(&expr.kind, E::Assign(t,..) | E::Update(t,..) if matches!(t.kind,E::Member(..)))
-                        && frame.valid_accessor(&state.objects, &state.getters, &state.envs,true) && valid_saved_value(&frame.values[2],state,max_depth))
+                        && frame.valid_accessor(&state.prototypes,&state.objects, &state.getters, &state.envs,true) && valid_saved_value(&frame.values[2],state,max_depth))
                     || (expr.kind.is_construct() && (frame.promise_executor.is_some()
+                        || frame.valid_class_construct(&state.envs)
                         || matches!(frame.completed, Some(V::Promise(slot)) if slot < state.promises.len())))
                     || (matches!(frame.waiting, Some(V::Promise(_))) && matches!(expr.kind, E::Await(..))))
                 {
@@ -881,7 +903,7 @@ fn restore_for_of_binding<'a>(
             binding::Walk::restore(root, depth + 1, path, state, max_depth)?
         }
         PatternMode::Assign if env == outer => {
-            let value = if matches!(stmt.kind, S::ForAwaitOf(..))
+            let value = if !matches!(previous,Frame::ScriptLoop { .. }) && matches!(stmt.kind, S::ForAwaitOf(..))
                 && (matches!(item, V::Promise(_)) || (matches!(item, V::Object(_)) && resolved.is_some())) {
                 resolved.filter(|value| !matches!(value, V::Promise(_)) && valid_saved_value(value, state, max_depth))?
             } else if resolved.is_none() {
@@ -903,6 +925,7 @@ pub(super) async fn start_function(
     if function.generator {
         return Err(fault("checkpoint", "Invalid SillyScript generator activation", 0, true));
     }
+    let args = engine.bound_args(captured, args)?;
     let env = engine.function_env(function, captured, &args, depth)?;
     // Async callbacks can keep forming a promise array while another branch
     // owns the resume value, but must not start effectful parameter bindings yet.
@@ -1005,13 +1028,14 @@ pub(super) fn valid_saved_value(mut value: &V, state: &State, max_depth: usize) 
 
 fn valid_parameter_operand(operand: &Operand, state: &State, max_depth: usize) -> bool {
     let valid_reference = match &operand.reference {
+        Some(Reference::ArrayLength(id)) => *id < state.arrays.len(),
         None => true,
         Some(Reference::Binding(env, name)) => *env < state.envs.len() && !lower::reserved(name) && !blocked(name),
-        Some(Reference::Array(id, index)) => *id < state.arrays.len() && (*index as f64) < MAX_SAFE_INTEGER,
+        Some(Reference::Array(id, index)) => *id < state.arrays.len() && *index < u32::MAX as usize,
         Some(Reference::Object(id, key)) => *id < state.objects.len() && !blocked(key),
         Some(Reference::UrlProperty(id, key)) => state.urls.contains(*id) && crate::members::url_setter(key),
         Some(Reference::RegExpIndex(id)) => state.regex.contains(*id),
-        Some(Reference::ByteIndex(id, _)) => state.byte_codecs.bytes(*id).is_some(),
+        Some(Reference::ByteIndex(id, _)) => state.byte_codecs.elements(*id).is_some(),
     };
     valid_reference && operand.values.iter().chain(&operand.waiting).chain(&operand.completed)
         .all(|value| valid_saved_value(value, state, max_depth))
@@ -1274,11 +1298,13 @@ async fn expression(
             E::Member(..) | E::ChainMember(..) => {
                 let base = values.next().unwrap();
                 let raw = values.next().unwrap();
-                if matches!(raw, V::IteratorSymbol) {
-                    engine.iterator_member(&base,member_callee)
+                if matches!(raw, V::IteratorSymbol | V::AsyncIteratorSymbol) {
+                    engine.iterator_member(&base,member_callee,matches!(raw,V::AsyncIteratorSymbol))
                 } else {
                     let key = engine.text(&raw)?;
-                    if let Some(getter) = engine.own_getter(&base, &key)? {
+                    let receiver=engine.accessor_base(&base,&key);
+                    if let Some(getter) = engine.own_getter(&receiver, &key)? {
+                        let base=receiver;
                         match start_call(engine, getter, vec![base.clone()], expr.at, depth + 1, pause, root_turn).await? {
                             Call::Value(value) if scheduler::has_owner(engine) => {
                                 frame.values = vec![base, engine.string(key)?];
@@ -1298,14 +1324,25 @@ async fn expression(
             E::Construct(..) | E::SpreadConstruct(..) | E::Call(..) | E::ChainCall(..) | E::SpreadCall(..) => {
                 let callee = values.next().unwrap();
                 if let Some(draft) = frame.spread.take() { values = draft.finish_arguments().into_iter(); }
-                let call = if expr.kind.is_construct() && matches!(&callee, V::Builtin(name) if name == "Date") {
+                let factory = expr.kind.is_construct().then(||engine.class_factory(&callee)).flatten();
+                let call = if let Some(f)=factory {
+                    let result=start_call(engine,f,values.collect(),expr.at,depth+1,pause,root_turn).await;
+                    if matches!(&result,Ok(Call::Suspend{..})){ frame.values.push(callee); }
+                    result
+                } else if expr.kind.is_construct() && matches!(&callee, V::Builtin(name) if name == "Date") {
                     engine.date_construct(values.as_slice(), depth + 1).map(Call::Value)
                 } else if expr.kind.is_construct() && matches!(&callee, V::Builtin(name) if name == "Array") {
                     engine.array_construct(values.collect(), depth + 1).map(Call::Value)
                 } else if expr.kind.is_construct() {
                     let argc = values.len();
                     let first = values.next().unwrap_or(V::Undefined);
-                    if matches!(&callee, V::Builtin(name) if name == "Promise") {
+                    let generator_kind = match &callee {
+                        V::Builtin(name) if matches!(first, V::Generator(_)) => crate::members::Wide::named(name),
+                        _ => None,
+                    };
+                    if let Some(kind) = generator_kind {
+                        start_call(engine, V::Builtin(format!("{}.from", kind.name())), vec![first], expr.at, depth + 1, pause, root_turn).await
+                    } else if matches!(&callee, V::Builtin(name) if name == "Promise") {
                         match engine.prepare_promise_executor(&expr.kind, &first, depth + 1) {
                             Ok((slot, args)) => {
                                 let outcome = start_call(engine, first, Vec::from(args), expr.at, depth + 2, pause, root_turn).await;
@@ -1344,6 +1381,7 @@ async fn expression(
             E::Unary(op, _) => engine.unary(op, values.next().unwrap()),
             E::Delete(..) => engine.delete_member(expr.at, depth, values.next().unwrap(), values.next().unwrap()),
             E::Array(_) => engine.array(values.collect()),
+            E::KeyedGetterObject(_) => engine.keyed_getter_record(values),
             E::Object(pairs) => engine.object(pairs.iter().map(|(key, _)| key.clone()).zip(values).collect()),
             E::GetterObject(pairs) => engine.getter_record(pairs.iter().map(|(key, _)| key.clone()).zip(values)),
             E::SpreadArray(_) | E::SpreadObject(_) | E::ComputedObject(_) => {
@@ -1543,6 +1581,7 @@ pub(super) async fn pull_async_generator(
             } else { match phase.take() {
                 Some(AsyncPullPhase::ItemAwait(id)) => Ok(Some(V::Promise(id))),
                 None => match cursor.pull_item(engine, id, index, entry.at, site_depth).await {
+                    Ok(Some(item)) if cursor.script_items().is_some() => Ok(Some(item)),
                     Ok(Some(item)) => scheduler::adopt_thenable(engine, item, wait_depth, true).map(Some),
                     other => other,
                 },
@@ -1551,7 +1590,7 @@ pub(super) async fn pull_async_generator(
             let result = match item {
                 Ok(None) => { index = end; continue; }
                 Ok(Some(item)) => {
-                    let Some(result) = await_ready(engine, &item, wait_depth, pause, root_turn) else {
+                    let Some(result) = (if cursor.script_items().is_some() { Some(Ok(item.clone())) } else { await_ready(engine, &item, wait_depth, pause, root_turn) }) else {
                         let V::Promise(slot) = item else { unreachable!("only promises can wait") };
                         cursor.next = index;
                         generator::park_busy(engine, id, &cursor);
@@ -1637,14 +1676,15 @@ async fn async_producer_turn(
         let depth = depth + entry.nesting;
         let returning = matches!(input, Some(generator::DelegateInput::Return(_))) || matches!(saved, Some(AsyncPullPhase::AsyncDelegateReturn(_)));
         let input = match input {
-        Some(generator::DelegateInput::Return(value)) if !matches!(cursor.delegate, Some(generator::Delegate::AsyncGenerator { .. })) => {
+        Some(generator::DelegateInput::Return(value)) if !matches!(cursor.delegate, Some(generator::Delegate::AsyncGenerator { .. } | generator::Delegate::Script(_))) => {
             // The scheduler has already awaited the argument. Sync delegates
             // propagate that value unchanged and cannot suspend on return.
             let delegate = cursor.delegate.ok_or_else(|| fault("checkpoint", "Missing return delegate", stmt.at, true))?;
             let result = generator::return_from_delegate(engine, delegate, value, stmt.at, depth + 1).await;
+            if let Ok((value,false)) = result { return Ok(Some(AsyncPull::Yield(value,cursor.clone()))); }
             if result.is_err() { generator::close_delegate(engine, Some(delegate)); }
             cursor.delegate = None;
-            return result.map(|value| Some(AsyncPull::Done(value)));
+            return result.map(|(value,_)| Some(AsyncPull::Done(value)));
         }
         input => input,
         };
@@ -1698,16 +1738,24 @@ async fn async_producer_turn(
         if let Op::OpenItems(_, allow_generator) = entry.op {
             // Ordinary for-of never implicitly awaits the source or items.
             // Explicit await in the source is handled by the operand frames.
-            cursor.open_items(engine, id, value, index, stmt.at, depth + 1, allow_generator)?;
+            cursor.open_items(engine, id, value, index, stmt.at, depth + 1, allow_generator).await?;
             *next = index + 1;
             return Ok(None);
         }
         let wait_depth = depth + 2;
         if stmt.kind.delegated_yield().is_some() {
             let delegate = match (stepped, cursor.delegate, &saved_async_delegate) {
-                (None, None, None) => Some(generator::delegate_from(engine, value.clone(), stmt.at, depth + 1, true)?),
+                (None, None, None) => Some(generator::delegate_from(engine, value.clone(), stmt.at, depth + 1, true).await?),
                 (_, delegate, _) => delegate,
             };
+            if let Some(generator::Delegate::Script(h)) = delegate {
+                let (value,done) = h.forward(engine,input,stmt.at,depth+1).await?;
+                if !done { cursor.next=index; cursor.delegate=delegate; return Ok(Some(AsyncPull::Yield(value,cursor.clone()))); }
+                if returning { cursor.delegate=None; return Ok(Some(AsyncPull::Done(value))); }
+                generator::complete_delegate(engine,cursor,stmt,value,depth+1)?;
+                *next=index+1;
+                return Ok(None);
+            }
             if let Some(generator::Delegate::AsyncGenerator { id: child }) = delegate {
                 let promise = if let Some(slot) = saved_async_delegate {
                     V::Promise(slot)
@@ -1900,12 +1948,14 @@ pub(super) fn valid_producer_frames(frames: &[Frame], env: usize, depth: usize) 
 pub(super) struct PullOwners<'a> {
     pub(super) methods: &'a lower::MethodDefs,
     pub(super) iterator_methods: &'a BTreeMap<usize,literal_spread::ScriptSlot>,
+    pub(super) async_iterator_methods: &'a BTreeMap<usize,literal_spread::ScriptSlot>,
     pub(super) heap: PullHeap<'a>,
     pub(super) envs: usize,
     pub(super) function_ids: usize,
     pub(super) arrays: &'a [Vec<V>],
     pub(super) objects: &'a [BTreeMap<String, V>],
     pub(super) getter_keys: &'a getters::Descriptors,
+    pub(super) prototypes: &'a prototype::Links,
     pub(super) scopes: &'a [Env],
     pub(super) regex: Option<&'a regex::Heap>,
     pub(super) valid_value: &'a dyn Fn(&V) -> bool,
@@ -1914,28 +1964,33 @@ pub(super) struct PullOwners<'a> {
 }
 
 impl PullOwners<'_> {
-    fn script_phase(&mut self, p: &script_iterator::Phase, pending: Option<&ScriptPending>, closing: bool, depth: usize) -> bool {
+    fn script_phase(&mut self, mode: script_iterator::Mode, p: &script_iterator::Phase, pending: Option<&ScriptPending>, closing: bool, depth: usize) -> bool {
         use script_iterator::Phase::*;
-        if matches!(p,ReturnMethod(_) | Return(..)) != closing { return false; }
+        if matches!(p,ReturnMethod(_) | Return(..) | CloseDone(_) | CloseValue(_) | RejectReturnMethod(_) | RejectReturn(..)) != closing { return false; }
         let record = |v: &V| matches!(v,V::Object(id) | V::GetterRecord(id) if *id < self.objects.len());
         let method = |slot: &literal_spread::ScriptSlot| slot.valid(&self.methods.callbacks,self.envs,self.function_ids)
-            && self.methods.callbacks.get(&slot.at).is_some_and(|f| !getters::script(f) && !getters::setter(f));
+            && self.methods.callbacks.get(&slot.at).is_some_and(|f| (!f.asynchronous || mode == script_iterator::Mode::Async) && !getters::script(f) && !getters::setter(f));
         let (receiver, call, key) = match p {
-            Open(r @ V::Object(id),s) if self.iterator_methods.get(id).is_some_and(|f| (f.at,f.env,f.id)==(s.at,s.env,s.id)) && method(s) => (r,Some(s),None),
+            Open(r @ V::Object(id),s) if prototype::chain(self.prototypes,*id).find_map(|i| (if mode == script_iterator::Mode::Async {self.async_iterator_methods} else {self.iterator_methods}).get(&i)).is_some_and(|f| (f.at,f.env,f.id)==(s.at,s.env,s.id)) && (mode != script_iterator::Mode::Adapt || !prototype::chain(self.prototypes,*id).any(|i| self.async_iterator_methods.contains_key(&i))) && method(s) => (r,Some(s),None),
             Next(r,s) | Return(r,s) if record(r) && method(s) => (r,Some(s),None),
+            RejectReturn(r,s) if mode == script_iterator::Mode::Adapt && record(r) && method(s) => (r,Some(s),None),
+            RejectReturnMethod(r) if mode == script_iterator::Mode::Adapt && record(r) => (r,None,Some("return")),
             NextMethod(r) if record(r) => (r,None,Some("next")), ReturnMethod(r) if record(r) => (r,None,Some("return")),
+            CloseDone(r) | EndValue(r) | CloseValue(r) if mode == script_iterator::Mode::Adapt && record(r) => (r,None,Some(if matches!(p,CloseDone(_)) {"done"} else {"value"})),
             Done(r,s,v) | Value(r,s,v) if record(r) && method(s) && record(v) => (v,None,Some(if matches!(p,Done(..)) { "done" } else { "value" })),
             Body(r,s,v) => return record(r) && method(s) && (self.valid_value)(v) && pending.is_none(),
             _ => return false,
         };
-        let frames = match pending { Some(ScriptPending::Running(f)) => f, Some(ScriptPending::Ready(v)) => return (self.valid_value)(v), None => return false };
+        let frames = match pending { Some(ScriptPending::Running(f)) => f, Some(ScriptPending::Ready(v)) => return (self.valid_value)(v), Some(ScriptPending::Waiting(slot)) => return mode.awaits(p) && *slot < self.heap.promises, None => return false };
         let (f,captured,getter) = if let Some(s)=call { (self.methods.callbacks[&s.at].clone(),s.env,false) } else {
-            let V::GetterRecord(id)=receiver else { return false; };
+            let (V::GetterRecord(id) | V::Object(id))=receiver else { return false; };
             let k=key.unwrap();
-            let Some((f,e,_))=self.objects[*id].get(k).and_then(|v| getters::callback(v,false)) else { return false; };
-            if !self.getter_keys.get(id).is_some_and(|keys| keys.contains(k)) { return false; }
+            let Some(holder)=prototype::owner(self.prototypes,self.objects,*id,k) else { return false; };
+            let Some((f,e,_))=self.objects[holder].get(k).and_then(|v| getters::callback(v,false)) else { return false; };
+            if !self.getter_keys.get(&holder).is_some_and(|keys| keys.contains(k)) { return false; }
             (f.clone(),e,true)
         };
+        if f.asynchronous { return false; } // async calls own scheduler activations
         let env = match frames.first() { Some(Frame::List { id:0,env,depth:d,.. }) if *d==depth+3 => *env,
             Some(Frame::Parameters { env,depth:d,.. }) if *d==depth+2 => *env, _ => return false };
         let Some(scope)=self.scopes.get(env) else { return false; };
@@ -1990,12 +2045,13 @@ impl PullOwners<'_> {
             }
         }
         frames.iter().enumerate().all(|(pos,frame)| match frame {
-            Frame::ScriptLoop { id, env, depth, phase, pending, close } => {
+            Frame::ScriptLoop { id, env, depth, mode, phase, pending, close } => {
                 let program = Program::new(body);
-                program.nodes.get(*id).is_some_and(|(stmt,_)| script_iterator::eligible(stmt)) && *env < self.envs && *depth < self.heap.max_depth
+                program.nodes.get(*id).is_some_and(|(stmt,_)| script_iterator::eligible(stmt) && (matches!(stmt.kind,S::ForAwaitOf(..)) == (*mode != script_iterator::Mode::Sync))) && *env < self.envs && *depth < self.heap.max_depth
                     && (matches!(phase,script_iterator::Phase::Body(..)) == (pos+1 < frames.len()))
+                    && (!matches!(phase,script_iterator::Phase::RejectReturnMethod(_) | script_iterator::Phase::RejectReturn(..)) || matches!(close,Some(Err(_))))
                     && close.as_ref().is_none_or(|prior| valid_close_prior(prior,&program,&frames[..pos],self.arrays.len(),self.objects.len(),self.valid_value))
-                    && self.script_phase(phase,pending.as_ref(),close.is_some(),*depth)
+                    && self.script_phase(*mode,phase,pending.as_ref(),close.is_some(),*depth)
             }
             Frame::AsyncGeneratorPull { generator, index, phase: Some(AsyncPullPhase::Statement(frames)), .. } => {
                 let generator::Slot::AsyncBusy(cursor) = &self.heap.slots[*generator] else { unreachable!() };
@@ -2008,8 +2064,9 @@ impl PullOwners<'_> {
             | Frame::Switch { phase: SwitchPhase::Discriminant(Some(stack)) | SwitchPhase::Case { stack: Some(stack), .. }, .. } => {
                 stack.iter().enumerate().all(|(index, operand)| {
                     operand.activation.as_ref().is_none_or(|a| {
+                        if matches!(operand.values.as_slice(),[V::Function(marker,env,_) ] if marker.body.first().is_some_and(|s|self.scopes.get(*env).is_some_and(|scope|scope.vars.contains_key(&format!("#decl:{}",s.at))))) && !operand.valid_class_construct(self.scopes){return false;}
                         let write = getters::setter(&a.function);
-                        ((!getters::script(&a.function) && !write) || (operand.valid_accessor(self.objects, self.getter_keys, self.scopes,write)
+                        ((!getters::script(&a.function) && !write) || (operand.valid_accessor(self.prototypes,self.objects, self.getter_keys, self.scopes,write)
                             && (!write || (self.valid_value)(&operand.values[2])))) && self.frames(&a.function.body, &a.frames)
                     })
                         && operand.array.as_ref().and_then(|a| a.callback.as_deref()).is_none_or(|call| self.call(call))
@@ -2046,6 +2103,20 @@ impl PullOwners<'_> {
     pub(super) fn thenable_call(&mut self, call: &CallState) -> bool {
         matches!(call, CallState::Function(a) if !a.function.asynchronous && !a.function.generator
             && !a.frames.is_empty() && self.frames(&a.function.body, &a.frames))
+    }
+
+    pub(super) fn thenable_getter(&mut self, call: &CallState, receiver: &V, getter: &V, scopes: &[Env]) -> bool {
+        let CallState::Function(a) = call else { return false; };
+        let V::Function(function, captured, _) = getter else { return false; };
+        let Some(Frame::List { id: 0, env, .. }) = a.frames.first() else { return false; };
+        // Compare with the captured getter, not the current descriptor: the
+        // getter may already have changed it before suspending.
+        getters::script(function)
+            && bounded_json(function, MAX_CHECKPOINT_BYTES).ok().zip(bounded_json(&a.function, MAX_CHECKPOINT_BYTES).ok()).is_some_and(|(x, y)| x == y)
+            && scopes.get(*env).filter(|scope| scope.parent == Some(*captured)).and_then(|scope| scope.vars.get("this"))
+            .is_some_and(|(actual, _)| matches!((actual, receiver),
+                (V::Object(a), V::Object(b)) | (V::GetterRecord(a), V::GetterRecord(b)) if a == b))
+            && self.thenable_call(call)
     }
 
     fn reviver(&mut self, state: &ReviverActivation) -> bool {
@@ -2212,6 +2283,7 @@ fn drive_statements<'a>(
                         })
                     }),
                 Frame::ForOfItem { id, depth, adopted } => valid_depth(depth) && position + 1 == frames.len()
+                    && !matches!(position.checked_sub(1).and_then(|prev| frames.get(prev)),Some(Frame::ScriptLoop { .. }))
                     && program.nodes.get(id).is_some_and(|(stmt, _)| matches!(stmt.kind, S::ForAwaitOf(..)))
                     && position.checked_sub(1).and_then(|prev| for_of_item(&frames[prev], id, depth, &state))
                         .is_some_and(|(_, item)| match adopted {
@@ -2507,7 +2579,7 @@ fn drive_statements<'a>(
                     other => other,
                 }
             }
-            Frame::ScriptLoop { id, env, depth, mut phase, mut pending, mut close } => {
+            Frame::ScriptLoop { id, env, depth, mode, mut phase, mut pending, mut close } => {
                 use script_iterator::{Phase,Action};
                 let at = program.nodes[id].0.at;
                 if let Phase::Body(r,f,_) = phase {
@@ -2520,6 +2592,7 @@ fn drive_statements<'a>(
                 let result = async {
                     engine.step(at,depth)?;
                     if let Some(ScriptPending::Ready(v)) = &pending { return Ok(Call::Value(v.clone())); }
+                    if let Some(ScriptPending::Waiting(slot)) = &pending { return Ok(Call::Value(V::Promise(*slot))); }
                     match engine.iterator_action(&phase)? {
                         Action::Value(v) => Ok(Call::Value(v)),
                         Action::Call(slot,r,getter) => {
@@ -2536,20 +2609,39 @@ fn drive_statements<'a>(
                 }.await;
                 let advanced = match result {
                     Ok(Call::Suspend { state: CallState::Function(a), at, depth: site_depth, stop }) => {
-                        frames.push(Frame::ScriptLoop { id,env,depth,phase,pending: Some(ScriptPending::Running(a.frames)),close });
+                        frames.push(Frame::ScriptLoop { id,env,depth,mode,phase,pending: Some(ScriptPending::Running(a.frames)),close });
                         return Ok(Drive::Suspended { frames,at,depth:site_depth,stop });
                     }
                     Ok(Call::Suspend { .. }) => unreachable!("only script functions enter iterator callbacks"),
                     Ok(Call::Value(v)) if scheduler::has_owner(engine) => {
-                        frames.push(Frame::ScriptLoop { id,env,depth,phase,pending: Some(ScriptPending::Ready(v)),close });
+                        frames.push(Frame::ScriptLoop { id,env,depth,mode,phase,pending: Some(ScriptPending::Ready(v)),close });
                         return Ok(Drive::Suspended { frames,at,depth,stop:scheduler::Stop::Parked });
                     }
-                    Ok(Call::Value(v)) => engine.iterator_advance(phase,v), Err(e) => Err(e),
+                    Ok(Call::Value(v)) if mode.awaits(&phase) => {
+                      let settled = match scheduler::adopt_thenable(engine,v,depth+1,true) {
+                        Err(e) => Err(e),
+                        Ok(input) => match await_ready(engine,&input,depth+1,pause,root_turn) {
+                            Some(result) => result,
+                            None => {
+                                let V::Promise(slot) = input else { unreachable!() };
+                                frames.push(Frame::ScriptLoop { id,env,depth,mode,phase,pending:Some(ScriptPending::Waiting(slot)),close });
+                                return Ok(Drive::Suspended { frames,at,depth,stop:scheduler::Stop::Wait(input,depth+1) });
+                            }
+                        },
+                      };
+                      match (settled,&phase) {
+                          (Err(e),Phase::Value(r,..)) if !e.fatal && mode == script_iterator::Mode::Adapt => {
+                              close = Some(Err(e)); Ok(Some(Phase::RejectReturnMethod(r.clone())))
+                          }
+                          (result,_) => result.and_then(|v| engine.iterator_advance(mode,phase,v)),
+                      }
+                    }
+                    Ok(Call::Value(v)) => engine.iterator_advance(mode,phase,v), Err(e) => Err(e),
                 };
                 match advanced {
                     Ok(Some(phase)) => {
                         let item = matches!(phase,Phase::Body(..));
-                        frames.push(Frame::ScriptLoop { id,env,depth,phase,pending:None,close });
+                        frames.push(Frame::ScriptLoop { id,env,depth,mode,phase,pending:None,close });
                         if item { frames.push(Frame::ForOfItem { id,depth,adopted:None }); }
                         empty()
                     }
@@ -2738,8 +2830,8 @@ fn drive_statements<'a>(
                             frames.push(Frame::CollectionIteratorLoop { id, env, depth, iterator, item: None });
                         }
                         Header::Source if engine.iterator_open(stmt,&value).is_some() && !producer => {
-                            let phase = engine.iterator_open(stmt,&value).unwrap();
-                            frames.push(Frame::ScriptLoop { id,env,depth,phase,pending:None,close:None });
+                            let (mode,phase) = engine.iterator_open(stmt,&value).unwrap();
+                            frames.push(Frame::ScriptLoop { id,env,depth,mode,phase,pending:None,close:None });
                         }
                         Header::Source => {
                             let items = engine.item_snapshot(&stmt.kind, value, stmt.at, depth)?;
@@ -2764,7 +2856,7 @@ fn drive_statements<'a>(
                         .expect("validated for-of item continuation");
                     (outer, item.clone())
                 };
-                let await_item = matches!(stmt.kind, S::ForAwaitOf(..));
+                let await_item = matches!(stmt.kind, S::ForAwaitOf(..)) && !matches!(frames.last(),Some(Frame::ScriptLoop { .. }));
                 let mut was_promise = matches!(item, V::Promise(_));
                 let value = if await_item {
                     let wait_depth = depth + 1;

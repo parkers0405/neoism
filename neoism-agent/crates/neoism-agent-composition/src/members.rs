@@ -4,18 +4,22 @@ pub(crate) enum Receiver {
     Array,
     String,
     Number,
+    Boolean,
     BigInt,
     RegExp,
     Date,
     TextEncoder,
     TextDecoder,
     Uint8Array,
+    WideArray,
     ArrayBuffer,
     NodeBuffer,
     Url,
     SearchParams,
     Headers,
     Map,
+    WeakMap,
+    WeakSet,
     Set,
     CollectionIterator,
     Builtin(&'static str),
@@ -37,6 +41,7 @@ pub(crate) fn array_method(key: &str) -> bool {
             | "findLastIndex"
             | "includes"
             | "join"
+            | "toLocaleString"
             | "toString"
             | "some"
             | "every"
@@ -82,6 +87,14 @@ pub(crate) fn buffer_numeric(key: &str) -> Option<(bool, BufferNum, usize, bool)
         "BigInt64" => (BigSigned,8), "BigUInt64" | "BigUint64" => (BigUnsigned,8), _ => return None,
     };
     Some((write,kind,width,le))
+}
+
+pub(crate) fn uint8_walk(name: &str) -> bool {
+    matches!(name, "map" | "filter" | "every" | "some" | "find" | "findIndex" | "findLast" | "findLastIndex" | "reduce" | "reduceRight" | "forEach")
+}
+
+pub(crate) fn uint8_bulk(name: &str) -> bool {
+    matches!(name, "set" | "copyWithin" | "fill" | "reverse" | "sort" | "setFromHex" | "setFromBase64")
 }
 
 pub(crate) fn buffer_extra(name: &str) -> bool {
@@ -150,6 +163,8 @@ pub(crate) fn regexp_flag(key: &str) -> Option<char> {
 pub(crate) fn collection_method(receiver: Receiver, key: &str) -> bool {
     match receiver {
         Receiver::Map => matches!(key, "get" | "getOrInsert" | "getOrInsertComputed" | "set" | "has" | "delete" | "clear" | "keys" | "values" | "entries" | "forEach"),
+        Receiver::WeakMap => matches!(key, "get" | "getOrInsert" | "getOrInsertComputed" | "set" | "has" | "delete"),
+        Receiver::WeakSet => matches!(key, "add" | "has" | "delete"),
         Receiver::Set => matches!(key, "add" | "has" | "delete" | "clear" | "keys" | "values" | "entries" | "forEach") || set_operation(key),
         _ => false,
     }
@@ -157,6 +172,18 @@ pub(crate) fn collection_method(receiver: Receiver, key: &str) -> bool {
 
 pub(crate) fn set_operation(name: &str) -> bool {
     matches!(name, "union" | "intersection" | "difference" | "symmetricDifference" | "isSubsetOf" | "isSupersetOf" | "isDisjointFrom")
+}
+
+/// Inert data on byte constructors; not callable members or prototype access.
+pub(crate) fn byte_constructor_length(base: &str) -> Option<u8> {
+    Some(match base {
+        "TextEncoder" | "TextDecoder" => 0,
+        "ArrayBuffer" => 1,
+        "Buffer" => 2,
+        "Uint8Array" => 3,
+        name if Wide::named(name).is_some() => 3,
+        _ => return None,
+    })
 }
 
 pub(crate) fn numeric_constant(base: &str, key: &str) -> Option<f64> {
@@ -179,6 +206,7 @@ pub(crate) fn numeric_constant(base: &str, key: &str) -> Option<f64> {
         ("Number", "POSITIVE_INFINITY") => f64::INFINITY,
         ("Number", "NEGATIVE_INFINITY") => f64::NEG_INFINITY,
         ("Uint8Array", "BYTES_PER_ELEMENT") => 1.0,
+        (name, "BYTES_PER_ELEMENT") if Wide::named(name).is_some() => Wide::named(name)?.size() as f64,
         ("Buffer", "BYTES_PER_ELEMENT") => 1.0,
         ("Buffer", "poolSize") => 8192.0,
         _ => return None,
@@ -189,23 +217,39 @@ pub(crate) fn error_constructor(name: &str) -> bool {
     matches!(name, "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "AggregateError" | "EvalError" | "URIError")
 }
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Wide { Uint16Array, Uint32Array, Int32Array, Float32Array, Float64Array }
+
+impl Wide {
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        [Self::Uint16Array, Self::Uint32Array, Self::Int32Array, Self::Float32Array, Self::Float64Array].into_iter().find(|k| k.name() == name)
+    }
+    pub(crate) fn name(self) -> &'static str { match self { Self::Uint16Array => "Uint16Array", Self::Uint32Array => "Uint32Array", Self::Int32Array => "Int32Array", Self::Float32Array => "Float32Array", Self::Float64Array => "Float64Array" } }
+    pub(crate) fn size(self) -> usize { match self { Self::Uint16Array => 2, Self::Float64Array => 8, _ => 4 } }
+    pub(crate) fn from_static(name: &str) -> Option<Self> { Self::named(name.strip_suffix(".from")?) }
+    pub(crate) fn method(key: &str) -> bool { matches!(key, "at" | "slice" | "subarray" | "set" | "fill" | "reverse" | "indexOf" | "lastIndexOf" | "includes" | "join" | "toString" | "keys" | "values" | "entries") }
+}
+
 pub(crate) fn builtin_member(base: &str, key: &str) -> bool {
     match base {
+        "Function" => matches!(key, "name" | "length"),
         "JSON" => matches!(key, "parse" | "stringify"),
         "Array" => matches!(key, "isArray" | "of" | "from" | "fromAsync"),
         "String" => matches!(key, "fromCodePoint" | "fromCharCode" | "raw"),
         "BigInt" => matches!(key, "asIntN" | "asUintN"),
+        "Object" if matches!(key,"create" | "getPrototypeOf") => true,
         "Date" => matches!(key, "parse" | "UTC"),
         name if error_constructor(name) => key == "isError",
         "URL" => matches!(key, "canParse" | "parse"),
-        "Object" => matches!(key, "keys" | "values" | "entries" | "getOwnPropertyNames" | "fromEntries" | "hasOwn" | "groupBy" | "is" | "assign"),
+        "Object" => matches!(key, "keys" | "values" | "entries" | "getOwnPropertyNames" | "getOwnPropertySymbols" | "defineProperty" | "defineProperties" | "getOwnPropertyDescriptor" | "getOwnPropertyDescriptors" | "fromEntries" | "hasOwn" | "groupBy" | "is" | "assign" | "freeze" | "seal" | "preventExtensions" | "isFrozen" | "isSealed" | "isExtensible"),
         "Map" => key == "groupBy",
-        "console" => matches!(key, "log" | "warn" | "error" | "info"),
+        "console" => matches!(key, "log" | "info" | "warn" | "error" | "debug" | "dir" | "trace" | "assert" | "count" | "countReset" | "group" | "groupCollapsed" | "groupEnd" | "table" | "time" | "timeLog" | "timeEnd"),
         "Promise" => matches!(key, "all" | "allSettled" | "race" | "any" | "resolve" | "reject" | "try" | "withResolvers"),
         "Number" => matches!(key, "isFinite" | "isInteger" | "isNaN" | "isSafeInteger" | "parseInt" | "parseFloat"),
         "RegExp" => key == "escape",
         "Uint8Array" => matches!(key, "from" | "of" | "fromHex" | "fromBase64" | "BYTES_PER_ELEMENT"),
         "ArrayBuffer" => key == "isView",
+        base if Wide::named(base).is_some() => matches!(key, "from" | "of" | "BYTES_PER_ELEMENT"),
         "Buffer" => matches!(key, "byteLength" | "isBuffer" | "isEncoding" | "from" | "alloc" | "of" | "allocUnsafe" | "allocUnsafeSlow" | "concat" | "compare" | "copyBytesFrom" | "fromHex" | "fromBase64"),
         "Math" => matches!(
             key,
@@ -260,6 +304,7 @@ pub(crate) fn date_setter(key: &str) -> Option<(usize, usize)> {
 }
 
 pub(crate) fn allowed(receiver: Receiver, key: &str) -> bool {
+    if matches!(receiver, Receiver::Uint8Array) && (uint8_bulk(key) || uint8_walk(key)) { return true; }
     match receiver {
         Receiver::Array => {
             key == "length" || key.parse::<usize>().is_ok() || array_method(key)
@@ -267,16 +312,19 @@ pub(crate) fn allowed(receiver: Receiver, key: &str) -> bool {
         Receiver::String => {
             key == "length" || key.parse::<usize>().is_ok() || string_method(key)
         }
-        Receiver::Number => matches!(key, "toFixed" | "toExponential" | "toPrecision" | "toString" | "valueOf"),
-        Receiver::BigInt => matches!(key, "toString" | "valueOf"),
+        Receiver::Number => matches!(key, "toFixed" | "toExponential" | "toPrecision" | "toString" | "toLocaleString" | "valueOf"),
+        Receiver::Boolean => matches!(key, "toString" | "valueOf"),
+        Receiver::BigInt => matches!(key, "toString" | "toLocaleString" | "valueOf"),
         Receiver::TextEncoder => matches!(key, "encoding" | "encode" | "encodeInto"),
         Receiver::TextDecoder => matches!(key, "encoding" | "fatal" | "ignoreBOM" | "decode"),
         Receiver::ArrayBuffer => matches!(key, "byteLength" | "slice"),
         Receiver::NodeBuffer => matches!(key, "buffer" | "length" | "byteLength" | "byteOffset" | "BYTES_PER_ELEMENT" | "at" | "slice" | "subarray" | "keys" | "values" | "entries" | "join" | "toString" | "toHex" | "toBase64" | "equals" | "toJSON" | "toSorted" | "with" | "toReversed") || buffer_extra(key) || byte_index(key),
+        Receiver::WideArray => Wide::method(key) || matches!(key, "buffer" | "length" | "byteLength" | "byteOffset" | "BYTES_PER_ELEMENT") || byte_index(key),
         Receiver::Uint8Array => matches!(key, "buffer" | "length" | "byteLength" | "byteOffset" | "BYTES_PER_ELEMENT" | "at" | "slice" | "subarray" | "toReversed" | "toSorted" | "with" | "includes" | "indexOf" | "lastIndexOf" | "keys" | "values" | "entries" | "join" | "toString" | "toHex" | "toBase64") || byte_index(key),
-        Receiver::Builtin(base) => builtin_member(base, key) || numeric_constant(base, key).is_some(),
+        Receiver::Builtin(base) => builtin_member(base, key) || numeric_constant(base, key).is_some()
+            || (matches!(key, "name" | "length") && byte_constructor_length(base).is_some()),
         Receiver::RegExp => regexp_method(key) || matches!(key, "source" | "flags" | "lastIndex") || regexp_flag(key).is_some(),
-        Receiver::Date => date_setter(key).is_some() || matches!(key, "toISOString" | "toString" | "toUTCString" | "toGMTString" | "toDateString" | "toTimeString" | "getTime" | "valueOf" | "toJSON"
+        Receiver::Date => date_setter(key).is_some() || matches!(key, "toISOString" | "toString" | "toUTCString" | "toGMTString" | "toDateString" | "toTimeString" | "toLocaleDateString" | "toLocaleTimeString" | "toLocaleString" | "getTime" | "valueOf" | "toJSON"
             | "getUTCFullYear" | "getUTCMonth" | "getUTCDate" | "getUTCDay" | "getUTCHours"
             | "getUTCMinutes" | "getUTCSeconds" | "getUTCMilliseconds" | "getFullYear" | "getMonth" | "getDate"
             | "getDay" | "getHours" | "getMinutes" | "getSeconds" | "getMilliseconds" | "getTimezoneOffset"),
@@ -284,6 +332,11 @@ pub(crate) fn allowed(receiver: Receiver, key: &str) -> bool {
         Receiver::SearchParams => key == "size" || search_params_method(key),
         Receiver::Headers => headers_method(key),
         Receiver::Map | Receiver::Set => key == "size" || collection_method(receiver, key),
-        Receiver::CollectionIterator => key == "next",
+        Receiver::WeakMap | Receiver::WeakSet => !crate::lower::blocked(key),
+        Receiver::CollectionIterator => key == "next" || iterator_helper(key),
     }
+}
+
+pub(crate) fn iterator_helper(key: &str) -> bool {
+    matches!(key, "map" | "filter" | "flatMap" | "take" | "drop" | "toArray" | "some" | "every" | "find" | "forEach" | "reduce")
 }

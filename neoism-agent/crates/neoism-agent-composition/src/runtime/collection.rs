@@ -70,8 +70,8 @@ pub(super) fn valid_cursors(cursors: &[Cursor], heap: Option<&Heap>, bytes: Opti
             // Params use the current dense list, which may have shrunk since
             // the last pull. Validate against the maximum reachable position.
             Target::Params(id) => position <= id.max_position() && position as u64 <= steps,
-            Target::Bytes { bytes: id } => bytes.and_then(|heap| heap.bytes(id))
-                .is_some_and(|bytes| position <= bytes.len() && position as u64 <= steps),
+            Target::Bytes { bytes: id } => bytes.and_then(|heap| heap.elements(id))
+                .is_some_and(|len| position <= len && position as u64 <= steps),
             Target::Array { array } => array < arrays && position as u64 <= steps,
             Target::Regex { regex: ref target } => {
                 remaining = match remaining.checked_sub(target.retained_bytes()) { Some(n) => n, None => return false };
@@ -85,13 +85,20 @@ pub(super) fn valid_cursors(cursors: &[Cursor], heap: Option<&Heap>, bytes: Opti
 enum Kind {
     Map,
     Set,
+    WeakMap,
+    WeakSet,
 }
 
 impl Kind {
-    fn default_projection(self) -> Projection {
+    fn weak(self) -> bool { matches!(self, Self::WeakMap | Self::WeakSet) }
+
+    fn map(self) -> bool { matches!(self, Self::Map | Self::WeakMap) }
+
+    fn default_projection(self) -> R<Projection> {
         match self {
-            Self::Map => Projection::Entries,
-            Self::Set => Projection::Values,
+            Self::Map => Ok(Projection::Entries),
+            Self::Set => Ok(Projection::Values),
+            _ => Err(fault("type", "Weak collections are not iterable", usize::MAX, false)),
         }
     }
 
@@ -99,6 +106,8 @@ impl Kind {
         match self {
             Self::Map => Receiver::Map,
             Self::Set => Receiver::Set,
+            Self::WeakMap => Receiver::WeakMap,
+            Self::WeakSet => Receiver::WeakSet,
         }
     }
 }
@@ -134,6 +143,32 @@ enum Key<'a> {
     ArrayBuffer(usize),
     Url(usize),
     SearchParams(web_url::ParamsId),
+    Function(usize),
+    Intrinsic(&'a str),
+    Promise(usize),
+    Generator(usize),
+    Iterator(usize),
+}
+
+// A weak lookup never enumerates or returns its key. Host capabilities,
+// primitives (including the iterator symbol), and bound native methods have
+// no eligible script object identity. Do not widen the strong entry allowlist.
+fn table_key(kind: Kind, v: &V) -> Option<Key<'_>> {
+    if !kind.weak() { return key(v); }
+    match v {
+        V::Array(_) | V::Object(_) | V::Collection(_) | V::RegExp(_) | V::Date(_)
+        | V::ScriptError(_) | V::ByteCodec(_) | V::ArrayBuffer(_) | V::Url(_) | V::SearchParams(_) => key(v),
+        V::GetterRecord(id) => Some(Key::Object(*id)),
+        V::Function(_, _, id) => Some(Key::Function(*id)),
+        V::Builtin(name) if matches!(name.as_str(), "Map" | "Set" | "WeakMap" | "WeakSet" | "Array" | "Object"
+            | "String" | "Boolean" | "BigInt" | "Number" | "Symbol" | "Promise" | "Math" | "JSON" | "RegExp"
+            | "Date" | "URL" | "URLSearchParams" | "Headers" | "ArrayBuffer" | "Uint8Array" | "TextEncoder"
+            | "TextDecoder" | "Buffer") || crate::members::error_constructor(name) => Some(Key::Intrinsic(name)),
+        V::Promise(id) => Some(Key::Promise(*id)),
+        V::Generator(id) => Some(Key::Generator(*id)),
+        V::CollectionIterator(id) => Some(Key::Iterator(*id)),
+        _ => None,
+    }
 }
 
 fn key(value: &V) -> Option<Key<'_>> {
@@ -165,6 +200,7 @@ fn key(value: &V) -> Option<Key<'_>> {
 fn retained(value: &V) -> usize {
     match value {
         V::Str(s) => s.len(),
+        V::Builtin(s) => s.len(),
         V::Str16(s) => s.len().saturating_mul(2),
         V::BigInt(n) => n.bits().div_ceil(8) as usize,
         _ => 0,
@@ -180,8 +216,25 @@ fn bad_handle() -> Fault {
 }
 
 impl Heap {
+    pub(super) fn locale_tag(&self, id: usize) -> &'static str {
+        match self.0[id].kind {
+            Kind::Map => "[object Map]", Kind::Set => "[object Set]",
+            Kind::WeakMap => "[object WeakMap]", Kind::WeakSet => "[object WeakSet]",
+        }
+    }
+
+    pub(super) fn is_weak(&self, id: usize) -> bool {
+        self.0.get(id).is_some_and(|table| table.kind.weak())
+    }
+
+    pub(super) fn instance_of(&self, id: usize, name: &str) -> bool {
+        self.0.get(id).is_some_and(|table| matches!((table.kind, name),
+            (Kind::Map, "Map") | (Kind::Set, "Set") | (Kind::WeakMap, "WeakMap") | (Kind::WeakSet, "WeakSet")))
+    }
+
     pub(super) fn clone_table(engine: &Engine, state: &mut State, id: usize, depth: usize) -> R<(V, Vec<(V,V)>)> {
         let source = &state.collections.0[id];
+        if source.kind.weak() { return Err(structured_clone::unsupported()); }
         let (kind, len, slots) = (source.kind, source.len, source.slots.len());
         engine.charge_steps(state, 0, depth, slots as u64)?;
         engine.admit(state, TABLE_BYTES.saturating_add(len.saturating_mul(2 * SLOT_BYTES)))?;
@@ -198,7 +251,7 @@ impl Heap {
         table.len += 1;
         Ok(())
     }
-    pub(super) fn valid_url_values(&self, valid: impl Fn(&V) -> bool) -> bool {
+    pub(super) fn valid_entries(&self, valid: impl Fn(&V) -> bool) -> bool {
         self.0.iter().flat_map(|table| table.slots.iter().flatten())
             .all(|(key, value)| valid(key) && valid(value))
     }
@@ -209,7 +262,7 @@ impl Heap {
     }
 
     pub(super) fn valid_computed_key(&self, id: usize, value: &V) -> bool {
-        self.0.get(id).is_some_and(|table| matches!(table.kind, Kind::Map)) && key(value).is_some()
+        self.0.get(id).is_some_and(|table| table.kind.map() && table_key(table.kind, value).is_some())
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -221,7 +274,7 @@ impl Heap {
     }
 
     pub(super) fn valid_position(&self, id: usize, index: usize) -> bool {
-        self.0.get(id).is_some_and(|table| index <= table.slots.len())
+        self.0.get(id).is_some_and(|table| !table.kind.weak() && index <= table.slots.len())
     }
 
     pub(super) fn visit_edges(&self, id: usize, mutation: Option<&Mutation>, mut visit: impl FnMut(Option<&V>) -> R<()>) -> R<()> {
@@ -233,7 +286,7 @@ impl Heap {
         for (index, slot) in table.slots.iter().enumerate() {
             if let Some((k, v)) = slot {
                 visit(Some(k))?;
-                if matches!(table.kind, Kind::Map) {
+                if table.kind.map() {
                     visit(Some(replacement.filter(|(i, _, _)| *i == index).map_or(v, |(_, _, v)| v)))?;
                 }
             } else {
@@ -244,7 +297,7 @@ impl Heap {
         if let Some((index, k, v)) = replacement {
             if index == table.slots.len() {
                 visit(Some(k))?;
-                if matches!(table.kind, Kind::Map) { visit(Some(v))?; }
+                if table.kind.map() { visit(Some(v))?; }
             }
         }
         Ok(())
@@ -264,10 +317,10 @@ impl Heap {
             let mut keys = HashSet::new();
             for (k, v) in table.slots.iter().flatten() {
                 bytes = bytes.saturating_add(retained(k)).saturating_add(retained(v));
-                let Some(k) = key(k) else { return false; };
+                let Some(k) = table_key(table.kind, k) else { return false; };
                 let Some(value_key) = key(v) else { return false; };
                 if bytes > allocated || !keys.insert(k) || matches!(value_key, Key::RegExp(id) if !regex.is_some_and(|r| r.contains(id)))
-                    || matches!(table.kind, Kind::Set) && !matches!(v, V::Undefined)
+                    || !table.kind.map() && !matches!(v, V::Undefined)
                 { return false; }
             }
             if keys.len() != table.len || keys.into_iter().any(|k| {
@@ -332,7 +385,7 @@ impl Heap {
                     }
                     _ => for (k, v) in self.collections.0[id].slots.iter().flatten() {
                         edge(self, k)?;
-                        if matches!(self.collections.0[id].kind, Kind::Map) { edge(self, v)?; }
+                        if self.collections.0[id].kind.map() { edge(self, v)?; }
                     },
                 }
                 self.heights[arena][id] = height as u8;
@@ -354,7 +407,7 @@ impl Heap {
 impl Engine {
     pub(super) async fn collection_construct_generator(&self, callee: V, source: usize, depth: usize) -> R<V> {
         generator::check_consumer(self, source, false, usize::MAX)?;
-        let map = matches!(&callee, V::Builtin(name) if name == "Map");
+        let map = matches!(&callee, V::Builtin(name) if name == "Map" || name == "WeakMap");
         let result = self.collection_construct(callee, V::Undefined, depth)?;
         let V::Collection(id) = result else { unreachable!() };
         loop {
@@ -380,11 +433,15 @@ impl Engine {
     }
 
     pub(super) fn validate_mutation(&self, state: &mut State, mutation: &Mutation) -> R<()> {
+        if let Mutation::Object(id,_,v) = mutation {
+            if !prototype::safe_slot(v) && state.prototypes.values().any(|p| p == id) { return Err(prototype::denied()); }
+        }
         let mut used = 0;
         let mut path = [(0, 0); 64];
         let result = (0..state.arrays.len()).map(V::Array)
             .chain((0..state.objects.len()).map(V::Object))
             .chain((0..state.collections.0.len()).map(V::Collection))
+            .chain((0..state.script_errors.len()).map(V::ScriptError))
             .try_for_each(|root| validate_graph(self, state, &root, Some(mutation), 0, &mut path, &mut used));
         state.steps = state.steps.saturating_add(used);
         if let Err(error) = &result {
@@ -396,8 +453,9 @@ impl Engine {
     pub(super) fn collection_member(&self, id: usize, name: String) -> R<V> {
         let mut state = self.state.lock().unwrap();
         let table = state.collections.0.get(id).ok_or_else(bad_handle)?;
-        if name == "size" { return Ok(V::Num(table.len as f64)); }
+        if name == "size" && !table.kind.weak() { return Ok(V::Num(table.len as f64)); }
         if !collection_method(table.kind.receiver(), &name) {
+            if table.kind.weak() { return Ok(V::Undefined); }
             return Err(fault("unsupported", "Unsupported Map or Set member", usize::MAX, false));
         }
         self.admit(&mut state, name.len().saturating_add(std::mem::size_of::<V>()))?;
@@ -409,6 +467,8 @@ impl Engine {
         let kind = match callee {
             V::Builtin(name) if name == "Map" => Kind::Map,
             V::Builtin(name) if name == "Set" => Kind::Set,
+            V::Builtin(name) if name == "WeakMap" => Kind::WeakMap,
+            V::Builtin(name) if name == "WeakSet" => Kind::WeakSet,
             _ => return Err(fault("type", "Only Map and Set can be constructed with 'new'", usize::MAX, false)),
         };
         let id = {
@@ -420,10 +480,10 @@ impl Engine {
         };
         let insert = |item| {
             let (k, v) = match kind {
-                Kind::Map => self.collection_pair(item)?,
-                Kind::Set => (item, V::Undefined),
+                Kind::Map | Kind::WeakMap => self.collection_pair(item)?,
+                Kind::Set | Kind::WeakSet => (item, V::Undefined),
             };
-            self.collection_call(id, if matches!(kind, Kind::Map) { "set" } else { "add" }, &[k, v], depth)?;
+            self.collection_call(id, if kind.map() { "set" } else { "add" }, &[k, v], depth)?;
             Ok(())
         };
         match source {
@@ -440,7 +500,7 @@ impl Engine {
                 while let Some(item) = self.collection_iterator_advance(source, depth)? { insert(item)?; }
             }
             V::Str(text) => for ch in text.chars() {
-                if matches!(kind, Kind::Map) { return Err(pair_error()); }
+                if kind.map() { return Err(pair_error()); }
                 self.reserve(4)?;
                 insert(self.string(ch.to_string())?)?;
             },
@@ -466,12 +526,13 @@ impl Engine {
     }
 
     fn collection_find(&self, state: &mut State, id: usize, value: &V, depth: usize) -> R<Option<usize>> {
-        let Some(candidate) = key(value) else { return Ok(None); };
+        let kind = state.collections.0[id].kind;
+        let Some(candidate) = table_key(kind, value) else { return Ok(None); };
         for i in 0..state.collections.0[id].slots.len() {
             let slot = state.collections.0[id].slots[i].as_ref();
             let cost = slot.map_or(1, |(k, _)| 1 + retained(value).min(retained(k)) as u64 / 16);
             self.charge_steps(state, 0, depth, cost)?;
-            if state.collections.0[id].slots[i].as_ref().is_some_and(|(k, _)| key(k).as_ref() == Some(&candidate)) {
+            if state.collections.0[id].slots[i].as_ref().is_some_and(|(k, _)| table_key(kind, k).as_ref() == Some(&candidate)) {
                 return Ok(Some(i));
             }
         }
@@ -540,7 +601,10 @@ impl Engine {
                     }
                 }
                 let value = if name == "add" { &V::Undefined } else { args.get(1).unwrap_or(&V::Undefined) };
-                if key(first).is_none() || key(value).is_none() {
+                if table_key(state.collections.0[id].kind, first).is_none() {
+                    return Err(fault("type", "Unsupported collection key", usize::MAX, false));
+                }
+                if key(value).is_none() {
                     return Err(fault("type", "Map and Set entries cannot store callable, tool, work, or iterator handles", usize::MAX, false));
                 }
                 if found.is_some() && name == "add" { return Ok(V::Collection(id)); }
@@ -566,6 +630,7 @@ impl Engine {
     fn set_operation(&self, state: &mut State, id: usize, other: usize, name: &str, depth: usize) -> R<V> {
         let left = state.collections.0.get(id).ok_or_else(bad_handle)?;
         let right = state.collections.0.get(other).ok_or_else(bad_handle)?;
+        if right.kind.weak() { return Err(fault("type", "Expected a native Set or Map", usize::MAX, false)); }
         let cap = left.len.saturating_add(right.len);
         self.admit(state, cap.saturating_mul(128).saturating_add(128))?;
         let mut cost = 0u64;
@@ -666,7 +731,7 @@ impl Engine {
     pub(super) fn collection_next(&self, id: usize, index: &mut usize, depth: usize) -> R<Option<V>> {
         self.step(0, depth)?;
         let mut state = self.state.lock().unwrap();
-        let projection = state.collections.0.get(id).ok_or_else(bad_handle)?.kind.default_projection();
+        let projection = state.collections.0.get(id).ok_or_else(bad_handle)?.kind.default_projection()?;
         let item = self.collection_pull(&mut state, id, index, projection, depth)?;
         drop(state);
         self.collection_item(item)
@@ -682,7 +747,7 @@ impl Engine {
     pub(super) fn collection_default_iterator(&self, id: usize, depth: usize) -> R<usize> {
         self.step(0, depth)?;
         let mut state = self.state.lock().unwrap();
-        let projection = state.collections.0.get(id).ok_or_else(bad_handle)?.kind.default_projection();
+        let projection = state.collections.0.get(id).ok_or_else(bad_handle)?.kind.default_projection()?;
         self.new_cursor(&mut state, Target::Collection(id), projection)
     }
 
@@ -698,7 +763,7 @@ impl Engine {
     pub(super) fn byte_cursor(&self, id: usize, projection: Projection, depth: usize) -> R<usize> {
         self.step(0, depth)?;
         let mut state = self.state.lock().unwrap();
-        if state.byte_codecs.bytes(id).is_none() { return Err(fault("type", "Expected iterable Uint8Array bytes", usize::MAX, false)); }
+        if state.byte_codecs.elements(id).is_none() { return Err(fault("type", "Expected iterable Uint8Array bytes", usize::MAX, false)); }
         self.new_cursor(&mut state, Target::Bytes { bytes: id }, projection)
     }
 
@@ -748,10 +813,10 @@ impl Engine {
                 item
             }
             Target::Bytes { bytes } => {
-                let bytes = state.byte_codecs.bytes(bytes).ok_or_else(bad_handle)?;
-                bytes.get(position).map(|&byte| {
+                let heap = &state.byte_codecs;
+                heap.element(bytes,position).map(|byte| {
                     let key = V::Num(position as f64);
-                    let value = V::Num(f64::from(byte));
+                    let value = V::Num(byte);
                     position += 1;
                     match cursor.projection {
                         Projection::Keys => (key, None),

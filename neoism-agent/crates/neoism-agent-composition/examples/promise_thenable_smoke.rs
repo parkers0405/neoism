@@ -72,7 +72,7 @@ async fn main() {
     let aggregate_boundaries = r#"
         let calls = 0;
         const raw = {};
-        const ignored = {then: async () => { calls++; }};
+        const ignored = {then: 0};
         const builtin = {then: Promise.reject};
         const promise = Promise.resolve(raw);
         raw.then = () => { calls++; };
@@ -167,7 +167,7 @@ async fn main() {
     let scope = r#"
         let calls = 0;
         const record = {};
-        const asyncRecord = {then: async () => { calls++; }};
+        const asyncRecord = {then: 0};
         const builtin = {then: Promise.reject};
         const promise = Promise.resolve(record);
         record.then = () => { calls++; };
@@ -179,6 +179,50 @@ async fn main() {
     let expected = json!([true, true, true, true, true, true, true, 0]);
     expect(execute(scope, host.clone(), limits.clone(), cancel()).await, &expected);
     expect(finished(start_durable(scope, host.clone(), limits.clone(), cancel()).await), &expected);
+
+    let getter = include_str!("fixtures/promise_getter_thenable_smoke.js");
+    let expected = json!([7, true, 9, true, true, 2]);
+    if let Some(reference) = reference.as_deref() {
+        compare_reference(reference, "promise_getter_thenable_smoke.js", &expected);
+    }
+    expect(execute(getter, host.clone(), limits.clone(), cancel()).await, &expected);
+    expect(finished(start_durable(getter, host.clone(), limits.clone(), cancel()).await), &expected);
+
+    let source = r#"
+        let reads = 0, calls = 0;
+        const proto = {get then() {
+            reads++;
+            const a = suspend();
+            return async function (resolve, reject) {
+                calls++;
+                const b = suspend();
+                resolve(this.answer + a + b);
+                reject('late');
+            };
+        }};
+        const record = Object.create(proto);
+        record.answer = 3;
+        const adopted = await record;
+        return [adopted, reads, calls];
+    "#;
+    let first = suspended(start_durable(source, host.clone(), limits.clone(), cancel()).await);
+    validate_checkpoint(&first, &[], &limits).unwrap();
+    let second = suspended(resume_durable_with_value(&first, &json!(10), host.clone(), limits.clone(), cancel()).await);
+    validate_checkpoint(&second, &[], &limits).unwrap();
+    expect(finished(resume_durable_with_value(&second, &json!(20), host.clone(), limits.clone(), cancel()).await), &json!([33, 1, 1]));
+
+    let boundaries = r#"
+        let reads = 0;
+        const raw = {get then() { reads++; return Promise.reject; }};
+        const invalid = {then: async () => { throw 'not the adoption rejection'; }};
+        const skipped = {set then(value) { throw 'setter not invoked'; }};
+        const result = await Promise.race([Promise.resolve(invalid).catch(() => 'incorrect'),
+            {then: resolve => resolve('winner')}]);
+        return [result, (await raw) === raw, (await skipped) === skipped, reads];
+    "#;
+    let expected = json!(["winner", true, true, 1]);
+    expect(execute(boundaries, host.clone(), limits.clone(), cancel()).await, &expected);
+    expect(finished(start_durable(boundaries, host.clone(), limits.clone(), cancel()).await), &expected);
 
     let from = include_str!("fixtures/array_from_async_thenable.js");
     let expected = json!([[9], 1, 1, [6, 8], ["input", 0, 1]]);

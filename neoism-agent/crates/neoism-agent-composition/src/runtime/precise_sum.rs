@@ -6,7 +6,7 @@ impl Engine {
     pub(super) async fn sum_precise(&self, source: V, depth: usize) -> R<V> {
         let source = match source {
             V::ByteCodec(id) => {
-                if self.state.lock().unwrap().byte_codecs.bytes(id).is_none() {
+                if self.state.lock().unwrap().byte_codecs.elements(id).is_none() {
                     return Err(fault("type", "Math.sumPrecise requires an iterable, not a text codec", usize::MAX, false));
                 }
                 self.bytes_iterator(id, collection::Projection::Values, depth)?

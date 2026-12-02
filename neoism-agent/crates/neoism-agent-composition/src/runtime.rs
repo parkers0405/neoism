@@ -22,6 +22,11 @@ use tokio::{
 #[path = "runtime_tests.rs"]
 mod tests;
 mod array_callbacks;
+mod sparse;
+mod console;
+mod integrity;
+mod prototype;
+mod descriptors;
 mod array_from_async;
 mod array_sort;
 pub(crate) mod bigint;
@@ -32,19 +37,25 @@ mod web_url;
 mod binding;
 mod checkpoint;
 mod classes;
+mod function_surface;
 mod collection;
 mod continuation;
 mod generator;
 mod getters;
+mod iterator_helpers;
 mod script_error;
 mod literal_spread;
 mod script_iterator;
+mod generator_script;
 mod regex;
 mod utf16;
 mod structured_clone;
 mod scheduler;
 mod precise_sum;
 mod number_format;
+mod number_locale;
+mod date_locale;
+mod array_locale;
 mod json_allowlist;
 mod json_reviver;
 mod json_stringify;
@@ -189,6 +200,7 @@ fn fault(
 enum V {
     ScriptError(#[serde(deserialize_with = "script_error::saved_id")] usize),
     IteratorSymbol,
+    AsyncIteratorSymbol,
     Undefined,
     Null,
     Bool(bool),
@@ -270,6 +282,7 @@ impl V {
 }
 #[derive(Clone, Serialize, Deserialize)]
 enum Reference {
+    ArrayLength(usize),
     Binding(usize, String),
     Array(usize, usize),
     Object(usize, String),
@@ -333,16 +346,24 @@ struct State {
     byte_codecs: byte_codec::Heap,
     function_ids: usize,
     arrays: Vec<Vec<V>>,
+    holes: sparse::Masks,
+    // Site -> cooked array id. Its raw array is the immediately following allocation.
+    template_sites: BTreeMap<usize, usize>,
+    integrity: integrity::Heap,
+    attributes: descriptors::Heap,
+    prototypes: prototype::Links,
     caught_errors: std::collections::BTreeSet<usize>,
     script_errors: Vec<script_error::Entry>,
     objects: Vec<BTreeMap<String, V>>,
     getters: getters::Descriptors,
     iterator_methods: BTreeMap<usize, literal_spread::ScriptSlot>,
+    async_iterator_methods: BTreeMap<usize, literal_spread::ScriptSlot>,
     envs: Vec<Env>,
     steps: u64,
     yield_at: u64,
     allocated: usize,
     logs: Vec<String>,
+    console: console::Local,
     log_bytes: usize,
     records: Vec<CallRecord>,
     promises: Vec<Promise>,
@@ -627,11 +648,6 @@ impl Engine {
     fn data_depth(&self, v: &V, depth: usize) -> R<()> {
         self.step(0, depth)?;
         match v {
-            V::ScriptError(id) => {
-                let e = self.state.lock().unwrap().script_errors[*id].clone();
-                if let Some(v) = e.cause { self.data_depth(&v, depth + 1)?; }
-                if let Some(id) = e.errors { self.data_depth(&V::Array(id), depth + 1)?; }
-            }
             V::Array(id) => {
                 for v in self.array_snapshot(*id)? {
                     self.data_depth(&v, depth + 1)?;
@@ -642,8 +658,8 @@ impl Engine {
                     self.data_depth(v, depth + 1)?;
                 }
             }
-            V::Collection(_) | V::CollectionIterator(_) => self.collection_data_depth(v, depth)?,
-            V::Method(receiver, _) if matches!(receiver.as_ref(), V::Collection(_) | V::CollectionIterator(_)) => {
+            V::Collection(_) | V::CollectionIterator(_) | V::ScriptError(_) => self.collection_data_depth(v, depth)?,
+            V::Method(receiver, _) if matches!(receiver.as_ref(), V::Collection(_) | V::CollectionIterator(_) | V::ScriptError(_)) => {
                 self.collection_data_depth(receiver, depth)?;
             }
             _ => {}
@@ -693,14 +709,15 @@ impl Engine {
         self.admit(&mut state, len.saturating_mul(64 + 32).saturating_add(text_bytes).saturating_add(32))?;
         // Snapshot names only. Never walk values or use the member dispatcher.
         Ok(match source {
-            V::Object(id) => state.objects[id].keys().map(|key| V::Str(Arc::new(key.clone()))).collect(),
-            V::Array(_) | V::Str(_) => (0..len).map(|index| V::Str(Arc::new(index.to_string()))).collect(),
+            V::Object(id) => state.objects[id].keys().filter(|k| state.enumerable(id,k)).map(|key| V::Str(Arc::new(key.clone()))).collect(),
+            V::Array(id) => (0..len).filter(|&i| !state.hole(id, i)).map(|i| V::Str(Arc::new(i.to_string()))).collect(),
+            V::Str(_) => (0..len).map(|index| V::Str(Arc::new(index.to_string()))).collect(),
             _ => unreachable!(),
         })
     }
     fn item_snapshot(&self, kind: &S, source: V, at: usize, depth: usize) -> R<Vec<V>> {
         if matches!(kind, S::ForIn(..)) {
-            self.own_key_snapshot(source, at, depth)
+            self.for_in_snapshot(source, at, depth)
         } else if let V::Array(id) = source {
             self.array_snapshot(id)
         } else if let V::Str(text) = source {
@@ -717,6 +734,24 @@ impl Engine {
         drop(state);
         Ok(text.chars().map(|ch| V::Str(Arc::new(ch.to_string()))).collect())
     }
+    fn template_site(&self, at: usize, segments: &[(Option<String>, String)]) -> R<V> {
+        let mut s = self.state.lock().unwrap();
+        if let Some(&id) = s.template_sites.get(&at) { return Ok(V::Array(id)); }
+        self.admit(&mut s, segments.iter().fold(256usize, |n,(c,r)| n.saturating_add(256).saturating_add(c.as_ref().map_or(0,String::len)).saturating_add(r.len())))?;
+        let id = s.arrays.len();
+        s.arrays.push(segments.iter().map(|(c,_)| c.as_ref().map_or(V::Undefined, |c| V::Str(Arc::new(c.clone())))).collect());
+        s.arrays.push(segments.iter().map(|(_,r)| V::Str(Arc::new(r.clone()))).collect());
+        s.template_sites.insert(at,id);
+        Ok(V::Array(id))
+    }
+
+    fn template_raw(&self, id: usize) -> R<V> {
+        let mut s = self.state.lock().unwrap();
+        let len = s.template_sites.len();
+        self.charge_steps(&mut s,0,0,len as u64)?;
+        Ok(if s.template_sites.values().any(|&i| i == id) { V::Array(id+1) } else { V::Undefined })
+    }
+
     fn array(&self, a: Vec<V>) -> R<V> {
         for v in &a {
             self.data_depth(v, 1)?;
@@ -739,6 +774,7 @@ impl Engine {
             self.admit(&mut state, len.saturating_mul(64).saturating_add(32))?;
             let id = state.arrays.len();
             state.arrays.push(vec![V::Undefined; len]);
+            if len != 0 { state.holes.insert(id, vec![true; len]); }
             return Ok(V::Array(id));
         }
         self.array(args)
@@ -798,12 +834,21 @@ impl Engine {
             _ => 64,
         })?;
         let mut s = self.state.lock().unwrap();
+        if let Mutation::Object(id, key, _) = &mutation {
+            s.check_write("object", *id, key, s.objects[*id].contains_key(key))?;
+        }
         if let Mutation::Array(id, index, _) = &mutation {
-            if s.arrays.get(*id).is_none_or(|items| *index >= items.len()) {
-                return Err(fault("unsupported", "Array assignment target no longer exists", usize::MAX, false));
+            let len = s.arrays.get(*id).ok_or_else(|| fault("checkpoint", "Invalid array assignment target", usize::MAX, true))?.len();
+            s.check_write("array", *id, &index.to_string(), *index < len && !s.hole(*id, *index))?;
+            if *index >= u32::MAX as usize { return Err(fault("unsupported", "Array assignment requires an index below 4294967295", usize::MAX, false)); }
+            if *index >= len {
+                let extra = *index + 1 - len;
+                self.charge_steps(&mut s, 0, 0, extra as u64)?;
+                self.admit(&mut s, extra.saturating_mul(std::mem::size_of::<V>() + 64).saturating_add(index.saturating_add(129)))?;
             }
         }
         if let Mutation::ExtendArray(id, items, front) = &mutation {
+            s.check_array_method(*id, Some(items.len() as i64))?;
             let new_len = s.arrays[*id]
                 .len()
                 .checked_add(items.len())
@@ -861,13 +906,28 @@ impl Engine {
                     )
                 })?;
                 let added = items.len();
+                if let Some(mask) = s.holes.get_mut(&id) {
+                    mask.resize(new_len, false);
+                    if front { mask.rotate_right(added); }
+                }
                 s.arrays[id].append(&mut items);
                 if front && added != 0 {
                     s.arrays[id].rotate_right(added);
                 }
                 return Ok(Some(s.arrays[id].len()));
             }
-            Mutation::Array(id, index, value) => s.arrays[id][index] = value,
+            Mutation::Array(id, index, value) => {
+                let len = s.arrays[id].len();
+                if index >= len {
+                    s.arrays[id].try_reserve_exact(index + 1 - len).map_err(|_| fault("limit", "Array growth allocation failed", usize::MAX, true))?;
+                    if index > len || s.holes.contains_key(&id) {
+                        s.holes.entry(id).or_insert_with(|| vec![false; len]).resize(index + 1, true);
+                    }
+                    s.arrays[id].resize(index + 1, V::Undefined);
+                }
+                s.arrays[id][index] = value;
+                if let Some(mask) = s.holes.get_mut(&id) { mask[index] = false; }
+            }
             Mutation::FillArray(..) | Mutation::SpliceArray(..) => unreachable!("committed by array method dispatch"),
             Mutation::Collection(..) => unreachable!("committed by collection dispatch"),
             Mutation::Object(id, key, value) => {
@@ -1062,6 +1122,7 @@ impl Engine {
         Ok(())
     }
     fn get(&self, env: usize, name: &str) -> R<V> {
+        if name=="#derived-this" {let cell=self.get(env,"#cell")?;return if matches!(cell,V::Undefined){Err(fault("type","Derived receiver is not initialized",usize::MAX,false))}else{Ok(cell)};}
         self.lookup_name(env, name, false)
     }
     fn lookup_name(&self, mut env: usize, name: &str, allow_missing: bool) -> R<V> {
@@ -1071,7 +1132,7 @@ impl Engine {
         match name {
             "undefined" => return Ok(V::Undefined),
             "tools" => return Ok(V::ToolNamespace(String::new())),
-            "search" | "describe" | "JSON" | "Object" | "Array" | "String" | "Number" | "Boolean" | "BigInt" | "RegExp" | "Date" | "URL" | "Math" | "Map" | "Set"
+            "search" | "describe" | "JSON" | "Object" | "Array" | "String" | "Number" | "Boolean" | "Function" | "BigInt" | "RegExp" | "Date" | "URL" | "Math" | "Map" | "Set"
             | "URLSearchParams"
             | "Headers"
             | "console" | "Promise" => return Ok(V::Builtin(name.into())),
@@ -1089,8 +1150,8 @@ impl Engine {
         }
         // New globals are fallbacks so previously saved source can still shadow them.
         match name {
-            "Symbol" => return Ok(V::Builtin(name.into())),
-            n if crate::members::error_constructor(n) => return Ok(V::Builtin(n.into())),
+            "Iterator" | "Symbol" | "WeakMap" | "WeakSet" => return Ok(V::Builtin(name.into())),
+            n if crate::members::Wide::named(n).is_some() || crate::members::error_constructor(n) => return Ok(V::Builtin(n.into())),
             "parseInt" => return Ok(V::Builtin("Number.parseInt".into())),
             "parseFloat" => return Ok(V::Builtin("Number.parseFloat".into())),
             "isNaN" | "isFinite" => return Ok(V::Builtin(name.into())),
@@ -1213,6 +1274,10 @@ impl Engine {
         self.step(0, depth)?;
         Ok(match v {
             V::Undefined if stringify => Value::Null,
+            V::Collection(id) if stringify && self.state.lock().unwrap().collections.is_weak(*id) => {
+                self.reserve(64)?;
+                Value::Object(Default::default())
+            }
             V::ScriptError(id) if stringify => {
                 let e = self.state.lock().unwrap().script_errors[*id].clone();
                 self.reserve(128 + e.message.as_ref().map_or(0, |s| s.len()))?;
@@ -1292,6 +1357,10 @@ impl Engine {
                 self.reserve(o.len().saturating_mul(128))?;
                 let mut out = serde_json::Map::new();
                 for (k, v) in o.iter() {
+                    if !self.state.lock().unwrap().enumerable(*id,k) {
+                        if stringify { continue; }
+                        return Err(fault("type", "Non-enumerable properties are not host JSON data", usize::MAX, false));
+                    }
                     if stringify && matches!(v, V::Undefined) {
                         continue;
                     }
@@ -1320,10 +1389,22 @@ impl Engine {
             ));
         }
         match value {
+            V::Builtin(ref name) if name == "Iterator" && key == "from" => self.iterator_function(V::Undefined, "from"),
+            ref iter if crate::members::iterator_helper(&key) && self.is_iterator_instance(iter) => self.iterator_function(value, &key),
             V::Builtin(ref name) if name == "Symbol" && key == "iterator" => Ok(V::IteratorSymbol),
+            V::Builtin(ref name) if name == "Symbol" && key == "asyncIterator" => Ok(V::AsyncIteratorSymbol),
             V::Builtin(ref n) if crate::members::error_constructor(n) && key == "isError" => Ok(V::Builtin("Error.isError".into())),
             V::ScriptError(id) => self.error_member(id, &key),
+            V::Builtin(ref n) if matches!(key.as_str(), "name" | "length") && crate::members::byte_constructor_length(n).is_some() => {
+                if key == "name" { self.string(n.clone()) }
+                else { Ok(V::Num(f64::from(crate::members::byte_constructor_length(n).unwrap()))) }
+            }
+            V::Builtin(ref n) if n == "Function" && key == "name" => self.string("Function".into()),
+            V::Builtin(ref n) if n == "Function" && key == "length" => Ok(V::Num(1.0)),
+            ref f @ V::Function(..) if self.class_site(&self.state.lock().unwrap(),f).is_some() => Ok(self.static_value(f,&key).unwrap_or(V::Undefined)),
             V::Collection(id) => self.collection_member(id, key),
+            V::Function(ref f, env, _) if matches!(key.as_str(), "name" | "length") => self.function_metadata(f, env, &key),
+            V::Function(..) if function_surface::helper(&key) => Ok(V::Builtin(format!("#fn:{key}"))),
             V::CollectionIterator(id) => self.collection_iterator_member(id, key),
             V::RegExp(_) if crate::members::regexp_method(&key) => {
                 self.reserve(key.len().saturating_add(std::mem::size_of::<V>()))?;
@@ -1366,15 +1447,17 @@ impl Engine {
                     ))
                 }
             }
-            V::GetterRecord(_) if self.own_getter(&value, &key)?.is_some() => Err(getters::unsupported()),
-            V::GetterRecord(id) if self.is_accessor(id, &key) => Ok(V::Undefined),
+            V::GetterRecord(_) | V::Object(_) if self.own_getter(&value, &key)?.is_some() => Err(getters::unsupported()),
+            V::GetterRecord(id) | V::Object(id) if self.is_accessor(id, &key) => Ok(V::Undefined),
             V::Object(id) | V::GetterRecord(id) => self.class_lookup(id, &key),
             V::Array(id) if key == "length" => {
                 Ok(V::Num(self.state.lock().unwrap().arrays[id].len() as f64))
             }
+            V::Array(id) if key == "raw" => self.template_raw(id),
             V::Str(s) if key == "length" => Ok(V::Num(s.encode_utf16().count() as f64)),
             V::Str16(s) if key == "length" => Ok(V::Num(s.len() as f64)),
             V::Array(id) if key.parse::<usize>().is_ok() => {
+                if key.parse::<usize>().unwrap().to_string() != key { return Ok(V::Undefined); }
                 Ok(self.state.lock().unwrap().arrays[id]
                     .get(key.parse::<usize>().unwrap())
                     .cloned()
@@ -1393,13 +1476,17 @@ impl Engine {
             V::Num(_) if crate::members::allowed(crate::members::Receiver::Number, &key) => {
                 Ok(V::Method(Box::new(value), key))
             }
+            V::Bool(_) if crate::members::allowed(crate::members::Receiver::Boolean, &key) => {
+                self.reserve(key.len().saturating_add(std::mem::size_of::<V>()))?;
+                Ok(V::Method(Box::new(value), key))
+            }
             V::BigInt(_) if crate::members::allowed(crate::members::Receiver::BigInt, &key) => {
                 self.reserve(key.len().saturating_add(std::mem::size_of::<V>()))?;
                 Ok(V::Method(Box::new(value), key))
             }
             V::Promise(_) if scheduler::Reaction::supports(&key) => Ok(V::Method(Box::new(value), key)),
             V::Generator(_) if matches!(key.as_str(), "next" | "return" | "throw") => Ok(V::Method(Box::new(value), key)),
-            V::Builtin(ref b) if matches!(b.as_str(), "Math" | "Number" | "Uint8Array" | "Buffer") => {
+            V::Builtin(ref b) if crate::members::Wide::named(b).is_some() || matches!(b.as_str(), "Math" | "Number" | "Uint8Array" | "Buffer") => {
                 if let Some(value) = crate::members::numeric_constant(b, &key) {
                     Ok(V::Num(value))
                 } else if builtin_member(b, &key) {
@@ -1531,6 +1618,8 @@ impl Engine {
             let result: R<Option<V>> = async {
                 Ok(Some(match &e.kind {
                     E::ClassInstance(site) => self.class_instance(*site, env)?,
+                    E::Elision => V::Undefined,
+                    E::TemplateSite(segments) => self.template_site(e.at, segments)?,
                     E::Literal(j) => self.from_json(j, depth + 1)?,
                     E::BigInt(big) => V::BigInt(big.clone()),
                     E::RegExp(source, flags) => self.regexp_literal(source, flags, depth + 1)?,
@@ -1551,6 +1640,12 @@ impl Engine {
                             values.push(self.template_substitution(value)?);
                         }
                         self.finish_template(quasis, &values)?
+                    }
+                    E::KeyedGetterObject(items) => {
+                        self.reserve(items.len().saturating_mul(64))?;
+                        let mut values = Vec::with_capacity(items.len());
+                        for item in items { values.push(self.eval(item, env, depth + 1).await?); }
+                        self.keyed_getter_record(values.into_iter())?
                     }
                     E::GetterObject(o) => {
                         self.reserve(o.len().saturating_mul(128))?;
@@ -1581,12 +1676,14 @@ impl Engine {
                     E::Chain(step) => self.eval(step, env, depth + 1).await?,
                     E::Construct(callee, _) | E::SpreadConstruct(callee, _) => {
                         let callee = self.eval(callee, env, depth + 1).await?;
+                        let factory = self.class_factory(&callee);
                         let mut leading: [V; 7] = std::array::from_fn(|_| V::Undefined);
                         let argc = if let E::Construct(_, args) = &e.kind {
-                            if matches!(&callee, V::Builtin(name) if name == "Array") {
+                            if factory.is_some() || matches!(&callee, V::Builtin(name) if name == "Array") {
                                 self.reserve(args.len().saturating_mul(64))?;
                                 let mut values = Vec::with_capacity(args.len());
                                 for arg in args { values.push(self.eval(arg, env, depth + 1).await?); }
+                                if let Some(f)=factory {return self.call(f,values,depth+1).await.map(Some);}
                                 return self.array_construct(values, depth + 1).map(Some);
                             }
                             for (index, arg) in args.iter().enumerate() {
@@ -1601,6 +1698,7 @@ impl Engine {
                                 draft.accept(self, &e.kind, value, arg.at, depth)?;
                             }
                             let args = draft.finish_arguments();
+                            if let Some(f)=factory {return self.call(f,args,depth+1).await.map(Some);}
                             if matches!(&callee, V::Builtin(name) if name == "Array") {
                                 return self.array_construct(args, depth + 1).map(Some);
                             }
@@ -1628,10 +1726,11 @@ impl Engine {
                             return Ok(None);
                         }
                         let raw = self.eval(k, env, depth + 1).await?;
-                        if matches!(raw, V::IteratorSymbol) { return Ok(Some(self.iterator_member(&a,callee)?)); }
+                        if matches!(raw, V::IteratorSymbol | V::AsyncIteratorSymbol) { return Ok(Some(self.iterator_member(&a,callee,matches!(raw,V::AsyncIteratorSymbol))?)); }
                         let key = self.text(&raw)?;
-                        match self.own_getter(&a, &key)? {
-                            Some(getter) => self.call(getter, vec![a], depth + 1).await?,
+                        let receiver=self.accessor_base(&a,&key);
+                        match self.own_getter(&receiver, &key)? {
+                            Some(getter) => self.call(getter, vec![receiver], depth + 1).await?,
                             None => self.class_member(a, key, callee)?,
                         }
                     }
@@ -1791,14 +1890,13 @@ impl Engine {
             return Err(fault("security", "Prototype mutation forbidden", at, false));
         }
         match base {
-            V::GetterRecord(id) if !assignment && self.is_accessor(id, &key) => Err(getters::unsupported()),
             V::Object(id) | V::GetterRecord(id) => Ok(Reference::Object(id, key)),
-            V::Array(_) if !assignment => Err(fault("unsupported", "Array deletion is unsupported; arrays must stay dense", at, false)),
+            ref f @ V::Function(..) if self.static_store(f).is_some() => Ok(Reference::Object(self.static_store(f).unwrap(),key)),
+            V::Array(id) if assignment && key == "length" => Ok(Reference::ArrayLength(id)),
             V::Array(id) => {
                 let index = key.parse::<usize>().map_err(|_| fault("unsupported", "Array updates require integer indices", at, false))?;
-                if index >= self.state.lock().unwrap().arrays[id].len() {
-                    return Err(fault("unsupported", "Sparse/growing array assignment is unsupported; use push or concat", at, false));
-                }
+                if index.to_string() != key { return Err(fault("unsupported", "Array updates require canonical indices", at, false)); }
+                if index >= u32::MAX as usize { return Err(fault("unsupported", "Array assignment requires an index below 4294967295", at, false)); }
                 Ok(Reference::Array(id, index))
             }
             V::Url(id) if assignment && crate::members::url_setter(&key) => {
@@ -1807,7 +1905,7 @@ impl Engine {
             }
             V::RegExp(id) if assignment && key == "lastIndex" => Ok(Reference::RegExpIndex(id)),
             V::ArrayBuffer(_) if assignment && key == "byteLength" => Err(fault("type", "ArrayBuffer.byteLength is read-only", at, false)),
-            V::ByteCodec(id) if assignment && self.state.lock().unwrap().byte_codecs.bytes(id).is_some() => {
+            V::ByteCodec(id) if assignment && self.state.lock().unwrap().byte_codecs.elements(id).is_some() => {
                 if matches!(key.as_str(), "length" | "byteLength" | "byteOffset" | "buffer") {
                     return Err(fault("type", "Uint8Array property is read-only", at, false));
                 }
@@ -1823,6 +1921,15 @@ impl Engine {
         }
     }
     fn delete_member(&self, at: usize, depth: usize, base: V, key: V) -> R<V> {
+        if let V::Array(id) = base {
+            let key = self.text(&key)?;
+            if blocked(&key) { return Err(fault("security", "Prototype mutation forbidden", at, false)); }
+            let i = key.parse::<usize>().ok().filter(|i| i.to_string() == key)
+                .ok_or_else(|| fault("unsupported", "Array deletion requires a canonical index", at, false))?;
+            self.step(at, depth)?;
+            self.delete_index(id, i)?;
+            return Ok(V::Bool(true));
+        }
         let Reference::Object(id, key) = self.member_mutation_reference(at, base, key, false)? else {
             unreachable!("only object references support deletion");
         };
@@ -1833,29 +1940,28 @@ impl Engine {
         }
         // Removing an edge cannot create a cycle or increase depth. Key conversion
         // was already charged, and the cumulative allocation budget is not refunded.
-        let _ = state.objects[id].remove(&key);
+        state.delete_property(id, &key)?;
         Ok(V::Bool(true))
     }
     fn read_reference(&self, reference: &Reference) -> R<V> {
         self.step(usize::MAX, 0)?;
         match reference {
             Reference::Binding(env, name) => self.get(*env, name),
+            Reference::ArrayLength(id) => Ok(V::Num(self.state.lock().unwrap().arrays[*id].len() as f64)),
             Reference::Array(id, index) => {
                 Ok(self.state.lock().unwrap().arrays[*id].get(*index).cloned().unwrap_or(V::Undefined))
             }
             Reference::Object(id, key) if self.is_accessor(*id, key) => Err(getters::unsupported()),
-            Reference::Object(id, key) => Ok(self.state.lock().unwrap().objects[*id]
-                .get(key)
-                .cloned()
-                .unwrap_or(V::Undefined)),
+            Reference::Object(id, key) => self.class_lookup(*id,key),
             Reference::UrlProperty(id, key) => self.url_member(*id, key.clone()),
             Reference::RegExpIndex(id) => self.regexp_property(*id, "lastIndex"),
-            Reference::ByteIndex(id, index) => Ok(index.and_then(|i| self.state.lock().unwrap().byte_codecs.bytes(*id)?.get(i as usize).copied()).map_or(V::Undefined, |b| V::Num(f64::from(b)))),
+            Reference::ByteIndex(id, index) => Ok(index.and_then(|i| self.state.lock().unwrap().byte_codecs.element(*id,i as usize)).map_or(V::Undefined,V::Num)),
         }
     }
     fn put_reference(&self, reference: Reference, value: V) -> R<()> {
         match reference {
             Reference::Binding(env, name) => self.set(env, &name, value),
+            Reference::ArrayLength(id) => self.set_array_length(id, &value),
             Reference::Array(id, index) => {
                 self.mutate(Mutation::Array(id, index, value)).map(|_| ())
             }
@@ -1878,6 +1984,16 @@ impl Engine {
         Ok((V::Num(new), V::Num(if prefix { new } else { old })))
     }
     fn unary(&self, op: &str, v: V) -> R<V> {
+        if op == "#script-call-target" { return if matches!(v, V::Function(..)) { Ok(v) } else { Err(fault("type", "Expected a script function", 0, false)) }; }
+        if op == "#argument-count" {
+            let count = (self.builtin_number(&v, 0)? as usize).min(10_000_000);
+            self.reserve(count.saturating_mul(std::mem::size_of::<V>()))?;
+            return Ok(V::Num(count as f64));
+        }
+        if op=="#hide-accessors" {return self.hide_accessors(v);}
+        if op=="#class-key" {let key=self.text(&v)?;if blocked(&key){return Err(fault("security","Prototype keys are forbidden",usize::MAX,false));}return self.string(key);}
+        if op=="#super-once" {return if matches!(v,V::Undefined){Ok(v)}else{Err(fault("type","super() already initialized this receiver",usize::MAX,false))};}
+        if op=="#class-target" {return self.class_factory(&v).ok_or_else(||fault("type","Expected script class",usize::MAX,false));}
         if let V::BigInt(big) = &v {
             if matches!(op, "+" | "-" | "~") {
                 return self.bigint_unary(op, big);
@@ -1885,7 +2001,7 @@ impl Engine {
         }
         Ok(match op {
             "#object-result" | "#derived-result" => {
-                let primitive = matches!(v, V::Undefined | V::Null | V::IteratorSymbol | V::Num(_) | V::BigInt(_) | V::Str(_) | V::Str16(_) | V::Bool(_));
+                let primitive = matches!(v, V::Undefined | V::Null | V::IteratorSymbol | V::AsyncIteratorSymbol | V::Num(_) | V::BigInt(_) | V::Str(_) | V::Str16(_) | V::Bool(_));
                 if op == "#derived-result" && primitive && !matches!(v,V::Undefined) { return Err(fault("type","Derived constructor must return an object or undefined",usize::MAX,false)); }
                 V::Bool(!primitive)
             }
@@ -1895,7 +2011,7 @@ impl Engine {
             "~" => V::Num(f64::from((!v.bitword()?) as i32)),
             "void" => V::Undefined,
             "typeof" => self.string(match v {
-                V::IteratorSymbol => "symbol",
+                V::IteratorSymbol | V::AsyncIteratorSymbol => "symbol",
                 V::Undefined => "undefined",
                 V::Bool(_) => "boolean",
                 V::Num(_) => "number",
@@ -1920,10 +2036,13 @@ impl Engine {
         self.step(0, 0)?;
         if op == "instanceof" {
             if let V::Builtin(n) = &b {
+                if matches!(n.as_str(), "Map" | "Set" | "WeakMap" | "WeakSet") {
+                    return Ok(V::Bool(matches!(a, V::Collection(id) if self.state.lock().unwrap().collections.instance_of(id, n))));
+                }
                 if crate::members::error_constructor(n) { return Ok(V::Bool(matches!(a, V::ScriptError(id) if n == "Error" || self.state.lock().unwrap().script_errors[id].name == *n))); }
             }
         }
-        if matches!(op,"instanceof" | "#extends") || op.starts_with("#super-method:") { return self.class_operator(op,a,b); }
+        if matches!(op,"instanceof" | "#extends" | "#bind-method") || op.starts_with("#super-method:") || op.starts_with("#lookup:") { return self.class_operator(op,a,b); }
         if op == "+" && (matches!(a, V::Str16(_)) || matches!(b, V::Str16(_))) {
             let as_string = |v: V| if v.units().is_some() { Ok(v) } else { self.string(self.text(&v)?) };
             let (a, b) = (as_string(a)?, as_string(b)?);
@@ -2182,9 +2301,9 @@ impl Engine {
                     let result: R<Flow> = async {
                         loop {
                             close_generator = false;
-                            let item = if let Some(phase) = script.take() {
-                                let Some(script_iterator::Phase::Body(r,f,item)) = self.iterator_turn(phase,depth+1).await? else { break; };
-                                script = Some(script_iterator::Phase::Next(r,f));
+                            let item = if let Some((protocol,phase)) = script.take() {
+                                let Some(script_iterator::Phase::Body(r,f,item)) = self.iterator_turn(protocol,phase,depth+1).await? else { break; };
+                                script = Some((protocol,script_iterator::Phase::Next(r,f)));
                                 close_generator = true;
                                 item
                             } else if let Some((id, asynchronous)) = generator {
@@ -2204,7 +2323,7 @@ impl Engine {
                                 break;
                             };
                             self.step(s.at, depth)?;
-                            let value = if matches!(s.kind, S::ForAwaitOf(..)) {
+                            let value = if script.is_none() && matches!(s.kind, S::ForAwaitOf(..)) {
                                 let item = scheduler::adopt_thenable(self, item, depth + 1, false)?;
                                 self.resolve(item, depth + 1).await?
                             } else {
@@ -2229,8 +2348,8 @@ impl Engine {
                         }
                         Ok(Flow::Next(V::Undefined))
                     }.await;
-                    if let Some(script_iterator::Phase::Next(r,_)) = script.filter(|_| close_generator && !matches!(&result,Err(e) if e.fatal)) {
-                        let closed = self.iterator_turn(script_iterator::Phase::ReturnMethod(r),depth+1).await;
+                    if let Some((protocol,script_iterator::Phase::Next(r,_))) = script.filter(|_| close_generator && !matches!(&result,Err(e) if e.fatal)) {
+                        let closed = self.iterator_turn(protocol,script_iterator::Phase::ReturnMethod(r),depth+1).await;
                         generator::complete_loop_close(result,closed.map(|_| ()))?
                     } else if let Some((id, _)) = generator.filter(|_| close_generator) {
                         generator::close_loop(self, id, depth + 1, result).await?
@@ -2411,6 +2530,7 @@ impl Engine {
             if f.generator {
                 return generator::start(self, f, captured, args, depth);
             }
+            let args = self.bound_args(captured, args)?;
             let env = self.function_env(&f, captured, &args, depth)?;
             if let Some(parameters) = &f.parameter_patterns {
                 let mut args = binding::parameter_args(parameters, args);
@@ -2451,6 +2571,10 @@ impl Engine {
     fn call_impl<'a>(&'a self, f: V, args: Vec<V>, depth: usize, pause: Option<&'a PauseHandle>) -> BoxFuture<'a, R<V>> {
         async move {
             self.step(0, depth)?;
+            let (f, args) = match self.prepare_function_helper(f, args)? {
+                function_surface::Dispatch::Bound(v) => return Ok(v),
+                function_surface::Dispatch::Call(f, args) => (f, args),
+            };
             match f {
                 V::Function(f, env, _) if f.asynchronous && !f.generator => {
                     let engine = self.clone();
@@ -2511,6 +2635,7 @@ impl Engine {
 
     async fn construct(&self, callee: V, first: V, second: V, third: V, argc: usize, depth: usize) -> R<V> {
         match &callee {
+            V::Builtin(n) if n == "Function" => self.function_type_error(function_surface::REJECTION),
             V::Builtin(name) if crate::members::error_constructor(name) => self.script_error(name, &[first, second, third], depth),
             V::Builtin(name) if name == "Object" => {
                 self.step(0, depth)?;
@@ -2520,12 +2645,15 @@ impl Engine {
                 self.step(0, depth)?;
                 self.regexp_construct(first, Some(&second), depth, true)
             }
-            V::Builtin(name) if matches!(name.as_str(), "Map" | "Set") => match first {
+            V::Builtin(name) if matches!(name.as_str(), "Map" | "Set" | "WeakMap" | "WeakSet") => match first {
                 V::Generator(id) => self.collection_construct_generator(callee, id, depth).await,
                 source => self.collection_construct(callee, source, depth),
             },
             V::Builtin(name) if name == "Buffer" => self.buffer_static("Buffer.from", &[first,second], depth),
-            V::Builtin(name) if matches!(name.as_str(), "TextEncoder" | "TextDecoder" | "Uint8Array" | "ArrayBuffer") => self.codec_construct(name, &first, &second, &third, depth),
+            V::Builtin(name) if crate::members::Wide::named(name).is_some() && matches!(first, V::Generator(_)) => {
+                self.call(V::Builtin(format!("{name}.from")), vec![first], depth).await
+            }
+            V::Builtin(name) if crate::members::Wide::named(name).is_some() || matches!(name.as_str(), "TextEncoder" | "TextDecoder" | "Uint8Array" | "ArrayBuffer") => self.codec_construct(name, &first, &second, &third, depth),
             V::Builtin(name) if name == "URL" => self.url_create(web_url::Operation::Construct, &first, &second, argc, depth),
             V::Builtin(name) if matches!(name.as_str(), "URLSearchParams" | "Headers") => self.search_params_create(first, depth, name == "Headers"),
             _ => Err(fault("type", "Only supported native constructors can be constructed with 'new'", usize::MAX, false)),
@@ -2550,10 +2678,13 @@ impl Engine {
     }
 
     fn has_own(&self, receiver: V, key: &V, primitive_depth: Option<usize>) -> R<bool> {
-        if matches!(key, V::IteratorSymbol) && matches!(receiver, V::Object(_) | V::GetterRecord(_)) {
-            return Ok(matches!(receiver, V::Object(id) if self.state.lock().unwrap().iterator_methods.contains_key(&id)));
+        if matches!(key, V::IteratorSymbol | V::AsyncIteratorSymbol) && matches!(receiver, V::Object(_) | V::GetterRecord(_)) {
+            let s = self.state.lock().unwrap();
+            let (V::Object(id) | V::GetterRecord(id)) = receiver else { unreachable!() };
+            let map = if matches!(key,V::AsyncIteratorSymbol) { &s.async_iterator_methods } else { &s.iterator_methods };
+            return Ok(prototype::chain(&s.prototypes,id).take(if primitive_depth.is_none() { prototype::MAX_CHAIN } else { 1 }).any(|i| map.contains_key(&i)));
         }
-        if !matches!(receiver, V::Object(_) | V::Array(_) | V::ScriptError(_))
+        if !matches!(receiver, V::Object(_) | V::GetterRecord(_) | V::Array(_) | V::ScriptError(_))
             && !(primitive_depth.is_some() && matches!(receiver, V::Str(_) | V::Bool(_) | V::Num(_) | V::BigInt(_))) {
             let message = if primitive_depth.is_some() { "Object.hasOwn requires a native record, array, or non-null primitive" }
                 else { "in requires an object or array on the right" };
@@ -2579,11 +2710,12 @@ impl Engine {
                     "name" | "toString" => primitive_depth.is_none(), _ => false,
                 }
             }
-            V::Object(id) => {
+            V::Object(id) | V::GetterRecord(id) => {
                 let s = self.state.lock().unwrap();
-                s.objects[id].contains_key(&key) || (primitive_depth.is_none() && self.inherited(&s,id,&key).is_some())
+                s.objects[id].contains_key(&key) || (primitive_depth.is_none() && (prototype::owner(&s.prototypes,&s.objects,id,&key).is_some() || self.inherited(&s,id,&key).is_some()))
             }
-            V::Array(id) => key == "length" || index().is_some_and(|i| i < self.state.lock().unwrap().arrays[id].len()),
+            V::Array(id) if key == "raw" => !matches!(self.template_raw(id)?, V::Undefined),
+            V::Array(id) => key == "length" || index().is_some_and(|i| { let s = self.state.lock().unwrap(); i < s.arrays[id].len() && !s.hole(id, i) }),
             V::Str(text) => {
                 if key == "length" { return Ok(true); }
                 let Some(i) = index().filter(|i| *i < text.len()) else { return Ok(false); };
@@ -2643,6 +2775,8 @@ impl Engine {
             self.step(0, depth)?;
             let first = args.first().cloned().unwrap_or(V::Undefined);
             match name.as_str() {
+                n if n.starts_with("#iterator:") => self.iterator_primitive(n, first, args.get(1), depth),
+                n if n.starts_with("#uint8:") => Err(fault("type", "Uint8Array method requires a Uint8Array receiver", usize::MAX, false)),
                 "search" => self.search(first),
                 n if crate::members::error_constructor(n) => self.script_error(n, &args, depth),
                 "Error.isError" => Ok(V::Bool(matches!(first, V::ScriptError(_)))),
@@ -2658,8 +2792,11 @@ impl Engine {
                     let _ = sender.send(result);
                     Ok(V::Promise(id))
                 }
+                "Object.freeze" | "Object.seal" | "Object.preventExtensions" | "Object.isFrozen" | "Object.isSealed" | "Object.isExtensible" => self.integrity(&name, first),
                 "Object.hasOwn" => self.has_own(first, args.get(1).unwrap_or(&V::Undefined), Some(depth)).map(V::Bool),
+                "Object.defineProperty" | "Object.defineProperties" | "Object.getOwnPropertyDescriptor" | "Object.getOwnPropertyDescriptors" => self.descriptor_op(&name,first,&args,depth).await,
                 "Object" => self.object_construct(first),
+                "Object.create" | "Object.getPrototypeOf" => self.prototype_op(name == "Object.create",first,&args,depth).await,
                 "Object.is" => {
                     let other = args.get(1).unwrap_or(&V::Undefined);
                     Ok(V::Bool(match (&first, other) {
@@ -2668,9 +2805,9 @@ impl Engine {
                         (a, b) => equal(a, b),
                     }))
                 }
-                "Object.groupBy" | "Map.groupBy" | "Array.from" | "Uint8Array.from" => {
-                    let mut iteration = if matches!(name.as_str(), "Array.from" | "Uint8Array.from") {
-                        match array_callbacks::Iteration::from_source(self, args, depth, name == "Uint8Array.from")? {
+                n if crate::members::Wide::from_static(n).is_some() || matches!(n,"Object.groupBy" | "Map.groupBy" | "Array.from" | "Uint8Array.from") => {
+                    let mut iteration = if crate::members::Wide::from_static(&name).is_some() || matches!(name.as_str(), "Array.from" | "Uint8Array.from") {
+                        match array_callbacks::Iteration::from_source(self, args, depth, &name)? {
                             array_callbacks::ArrayFrom::Copy(value) => return Ok(value),
                             array_callbacks::ArrayFrom::Map(iteration) => iteration,
                         }
@@ -2699,10 +2836,11 @@ impl Engine {
                     }
                 }
                 "String.raw" => {
-                    let V::Object(template) = first else {
-                        return Err(fault("type", "String.raw requires a plain template object", usize::MAX, false));
+                    let raw = match first {
+                        V::Object(template) => self.state.lock().unwrap().objects[template].get("raw").cloned().unwrap_or(V::Undefined),
+                        V::Array(id) => self.template_raw(id)?,
+                        _ => return Err(fault("type", "String.raw requires a template object", usize::MAX, false)),
                     };
-                    let raw = self.state.lock().unwrap().objects[template].get("raw").cloned().unwrap_or(V::Undefined);
                     let literals = match raw {
                         V::Array(id) => self.array_snapshot(id)?,
                         V::Object(id) => array_callbacks::snapshot_array_like(self, id, depth)?,
@@ -2759,12 +2897,15 @@ impl Engine {
                 "BigInt" => self.bigint_call(first),
                 "structuredClone" => self.structured_clone(args.first(), depth),
                 "Boolean" => Ok(V::Bool(first.truthy())),
-                "TextEncoder" | "TextDecoder" | "Uint8Array" | "ArrayBuffer" => Err(fault("type", format!("{name} constructor cannot be invoked without 'new'"), usize::MAX, false)),
-                "ArrayBuffer.isView" => Ok(V::Bool(matches!(first, V::ByteCodec(id) if self.state.lock().unwrap().byte_codecs.bytes(id).is_some()))),
+                "Function" => self.function_type_error(function_surface::REJECTION),
+                n if n.strip_prefix("#fn:").is_some_and(function_surface::helper) => self.function_type_error(&format!("Function.prototype.{} called on incompatible receiver undefined.", &n[4..])),
+                n if crate::members::Wide::named(n).is_some() || matches!(n,"TextEncoder" | "TextDecoder" | "Uint8Array" | "ArrayBuffer") => Err(fault("type", format!("{name} constructor cannot be invoked without 'new'"), usize::MAX, false)),
+                "ArrayBuffer.isView" => Ok(V::Bool(matches!(first, V::ByteCodec(id) if self.state.lock().unwrap().byte_codecs.elements(id).is_some()))),
                 "Buffer" => self.buffer_static("Buffer.from", &args, depth),
                 "Buffer.fromHex" | "Buffer.fromBase64" => self.codec_from_text(if name == "Buffer.fromHex" { "Uint8Array.fromHex" } else { "Uint8Array.fromBase64" }, &first, args.get(1), depth),
                 "Buffer.byteLength" | "Buffer.isEncoding" | "Buffer.isBuffer" | "Buffer.from" | "Buffer.alloc" | "Buffer.of" | "Buffer.allocUnsafe" | "Buffer.allocUnsafeSlow" | "Buffer.copyBytesFrom" | "Buffer.concat" | "Buffer.compare" => self.buffer_static(&name, &args, depth),
                 "Uint8Array.fromHex" | "Uint8Array.fromBase64" => self.codec_from_text(&name, &first, args.get(1), depth),
+                n if n.strip_suffix(".of").and_then(crate::members::Wide::named).is_some() => self.wide_values(crate::members::Wide::named(n.trim_end_matches(".of")).unwrap(), &args, depth),
                 "Uint8Array.of" => self.codec_from_values(&args, depth),
                 "atob" | "btoa" => {
                     use base64::{alphabet, engine::{general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD}, DecodePaddingMode}, Engine as _};
@@ -2851,7 +2992,7 @@ impl Engine {
                     if name == "URL.canParse" { web_url::Operation::CanParse } else { web_url::Operation::Parse },
                     &first, args.get(1).unwrap_or(&V::Undefined), args.len(), depth,
                 ),
-                "Map" | "Set" => Err(fault("type", "Map and Set constructors require 'new'", usize::MAX, false)),
+                "Map" | "Set" | "WeakMap" | "WeakSet" => Err(fault("type", "Collection constructors require 'new'", usize::MAX, false)),
                 "Promise" => Err(fault("type", "Promise constructor cannot be invoked without 'new'", usize::MAX, false)),
                 "JSON.parse" => {
                     let mut iteration = match json_reviver::prepare(self, first, args.get(1), depth)? {
@@ -2879,70 +3020,7 @@ impl Engine {
                         }
                     }
                 }
-                "console.log" | "console.warn" | "console.error" | "console.info" => {
-                    let remaining = {
-                        let s = self.state.lock().unwrap();
-                        self.limits.max_log_bytes.saturating_sub(s.log_bytes)
-                    };
-                    if remaining == 0 {
-                        self.state.lock().unwrap().truncated = true;
-                        return Ok(V::Undefined);
-                    }
-                    let mut line = String::new();
-                    self.reserve(remaining.saturating_mul(3))?;
-                    for (i, v) in args.iter().enumerate() {
-                        if i > 0 && line.len() < remaining {
-                            line.push(' ');
-                        }
-                        let text = match v {
-                            V::Str(s) => {
-                                let mut end =
-                                    s.len().min(remaining.saturating_sub(line.len()));
-                                while !s.is_char_boundary(end) {
-                                    end -= 1;
-                                }
-                                if end < s.len() {
-                                    self.state.lock().unwrap().truncated = true;
-                                }
-                                s[..end].to_owned()
-                            }
-                            _ => {
-                                let j = self.json(v, depth + 1)?;
-                                match bounded_json(
-                                    &j,
-                                    remaining.saturating_sub(line.len()),
-                                ) {
-                                    Ok(b) => String::from_utf8(b).unwrap(),
-                                    Err(_) => {
-                                        self.state.lock().unwrap().truncated = true;
-                                        String::new()
-                                    }
-                                }
-                            }
-                        };
-                        let available = remaining.saturating_sub(line.len());
-                        let mut end = text.len().min(available);
-                        while !text.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        line.push_str(&text[..end]);
-                        if end < text.len() {
-                            self.state.lock().unwrap().truncated = true;
-                        }
-                    }
-                    let mut s = self.state.lock().unwrap();
-                    let available = self.limits.max_log_bytes.saturating_sub(s.log_bytes);
-                    if clip(&mut line, available) {
-                        s.truncated = true;
-                    }
-                    if !line.is_empty() {
-                        s.log_bytes += line.len();
-                        s.logs.push(line);
-                    } else if available == 0 {
-                        s.truncated = true;
-                    }
-                    Ok(V::Undefined)
-                }
+                n if n.starts_with("console.") => self.console(&n[8..], &args, depth),
                 "Object.assign" => {
                     let V::Object(target) = first else {
                         return Err(fault("type", "Object.assign requires a plain object target", usize::MAX, false));
@@ -2950,9 +3028,9 @@ impl Engine {
                     for source in args.into_iter().skip(1) {
                         self.checkpoint(0, depth).await?;
                         match source {
-                            V::Object(id) if id == target => {},
                             V::Object(id) => {
                                 for (key, value) in self.object_snapshot(id)? {
+                                    if !self.state.lock().unwrap().enumerable(id,&key) { continue; }
                                     self.checkpoint(0, depth).await?;
                                     if blocked(&key) {
                                         return Err(fault("security", "Object.assign cannot copy a prototype key", usize::MAX, false));
@@ -2970,6 +3048,7 @@ impl Engine {
                             V::Array(id) => {
                                 for (index, value) in self.array_snapshot(id)?.into_iter().enumerate() {
                                     self.checkpoint(0, depth).await?;
+                                    if self.state.lock().unwrap().hole(id, index) { continue; }
                                     self.mutate(Mutation::Object(target, index.to_string(), value))?;
                                 }
                             }
@@ -2979,14 +3058,33 @@ impl Engine {
                     }
                     Ok(V::Object(target))
                 }
+                "Object.getOwnPropertySymbols" => {
+                    let mut symbols = Vec::new();
+                    match first {
+                        V::Object(id) | V::GetterRecord(id) => {
+                            let state = self.state.lock().unwrap();
+                            if let Some(slot) = state.iterator_methods.get(&id) { symbols.push((slot.id, V::IteratorSymbol)); }
+                            if let Some(slot) = state.async_iterator_methods.get(&id) { symbols.push((slot.id, V::AsyncIteratorSymbol)); }
+                            symbols.sort_by_key(|(order, _)| *order);
+                        }
+                        V::Undefined | V::Null => return Err(fault("type", "Cannot enumerate symbol keys of null or undefined", usize::MAX, false)),
+                        V::ToolNamespace(_) | V::Tool(_) => return Err(fault("security", "Cannot reflect on tool capabilities", usize::MAX, false)),
+                        _ => (),
+                    }
+                    self.array(symbols.into_iter().map(|(_, value)| value).collect())
+                }
                 "Object.getOwnPropertyNames" => {
                     let (len, length_property) = match first {
-                        V::Array(id) => (self.state.lock().unwrap().arrays[id].len(), true),
+                        V::Array(_) => {
+                            let mut keys = self.own_key_snapshot(first, 0, depth)?;
+                            keys.push(self.string("length".into())?);
+                            return self.array(keys);
+                        }
                         V::Str(text) => {
                             self.charge_steps(&mut self.state.lock().unwrap(), 0, depth, text.len() as u64)?;
                             (text.encode_utf16().count(), true)
                         }
-                        V::Object(id) => {
+                        V::Object(id) | V::GetterRecord(id) => {
                             let mut state = self.state.lock().unwrap();
                             let record = &state.objects[id];
                             let count = record.len();
@@ -3011,6 +3109,17 @@ impl Engine {
                     self.array(keys)
                 }
                 "Object.keys" | "Object.values" | "Object.entries" => {
+                    if let V::GetterRecord(id) = first {
+                        let mut out = Vec::new();
+                        for key in self.object_snapshot(id)?.into_keys() {
+                            self.step(0,depth)?;
+                            if !self.state.lock().unwrap().enumerable(id,&key) { continue; }
+                            if name == "Object.keys" { out.push(self.string(key)?); continue; }
+                            let Some(value) = self.descriptor_field(&first,&key,true,depth).await? else {continue};
+                            out.push(if name == "Object.values" {value} else {self.array(vec![self.string(key)?,value])?});
+                        }
+                        return self.array(out);
+                    }
                     if matches!(first, V::ScriptError(_)) { return self.array(Vec::new()); }
                     if let V::Str(text) = &first {
                         self.charge_steps(&mut self.state.lock().unwrap(), 0, depth, text.len() as u64)?;
@@ -3033,13 +3142,12 @@ impl Engine {
                     }
                     if let V::Array(id) = first {
                         let items = self.array_snapshot(id)?;
-                        if name == "Object.values" {
-                            return self.array(items);
-                        }
                         self.reserve(items.len().saturating_mul(64))?;
                         let mut out = Vec::with_capacity(items.len());
                         for (index, item) in items.into_iter().enumerate() {
                             self.checkpoint(0, depth).await?;
+                            if self.state.lock().unwrap().hole(id, index) { continue; }
+                            if name == "Object.values" { out.push(item); continue; }
                             let key = self.string(index.to_string())?;
                             out.push(if name == "Object.keys" { key } else { self.array(vec![key, item])? });
                         }
@@ -3053,7 +3161,8 @@ impl Engine {
                             false,
                         ));
                     };
-                    let o = self.object_snapshot(o)?;
+                    let id = o;
+                    let o = self.object_snapshot(id)?;
                     self.reserve(
                         o.len()
                             .saturating_mul(128)
@@ -3062,6 +3171,7 @@ impl Engine {
                     let mut out = Vec::with_capacity(o.len());
                     for (k, v) in o.iter() {
                         self.step(0, depth)?;
+                        if !self.state.lock().unwrap().enumerable(id,k) { continue; }
                         out.push(match name.as_str() {
                             "Object.keys" => self.string(k.clone())?,
                             "Object.values" => v.clone(),
@@ -3330,7 +3440,14 @@ impl Engine {
                 "Array.isArray" => Ok(V::Bool(matches!(first, V::Array(_)))),
                 "Array" => self.array_construct(args, depth),
                 "Array.of" => self.array(args),
-                "Array.fromAsync" => scheduler::from_async(self, args, depth, native),
+                "Array.fromAsync" => {
+                    if let Some(f) = array_from_async::script_consumer(self,&args) {
+                        if native { return scheduler::start(self,f,0,args,depth,&PauseHandle::default()).await; }
+                        let runner = self.clone();
+                        return self.spawn(async move { runner.function(f,0,args,depth+1).await });
+                    }
+                    scheduler::from_async(self,args,depth,native)
+                }
                 "Number.isInteger" => Ok(V::Bool(
                     matches!(first,V::Num(n) if n.is_finite() && n.fract()==0.0),
                 )),
@@ -3611,14 +3728,27 @@ impl Engine {
             self.step(0, depth)?;
             let first = args.first().cloned().unwrap_or(V::Undefined);
             match receiver {
+                V::Num(_) | V::BigInt(_) if name == "toLocaleString" => self.number_locale(&receiver, &args, depth).await,
                 V::Num(value) if name == "toFixed" => self.number_to_fixed(value, &first, depth),
                 V::Num(value) if name == "toString" => self.number_to_string(value, &first, depth),
                 V::Num(value) if matches!(name.as_str(), "toExponential" | "toPrecision") =>
                     self.number_significant(value, &first, name == "toExponential", depth),
                 V::Num(value) if name == "valueOf" => Ok(V::Num(value)),
+                V::Bool(value) if name == "valueOf" => Ok(V::Bool(value)),
+                V::Bool(value) if name == "toString" => self.string(value.to_string()),
                 V::BigInt(big) => self.bigint_method(big, &name, &first, depth),
+                V::Date(date) if matches!(name.as_str(), "toLocaleString" | "toLocaleDateString" | "toLocaleTimeString") => self.date_locale(date, &name, &args, depth).await,
                 V::Date(date) => self.date_method(date, &name, &args, depth),
+                V::Array(id) if name == "toLocaleString" => self.array_locale(id, &args, depth).await,
                 V::ScriptError(id) if name == "toString" => self.string(self.error_text(id)?),
+                V::ByteCodec(id) if self.uint8_iteration(id, &name, args.first()) => {
+                    let mut iteration = array_callbacks::Iteration::uint8(self, id, &name, &args, depth)?;
+                    while let Some(args) = iteration.next_args(self, depth).await? {
+                        let value = self.call(iteration.callback.clone(), args, depth + 1).await?;
+                        if let Some(done) = iteration.accept(self, value, depth)? { return Ok(done); }
+                    }
+                    iteration.finish(self, depth)
+                }
                 V::ByteCodec(id) if name == "toSorted" && !matches!(first, V::Undefined) => {
                     let mut iteration = array_callbacks::Iteration::sort_bytes(self, id, first, depth)?;
                     while let Some(args) = iteration.next_args(self, depth).await? {
@@ -3627,6 +3757,13 @@ impl Engine {
                     }
                     iteration.finish(self, depth)
                 }
+                V::ByteCodec(id) if name == "set" && matches!(first, V::Generator(_)) && self.state.lock().unwrap().byte_codecs.is_uint8(id) => {
+                    let offset = args.get(1).cloned().unwrap_or(V::Undefined);
+                    self.builtin_number(&offset, depth)?;
+                    let values = self.call(V::Builtin("Array.from".into()), vec![first], depth).await?;
+                    self.codec_method(id, "set", &[values, offset], depth)
+                }
+                V::ByteCodec(id) if name == "set" && matches!(first, V::Generator(_)) => self.wide_set_generator(id, &args, depth).await,
                 V::ByteCodec(id) => self.codec_method(id, &name, &args, depth),
                 V::ArrayBuffer(id) if name == "slice" => self.buffer_slice(id, &args, depth),
                 V::Url(id) if crate::members::url_method(&name) => Ok(V::Str(Arc::new(self.url_href(id)?))),
@@ -3646,6 +3783,7 @@ impl Engine {
                         let old_len = array.len();
                         let range = splice_range(&args, old_len)?;
                         let insert_len = args.len().saturating_sub(2);
+                        state.check_array_method(array_id, Some(insert_len as i64 - range.len() as i64))?;
                         let new_len = (old_len - range.len()).checked_add(insert_len)
                             .filter(|len| (*len as f64) <= MAX_SAFE_INTEGER)
                             .ok_or_else(|| fault("limit", "Array length overflow", usize::MAX, true))?;
@@ -3660,18 +3798,29 @@ impl Engine {
                         let array = &mut state.arrays[array_id];
                         array.try_reserve_exact(new_len.saturating_sub(old_len))
                             .map_err(|_| fault("limit", "Array capacity allocation failed", usize::MAX, true))?;
-                        let removed = array.splice(range, replacement).collect();
+                        let removed = array.splice(range.clone(), replacement).collect();
                         let result = state.arrays.len();
+                        if let Some(mask) = state.holes.get_mut(&array_id) {
+                            let removed = mask.splice(range, std::iter::repeat_n(false, insert_len)).collect();
+                            state.holes.insert(result, removed);
+                        }
                         state.arrays.push(removed);
                         return Ok(V::Array(result));
                     }
                     if name == "pop" {
-                        return Ok(self.state.lock().unwrap().arrays[array_id].pop().unwrap_or(V::Undefined));
+                        let mut s = self.state.lock().unwrap();
+                        s.check_array_method(array_id, Some(-1))?;
+                        if let Some(mask) = s.holes.get_mut(&array_id) { mask.pop(); }
+                        return Ok(s.arrays[array_id].pop().unwrap_or(V::Undefined));
                     }
                     if matches!(name.as_str(), "shift" | "reverse") {
                         let mut state = self.state.lock().unwrap();
                         let len = state.arrays[array_id].len();
+                        if len > 1 || name == "shift" { state.check_array_method(array_id, (name == "shift").then_some(-1))?; }
                         self.charge_steps(&mut state, 0, depth, len as u64)?;
+                        if let Some(mask) = state.holes.get_mut(&array_id) {
+                            if name == "reverse" { mask.reverse(); } else if len != 0 { mask.remove(0); }
+                        }
                         let array = &mut state.arrays[array_id];
                         return Ok(if name == "reverse" {
                             array.reverse();
@@ -3695,6 +3844,7 @@ impl Engine {
                     }
                     if matches!(name.as_str(), "fill" | "copyWithin") {
                         let mut state = self.state.lock().unwrap();
+                        state.check_array_method(array_id, None)?;
                         let len = state.arrays[array_id].len();
                         let bound = |arg: usize, default: usize| -> R<usize> {
                             match args.get(arg) {
@@ -3711,6 +3861,7 @@ impl Engine {
                             let mutation = Mutation::FillArray(array_id, start..end, first);
                             self.validate_mutation(&mut state, &mutation)?;
                             let Mutation::FillArray(_, range, value) = mutation else { unreachable!() };
+                            if let Some(mask) = state.holes.get_mut(&array_id) { mask[range.clone()].fill(false); }
                             state.arrays[array_id][range].fill(value);
                         } else if name == "copyWithin" {
                             let target = bound(0, 0)?;
@@ -3720,11 +3871,18 @@ impl Engine {
                                 let bytes = state.arrays[array_id][start..start + count].iter()
                                     .map(literal_spread::owned_clone_bytes).fold(0usize, usize::saturating_add);
                                 self.admit(&mut state, bytes)?;
-                                let array = &mut state.arrays[array_id];
+                                let slow = state.holes.get(&array_id).is_some_and(|m| m[start..start+count].contains(&true));
                                 // Copy backwards for rightward moves so overlapping reads see the original values.
                                 for i in 0..count {
-                                    let i = if target > start { count - i - 1 } else { i };
-                                    array[target + i] = array[start + i].clone();
+                                    let i = if target > start && target < start+count { count - i - 1 } else { i };
+                                    let hole = state.hole(array_id,start+i);
+                                    if slow {
+                                        let present = !state.hole(array_id,target+i);
+                                        if hole && present { state.check_delete("array", array_id, &(target+i).to_string())?; }
+                                        if !hole { state.check_write("array", array_id, &(target+i).to_string(), present)?; }
+                                    }
+                                    if let Some(mask) = state.holes.get_mut(&array_id) { mask[target+i] = hole; }
+                                    state.arrays[array_id][target+i] = state.arrays[array_id][start+i].clone();
                                 }
                             }
                         }
@@ -3732,6 +3890,7 @@ impl Engine {
                     }
                     if matches!(name.as_str(), "push" | "unshift") {
                         if args.is_empty() {
+                            self.state.lock().unwrap().check_array_method(array_id, Some(0))?;
                             return Ok(V::Num(
                                 self.state.lock().unwrap().arrays[array_id].len() as f64,
                             ));
@@ -3761,7 +3920,9 @@ impl Engine {
                                 a.len(),
                                 a.len(),
                             )?;
-                            self.array(a[start..end.max(start)].to_vec())
+                            let range = start..end.max(start);
+                            let mask = self.state.lock().unwrap().holes.get(&array_id).map(|m| m[range.clone()].to_vec()).unwrap_or_default();
+                            self.masked_array(a[range].to_vec(), mask)
                         }
                         "includes" | "indexOf" | "lastIndexOf" => {
                             let reverse = name == "lastIndexOf";
@@ -3783,6 +3944,7 @@ impl Engine {
                                 for j in 0..count {
                                     self.checkpoint(0, depth).await?;
                                     let i = if reverse { count - j - 1 } else { len - count + j };
+                                    if name != "includes" && self.state.lock().unwrap().hole(array_id, i) { continue; }
                                     if equal(&a[i], &first)
                                         || (name == "includes" && matches!((&a[i], &first), (V::Num(a), V::Num(b)) if a.is_nan() && b.is_nan()))
                                     {
@@ -3844,38 +4006,45 @@ impl Engine {
                             self.string(out)
                         }
                         "concat" => {
+                            let mut mask = self.state.lock().unwrap().holes.get(&array_id).cloned().unwrap_or_default();
                             let mut out = a.clone();
                             for v in args {
                                 self.step(0, depth)?;
                                 if let V::Array(id) = v {
                                     let a = self.array_snapshot(id)?;
                                     self.reserve(a.len().saturating_mul(64))?;
+                                    if let Some(other) = self.state.lock().unwrap().holes.get(&id) {
+                                        mask.resize(out.len(), false);
+                                        mask.extend_from_slice(other);
+                                    }
                                     out.extend(a.iter().cloned());
                                 } else {
                                     self.reserve(64)?;
                                     out.push(v);
                                 }
                             }
-                            self.array(out)
+                            if !mask.is_empty() { mask.resize(out.len(), false); }
+                            self.masked_array(out, mask)
                         }
                         "flat" => {
                             let levels = if matches!(first, V::Undefined) { 1 } else {
                                 array_offset(&first)?.clamp(0.0, self.limits.max_depth as f64) as usize
                             };
                             self.reserve(64)?;
-                            let mut stack = vec![(levels, a.into_iter())];
+                            let mut stack = vec![(levels, array_id, a.into_iter().enumerate())];
                             let mut out = Vec::new();
-                            while let Some((levels, items)) = stack.last_mut() {
+                            while let Some((levels, source, items)) = stack.last_mut() {
                                 let levels = *levels;
-                                let Some(value) = items.next() else {
+                                let Some((index, value)) = items.next() else {
                                     stack.pop();
                                     continue;
                                 };
                                 self.checkpoint(0, depth).await?;
+                                if self.state.lock().unwrap().hole(*source, index) { continue; }
                                 match value {
                                     V::Array(id) if levels > 0 => {
                                         self.reserve(64)?;
-                                        stack.push((levels - 1, self.array_snapshot(id)?.into_iter()));
+                                        stack.push((levels - 1, id, self.array_snapshot(id)?.into_iter().enumerate()));
                                     }
                                     value => {
                                         self.reserve(64)?;
@@ -4344,6 +4513,11 @@ fn validate_graph(
                 };
                 validate_graph(engine, state, v, mutation, depth + 1, path, used)?;
             }
+            if let Some(Mutation::Array(target, index, value)) = mutation {
+                if target == id && *index >= state.arrays[*id].len() {
+                    validate_graph(engine, state, value, mutation, depth + 1, path, used)?;
+                }
+            }
             if let Some(Mutation::ExtendArray(target, items, _) | Mutation::SpliceArray(target, _, items)) = mutation {
                 if target == id {
                     for value in items {
@@ -4399,7 +4573,7 @@ fn clip(s: &mut String, limit: usize) -> bool {
 }
 fn equal(a: &V, b: &V) -> bool {
     match (a, b) {
-        (V::IteratorSymbol, V::IteratorSymbol) => true,
+        (V::IteratorSymbol, V::IteratorSymbol) | (V::AsyncIteratorSymbol, V::AsyncIteratorSymbol) => true,
         (V::Builtin(a), V::Builtin(b)) => a == b,
         (V::Undefined, V::Undefined) | (V::Null, V::Null) => true,
         (V::Bool(a), V::Bool(b)) => a == b,
@@ -4632,13 +4806,19 @@ pub(crate) async fn execute_with_input(
     limits: Limits,
     cancel: Arc<AtomicBool>,
 ) -> ExecutionResult {
-    execute_inner(code, input, host, limits, cancel, None, None).await
+    execute_inner(ProgramInput::Source(code), input, host, limits, cancel, None, None).await
+}
+
+pub(crate) enum ProgramInput<'a> { Source(&'a str), Compiled(&'a CompiledProgram) }
+
+pub(crate) async fn execute_program(program: &CompiledProgram, input: Option<&Value>, host: Arc<dyn ToolHost>, limits: Limits, cancel: Arc<AtomicBool>) -> ExecutionResult {
+    execute_inner(ProgramInput::Compiled(program), input, host, limits, cancel, None, None).await
 }
 
 pub(crate) use checkpoint::{resume, start, validate_checkpoint};
 
 async fn execute_inner(
-    code: &str,
+    program: ProgramInput<'_>,
     input: Option<&Value>,
     host: Arc<dyn ToolHost>,
     mut limits: Limits,
@@ -4655,6 +4835,7 @@ async fn execute_inner(
         truncated: false,
         warnings: Vec::new(),
     };
+    let code = match program { ProgramInput::Source(s) => s, ProgramInput::Compiled(p) => p.source() };
     if cancel.load(Ordering::Relaxed) {
         result.error = Some(lower::diagnostic(
             code,
@@ -4665,12 +4846,18 @@ async fn execute_inner(
         return result;
     }
     let start = Instant::now();
-    let (body, preflight_bytes, getter_defs, computed_methods, class_defs) = match lower::parse(code, &limits) {
-        Ok(b) => b,
-        Err(e) => {
-            result.error = Some(e);
-            return result;
-        }
+    let owned;
+    let program = match program {
+        ProgramInput::Compiled(p) => p,
+        ProgramInput::Source(s) => match lower::parse(s, &limits) {
+            Ok(p) => { owned = p; &owned }
+            Err(e) => { result.error = Some(e); return result; }
+        },
+    };
+    let body = &program.body;
+    let preflight_bytes = match program.preflight(&limits) {
+        Ok(n) => n,
+        Err(e) => { result.error = Some(e); return result; }
     };
     if limits.concurrency == 0 || limits.max_depth == 0 {
         result.error = Some(lower::diagnostic(
@@ -4725,7 +4912,7 @@ async fn execute_inner(
         saved.as_ref().and_then(|saved| saved.run_id).unwrap_or_else(uuid::Uuid::new_v4)
     });
     let (state, host_workers) = if let Some(mut saved) = saved {
-        if !saved.compatible(&catalog, &limits, &body, &getter_defs, &computed_methods, &class_defs) {
+        if !saved.compatible(&catalog, &limits, body, &program.getters, &program.methods, &program.classes) {
             result.error = Some(lower::diagnostic(
                 code,
                 0,
@@ -4745,9 +4932,15 @@ async fn execute_inner(
             function_ids: 0,
             byte_codecs: byte_codec::Heap::default(),
             arrays: Vec::new(),
+            holes: Default::default(),
+            template_sites: Default::default(),
+            integrity: Default::default(),
+            attributes: Default::default(),
+            prototypes: Default::default(),
             objects: Vec::new(),
             getters: Default::default(),
             iterator_methods: Default::default(),
+            async_iterator_methods: Default::default(),
             caught_errors: std::collections::BTreeSet::new(),
             script_errors: Vec::new(),
             envs: vec![Env {
@@ -4759,6 +4952,7 @@ async fn execute_inner(
             allocated: catalog_bytes.unwrap() + code.len().saturating_mul(64) + preflight_bytes,
             logs: Vec::new(),
             log_bytes: 0,
+            console: Default::default(),
             records: Vec::new(),
             promises: Vec::new(),
             generators: Vec::new(),
@@ -4785,9 +4979,9 @@ async fn execute_inner(
     }
     let deadline = start.checked_add(limits.wall_clock).unwrap_or(start);
     let engine = Engine {
-        class_defs: Arc::new(class_defs),
-        computed_methods: Arc::new(computed_methods),
-        source: Arc::from(code),
+        class_defs: program.classes.clone(),
+        computed_methods: program.methods.clone(),
+        source: program.source.clone(),
         state: state.clone(),
         host,
         catalog: Arc::new(catalog),
@@ -4812,13 +5006,13 @@ async fn execute_inner(
             engine.bind(0, "input", input, true)?;
         }
         let flow = if let Some((output, value, pause)) = suspended {
-            let flow = continuation::run(&engine, &body, next, frames, value, pause, output).await?;
+            let flow = continuation::run(&engine, body, next, frames, value, pause, output).await?;
             if output.is_some() {
                 return Ok(Value::Null);
             }
             flow
         } else {
-            engine.list(&body, 0, 0).await?
+            engine.list(body, 0, 0).await?
         };
         finish(&engine, flow)
     };

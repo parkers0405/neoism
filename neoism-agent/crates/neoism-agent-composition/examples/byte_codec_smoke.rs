@@ -46,6 +46,15 @@ fn corrupt_id(value: &mut Value, tag: &str, id: usize) -> bool {
     }
 }
 
+fn wrong_view(value: &mut Value) -> bool {
+    match value {
+        Value::Object(o) if o.contains_key("byte_walk") => { o.insert("byte_walk".into(),json!(usize::MAX)); true }
+        Value::Object(o) => o.values_mut().any(wrong_view),
+        Value::Array(a) => a.iter_mut().any(wrong_view),
+        _ => false,
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let limits = Limits::default();
@@ -78,6 +87,7 @@ async fn main() {
         "errors": [true, true, true]
     });
     for (file, source, expected) in [
+        ("uint8_instance.js", include_str!("fixtures/uint8_instance.js"), json!(["01010203",true,[0,1,2,3],"02060101","0307","03070202",[3,8,4,5],[true,true,3,7,2,3],[3722,2273],true,"07030202",[{"read":2,"written":1},{"read":0,"written":0},{"read":6,"written":1},{"read":4,"written":3}],4,"5aaaff090763",["01",true,true,true,true,10,"0901","01fe"]])),
         ("byte_codec_smoke.js", include_str!("fixtures/byte_codec_smoke.js"), expected),
         ("buffer_operations.js", include_str!("fixtures/buffer_operations.js"), operations),
     ] {
@@ -94,6 +104,28 @@ async fn main() {
         assert_eq!(serde_json::from_str::<Value>(data).unwrap(), expected);
         println!("PsychoScript 0.1.3 matched {file}");
     }
+
+    let walk = r#"
+        const b = Uint8Array.of(90,3,2,1,99), a = b.subarray(1,-1);
+        const view = a, set = a.setFromHex;
+        let calls = 0;
+        const result = view.map((v,i,view) => {
+            calls++;
+            if (i === 1) { view[2] = 8; suspend(); }
+            return v+1;
+        });
+        let detached = false;
+        try { set('ff'); } catch(e) { detached = true; }
+        const count = a.setFromHex('0a');
+        return [result.toHex(), b.toHex(), calls, count, detached];
+    "#;
+    let host = Arc::new(Host);
+    let DurableOutcome::Suspended(saved) = start_durable(walk, host.clone(), limits.clone(), cancel()).await else { panic!("expected map callback pause"); };
+    validate_checkpoint(&saved, &host.catalog(), &limits).unwrap();
+    let mut bad: Value = serde_json::from_slice(&saved).unwrap();
+    assert!(wrong_view(&mut bad));
+    assert!(validate_checkpoint(&serde_json::to_vec(&bad).unwrap(), &host.catalog(), &limits).is_err());
+    expect(finished(resume_durable_with_value(&saved,&Value::Null,host,limits.clone(),cancel()).await), &json!(["040309","5a0a020863",3,{"read":2,"written":1},true]));
 
     let script = r#"
         const enc = new TextEncoder(), dec = new TextDecoder(undefined, {fatal: true});
@@ -156,16 +188,18 @@ async fn main() {
         });
         return [Array.from(sorted), Array.from(original), comparisons];
     "#;
+    for (sort, original) in [(sort.to_owned(), json!([4, 1, 250, 4, 7])), (sort.replace("toSorted", "sort"), json!([250, 7, 4, 4, 1]))] {
     let host = Arc::new(Host);
     let ordinary = execute(&sort.replace("PAUSE", "void 0"), host.clone(), limits.clone(), cancel()).await;
     assert!(ordinary.ok, "{:?}", ordinary.error);
     assert_eq!(ordinary.value[0], json!([250, 7, 4, 4, 1]));
-    assert_eq!(ordinary.value[1], json!([4, 1, 250, 4, 7]));
+    assert_eq!(ordinary.value[1], original);
     let DurableOutcome::Suspended(checkpoint) = start_durable(&sort.replace("PAUSE", "suspend()"), host.clone(), limits.clone(), cancel()).await else {
         panic!("expected a suspended byte comparison");
     };
     validate_checkpoint(&checkpoint, &host.catalog(), &limits).unwrap();
     expect(finished(resume_durable_with_value(&checkpoint, &Value::Null, host, limits.clone(), cancel()).await), &ordinary.value);
+    }
 
     let stream = r#"
         const dst = Uint8Array.of(0, 0, 0, 0, 99), alias = dst;

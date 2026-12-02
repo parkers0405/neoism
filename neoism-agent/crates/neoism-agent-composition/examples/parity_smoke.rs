@@ -257,10 +257,8 @@ async fn main() {
         const Pattern = RegExp;
         const matched = new Pattern('^a$', suspend()).test('A');
         const stack = [5];
-        let stale = false;
-        try { stack[0] = (stack.pop(), suspend()); }
-        catch (error) { stale = error.kind === 'unsupported'; }
-        return [reduced, found, trace, visits, old, data.word, generated, pulls, g.next().done, wrapped, matched, stale, stack.length];
+        stack[0] = (stack.pop(), suspend());
+        return [reduced, found, trace, visits, old, data.word, generated, pulls, g.next().done, wrapped, matched, stack];
     "#;
     let mut outcome = start_durable(source, host.clone(), limits.clone(), cancel.clone()).await;
     for input in [json!(7), json!(true), json!("word"), json!("resumed"), json!(21), json!("i"), json!(6)] {
@@ -273,7 +271,7 @@ async fn main() {
         panic!("unexpected pause");
     };
     assert!(result.ok, "{:?}", result.error);
-    assert_eq!(result.value, json!([13, 1, [2, 1, 0, 2, 1], ["a", "key", "b", "wrapped"], 10, 11, [1, "resumed", 2], 2, true, 21, true, true, 0]));
+    assert_eq!(result.value, json!([13, 1, [2, 1, 0, 2, 1], ["a", "key", "b", "wrapped"], 10, 11, [1, "resumed", 2], 2, true, 21, true, [6]]));
 
     let sorting = r#"
         const values = [2, 1];

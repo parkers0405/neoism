@@ -409,11 +409,12 @@ impl<'a> Walk<'a> {
 
 fn valid_member_reference(reference: &Reference, state: &State) -> bool {
     match reference {
-        Reference::Array(id, index) => *id < state.arrays.len() && (*index as f64) < MAX_SAFE_INTEGER,
+        Reference::ArrayLength(id) => *id < state.arrays.len(),
+        Reference::Array(id, index) => *id < state.arrays.len() && *index < u32::MAX as usize,
         Reference::Object(id, key) => state.objects.get(*id).is_some() && !blocked(key) && key.len() <= state.allocated,
         Reference::UrlProperty(id, key) => state.urls.contains(*id) && crate::members::url_setter(key),
         Reference::RegExpIndex(id) => state.regex.contains(*id),
-        Reference::ByteIndex(id, _) => state.byte_codecs.bytes(*id).is_some(),
+        Reference::ByteIndex(id, _) => state.byte_codecs.elements(*id).is_some(),
         Reference::Binding(..) => false,
     }
 }
@@ -462,7 +463,7 @@ fn object_rest<'a>(
             }
         }
         engine.admit(&mut state, bytes)?;
-        state.objects[id].iter().filter(|(key, _)| !excluded.contains(key.as_str()))
+        state.objects[id].iter().filter(|(key, _)| state.enumerable(id,key) && !excluded.contains(key.as_str()))
             .map(|(key, value)| (key.clone(), value.clone())).collect()
     };
     engine.object(values)

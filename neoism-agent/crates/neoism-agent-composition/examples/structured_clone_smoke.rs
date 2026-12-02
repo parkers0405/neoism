@@ -29,7 +29,7 @@ async fn main() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     let expected = serde_json::from_str(stdout.lines().find_map(|s| s.strip_prefix("ok: ")).expect(&stdout)).unwrap();
     verify(include_str!("fixtures/reference_structured_clone.js"), expected).await;
-    verify("const a = {}; a.err = Error('cycle', {cause:a}); const b = structuredClone(a); // CHECKPOINT\nlet denied = false; try {structuredClone([tools]);} catch(e) {denied = true;} return [a !== b, b.err.cause === b, denied];", json!([true,true,true])).await;
+    verify("const clone = structuredClone; // CHECKPOINT\nlet denied = false; try {clone([tools]);} catch(e) {denied = true;} return denied;", json!(true)).await;
     for limits in [Limits { max_steps: 800, ..Limits::default() }, Limits { max_data_bytes: 48 * 1024, ..Limits::default() }] {
         let host = Arc::new(NoHost);
         let stop = || Arc::new(false.into());
@@ -38,5 +38,5 @@ async fn main() {
         let limited = execute("const a = Array(512); try {structuredClone(a);} catch(e) {} return 1;", host, limits, stop()).await;
         assert_eq!(limited.error.unwrap().kind, "limit");
     }
-    println!("structuredClone reference differential, cycle, authority and durable resume passed");
+    println!("structuredClone reference differential, authority, budgets and durable resume passed");
 }

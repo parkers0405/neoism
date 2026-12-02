@@ -30,7 +30,7 @@ async fn main() {
     };
     validate_checkpoint(&bytes, &host.catalog(), &limits).unwrap();
     let saved: Value = serde_json::from_slice(&bytes).unwrap();
-    for (ptr, value) in [("/heap/script_errors/0/name", json!("FakeError")), ("/heap/script_errors/1/errors", json!(99999)), ("/heap/script_errors/1/cause", json!({"ScriptError":99999})), ("/format", json!(saved["format"].as_str().unwrap().replace("+errors", "")))] {
+    for (ptr, value) in [("/heap/script_errors/0/name", json!("FakeError")), ("/heap/script_errors/1/errors", json!(99999)), ("/heap/script_errors/1/cause", json!({"ScriptError":99999})), ("/heap/script_errors/1/cause", json!({"ScriptError":1})), ("/format", json!(saved["format"].as_str().unwrap().replace("+errors", "")))] {
         let mut forged = saved.clone();
         *forged.pointer_mut(ptr).unwrap() = value;
         assert!(validate_checkpoint(&serde_json::to_vec(&forged).unwrap(), &host.catalog(), &limits).is_err(), "{ptr}");
@@ -43,6 +43,8 @@ async fn main() {
     }
     let r = execute("try { Error()['con'+'structor']; } catch (e) {return [e.kind, Error.isError(e)];}", host.clone(), limits.clone(), stop()).await;
     assert_eq!(r.value, json!(["security",false]), "{:?}", r.error);
+    let r = execute("try {AggregateError({});} catch (e) {return [e.kind, Error.isError(e)];}", host.clone(), limits.clone(), stop()).await;
+    assert_eq!(r.value, json!(["type",false]), "{:?}", r.error);
     let r = execute("try {while(true) {Error();}} catch (e) {return true;}", host, Limits { max_steps: 1000, ..limits }, stop()).await;
     assert_eq!(r.error.unwrap().kind, "limit");
     println!("Error family differential, durable identity and boundary checks passed");

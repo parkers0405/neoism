@@ -5,6 +5,9 @@ use base64::{alphabet, engine::{general_purpose::{GeneralPurpose, GeneralPurpose
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 mod node_buffer;
+mod uint8;
+mod wide;
+use crate::members::Wide;
 
 pub(super) const MAX_BYTES: usize = 16 * 1024;
 const MAX_ENCODED_BYTES: usize = 2 * MAX_BYTES;
@@ -19,14 +22,25 @@ enum Entry {
     // Always flattened to an earlier owned Bytes entry, never another view.
     View { owner: usize, start: usize, len: usize },
     BufferView { owner: usize, start: usize, len: usize },
+    WideView { kind: Wide, owner: usize, start: usize, len: usize },
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(super) struct Heap(Vec<Entry>);
+impl Heap {
+    pub(super) fn is_uint8(&self, id: usize) -> bool {
+        matches!(self.0.get(id), Some(Entry::Bytes(_) | Entry::View { .. }))
+    }
+    pub(super) fn integrity_id(&self, id: usize, buffer: bool) -> bool {
+        self.0.get(id).is_some_and(|entry| !buffer || matches!(entry, Entry::Bytes(_)))
+    }
+}
 
 impl Entry {
     fn has_method(&self, name: &str) -> bool {
+        if matches!(self, Self::Bytes(_) | Self::View { .. }) && (crate::members::uint8_bulk(name) || crate::members::uint8_walk(name)) { return true; }
+        if matches!(self, Self::WideView { .. }) { return Wide::method(name); }
         if matches!(self, Self::BufferView { .. }) {
             if crate::members::buffer_extra(name) { return true; }
             return matches!(name, "at" | "slice" | "subarray" | "keys" | "values" | "entries" | "join" | "toString" | "toHex" | "toBase64" | "equals" | "toJSON" | "toSorted" | "with" | "toReversed");
@@ -41,7 +55,8 @@ impl Heap {
     fn window(&self, id: usize) -> Option<(usize, std::ops::Range<usize>)> {
         match self.0.get(id)? {
             Entry::Bytes(bytes) => Some((id, 0..bytes.len())),
-            Entry::View { owner, start, len } | Entry::BufferView { owner, start, len } if *owner < id => {
+            Entry::WideView { kind, start, len, .. } if start % kind.size() != 0 || len % kind.size() != 0 => None,
+            Entry::View { owner, start, len } | Entry::WideView {owner, start, len, ..} | Entry::BufferView { owner, start, len } if *owner < id => {
                 let Entry::Bytes(bytes) = self.0.get(*owner)? else { return None };
                 let end = start.checked_add(*len)?;
                 (end <= bytes.len()).then_some((*owner, *start..end))
@@ -51,6 +66,11 @@ impl Heap {
     }
 
     pub(super) fn bytes(&self, id: usize) -> Option<&[u8]> {
+        if self.wide(id).is_some() { return None; }
+        self.raw(id)
+    }
+
+    fn raw(&self, id: usize) -> Option<&[u8]> {
         let (owner, range) = self.window(id)?;
         let Entry::Bytes(bytes) = &self.0[owner] else { unreachable!() };
         Some(&bytes[range])
@@ -68,6 +88,7 @@ impl Heap {
 #[derive(Default)]
 pub(super) struct SavedLinks {
     highest: Option<usize>,
+    uint8: BTreeSet<usize>,
     bytes: BTreeSet<usize>,
     buffers: BTreeSet<usize>,
     methods: BTreeSet<(usize, String)>,
@@ -91,11 +112,12 @@ impl SavedLinks {
         let Some(heap) = heap else { return self.highest.is_none() };
         !heap.is_empty() && allocated <= limit
             && self.highest.is_none_or(|id| id < heap.0.len())
-            && self.bytes.iter().all(|id| heap.bytes(*id).is_some())
+            && self.bytes.iter().all(|id| heap.window(*id).is_some())
+            && self.uint8.iter().all(|id| heap.is_uint8(*id))
             && self.buffers.iter().all(|id| matches!(heap.0.get(*id), Some(Entry::Bytes(_))))
             && self.methods.iter().all(|(id, name)| heap.0.get(*id).is_some_and(|entry| entry.has_method(name)))
             && heap.0.iter().enumerate().try_fold(allocated, |remaining, (id, entry)| {
-                if matches!(entry, Entry::View { .. } | Entry::BufferView { .. }) { heap.window(id)?; }
+                if matches!(entry, Entry::View { .. } | Entry::BufferView { .. } | Entry::WideView { .. }) { heap.window(id)?; }
                 if let Entry::DecoderStream { seen, pending, .. } = entry {
                     if pending.len() > 3 || (pending.is_empty() && !seen) || (!pending.is_empty() && incomplete_suffix(pending) != pending.len()) {
                         return None;
@@ -137,6 +159,8 @@ pub(super) fn saved_method<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(Bo
             (V::ByteCodec(_), "encode") => "encode",
             (V::ByteCodec(_), "encodeInto") => "encodeInto",
             (V::ByteCodec(_), "decode") => "decode",
+            (V::ByteCodec(_), name) if crate::members::uint8_bulk(name) || crate::members::uint8_walk(name) => name,
+            (V::ByteCodec(_), name) if Wide::method(name) => name,
             (V::ByteCodec(_), "at") => "at",
             (V::ByteCodec(_), "slice") => "slice",
             (V::ByteCodec(_), "subarray") => "subarray",
@@ -163,6 +187,14 @@ pub(super) fn saved_method<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(Bo
         });
     }
     Ok((receiver, name))
+}
+
+pub(super) fn saved_uint8<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    let id = saved_id(d)?;
+    SAVED_LINKS.with_borrow_mut(|links| {
+        if let Some(links) = links { links.uint8.insert(id); }
+    });
+    Ok(id)
 }
 
 pub(super) fn saved_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
@@ -205,7 +237,7 @@ pub(super) fn to_byte(value: &V) -> R<u8> {
     Ok(wrap_byte(numeric(value)?))
 }
 
-fn wrap_byte(n: f64) -> u8 { if n.is_finite() { n.trunc().rem_euclid(256.0) as u8 } else { 0 } }
+pub(super) fn wrap_byte(n: f64) -> u8 { if n.is_finite() { n.trunc().rem_euclid(256.0) as u8 } else { 0 } }
 
 // Compare only against short, fixed labels; never allocate or lowercase unbounded input.
 fn buffer_encoding(value: Option<&V>) -> Option<&'static str> {
@@ -295,12 +327,20 @@ impl Engine {
     }
 
     pub(super) fn clone_bytes(&self, state: &mut State, id: usize, depth: usize, buffer: bool) -> R<V> {
-        let len = state.byte_codecs.bytes(id).ok_or_else(structured_clone::unsupported)?.len();
-        let copy = self.codec_store(state, len, depth, |s| Ok(Entry::Bytes(s.byte_codecs.bytes(id).unwrap().to_vec())))?;
+        let len = state.byte_codecs.raw(id).ok_or_else(structured_clone::unsupported)?.len();
+        let kind = state.byte_codecs.wide(id);
+        let copy = self.codec_store(state, len, depth, |s| Ok(Entry::Bytes(s.byte_codecs.raw(id).unwrap().to_vec())))?;
+        if let (Some(kind), V::ByteCodec(owner)) = (kind, &copy) {
+            return self.codec_store(state, 0, depth, |_| Ok(Entry::WideView { kind, owner: *owner, start: 0, len }));
+        }
         match copy { V::ByteCodec(owner) if buffer => Ok(V::ArrayBuffer(owner)), v => Ok(v) }
     }
 
     pub(super) fn codec_construct(&self, name: &str, first: &V, second: &V, third: &V, depth: usize) -> R<V> {
+        if let Some(kind) = Wide::named(name) { return self.wide_construct(kind, first, second, third, depth); }
+        if let ("Uint8Array", V::ByteCodec(id)) = (name, first) {
+            if self.state.lock().unwrap().byte_codecs.wide(*id).is_some() { return self.codec_from_values(&self.byte_values(*id, depth)?, depth); }
+        }
         let index = |value: &V| -> R<usize> {
             let n = integer(self.builtin_number(value, depth)?);
             if !n.is_finite() || n < 0.0 { return Err(fault("range", "Invalid buffer length or offset", usize::MAX, false)); }
@@ -372,14 +412,12 @@ impl Engine {
 
     pub(super) fn byte_values(&self, id: usize, depth: usize) -> R<Vec<V>> {
         let mut state = self.state.lock().unwrap();
-        let Some(bytes) = state.byte_codecs.bytes(id) else {
+        let Some(len) = state.byte_codecs.elements(id) else {
             return Err(type_error("Array conversion requires native Uint8Array bytes"));
         };
-        let len = bytes.len();
         self.charge_steps(&mut state, 0, depth, len as u64)?;
         self.admit(&mut state, len.saturating_mul(std::mem::size_of::<V>()))?;
-        let bytes = state.byte_codecs.bytes(id).ok_or_else(invalid_handle)?;
-        Ok(bytes.iter().map(|byte| V::Num(f64::from(*byte))).collect())
+        Ok((0..len).map(|i| V::Num(state.byte_codecs.element(id,i).unwrap())).collect())
     }
 
     pub(super) fn codec_from_text(&self, name: &str, first: &V, options: Option<&V>, depth: usize) -> R<V> {
@@ -447,14 +485,15 @@ impl Engine {
             }
             (Entry::Decoder { fatal, .. } | Entry::DecoderStream { fatal, .. }, "fatal") => Ok(V::Bool(*fatal)),
             (Entry::Decoder { ignore_bom, .. } | Entry::DecoderStream { ignore_bom, .. }, "ignoreBOM") => Ok(V::Bool(*ignore_bom)),
-            (Entry::Bytes(_) | Entry::View { .. } | Entry::BufferView { .. }, key) => {
+            (Entry::Bytes(_) | Entry::View { .. } | Entry::BufferView { .. } | Entry::WideView { .. }, key) => {
                 let (owner, range) = state.byte_codecs.window(id).ok_or_else(invalid_handle)?;
                 match key {
                     "buffer" => Ok(V::ArrayBuffer(owner)),
-                    "length" | "byteLength" => Ok(V::Num(range.len() as f64)),
+                    "length" => Ok(V::Num(state.byte_codecs.elements(id).unwrap() as f64)),
+                    "byteLength" => Ok(V::Num(range.len() as f64)),
                     "byteOffset" => Ok(V::Num(range.start as f64)),
-                    "BYTES_PER_ELEMENT" => Ok(V::Num(1.0)),
-                    key if crate::members::byte_index(key) => Ok(byte_number(key.parse::<usize>().ok().and_then(|i| state.byte_codecs.bytes(id)?.get(i)))),
+                    "BYTES_PER_ELEMENT" => Ok(V::Num(state.byte_codecs.wide(id).map_or(1,Wide::size) as f64)),
+                    key if crate::members::byte_index(key) => Ok(key.parse::<usize>().ok().and_then(|i| state.byte_codecs.element(id,i)).map_or(V::Undefined,V::Num)),
                     _ => Err(fault("unsupported", format!("Unsupported byte-codec member: {key}"), usize::MAX, false)),
                 }
             }
@@ -465,10 +504,12 @@ impl Engine {
     pub(super) fn write_byte(&self, id: usize, index: Option<u32>, value: &V) -> R<()> {
         let Some(index) = index else { return Ok(()) };
         // Canonical array indices convert even when they miss the fixed-length storage.
-        let byte = wrap_byte(self.builtin_number(value, 0)?);
+        let n = self.builtin_number(value, 0)?;
         let mut state = self.state.lock().unwrap();
+        let kind = state.byte_codecs.wide(id);
         let bytes = state.byte_codecs.bytes_mut(id).ok_or_else(invalid_handle)?;
-        if let Some(slot) = bytes.get_mut(index as usize) { *slot = byte; }
+        if let Some(k) = kind { if let Some(slot) = bytes.chunks_exact_mut(k.size()).nth(index as usize) { k.write(slot,n); } }
+        else if let Some(slot) = bytes.get_mut(index as usize) { *slot = wrap_byte(n); }
         Ok(())
     }
 
@@ -503,6 +544,11 @@ impl Engine {
             return self.bytes_iterator(id, projection, depth);
         }
         let first = args.first().unwrap_or(&V::Undefined);
+        let wide = self.state.lock().unwrap().byte_codecs.wide(id);
+        if let Some(kind) = wide {
+            return if matches!(name, "join" | "toString") { self.wide_join(id,name,first,depth) }
+                else { self.wide_method(id,kind,name,args,depth) };
+        }
         if matches!(name, "join" | "toString") {
             use std::fmt::Write;
             let converted;
@@ -522,6 +568,7 @@ impl Engine {
             }
             return Ok(V::Str(Arc::new(out)));
         }
+        if !branded && crate::members::uint8_bulk(name) { return self.uint8_bulk(id, name, args, depth); }
         if matches!(name, "encode" | "encodeInto") {
             let converted;
             let text = match first {

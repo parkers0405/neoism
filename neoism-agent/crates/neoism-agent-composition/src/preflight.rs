@@ -24,12 +24,15 @@ enum Ty<'a> {
     TextEncoder,
     TextDecoder,
     Uint8Array,
+    WideArray,
     ArrayBuffer,
     NodeBuffer,
     Url,
     SearchParams,
     Headers,
     Map,
+    WeakMap,
+    WeakSet,
     Set,
     CollectionIterator,
     Tools,
@@ -461,6 +464,8 @@ impl Check<'_> {
         self.step(expr.at, depth)?;
         let mut may_skip = false;
         let ty = match &expr.kind {
+            E::Elision => Ty::Undefined,
+            E::TemplateSite(_) => Ty::Array,
             E::TypeofName(_) => Ty::String,
             E::ClassInstance(_) => Ty::Object,
             E::Literal(value) => match value {
@@ -485,6 +490,7 @@ impl Check<'_> {
                 "undefined" => Ty::Undefined,
                 "String" => Ty::Builtin("String"),
                 "Boolean" => Ty::Builtin("Boolean"),
+                "Function" => Ty::Builtin("Function"),
                 "Number" => Ty::Builtin("Number"),
                 "BigInt" => Ty::Builtin("BigInt"),
                 "RegExp" => Ty::Builtin("RegExp"),
@@ -493,11 +499,14 @@ impl Check<'_> {
                 "TextDecoder" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("TextDecoder"),
                 "Uint8Array" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("Uint8Array"),
                 "ArrayBuffer" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("ArrayBuffer"),
+                n if members::Wide::named(n).is_some() && !env.scopes.iter().any(|s| s.contains_key(n)) => Ty::Builtin(members::Wide::named(n).unwrap().name()),
                 "Buffer" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("Buffer"),
                 "URL" => Ty::Builtin("URL"),
                 "URLSearchParams" => Ty::Builtin("URLSearchParams"),
                 "Headers" => Ty::Builtin("Headers"),
                 "Map" => Ty::Builtin("Map"),
+                "WeakMap" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("WeakMap"),
+                "WeakSet" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("WeakSet"),
                 "Set" => Ty::Builtin("Set"),
                 "JSON" => Ty::Builtin("JSON"),
                 "Object" => Ty::Builtin("Object"),
@@ -513,11 +522,11 @@ impl Check<'_> {
                 "isNaN" | "isFinite" if !env.scopes.iter().any(|scope| scope.contains_key(name.as_str())) => Ty::Builtin("numberPredicate"),
                 _ => env.get(name),
             },
-            E::Array(values) => {
+            E::Array(values) | E::KeyedGetterObject(values) => {
                 for value in values {
                     self.expr(value, env, depth + 1)?;
                 }
-                Ty::Array
+                if matches!(expr.kind, E::Array(_)) { Ty::Array } else { Ty::Object }
             }
             E::Template { substitutions, .. } => {
                 for substitution in substitutions {
@@ -570,6 +579,7 @@ impl Check<'_> {
                     let class = match receiver {
                         Ty::String => Some(Receiver::String),
                         Ty::Number => Some(Receiver::Number),
+                        Ty::Bool => Some(Receiver::Boolean),
                         Ty::BigInt => Some(Receiver::BigInt),
                         Ty::Array => Some(Receiver::Array),
                         Ty::RegExp => Some(Receiver::RegExp),
@@ -577,12 +587,15 @@ impl Check<'_> {
                         Ty::TextEncoder => Some(Receiver::TextEncoder),
                         Ty::TextDecoder => Some(Receiver::TextDecoder),
                         Ty::Uint8Array => Some(Receiver::Uint8Array),
+                        Ty::WideArray => Some(Receiver::WideArray),
                         Ty::ArrayBuffer => Some(Receiver::ArrayBuffer),
                         Ty::NodeBuffer => Some(Receiver::NodeBuffer),
                         Ty::Url => Some(Receiver::Url),
                         Ty::SearchParams => Some(Receiver::SearchParams),
                         Ty::Headers => Some(Receiver::Headers),
                         Ty::Map => Some(Receiver::Map),
+                        Ty::WeakMap => Some(Receiver::WeakMap),
+                        Ty::WeakSet => Some(Receiver::WeakSet),
                         Ty::Set => Some(Receiver::Set),
                         Ty::CollectionIterator => Some(Receiver::CollectionIterator),
                         Ty::Builtin(base) => Some(Receiver::Builtin(base)),
@@ -597,8 +610,12 @@ impl Check<'_> {
                                 format!("Statically unsupported member: {key}"),
                             ));
                         }
-                        if (key == "length" && matches!(class, Receiver::Array | Receiver::String))
-                            || (matches!(class, Receiver::Uint8Array | Receiver::NodeBuffer) && matches!(key.as_str(), "length" | "byteLength" | "byteOffset" | "BYTES_PER_ELEMENT"))
+                        if matches!(class, Receiver::Builtin(base) if members::byte_constructor_length(base).is_some()) && matches!(key.as_str(), "name" | "length") {
+                            if key == "name" { Ty::String } else { Ty::Number }
+                        } else if matches!(class, Receiver::WeakMap | Receiver::WeakSet) && !members::collection_method(class, key) {
+                            Ty::Undefined
+                        } else if (key == "length" && matches!(class, Receiver::Array | Receiver::String))
+                            || (matches!(class, Receiver::WideArray | Receiver::Uint8Array | Receiver::NodeBuffer) && matches!(key.as_str(), "length" | "byteLength" | "byteOffset" | "BYTES_PER_ELEMENT"))
                             || (class == Receiver::ArrayBuffer && key == "byteLength")
                             || (key == "size" && matches!(class, Receiver::Map | Receiver::Set | Receiver::SearchParams))
                             || (class == Receiver::RegExp && key == "lastIndex")
@@ -611,19 +628,19 @@ impl Check<'_> {
                             Ty::String
                         } else if class == Receiver::Url && key == "searchParams" {
                             Ty::SearchParams
-                        } else if matches!(class, Receiver::Uint8Array | Receiver::NodeBuffer) && key == "buffer" {
+                        } else if matches!(class, Receiver::WideArray | Receiver::Uint8Array | Receiver::NodeBuffer) && key == "buffer" {
                             Ty::ArrayBuffer
                         } else if (class == Receiver::TextDecoder && matches!(key.as_str(), "fatal" | "ignoreBOM"))
                             || (class == Receiver::RegExp && members::regexp_flag(key).is_some()) {
                             Ty::Bool
-                        } else if key.parse::<usize>().is_ok() || (class == Receiver::Uint8Array && members::byte_index(key)) {
+                        } else if key.parse::<usize>().is_ok() || (matches!(class, Receiver::WideArray | Receiver::Uint8Array) && members::byte_index(key)) {
                             Ty::Unknown
                         } else {
                             Ty::Method(class, key)
                         }
                     } else if matches!(
                         receiver,
-                         Ty::Bool | Ty::Null | Ty::Undefined
+                         Ty::Null | Ty::Undefined
                     ) {
                         return Err(diagnostic(
                             self.code,
@@ -643,15 +660,17 @@ impl Check<'_> {
                 let result = match ty {
                     Ty::Builtin(n) if members::error_constructor(n) => Ty::Unknown,
                     Ty::Builtin("Array") => Ty::Array,
-                    Ty::Builtin("structuredClone") => Ty::Unknown,
-                    Ty::Builtin("Object") => Ty::Unknown,
+                    Ty::Builtin("Object" | "Function") => Ty::Unknown,
                     Ty::Builtin("Map") => Ty::Map,
+                    Ty::Builtin("WeakMap") => Ty::WeakMap,
+                    Ty::Builtin("WeakSet") => Ty::WeakSet,
                     Ty::Builtin("Set") => Ty::Set,
                     Ty::Builtin("RegExp") => Ty::RegExp,
                     Ty::Builtin("Date") if expr.kind.call_argument(0).is_some() => Ty::Date,
                     Ty::Builtin("TextEncoder") => Ty::TextEncoder,
                     Ty::Builtin("TextDecoder") => Ty::TextDecoder,
                     Ty::Builtin("Uint8Array") => Ty::Uint8Array,
+                    Ty::Builtin(n) if members::Wide::named(n).is_some() => Ty::WideArray,
                     Ty::Builtin("ArrayBuffer") => Ty::ArrayBuffer,
                     Ty::Builtin("Buffer") => Ty::NodeBuffer,
                     Ty::Builtin("URL") => Ty::Url,
@@ -659,6 +678,7 @@ impl Check<'_> {
                     Ty::Builtin("Headers") => Ty::Headers,
                     Ty::Builtin("Date") => return Err(diagnostic(self.code, expr.at, "unsupported", "Date construction requires explicit arguments")),
                     Ty::Builtin("Promise") => Ty::Unknown,
+                    Ty::Function => Ty::Unknown, // Runtime accepts only a registered script class.
                     Ty::Unknown if matches!(&callee.kind, E::Name(name) if env.scopes.iter().any(|scope| scope.contains_key(name.as_str()))) => Ty::Unknown,
                     _ => return Err(diagnostic(self.code, expr.at, "unsupported", "Only supported native constructors and their local aliases can be constructed with 'new'")),
                 };
@@ -685,10 +705,13 @@ impl Check<'_> {
                     }
                 }
                 match callee {
+                    Ty::Builtin("Error") => Ty::Unknown,
+                    Ty::Method(Receiver::Builtin("Error"), "isError") => Ty::Bool,
                     Ty::Builtin("Array") => Ty::Array,
-                    Ty::Builtin("Object") => Ty::Unknown,
+                    Ty::Builtin("Object" | "Function") => Ty::Unknown,
                     Ty::Builtin("String") => Ty::String,
                     Ty::Builtin("uriCodec" | "base64Codec") => Ty::String,
+                    Ty::Builtin("structuredClone") => Ty::Unknown,
                     Ty::Builtin("Number") => Ty::Number,
                     Ty::Builtin("numberParser") => Ty::Number,
                     Ty::Builtin("numberPredicate") => Ty::Bool,
@@ -698,7 +721,9 @@ impl Check<'_> {
                     Ty::Builtin("BigInt") => Ty::BigInt,
                     Ty::Method(Receiver::Number, "toFixed" | "toExponential" | "toPrecision" | "toString") => Ty::String,
                     Ty::Method(Receiver::Number, "valueOf") => Ty::Number,
-                    Ty::Method(Receiver::BigInt, "toString") => Ty::String,
+                    Ty::Method(Receiver::Boolean, "valueOf") => Ty::Bool,
+                    Ty::Method(Receiver::Boolean, "toString") => Ty::String,
+                    Ty::Method(Receiver::BigInt, "toString") | Ty::Method(Receiver::BigInt | Receiver::Number, "toLocaleString") => Ty::String,
                     Ty::Method(Receiver::BigInt, "valueOf") => Ty::BigInt,
                     Ty::Builtin("RegExp") => Ty::RegExp,
                     Ty::Builtin("TextEncoder" | "TextDecoder" | "Uint8Array" | "ArrayBuffer") => Ty::Unknown, // Catchable requires-new fault.
@@ -722,7 +747,21 @@ impl Check<'_> {
                     Ty::Method(Receiver::Builtin("Buffer"), "isBuffer" | "isEncoding") => Ty::Bool,
                     Ty::Method(Receiver::TextEncoder, "encode") | Ty::Method(Receiver::Uint8Array, "slice" | "subarray" | "toReversed" | "toSorted" | "with")
                     | Ty::Method(Receiver::Builtin("Uint8Array"), "from" | "of" | "fromHex" | "fromBase64") => Ty::Uint8Array,
-                    Ty::Method(Receiver::Uint8Array, "includes") => Ty::Bool,
+                    Ty::Method(Receiver::Uint8Array, "fill" | "reverse" | "copyWithin" | "sort" | "map" | "filter") => Ty::Uint8Array,
+                    Ty::Method(Receiver::Uint8Array, "some" | "every" | "includes") => Ty::Bool,
+                    Ty::Method(Receiver::Uint8Array, "findIndex" | "findLastIndex") => Ty::Number,
+                    Ty::Method(Receiver::Uint8Array, "find" | "findLast" | "reduce" | "reduceRight") => Ty::Unknown,
+                    Ty::Method(Receiver::Uint8Array, "set" | "forEach") => Ty::Undefined,
+                    Ty::Method(Receiver::Uint8Array, "setFromHex" | "setFromBase64") => Ty::Object,
+                    Ty::Builtin(n) if members::Wide::named(n).is_some() => Ty::Unknown,
+                    Ty::Method(Receiver::Builtin(n), "of" | "from") if members::Wide::named(n).is_some() => Ty::WideArray,
+                    Ty::Method(Receiver::WideArray, "slice" | "subarray" | "reverse" | "fill") => Ty::WideArray,
+                    Ty::Method(Receiver::WideArray, "set") => Ty::Undefined,
+                    Ty::Method(Receiver::WideArray, "at") => Ty::Unknown,
+                    Ty::Method(Receiver::WideArray, "indexOf" | "lastIndexOf") => Ty::Number,
+                    Ty::Method(Receiver::WideArray, "includes") => Ty::Bool,
+                    Ty::Method(Receiver::WideArray, "join" | "toString") => Ty::String,
+                    Ty::Method(Receiver::WideArray, "keys" | "values" | "entries") => Ty::CollectionIterator,
                     Ty::Method(Receiver::TextEncoder, "encodeInto") => Ty::Object,
                     Ty::Method(Receiver::Uint8Array, "indexOf" | "lastIndexOf") => Ty::Number,
                     Ty::Method(Receiver::TextDecoder, "decode") | Ty::Method(Receiver::Uint8Array, "join" | "toString" | "toHex" | "toBase64") => Ty::String,
@@ -734,7 +773,7 @@ impl Check<'_> {
                         | "getUTCDay" | "getUTCHours" | "getUTCMinutes" | "getUTCSeconds" | "getUTCMilliseconds"
                         | "getFullYear" | "getMonth" | "getDate" | "getDay" | "getHours" | "getMinutes" | "getSeconds"
                         | "getMilliseconds" | "getTimezoneOffset") => Ty::Number,
-                    Ty::Method(Receiver::Date, "toISOString" | "toString" | "toUTCString" | "toGMTString" | "toDateString" | "toTimeString") => Ty::String,
+                    Ty::Method(Receiver::Date, "toISOString" | "toString" | "toUTCString" | "toGMTString" | "toDateString" | "toTimeString" | "toLocaleDateString" | "toLocaleTimeString" | "toLocaleString") => Ty::String,
                     Ty::Method(Receiver::Date, "toJSON") => Ty::Unknown,
                     Ty::Method(Receiver::Builtin("URL"), "canParse") => Ty::Bool,
                     Ty::Method(Receiver::Builtin("URL"), "parse") => Ty::Unknown, // URL or null.
@@ -748,16 +787,18 @@ impl Check<'_> {
                     Ty::Method(Receiver::SearchParams, "getAll") => Ty::Array,
                     Ty::Method(Receiver::SearchParams, "get") => Ty::Unknown, // String or null.
                     Ty::Method(Receiver::SearchParams, "append" | "set" | "sort" | "delete") => Ty::Undefined,
-                    Ty::Builtin("Map" | "Set" | "Promise" | "URL" | "URLSearchParams") => Ty::Unknown, // Catchable requires-new fault.
+                    Ty::Builtin("Map" | "Set" | "WeakMap" | "WeakSet" | "Promise" | "URL" | "URLSearchParams") => Ty::Unknown, // Catchable requires-new fault.
                     Ty::Method(Receiver::RegExp, "test") => Ty::Bool,
                     Ty::Method(Receiver::RegExp, "toString") => Ty::String,
                     Ty::Method(Receiver::Builtin("RegExp"), "escape") => Ty::String,
                     Ty::Method(Receiver::RegExp, _) => Ty::Unknown,
                     Ty::Method(Receiver::Map, "set") => Ty::Map,
+                    Ty::Method(Receiver::WeakMap, "set") => Ty::WeakMap,
+                    Ty::Method(Receiver::WeakSet, "add") => Ty::WeakSet,
                     Ty::Method(Receiver::Set, "add") => Ty::Set,
                     Ty::Method(Receiver::Set, "union" | "intersection" | "difference" | "symmetricDifference") => Ty::Set,
                     Ty::Method(Receiver::Set, "isSubsetOf" | "isSupersetOf" | "isDisjointFrom") => Ty::Bool,
-                    Ty::Method(Receiver::Map | Receiver::Set, "has" | "delete") => Ty::Bool,
+                    Ty::Method(Receiver::Map | Receiver::Set | Receiver::WeakMap | Receiver::WeakSet, "has" | "delete") => Ty::Bool,
                     Ty::Method(Receiver::Map | Receiver::Set, "clear") => Ty::Undefined,
                     Ty::Method(Receiver::Map | Receiver::Set | Receiver::SearchParams | Receiver::Headers, "forEach") => {
                         env.forget_mutable();
@@ -768,7 +809,11 @@ impl Check<'_> {
                         env.forget_mutable();
                         Ty::Object
                     }
-                    Ty::Method(Receiver::Map, "get" | "getOrInsert" | "getOrInsertComputed") => {
+                    Ty::Method(Receiver::CollectionIterator, name) if members::iterator_helper(name) => {
+                        env.forget_mutable();
+                        match name { "toArray" => Ty::Array, "every" | "some" => Ty::Bool, "forEach" => Ty::Undefined, _ => Ty::Unknown }
+                    }
+                    Ty::Method(Receiver::Map | Receiver::WeakMap, "get" | "getOrInsert" | "getOrInsertComputed") => {
                         // Retrieved data may expose an existing alias.
                         env.forget_mutable();
                         Ty::Unknown
@@ -805,7 +850,7 @@ impl Check<'_> {
                         match name {
                              "push" | "unshift" | "indexOf" | "lastIndexOf" | "findIndex" | "findLastIndex" => Ty::Number,
                             "forEach" => Ty::Undefined,
-                            "join" | "toString" => Ty::String,
+                            "join" | "toString" | "toLocaleString" => Ty::String,
                             "includes" | "some" | "every" => Ty::Bool,
                             "map" | "filter" | "flatMap" | "slice" | "concat"
                                | "flat" | "toSorted" | "sort" | "toReversed" | "toSpliced" | "splice" | "with" | "reverse" | "fill" | "copyWithin" => Ty::Array,
@@ -834,7 +879,14 @@ impl Check<'_> {
                         }
                         "Number" if matches!(name, "parseInt" | "parseFloat") => Ty::Number,
                         "Number" => Ty::Bool,
-                        "Object" if name == "is" || name == "hasOwn" => Ty::Bool,
+                        "Object" if matches!(name, "is" | "hasOwn" | "isFrozen" | "isSealed" | "isExtensible") => Ty::Bool,
+                        "Object" if matches!(name, "freeze" | "seal" | "preventExtensions") => first,
+                        "Object" if matches!(name, "defineProperty" | "defineProperties") => { env.forget_mutable(); first },
+                        "Object" if name == "getOwnPropertyDescriptor" => Ty::Unknown,
+                        "Object" if name == "create" => { env.forget_mutable(); Ty::Object },
+                        "Object" if name == "getPrototypeOf" => Ty::Unknown,
+                        "Object" if name == "getOwnPropertyDescriptors" => Ty::Object,
+                        "Object" if matches!(name, "entries" | "values") => { env.forget_mutable(); Ty::Array },
                         "Map" if name == "groupBy" => {
                             env.forget_mutable();
                             Ty::Map
@@ -878,6 +930,7 @@ impl Check<'_> {
                 let operand = self.expr(value, env, depth + 1)?;
                 match op.as_str() {
                     "typeof" => Ty::String,
+                    "#class-target" => Ty::Function,
                     "!" => Ty::Bool,
                     "void" => Ty::Undefined,
                     "-" | "~" if matches!(operand, Ty::BigInt | Ty::Unknown) => operand,
@@ -887,12 +940,12 @@ impl Check<'_> {
             E::Delete(base, key) => {
                 let receiver = self.expr(base, env, depth + 1)?;
                 self.expr(key, env, depth + 1)?;
-                if !matches!(receiver, Ty::Object | Ty::Unknown) {
+                if !matches!(receiver, Ty::Array | Ty::Object | Ty::Unknown) {
                     return Err(diagnostic(
                         self.code,
                         expr.at,
                         "unsupported",
-                        "Delete requires a plain object; arrays and other values are unsupported",
+                        "Delete requires a plain object or array index",
                     ));
                 }
                 Ty::Bool
@@ -906,6 +959,7 @@ impl Check<'_> {
                 match op.as_str() {
                     "+" if left == Ty::String || right == Ty::String => Ty::String,
                     op if op.starts_with("#super-method:") => Ty::Unknown,
+                    op if op.starts_with("#lookup:") || op=="#bind-method" => Ty::Unknown,
                     "+" | "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" => {
                         if left == Ty::Unknown || right == Ty::Unknown { Ty::Unknown }
                         else if left == Ty::BigInt && right == Ty::BigInt { Ty::BigInt }

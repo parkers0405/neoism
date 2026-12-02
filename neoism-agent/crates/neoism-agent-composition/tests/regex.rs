@@ -67,11 +67,11 @@ async fn exec_captures_and_regex_identity_survive_checkpoints() {
 #[tokio::test]
 async fn regex_rejects_syntax_outside_the_slice_and_enforces_resource_limits() {
     for (code, kind) in [
-        ("return RegExp('x', 'gg');", "unsupported"),
+        ("return RegExp('x', 'gg');", "syntax"),
         ("return RegExp('x', 'ii');", "syntax"),
         ("return RegExp('(');", "syntax"),
-        ("return RegExp('a(?=b)').test('ab');", "unsupported"),
-        (r"return RegExp('(a)\1');", "unsupported"),
+        ("return RegExp('a(?=b*)').test('ab');", "unsupported"),
+        (r"return RegExp('(a+)\\1');", "unsupported"),
         ("return RegExp('(a)+').exec('a');", "unsupported"),
         ("return RegExp({});", "type"),
         (r"return RegExp('^x$', 'm').test('a\rx\rb');", "unsupported"),

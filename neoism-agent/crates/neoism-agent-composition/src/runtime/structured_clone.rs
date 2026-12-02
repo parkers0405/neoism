@@ -39,6 +39,7 @@ impl Engine {
                 self.admit(s, n.saturating_mul(std::mem::size_of::<V>().max(64)))?;
                 let id = s.arrays.len();
                 s.arrays.push(Vec::with_capacity(n));
+                if let Some(mask) = s.holes.get(&i).cloned() { s.holes.insert(id, mask); }
                 memo.insert(key, V::Array(id));
                 for index in 0..n {
                     let child = &s.arrays[i][index]; identity(child)?;
@@ -48,13 +49,13 @@ impl Engine {
                 return Ok(V::Array(id));
             }
             Id::Object(i) => {
-                if s.iterator_methods.contains_key(&i) { return Err(unsupported()); }
+                if s.iterator_methods.contains_key(&i) || s.async_iterator_methods.contains_key(&i) { return Err(unsupported()); }
                 let n = s.objects[i].len();
                 self.charge_steps(s, 0, depth, n as u64)?;
                 let bytes = s.objects[i].keys().fold(n.saturating_mul(256), |a,k| a.saturating_add(k.len()));
                 self.admit(s, bytes)?;
                 let mut fields = BTreeMap::new();
-                for (name, child) in &s.objects[i] { identity(child)?; fields.insert(name.clone(), child.clone()); }
+                for (name, child) in &s.objects[i] { if s.enumerable(i,name) { identity(child)?; fields.insert(name.clone(), child.clone()); } }
                 let id = s.objects.len(); s.objects.push(BTreeMap::new());
                 memo.insert(key, V::Object(id));
                 for child in fields.values_mut() { *child = self.copy_node(s, memo, child, depth+1)?; }

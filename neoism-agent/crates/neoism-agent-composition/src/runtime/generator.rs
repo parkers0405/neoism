@@ -552,7 +552,7 @@ impl<'a> AsyncCode<'a> {
                 let depth = depth + entry.nesting + 1;
                 engine.checkpoint(entry.at, depth).await?;
                 let source = engine.eval(expr, cursor.scope(), depth + 1).await?;
-                cursor.open_items(engine, owner, source, index, entry.at, depth, allow_generator)?;
+                cursor.open_items(engine, owner, source, index, entry.at, depth, allow_generator).await?;
                 Ok(Control::Next(index + 1))
             }
             Op::NextItem { binding, constant, end, await_item } => {
@@ -568,7 +568,7 @@ impl<'a> AsyncCode<'a> {
                 let Some(value) = item else {
                     return Ok(Control::Next(end));
                 };
-                let value = if await_item {
+                let value = if await_item && cursor.script_items().is_none() {
                     let value = scheduler::adopt_thenable(engine, value, depth + 1, false)?;
                     engine.resolve(value, depth + 1).await?
                 } else { value };
@@ -648,12 +648,14 @@ pub(super) enum Delegate {
     SyncGenerator { id: usize },
     AsyncGenerator { id: usize },
     CollectionIterator { id: usize },
+    Script(generator_script::Handle),
 }
 
 impl Delegate {
     pub(super) fn valid(self, slots: &[Slot], arrays: usize, iterators: &[collection::Cursor], allocated: usize, steps: u64) -> bool {
         match self {
             // An alias may shrink the array below next_index.
+            Self::Script(_) => false, // Requires parsed callback metadata in valid_slots.
             Self::Array { id, next_index } => id < arrays && next_index > 0
                 && next_index <= allocated / 64 && next_index as u64 <= steps,
             Self::SyncGenerator { id } => match slots.get(id) {
@@ -686,7 +688,11 @@ impl Cursor {
         match self.item_loops.last() { Some((_, Delegate::AsyncGenerator { id })) => Some(*id), _ => None }
     }
 
+    pub(super) fn script_items(&self) -> Option<generator_script::Handle> {
+        match self.item_loops.last() { Some((_,Delegate::Script(h))) => Some(*h), _ => None }
+    }
     pub(super) async fn close_sync_items(&self, engine: &Engine, owner: usize, at: usize, depth: usize) -> R<V> {
+        if let Some(h) = self.script_items() { return h.close(engine,depth).await; }
         if let Some((_, Delegate::SyncGenerator { id })) = self.item_loops.last() {
             check_sync_item(engine, owner, *id, at)?;
             // Use the same single injected return as cleanup-aware native close.
@@ -720,6 +726,7 @@ impl Cursor {
     pub(super) async fn pull_item(&mut self, engine: &Engine, owner: usize, index: usize, at: usize, depth: usize) -> R<Option<V>> {
         let (open, items) = self.item_loops.last_mut().ok_or_else(invalid)?;
         if !matches!(index.checked_sub(*open), Some(1 | 2)) { return Err(invalid()); }
+        if let Delegate::Script(h) = *items { return self.finish_item_pull(h.item(engine,depth).await); }
         if let Delegate::SyncGenerator { id } = *items {
             let result = match check_sync_item(engine, owner, id, at) {
                 Ok(()) => Box::pin(advance_impl(engine, id, depth, false, false, at, Resume::Next(None))).await,
@@ -741,10 +748,10 @@ impl Cursor {
         self.set_scope(scope);
         Ok(())
     }
-    pub(super) fn open_items(&mut self, engine: &Engine, owner: usize, source: V, index: usize, at: usize, depth: usize, mode: ItemSource) -> R<()> {
+    pub(super) async fn open_items(&mut self, engine: &Engine, owner: usize, source: V, index: usize, at: usize, depth: usize, mode: ItemSource) -> R<()> {
         let items = if matches!(mode, ItemSource::OwnKeys) {
-            let keys = engine.own_key_snapshot(source, at, depth)?;
-            delegate_from(engine, engine.array(keys)?, at, depth, false)?
+            let keys = engine.for_in_snapshot(source, at, depth)?;
+            delegate_from(engine, engine.array(keys)?, at, depth, false).await?
         } else if let V::Generator(id) = source {
             match (mode, is_async(engine, id)?) {
                 (ItemSource::AsyncOrSyncGenerator, true) => Delegate::AsyncGenerator { id },
@@ -754,9 +761,11 @@ impl Cursor {
                 }
                 _ => return Err(fault("type", "This generator loop does not accept this generator source", at, false)),
             }
+        } else if matches!(mode,ItemSource::SyncGenerator | ItemSource::AsyncOrSyncGenerator) && matches!(source,V::Object(_)) {
+            delegate_from(engine,source,at,depth,matches!(mode,ItemSource::AsyncOrSyncGenerator)).await?
         } else if !matches!(source, V::Array(_) | V::Str(_) | V::ByteCodec(_) | V::Collection(_) | V::SearchParams(_) | V::CollectionIterator(_)) {
             return Err(fault("type", "Generator for-of requires a native iterable", at, false));
-        } else { delegate_from(engine, source, at, depth, false)? };
+        } else { delegate_from(engine, source, at, depth, false).await? };
         engine.reserve(64)?;
         self.item_loops.push((index, items));
         Ok(())
@@ -857,7 +866,7 @@ impl Cursor {
         let Op::Statement(stmt) = start.op else { return false; };
         let delegated = stmt.kind.delegated_yield().is_some();
         if !delegated && stmt.kind.plain_yield().is_none() { return false; }
-        if delegated && origin == active && matches!(self.delegate, Some(Delegate::AsyncGenerator { .. })) { return true; }
+        if delegated && origin == active && matches!(self.delegate, Some(Delegate::AsyncGenerator { .. } | Delegate::Script(_))) { return true; }
         let in_cleanup = |region| {
             if current.regions.cleanup == Some(region) { self.pending.as_ref() }
             else { self.outer_pending.iter().find(|(id, _)| *id == region).map(|(_, completion)| completion) }
@@ -914,7 +923,7 @@ fn invalid() -> Fault {
     fault("checkpoint", "Invalid SillyScript generator state", 0, true)
 }
 
-pub(super) fn valid_slots(slots: &[Slot], envs: &[Env], array_heap: &[Vec<V>], objects: usize, iterators: &[collection::Cursor], allocated: usize, steps: u64,
+pub(super) fn valid_slots(slots: &[Slot], envs: &[Env], array_heap: &[Vec<V>], objects: usize, iterators: &[collection::Cursor], allocated: usize, steps: u64, callbacks: &BTreeMap<usize,Arc<Function>>, function_ids: usize,
     valid_value: impl Fn(&V) -> bool) -> bool {
     let arrays = array_heap.len();
     slots.len() <= MAX_GENERATORS
@@ -941,7 +950,12 @@ pub(super) fn valid_slots(slots: &[Slot], envs: &[Env], array_heap: &[Vec<V>], o
                                     && keys.iter().all(|key| matches!(key, V::Str(_)))))
                                 && items.valid(slots, arrays, iterators, allocated, steps);
                         }
-                        match *items {
+                         match *items {
+                             Delegate::Script(h) => h.valid(&valid_value,callbacks,envs.len(),function_ids) && cursor.instruction(*open).is_some_and(|entry| match entry.op {
+                                 Op::OpenItems(_,ItemSource::SyncGenerator) => h.mode == script_iterator::Mode::Sync,
+                                 Op::OpenItems(_,ItemSource::AsyncOrSyncGenerator) => function.asynchronous && h.mode != script_iterator::Mode::Sync,
+                                 _ => false,
+                             }),
                             Delegate::SyncGenerator { id } => cursor.instruction(*open).is_some_and(|entry|
                                 matches!(entry.op, Op::OpenItems(_, ItemSource::SyncGenerator | ItemSource::AsyncOrSyncGenerator)))
                                 && match slots.get(id) {
@@ -958,7 +972,10 @@ pub(super) fn valid_slots(slots: &[Slot], envs: &[Env], array_heap: &[Vec<V>], o
                         }
                     })
                     && delegate.is_none_or(|delegate| (function.asynchronous || !matches!(delegate, Delegate::AsyncGenerator { .. }))
-                        && delegate.valid(slots, arrays, iterators, allocated, steps))
+                        && match delegate {
+                            Delegate::Script(h) => (function.asynchronous == (h.mode != script_iterator::Mode::Sync)) && h.valid(&valid_value,callbacks,envs.len(),function_ids),
+                            _ => delegate.valid(slots, arrays, iterators, allocated, steps),
+                        })
             }
         })
         && acyclic_delegates(slots)
@@ -1016,6 +1033,7 @@ pub(super) fn start(
     if !valid_function(&function) || captured >= engine.state.lock().unwrap().envs.len() {
         return Err(invalid());
     }
+    let args = engine.bound_args(captured, args)?;
     let env = engine.function_env(&function, captured, &args, depth)?;
     let mut state = engine.state.lock().unwrap();
     let id = state.generators.len();
@@ -1221,7 +1239,7 @@ impl Slot {
     }
 
     pub(super) fn return_enters_finally(&self) -> bool {
-        matches!(self, Self::Ready(cursor) if cursor.has_finally_at_yield())
+        matches!(self, Self::Ready(cursor) if cursor.has_finally_at_yield() || matches!(cursor.delegate,Some(Delegate::Script(_))))
     }
     pub(super) fn is_async(&self) -> bool {
         match self {
@@ -1240,7 +1258,7 @@ pub(super) fn loop_return_origin(engine: &Engine, id: usize) -> Option<usize> {
     let state = engine.state.lock().unwrap();
     let Slot::Ready(cursor) = state.generators.get(id)? else { return None; };
     if !cursor.function.asynchronous { return None; }
-    if matches!(cursor.delegate, Some(Delegate::AsyncGenerator { .. })) { Some(cursor.next) }
+    if matches!(cursor.delegate, Some(Delegate::AsyncGenerator { .. } | Delegate::Script(_))) { Some(cursor.next) }
     else { cursor.finally_yield_origin() }
 }
 
@@ -1258,7 +1276,7 @@ pub(super) async fn close_loop(engine: &Engine, id: usize, depth: usize, prior: 
 
 pub(super) async fn close_sync_loop(engine: &Engine, id: usize, depth: usize, prior: &R<Flow>) -> Option<R<Flow>> {
     let needs_cleanup = matches!(engine.state.lock().unwrap().generators.get(id),
-        Some(Slot::Ready(cursor)) if !cursor.function.asynchronous && cursor.has_finally_at_yield());
+        Some(Slot::Ready(cursor)) if !cursor.function.asynchronous && (cursor.has_finally_at_yield() || matches!(cursor.delegate,Some(Delegate::Script(_)))));
     if !needs_cleanup { return None; }
     if matches!(prior, Err(error) if error.fatal) { return Some(prior.clone()); }
     let closed = advance_impl(engine, id, depth, false, false, 0, Resume::Return(V::Undefined)).await.map(|_| ());
@@ -1386,7 +1404,10 @@ pub(super) fn return_input(outcome: R<V>) -> Resume {
     match outcome { Ok(value) => Resume::Return(value), Err(error) => Resume::RejectedReturn(error) }
 }
 
-pub(super) fn delegate_from(engine: &Engine, value: V, at: usize, depth: usize, asynchronous: bool) -> R<Delegate> {
+pub(super) async fn delegate_from(engine: &Engine, value: V, at: usize, depth: usize, asynchronous: bool) -> R<Delegate> {
+    if let Some((mode,open)) = engine.script_factory(&value,asynchronous) {
+        return generator_script::Handle::open(engine,mode,open,depth).await.map(Delegate::Script);
+    }
     match value {
         V::Array(id) => Ok(Delegate::Array { id, next_index: 0 }),
         V::Str(text) => {
@@ -1404,7 +1425,7 @@ pub(super) fn delegate_from(engine: &Engine, value: V, at: usize, depth: usize, 
         V::Collection(id) => Ok(Delegate::CollectionIterator { id: engine.collection_default_iterator(id, depth)? }),
         V::SearchParams(id) => Ok(Delegate::CollectionIterator { id: engine.params_iterator(id, collection::Projection::Entries, depth)? }),
         V::ByteCodec(id) => {
-            if engine.state.lock().unwrap().byte_codecs.bytes(id).is_none() {
+            if engine.state.lock().unwrap().byte_codecs.elements(id).is_none() {
                 return Err(fault("type", "yield* requires an iterable byte value, not a codec", at, false));
             }
             let V::CollectionIterator(id) = engine.bytes_iterator(id, collection::Projection::Values, depth)? else { unreachable!() };
@@ -1419,6 +1440,7 @@ pub(super) fn delegate_from(engine: &Engine, value: V, at: usize, depth: usize, 
 // value and whether to keep the edge. Native non-generator iterators ignore inputs.
 pub(super) async fn step_delegate(engine: &Engine, delegate: &mut Delegate, input: Option<DelegateInput>, at: usize, depth: usize) -> R<(V, bool)> {
     match delegate {
+        Delegate::Script(h) => h.forward(engine,input,at,depth).await,
         Delegate::SyncGenerator { id } => {
             let input = match input {
                 Some(DelegateInput::Next(value)) => Resume::Next(Some(value)),
@@ -1467,15 +1489,12 @@ pub(super) fn delegate_result(engine: &Engine, value: V) -> R<(V, bool)> {
         .map(|(value, done)| (value.clone(), done)).ok_or_else(invalid)
 }
 
-// Sync delegates have no finally and cannot yield in response to return.
-// They propagate the supplied value unchanged through the delegate chain.
+// Even a finally-free sync generator may be forwarding return to a script
+// iterator which answers done:false. Keep every edge in that case.
 // Native iterators have no return hook; dropping their edge leaves aliases alone.
-pub(super) async fn return_from_delegate(engine: &Engine, delegate: Delegate, value: V, at: usize, depth: usize) -> R<V> {
-    let Delegate::SyncGenerator { id } = delegate else { return Ok(value); };
-    match Box::pin(advance_impl(engine, id, depth, false, false, at, Resume::Return(value))).await? {
-        (value, true) => Ok(value),
-        _ => Err(invalid()),
-    }
+pub(super) async fn return_from_delegate(engine: &Engine, delegate: Delegate, value: V, at: usize, depth: usize) -> R<(V,bool)> {
+    let Delegate::SyncGenerator { id } = delegate else { return Ok((value,true)); };
+    Box::pin(advance_impl(engine, id, depth, false, false, at, Resume::Return(value))).await
 }
 
 pub(super) fn complete_delegate(engine: &Engine, cursor: &mut Cursor, stmt: &Stmt, value: V, depth: usize) -> R<()> {
@@ -1604,14 +1623,17 @@ async fn ordinary_turn(
             let (value, done) = if let Delegate::AsyncGenerator { id } = *delegate {
                 let pull = scheduler::queue_delegate_pull(engine, running.id, id, async_delegate_request(input)?, depth + 1, false)?;
                 delegate_result(engine, engine.resolve(pull, depth + 2).await?)?
+            } else if let Delegate::Script(h) = *delegate {
+                h.forward(engine,input,stmt.at,depth+1).await?
             } else if let Some(DelegateInput::Return(value)) = input {
-                (return_from_delegate(engine, *delegate, value, stmt.at, depth + 1).await?, true)
+                return_from_delegate(engine, *delegate, value, stmt.at, depth + 1).await?
             } else {
                 step_delegate(engine, delegate, input, stmt.at, depth + 1).await?
             };
             let adopt_delegated = !matches!(delegate, Delegate::AsyncGenerator { .. } | Delegate::CollectionIterator { .. }) && !returning;
+            let script = matches!(delegate,Delegate::Script(_));
             running.sync_delegate = if done { None } else { cursor.sync_delegate() };
-            let value = if asynchronous {
+            let value = if asynchronous && !script {
                 let value = if adopt_delegated {
                     scheduler::adopt_thenable(engine, value, depth + 2, false)?
                 } else { value };
@@ -1648,7 +1670,7 @@ async fn ordinary_turn(
         }
         if let Some(expr) = stmt.kind.delegated_yield() {
             engine.checkpoint(stmt.at, depth + 1).await?;
-            cursor.delegate = Some(delegate_from(engine, engine.eval(expr, cursor.scope(), depth + 2).await?, stmt.at, depth + 1, asynchronous)?);
+            cursor.delegate = Some(delegate_from(engine, engine.eval(expr, cursor.scope(), depth + 2).await?, stmt.at, depth + 1, asynchronous).await?);
             return Ok(None);
         }
         cursor.next += 1;

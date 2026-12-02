@@ -18,6 +18,8 @@ const ARRAY_FROM_ASYNC_FORMAT: &str = concat!(env!("CARGO_PKG_VERSION"), "/13");
 const GENERATOR_REQUEST_FORMAT: &str = concat!(env!("CARGO_PKG_VERSION"), "/14");
 const DATE_UPDATE_SUFFIX: &str = "+date-updates";
 const RNG_SUFFIX: &str = "+rng";
+// Bump when lowering changes invalidate saved source sites/continuations.
+const PROGRAM_REVISION: u32 = 1;
 type DateUpdates = BTreeMap<std::num::NonZeroUsize, Option<i64>>;
 
 // Keep the serde representation of Result for settled entries in /1 and /2.
@@ -34,6 +36,16 @@ enum SavedPromise {
 #[derive(Serialize, Deserialize)]
 pub(super) struct SnapshotData<A, O, C, E, L, R, G, X, M, I, U, Q, B, D, H> {
     arrays: A,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    holes: sparse::Masks,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    template_sites: BTreeMap<usize,usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    integrity: integrity::Heap,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    attributes: descriptors::Heap,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    prototypes: prototype::Links,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rng: Option<std::num::NonZeroU64>,
     objects: O,
@@ -42,12 +54,16 @@ pub(super) struct SnapshotData<A, O, C, E, L, R, G, X, M, I, U, Q, B, D, H> {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     iterator_methods: BTreeMap<usize, literal_spread::ScriptSlot>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    async_iterator_methods: BTreeMap<usize, literal_spread::ScriptSlot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     instances: classes::Instances,
     caught_errors: C,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     script_errors: Vec<script_error::Entry>,
     envs: E,
     logs: L,
+    #[serde(default, skip_serializing_if = "console::Local::empty")]
+    console: console::Local,
     records: R,
     promises: Vec<SavedPromise>,
     #[serde(default, skip_serializing_if = "Option::is_none", bound(deserialize = "B: Deserialize<'de>"))]
@@ -101,6 +117,8 @@ pub(super) struct Snapshot<S = String, C = Vec<ToolDescriptor>, H = Heap> {
     #[serde(default)]
     pub(super) run_id: Option<uuid::Uuid>,
     code: S,
+    #[serde(default)]
+    program_revision: Option<u32>,
     catalog: C,
     pub(super) next: usize,
     #[serde(default)]
@@ -110,11 +128,35 @@ pub(super) struct Snapshot<S = String, C = Vec<ToolDescriptor>, H = Heap> {
 }
 
 impl Snapshot {
+    fn valid_integrity(&self) -> bool {
+        let h = &self.heap;
+        if self.format.contains("+integrity") != !h.integrity.is_empty() { return false; }
+        let mut budget = h.allocated.min(self.limits.max_data_bytes);
+        if self.format.contains("+attrs") != !h.attributes.is_empty() || !descriptors::valid(&h.attributes,&h.objects,&mut budget) { return false; }
+        h.integrity.iter().all(|(kind, entries)| !entries.is_empty() && entries.keys().all(|&id| {
+            let Some(rest) = budget.checked_sub(integrity::ENTRY + kind.len()) else { return false }; budget = rest;
+            match kind.as_str() {
+                "object" => id < h.objects.len(), "array" => id < h.arrays.len(), "date" => id > 0 && id <= h.function_ids, "closure" => id < h.function_ids,
+                "promise"|"resolve"|"reject" => id < h.promises.len(), "error" => id < h.script_errors.len(),
+                "generator" => h.generators.as_ref().is_some_and(|a| id < a.len()), "cursor" => h.collection_iterators.as_ref().is_some_and(|a| id < a.len()),
+                "regexp" => h.regex.as_ref().is_some_and(|a| a.contains(id)), "collection" => h.collections.as_ref().is_some_and(|a| a.contains(id)),
+                "url"|"linked" => h.urls.as_ref().is_some_and(|a| a.contains(id)), "params" => h.search_params.as_ref().is_some_and(|a| a.contains(id)), "headers" => h.headers.as_ref().is_some_and(|a| a.contains(id)),
+                "buffer"|"codec" => h.byte_codecs.as_ref().is_some_and(|a| a.integrity_id(id,kind == "buffer")),
+                _ => id == 0 && integrity::builtin(kind),
+            }
+        }))
+    }
     fn base_format(&self) -> &str {
         let format = self.format.strip_suffix(RNG_SUFFIX).unwrap_or(&self.format);
         let format = format.strip_suffix(DATE_UPDATE_SUFFIX).unwrap_or(format);
         let format = format.strip_suffix("+classes").unwrap_or(format);
-        format.strip_suffix("+errors").unwrap_or(format)
+        let format = format.strip_suffix("+errors").unwrap_or(format);
+        let format = format.strip_suffix("+sparse").unwrap_or(format);
+        let format = format.strip_suffix("+templates").unwrap_or(format);
+        let format = format.strip_suffix("+integrity").unwrap_or(format);
+        let format = format.strip_suffix("+attrs").unwrap_or(format);
+        let format = format.strip_suffix("+proto").unwrap_or(format);
+        format.strip_suffix("+console").unwrap_or(format)
     }
 
     // The regex extension adds a heap arena but uses the same continuation and
@@ -127,7 +169,19 @@ impl Snapshot {
         let mut expected = limits.clone();
         expected.wall_clock = self.limits.wall_clock;
         self.catalog == catalog
+            && self.program_revision.is_none_or(|rev| rev == PROGRAM_REVISION)
             && self.limits == expected
+            && self.valid_integrity()
+            && self.format.contains("+console") == !self.heap.console.empty()
+            && self.heap.console.valid(self.heap.steps, self.heap.allocated)
+            && self.valid_prototypes(methods)
+            && self.format.contains("+templates") == !self.heap.template_sites.is_empty()
+            && {
+                let mut ids = std::collections::BTreeSet::new();
+                self.heap.template_sites.iter().all(|(at,&id)| methods.template_sites.contains(at) && id.checked_add(1).is_some_and(|raw| raw < self.heap.arrays.len() && ids.insert(id) && ids.insert(raw)))
+            }
+            && self.format.contains("+sparse") == !self.heap.holes.is_empty()
+            && sparse::valid_heap(&self.heap.holes, &self.heap.arrays, self.heap.allocated)
             && self.format.ends_with(RNG_SUFFIX) == self.heap.rng.is_some()
             && self.format.strip_suffix(RNG_SUFFIX).unwrap_or(&self.format).ends_with(DATE_UPDATE_SUFFIX) == self.heap.date_updates.is_some()
             && self.heap.date_updates.as_ref().is_none_or(|updates| {
@@ -169,7 +223,8 @@ impl Snapshot {
             && self.heap.generators.as_ref().is_none_or(|slots| {
                 matches!(self.feature_format(), REPLAY_FORMAT | REACTION_FORMAT | SELECTION_FORMAT | QUEUED_FORMAT)
                       && generator::valid_slots(slots, &self.heap.envs, &self.heap.arrays, self.heap.objects.len(),
-                         self.heap.collection_iterators.as_deref().unwrap_or_default(), self.heap.allocated, self.heap.steps,
+                          self.heap.collection_iterators.as_deref().unwrap_or_default(), self.heap.allocated, self.heap.steps,
+                          &methods.callbacks, self.heap.function_ids,
                          |value| self.valid_job_value(value, self.limits.max_depth.min(64)))
             })
             && self.valid_urls()
@@ -177,10 +232,34 @@ impl Snapshot {
             && self.valid_script_errors()
             && self.format.contains("+classes") == !class_defs.is_empty()
             && self.valid_classes(class_defs)
-            && self.valid_getters(getter_defs)
-            && self.heap.iterator_methods.len() <= self.heap.allocated / 128
-            && self.heap.iterator_methods.iter().all(|(id, slot)| *id < self.heap.objects.len() && !self.heap.caught_errors.contains(id) && !self.heap.getters.contains_key(id) && slot.valid(&methods.slots, self.heap.envs.len(), self.heap.function_ids))
+            && self.valid_getters(getter_defs, &methods.dynamic_accessors)
+            && self.heap.iterator_methods.len() + self.heap.async_iterator_methods.len() <= self.heap.allocated / 128
+            && self.heap.iterator_methods.iter().chain(&self.heap.async_iterator_methods).all(|(id, slot)| *id < self.heap.objects.len() && !self.heap.caught_errors.contains(id) && !self.heap.getters.contains_key(id) && slot.valid(&methods.slots, self.heap.envs.len(), self.heap.function_ids))
             && self.valid_promises(catalog, body, methods)
+    }
+
+    fn valid_prototypes(&self, methods: &lower::MethodDefs) -> bool {
+        let h = &self.heap;
+        if self.format.contains("+proto") != !h.prototypes.is_empty() || h.prototypes.len() > h.allocated / 128 { return false; }
+        if h.prototypes.is_empty() { return true; }
+        let mut parents = std::collections::BTreeSet::new();
+        let private: std::collections::BTreeSet<_> = h.envs.iter().flat_map(|e| &e.vars).filter_map(|(k,(v,_))| match v {
+            V::Object(id) | V::GetterRecord(id) if k.starts_with("#holder:") || k.starts_with("#static:") => Some(*id), _ => None,
+        }).collect();
+        for (&child,&parent) in &h.prototypes {
+            // Object.create allocates after its argument; strict age orders the graph.
+            if private.contains(&child) || private.contains(&parent) && !h.instances.contains_key(&child) { return false; }
+            if parent >= child || child >= h.objects.len() || h.instances.contains_key(&parent) || [parent,child].iter().any(|i| h.caught_errors.contains(i)) || h.getters.contains_key(&child) || h.iterator_methods.contains_key(&child) || h.async_iterator_methods.contains_key(&child) { return false; }
+            if prototype::chain(&h.prototypes,child).take(self.limits.max_depth).last().is_none_or(|i| h.prototypes.contains_key(&i)) { return false; }
+            parents.insert(parent);
+        }
+        let allowed: std::collections::BTreeSet<_> = methods.callbacks.values().filter_map(|f| bounded_json(f,MAX_CHECKPOINT_BYTES).ok()).collect();
+        parents.into_iter().all(|i| h.objects[i].iter().all(|(k,v)| !blocked(k) && match v {
+            V::Tool(_) | V::ToolNamespace(_) | V::Builtin(_) | V::Method(..) | V::Resolver {..} => false,
+            V::Function(f,e,n) => *e < h.envs.len() && *n < h.function_ids && (h.getters.get(&i).is_some_and(|g| g.contains(k)) || bounded_json(f,MAX_CHECKPOINT_BYTES).is_ok_and(|b| allowed.contains(&b))),
+            V::SetterSlot {..} => h.getters.get(&i).is_some_and(|g| g.contains(k)),
+            _ => self.valid_job_value(v,self.limits.max_depth),
+        }))
     }
 
     fn valid_classes(&self, defs: &lower::ClassDefs) -> bool {
@@ -188,11 +267,22 @@ impl Snapshot {
         if h.instances.len() > h.allocated / 128 { return false; }
         let needs_seed = defs.values().any(|class|class.parent.is_some());
         let mut declarations = std::collections::BTreeSet::new();
+        let mut static_objects = std::collections::BTreeSet::new();
+        let known_keys:std::collections::BTreeSet<_>=defs.values().flat_map(|c|c.keys.iter()).collect();
         let mut anchors = std::collections::BTreeSet::new();
         for (env, scope) in h.envs.iter().enumerate() {
+            if scope.vars.contains_key("#cell") || scope.vars.contains_key("#super") {
+                let Some((V::Function(f,home,id),true))=scope.vars.get("#super")else{return false;};
+                let Some(site)=f.body.first().map(|s|s.at)else{return false;};let Some(class)=defs.get(&site)else{return false;};
+                let Some(S::Bind(decls))=class.init.body.first().map(|s|&s.kind)else{return false;};
+                let Some((_,_,Some(Expr{kind:E::Function(expected),..})))=decls.iter().find(|(n,_,_)|n=="#super")else{return false;};
+                let Some(captured)=scope.parent.and_then(|p|h.envs.get(p))else{return false;};
+                if *home!=env||*id>=h.function_ids||!captured.vars.contains_key(&format!("#decl:{site}"))||!matches!(scope.vars.get("#cell"),Some((_,false)))||!matches!(scope.vars.get("#seed"),Some((V::Object(id),_)) if h.instances.contains_key(id))||!bounded_json(expected,MAX_CHECKPOINT_BYTES).ok().is_some_and(|b|bounded_json(f,b.len())==Ok(b)){return false;}
+            }
             // A counterfeit private helper in an intervening scope would shadow
             // the checked declaration even though the instance link itself is valid.
             for key in scope.vars.keys() {
+                if key.starts_with("#key:") && (!known_keys.contains(key) || !matches!(scope.vars.get(key),Some((V::Str(s),true)) if !blocked(s))){return false;}
                 if let Some(raw) = key.strip_prefix("#parent:").or_else(||key.strip_prefix("#init:")).or_else(||key.strip_prefix("#fields:")) {
                     let Some((site,class)) = raw.parse::<usize>().ok().and_then(|s|defs.get(&s).map(|c|(s,c))) else { return false; };
                     if !scope.vars.contains_key(&format!("#decl:{site}")) || (key.starts_with("#parent:") && class.parent.is_none()) { return false; }
@@ -212,7 +302,7 @@ impl Snapshot {
             }
         }
         if anchors.len() != h.instances.len() { return false; }
-        if !h.instances.iter().all(|(id, link)| *id < h.objects.len() && !h.getters.contains_key(id) && !h.caught_errors.contains(id) && declarations.contains(link)) { return false; }
+        if !h.instances.iter().all(|(id, link)| *id < h.objects.len() && !h.getters.contains_key(id) && !h.caught_errors.contains(id) && declarations.contains(link) && if defs[&link.0].accessors.is_empty(){!h.prototypes.contains_key(id)}else{matches!(h.envs[link.1].vars.get(&format!("#holder:{}",link.0)),Some((V::GetterRecord(holder),true)) if h.prototypes.get(id)==Some(holder))}) { return false; }
         declarations.iter().all(|(site, env)| {
             let class = &defs[site];
             let scope = &h.envs[*env];
@@ -238,7 +328,18 @@ impl Snapshot {
                 if !needs_seed && (slot.starts_with("#init:") || slot.starts_with("#fields:")) && !scope.vars.contains_key(&format!("#init:{site}")) && !scope.vars.contains_key(&format!("#fields:{site}")) { continue; }
                 if !matches!(scope.vars.get(&slot), Some((V::Function(f, captured, n), true)) if captured == env && *n < h.function_ids && eq(f, expected)) { return false; }
             }
-            class.methods.values().all(|(slot, expected)| {
+            if class.static_storage {
+                let Some((V::Object(id)|V::GetterRecord(id),true))=scope.vars.get(&format!("#static:{site}"))else{return false;};
+                if *id>=h.objects.len()||h.instances.contains_key(id)||h.caught_errors.contains(id)||h.prototypes.contains_key(id)||!static_objects.insert(*id){return false;}
+                if !classes::valid_holder(class,*env,&h.envs,&h.objects[*id],true,h.function_ids){return false;}
+            }
+            if !class.keys.iter().all(|k|matches!(scope.vars.get(k),Some((V::Str(key),true)) if !blocked(key))){return false;}
+            if !class.accessors.is_empty(){
+                let Some((V::GetterRecord(holder),true))=scope.vars.get(&format!("#holder:{site}"))else{return false;};
+                let Some(obj)=h.objects.get(*holder)else{return false;};
+                if h.prototypes.contains_key(holder)||!static_objects.insert(*holder)||!classes::valid_holder(class,*env,&h.envs,obj,false,h.function_ids){return false;}
+            }
+            class.methods.values().chain(class.static_methods.values()).all(|(slot, expected)| {
                 matches!(scope.vars.get(slot), Some((V::Function(f, captured, n), true)) if *n < h.function_ids
                     && h.envs.get(*captured).is_some_and(|e| e.parent == Some(*env) && matches!(e.vars.get("#receiver"), Some((V::Undefined, true))))
                     && eq(f, expected))
@@ -246,12 +347,17 @@ impl Snapshot {
         })
     }
 
-    fn valid_getters(&self, definitions: &[(String, Arc<Function>)]) -> bool {
+    fn valid_getters(&self, definitions: &[(String, Arc<Function>)], dynamic: &[Arc<Function>]) -> bool {
         let h = &self.heap;
         if h.getters.is_empty() { return true; }
         // Compare executable descriptors to the independently parsed source, not
         // just a callable tag in the snapshot. Index once for repeated literals.
         let mut allowed = std::collections::BTreeSet::new();
+        let mut computed = std::collections::BTreeSet::new();
+        for function in dynamic {
+            let Ok(body) = bounded_json(function, MAX_CHECKPOINT_BYTES) else { return false; };
+            computed.insert(body);
+        }
         for (name, function) in definitions {
             let Ok(body) = bounded_json(function, MAX_CHECKPOINT_BYTES) else { return false; };
             allowed.insert((name.as_str(), body));
@@ -259,12 +365,12 @@ impl Snapshot {
         let mut budget = h.allocated.min(self.limits.max_data_bytes);
         h.getters.iter().all(|(id, keys)| {
             let Some(object) = h.objects.get(*id) else { return false; };
-            !keys.is_empty() && !h.caught_errors.contains(id) && keys.iter().all(|key| {
+            !h.caught_errors.contains(id) && keys.iter().all(|key| {
                 let Some(left) = budget.checked_sub(128usize.saturating_add(key.len())) else { return false; };
                 budget = left;
                 let Some(slot) = object.get(key) else { return false; };
                 let valid = |write| getters::callback(slot,write).is_some_and(|(f,env,n)| env < h.envs.len() && n < h.function_ids
-                    && bounded_json(f, MAX_CHECKPOINT_BYTES).is_ok_and(|body| allowed.contains(&(key.as_str(), body))));
+                    && bounded_json(f, MAX_CHECKPOINT_BYTES).is_ok_and(|body| computed.contains(&body) || allowed.contains(&(key.as_str(), body))));
                 !blocked(key) && match slot {
                     V::SetterSlot { get, set } => valid(true) && get.as_ref().is_none_or(|g| g.1 == set.1 && g.2 != set.2 && valid(false)),
                     _ => valid(false),
@@ -310,7 +416,7 @@ impl Snapshot {
             && heap.arrays.iter().flatten().all(valid)
             && heap.objects.iter().flat_map(|object| object.values()).all(valid)
             && heap.promises.iter().all(|promise| !matches!(promise, SavedPromise::Ok(value) if !valid(value)))
-            && heap.collections.as_ref().is_none_or(|collections| collections.valid_url_values(valid))
+            && heap.collections.as_ref().is_none_or(|collections| collections.valid_entries(|v| valid(v) && self.valid_job_value(v, self.limits.max_depth.min(64))))
     }
 
     fn valid_promises(&self, catalog: &[ToolDescriptor], body: &[Stmt], methods: &lower::MethodDefs) -> bool {
@@ -326,6 +432,7 @@ impl Snapshot {
         let slots = self.heap.generators.as_deref().unwrap_or_default();
         let mut pull_owners = continuation::PullOwners {
             methods, iterator_methods: &self.heap.iterator_methods,
+            async_iterator_methods: &self.heap.async_iterator_methods,
             heap: continuation::PullHeap { slots, arrays, promises: self.heap.promises.len(),
                 iterators: self.heap.collection_iterators.as_deref().unwrap_or_default(),
                 allocated: self.heap.allocated, steps: self.heap.steps, max_depth: self.limits.max_depth.min(64) },
@@ -333,6 +440,7 @@ impl Snapshot {
             arrays: &self.heap.arrays, objects: &self.heap.objects, claimed: Default::default(), async_pulls: Default::default(),
             regex: self.heap.regex.as_ref(),
             getter_keys: &self.heap.getters, scopes: &self.heap.envs,
+            prototypes: &self.heap.prototypes,
             valid_value: &|value| self.valid_job_value(value, self.limits.max_depth.min(64)),
         };
         if !self.frames.as_ref().is_none_or(|frames| pull_owners.frames(body, frames)) {
@@ -398,21 +506,30 @@ impl Snapshot {
                        scheduler::Work::Thenable { target, depth, phase } => {
                            use scheduler::ThenablePhase;
                            let Some(result) = self.heap.promises.get(*target) else { return false; };
-                           let open = matches!(result, SavedPromise::Native(scheduler::Work::OpenThenableResolver { depth: resolver_depth, .. })
-                               if resolver_depth == depth);
+                            let open = matches!(result, SavedPromise::Native(scheduler::Work::OpenThenableResolver { depth: resolver_depth, .. })
+                                if resolver_depth == depth);
+                            let receiver_valid = |receiver: &V| scheduler::valid_thenable_receiver(receiver) && self.valid_job_value(receiver, max_depth);
+                            let stop_valid = |stop: &scheduler::Stop, site_depth: usize| site_depth < max_depth && match stop {
+                                scheduler::Stop::Explicit | scheduler::Stop::Parked => true,
+                                scheduler::Stop::Wait(V::Promise(slot), depth) => *slot < self.heap.promises.len() && *depth < max_depth,
+                                _ => false,
+                            };
                            format == QUEUED_FORMAT && target.checked_add(1) == Some(id) && *depth < max_depth.saturating_sub(1)
                                && match phase {
-                                   ThenablePhase::Queued(callback) => open && scheduler::valid_thenable_callback(callback)
-                                       && self.valid_job_value(callback, max_depth),
+                                    ThenablePhase::Queued(callback) => open && matches!(callback, V::Function(f, ..) if !f.asynchronous && !f.generator)
+                                        && self.valid_job_value(callback, max_depth),
+                                    ThenablePhase::Callback { receiver, callback } => open && receiver_valid(receiver)
+                                        && matches!(callback, V::Function(..)) && self.valid_job_value(callback, max_depth),
+                                    ThenablePhase::Getter { receiver, getter } => open && receiver_valid(receiver)
+                                        && scheduler::valid_thenable_getter(getter) && self.valid_job_value(getter, max_depth),
+                                    ThenablePhase::Reading { receiver, getter, state, site_depth, stop, .. } => open
+                                        && receiver_valid(receiver) && stop_valid(stop, *site_depth)
+                                        && self.valid_job_value(getter, max_depth)
+                                        && pull_owners.thenable_getter(state, receiver, getter, &self.heap.envs),
                                    ThenablePhase::Running { state, site_depth, stop, .. } => {
                                        (open || matches!(result, SavedPromise::Ok(_) | SavedPromise::Err(_)
                                            | SavedPromise::Native(scheduler::Work::Adopt(..))))
-                                           && *site_depth < max_depth
-                                           && match stop {
-                                               scheduler::Stop::Explicit | scheduler::Stop::Parked => true,
-                                               scheduler::Stop::Wait(V::Promise(slot), depth) => *slot < self.heap.promises.len() && *depth < max_depth,
-                                               _ => false,
-                                           }
+                                            && stop_valid(stop, *site_depth)
                                            && pull_owners.thenable_call(state)
                                    }
                                }
@@ -622,17 +739,24 @@ impl Snapshot {
             function_ids: h.function_ids,
             byte_codecs: h.byte_codecs.unwrap_or_default(),
             arrays: h.arrays,
+            holes: h.holes,
+            template_sites: h.template_sites,
+            integrity: h.integrity,
+            attributes: h.attributes,
+            prototypes: h.prototypes,
             caught_errors: h.caught_errors,
             script_errors: h.script_errors,
             objects: h.objects,
             getters: h.getters,
             iterator_methods: h.iterator_methods,
+            async_iterator_methods: h.async_iterator_methods,
             instances: h.instances,
             envs: h.envs,
             steps: h.steps,
             yield_at: h.yield_at,
             allocated: h.allocated,
             logs: h.logs,
+            console: h.console,
             log_bytes: h.log_bytes,
             records: h.records,
             promises,
@@ -769,6 +893,12 @@ pub(super) fn capture(
             REPLAY_FORMAT
         };
     let mut format = format.to_owned();
+    if !state.console.empty() { format.push_str("+console"); }
+    if !state.prototypes.is_empty() { format.push_str("+proto"); }
+    if !state.attributes.is_empty() { format.push_str("+attrs"); }
+    if !state.integrity.is_empty() { format.push_str("+integrity"); }
+    if !state.template_sites.is_empty() { format.push_str("+templates"); }
+    if !state.holes.is_empty() { format.push_str("+sparse"); }
     if !state.script_errors.is_empty() { format.push_str("+errors"); }
     if !engine.class_defs.is_empty() { format.push_str("+classes"); }
     if !state.date_updates.is_empty() { format.push_str(DATE_UPDATE_SUFFIX); }
@@ -777,6 +907,7 @@ pub(super) fn capture(
         format: format.as_str(),
         run_id: engine.run_id,
         code: engine.source.as_ref(),
+        program_revision: Some(PROGRAM_REVISION),
         catalog: engine.catalog.as_slice(),
         next: 0,
         frames: Some(frames.to_vec()),
@@ -784,14 +915,21 @@ pub(super) fn capture(
         heap: SnapshotData {
             rng: state.rng,
             arrays: &state.arrays,
+            holes: state.holes.clone(),
+            template_sites: state.template_sites.clone(),
+            integrity: state.integrity.clone(),
+            attributes: state.attributes.clone(),
+            prototypes: state.prototypes.clone(),
             objects: &state.objects,
             getters: state.getters.clone(),
             iterator_methods: state.iterator_methods.clone(),
+            async_iterator_methods: state.async_iterator_methods.clone(),
             instances: state.instances.clone(),
             caught_errors: &state.caught_errors,
             script_errors: state.script_errors.clone(),
             envs: &state.envs,
             logs: &state.logs,
+            console: state.console.clone(),
             records: &state.records,
             promises,
             generators: (!state.generators.is_empty()).then_some(&state.generators),
@@ -836,6 +974,13 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, ()> {
     }));
     let saved = saved.map_err(|_| ())?;
     let heap = &saved.heap;
+    for scope in &heap.envs {
+        match (scope.vars.get("#boundArgs"), scope.vars.get("#boundName")) {
+            (None, None) => (),
+            (Some((V::Array(id), true)), Some((V::Str(name), true))) if *id < heap.arrays.len() && name.starts_with("bound ") => (),
+            _ => return Err(()),
+        }
+    }
     if highest_error.is_some_and(|id| id >= heap.script_errors.len()) { return Err(()); }
     if !getter_links.valid(&heap.getters, &heap.objects) { return Err(()); }
     if !codec_links.valid(heap.byte_codecs.as_ref(), heap.allocated, saved.limits.max_data_bytes) {
@@ -854,16 +999,17 @@ pub(crate) fn validate_checkpoint(
     limits: &Limits,
 ) -> Result<(), &'static str> {
     let saved = decode(bytes).map_err(|_| "Invalid SillyScript checkpoint")?;
-    let (body, _, getters, methods, classes) = lower::parse(&saved.code, limits)
+    let program = lower::parse(&saved.code, limits)
         .map_err(|_| "Checkpoint source cannot be loaded by this SillyScript runtime")?;
-    if !saved.compatible(catalog, limits, &body, &getters, &methods, &classes) {
+    program.preflight(limits).map_err(|_| "Checkpoint source failed preflight")?;
+    if !saved.compatible(catalog, limits, &program.body, &program.getters, &program.methods, &program.classes) {
         return Err("Checkpoint does not match this runtime, catalog or limits");
     }
     Ok(())
 }
 
 pub(crate) async fn start(
-    code: &str,
+    code: ProgramInput<'_>,
     input: Option<&Value>,
     host: Arc<dyn ToolHost>,
     limits: Limits,
@@ -874,7 +1020,7 @@ pub(crate) async fn start(
 }
 
 async fn durable(
-    code: &str,
+    code: ProgramInput<'_>,
     input: Option<&Value>,
     saved: Option<Snapshot>,
     value: &Value,
@@ -892,6 +1038,7 @@ async fn durable(
 }
 
 pub(crate) async fn resume(
+    program: Option<&CompiledProgram>,
     bytes: &[u8],
     value: &Value,
     host: Arc<dyn ToolHost>,
@@ -900,14 +1047,18 @@ pub(crate) async fn resume(
     pause: &PauseHandle,
 ) -> DurableOutcome {
     match decode(bytes).and_then(|saved| bounded_json(value, MAX_RESUME_VALUE_BYTES).map(|_| saved)) {
-        Ok(saved) => {
-            let code = saved.code.clone();
-            durable(&code, None, Some(saved), value, host, limits, cancel, pause).await
+        Ok(saved) if program.is_none_or(|p| p.source() == saved.code && saved.program_revision == Some(PROGRAM_REVISION)) => {
+            let source;
+            let code = match program {
+                Some(p) => ProgramInput::Compiled(p),
+                None => { source = saved.code.clone(); ProgramInput::Source(&source) }
+            };
+            durable(code, None, Some(saved), value, host, limits, cancel, pause).await
         }
-        Err(()) => DurableOutcome::Finished(ExecutionResult {
+        _ => DurableOutcome::Finished(ExecutionResult {
             ok: false, value: Value::Null, logs: vec![], tool_calls: vec![], truncated: false,
             warnings: vec![], error: Some(Diagnostic {
-                kind: "checkpoint".into(), message: "Invalid composition checkpoint or resume value exceeds 64 KiB".into(),
+                kind: "checkpoint".into(), message: "Invalid or mismatched composition checkpoint, or resume value exceeds 64 KiB".into(),
                 line: None, column: None,
             }),
         }),

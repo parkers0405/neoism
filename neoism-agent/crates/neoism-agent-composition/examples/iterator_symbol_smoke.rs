@@ -14,7 +14,7 @@ async fn main() {
     let source = include_str!("fixtures/iterator_symbol.js");
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fixtures/iterator_symbol.js");
     let output = std::process::Command::new(std::env::args_os().nth(1).expect("reference runner path")).arg(fixture).output().unwrap();
-    let expected = json!(["symbol",true,false,9,4,true,{"Symbol.iterator":9}]);
+    let expected = json!(["symbol",true,false,9,4,true,{"Symbol.iterator":9},2,true,true,true,0]);
     assert!(output.status.success(), "{:?}", output);
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(serde_json::from_str::<Value>(text.trim().strip_prefix("ok: ").expect(&text)).unwrap(), expected);

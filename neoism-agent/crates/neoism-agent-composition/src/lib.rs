@@ -5,6 +5,29 @@ mod members;
 mod preflight;
 mod runtime;
 
+pub use lower::CompiledProgram;
+
+/// Parse and lower source without a host. Limits bound compilation, not future runs.
+pub fn compile(source: &str, limits: &Limits) -> Result<CompiledProgram, Diagnostic> {
+    lower::parse(source, limits)
+}
+
+impl CompiledProgram {
+    /// Execute with fresh authority, limits, VM state and optional input.
+    pub async fn execute(&self, input: Option<&Value>, host: Arc<dyn ToolHost>, limits: Limits, cancel: Arc<AtomicBool>) -> ExecutionResult {
+        runtime::execute_program(self, input, host, limits, cancel).await
+    }
+
+    pub async fn start_durable(&self, input: Option<&Value>, host: Arc<dyn ToolHost>, limits: Limits, cancel: Arc<AtomicBool>, pause: &PauseHandle) -> DurableOutcome {
+        runtime::start(runtime::ProgramInput::Compiled(self), input, host, limits, cancel, pause).await
+    }
+
+    /// Resume only a trusted checkpoint for this exact source and program revision.
+    pub async fn resume_durable(&self, bytes: &[u8], value: &Value, host: Arc<dyn ToolHost>, limits: Limits, cancel: Arc<AtomicBool>, pause: &PauseHandle) -> DurableOutcome {
+        runtime::resume(Some(self), bytes, value, host, limits, cancel, pause).await
+    }
+}
+
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -311,7 +334,7 @@ pub async fn start_durable_with_input(
     cancel: Arc<AtomicBool>,
     pause: &PauseHandle,
 ) -> DurableOutcome {
-    runtime::start(code, input, host, limits, cancel, pause).await
+    runtime::start(runtime::ProgramInput::Source(code), input, host, limits, cancel, pause).await
 }
 
 /// Continue a trusted checkpoint produced by this runtime. Store it privately and
@@ -344,5 +367,5 @@ pub async fn resume_durable_with_pause(
     cancel: Arc<AtomicBool>,
     pause: &PauseHandle,
 ) -> DurableOutcome {
-    runtime::resume(bytes, value, host, limits, cancel, pause).await
+    runtime::resume(None, bytes, value, host, limits, cancel, pause).await
 }

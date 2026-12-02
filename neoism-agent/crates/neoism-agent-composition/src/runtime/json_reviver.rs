@@ -162,7 +162,7 @@ impl Node {
                     bytes.saturating_add(std::mem::size_of::<String>()).saturating_add(key.len())
                 });
                 engine.admit(&mut state, bytes)?;
-                Children::Object(state.objects[id].keys().cloned().collect())
+                Children::Object(state.objects[id].keys().filter(|k| state.enumerable(id,k)).cloned().collect())
             }
             _ => Children::Leaf,
         };
@@ -238,10 +238,11 @@ impl Iteration {
         if unchanged { return Ok(None); }
         let index = parent.next - 1;
         match (&parent.value, &parent.children) {
+            (V::Array(id), Children::Array(_)) if matches!(value, V::Undefined) => engine.delete_index(*id, index)?,
             (V::Array(id), Children::Array(_)) => engine.put_reference(Reference::Array(*id, index), value)?,
             (V::Object(id), Children::Object(keys)) if matches!(value, V::Undefined) => {
                 engine.step(0, 0)?;
-                engine.state.lock().unwrap().objects[*id].remove(&keys[index]);
+                engine.state.lock().unwrap().delete_property(*id, &keys[index])?;
             }
             (V::Object(id), Children::Object(keys)) => {
                 engine.put_reference(Reference::Object(*id, keys[index].clone()), value)?;

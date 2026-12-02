@@ -120,11 +120,17 @@ impl Engine {
             out.resize(len, 0);
             return self.branded_bytes(out, depth);
         }
-        let (id, len) = self.bytes_arg(args.first())?;
         if name == "Buffer.compare" {
+            let (id, len) = self.bytes_arg(args.first())?;
             let (other, n) = self.bytes_arg(args.get(1))?;
             return self.compare_parts(id, 0..len, other, 0..n, depth);
         }
+        let Some(V::ByteCodec(id)) = args.first() else { return Err(type_error("Expected a typed array")); };
+        let (len, width) = {
+            let state = self.state.lock().unwrap();
+            let heap = &state.byte_codecs;
+            (heap.elements(*id).ok_or_else(|| type_error("Expected a typed array"))?, heap.wide(*id).map_or(1, Wide::size))
+        };
         let safe = 9_007_199_254_740_991usize;
         let start = if len == 0 {
             0
@@ -136,7 +142,9 @@ impl Engine {
         } else {
             start + index(args.get(2), len - start, safe)?.min(len - start)
         };
-        self.branded_bytes(self.snapshot_part(id, start, end, depth)?, depth)
+        self.buffer_scratch((end - start) * width, depth)?;
+        let copy = self.state.lock().unwrap().byte_codecs.raw(*id).ok_or_else(invalid_handle)?[start * width..end * width].to_vec();
+        self.branded_bytes(copy, depth)
     }
 
     pub(in super::super) fn buffer_operation(

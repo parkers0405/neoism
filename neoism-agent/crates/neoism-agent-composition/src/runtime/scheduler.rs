@@ -54,6 +54,9 @@ pub(super) enum Work {
 pub(super) enum ThenablePhase {
     Queued(V),
     Running { state: CallState, at: usize, site_depth: usize, stop: Stop },
+    Callback { receiver: V, callback: V },
+    Getter { receiver: V, getter: V },
+    Reading { receiver: V, getter: V, state: CallState, at: usize, site_depth: usize, stop: Stop },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -436,15 +439,12 @@ pub(super) fn settle_resolver(engine: &Engine, slot: usize, reject: bool, value:
         commit(engine, slot, tx, Err(fault("type", "Chaining cycle detected for promise #<Promise>", usize::MAX, false)))?;
     } else if matches!(value, V::Promise(_)) {
         follow_resolver(engine, slot, tx, value, depth)?;
-    } else if matches!(value, V::GetterRecord(_)) {
-        commit(engine, slot, tx, Err(getters::unsupported()))?;
-    } else if let Some(callback) = thenable_callback(engine, &value) {
-        match queue_thenable(engine, callback, Some(root), hop_depth + 1, engine.parked.is_some()) {
-            Ok(next) => follow_resolver(engine, slot, tx, next, hop_depth)?,
+    } else {
+        match adopt_thenable_for(engine, value, Some(root), hop_depth + 1, engine.parked.is_some()) {
+            Ok(next @ V::Promise(_)) => follow_resolver(engine, slot, tx, next, hop_depth)?,
+            Ok(value) => commit(engine, slot, tx, Ok(Ok(value)))?,
             Err(error) => commit(engine, slot, tx, Err(error))?,
         }
-    } else {
-        commit(engine, slot, tx, Ok(Ok(value)))?;
     }
     Ok(V::Undefined)
 }
@@ -462,16 +462,19 @@ fn follow_resolver(engine: &Engine, slot: usize, tx: PromiseSender, value: V, de
     }
 }
 
-pub(super) fn valid_thenable_callback(callback: &V) -> bool {
-    matches!(callback, V::Function(function, ..) if !function.asynchronous && !function.generator)
+pub(super) fn valid_thenable_receiver(value: &V) -> bool {
+    matches!(value, V::Object(_) | V::GetterRecord(_))
 }
 
-fn thenable_callback(engine: &Engine, value: &V) -> Option<V> {
-    let V::Object(id) = value else { return None; };
-    // Snapshot the direct record entry. Never dispatch through member lookup,
-    // accessors, prototypes, tool paths, or general callable wrappers.
-    engine.state.lock().unwrap().objects.get(*id)?.get("then")
-        .filter(|callback| valid_thenable_callback(callback)).cloned()
+pub(super) fn valid_thenable_getter(value: &V) -> bool {
+    matches!(value, V::Function(f, ..) if getters::script(f))
+}
+
+fn bind_then(engine: &Engine, callback: V, receiver: V) -> R<Option<V>> {
+    // No capability or builtin may be invoked implicitly by assimilation.
+    let V::Function(function, captured, id) = callback else { return Ok(None); };
+    let captured = if classes::method(&function) { engine.receiver_env(captured, receiver)? } else { captured };
+    Ok(Some(V::Function(function, captured, id)))
 }
 
 // Normalize initial inputs only. Await/aggregate polling follows the captured
@@ -481,11 +484,15 @@ pub(super) fn adopt_thenable(engine: &Engine, value: V, depth: usize, native: bo
 }
 
 fn adopt_thenable_for(engine: &Engine, value: V, root: Option<usize>, depth: usize, native: bool) -> R<V> {
-    if matches!(value, V::GetterRecord(_)) { return Err(getters::unsupported()); }
-    if let Some(callback) = thenable_callback(engine, &value) {
-        return queue_thenable(engine, callback, root, depth, native);
-    }
-    Ok(value)
+    if !valid_thenable_receiver(&value) { return Ok(value); }
+    let phase = if let Some(getter) = engine.own_getter(&value, "then")? {
+        ThenablePhase::Getter { receiver: value, getter }
+    } else {
+        let callback = engine.member(value.clone(), "then".into())?;
+        if !matches!(callback, V::Function(..)) { return Ok(value); }
+        ThenablePhase::Callback { receiver: value, callback }
+    };
+    queue_thenable(engine, phase, root, depth, native)
 }
 
 pub(super) fn adopt_async_return(engine: &Engine, id: usize, value: V, depth: usize, native: bool) -> R<V> {
@@ -507,25 +514,46 @@ fn thenable_args(target: usize) -> Vec<V> {
     [false, true].into_iter().map(|reject| V::Resolver { slot: target, reject }).collect()
 }
 
-fn queue_thenable(engine: &Engine, callback: V, root: Option<usize>, depth: usize, native: bool) -> R<V> {
+fn queue_thenable(engine: &Engine, phase: ThenablePhase, root: Option<usize>, depth: usize, native: bool) -> R<V> {
     engine.step(0, depth + 1)?;
     let mut state = engine.state.lock().unwrap();
     let (target, sender) = engine.promise_slot_locked(&mut state)?;
     let (job, tx) = engine.promise_slot_locked(&mut state)?;
     state.jobs.insert(target, Job { work: Work::OpenThenableResolver { root: root.unwrap_or(target), depth }, tx: sender });
     if native {
-        let work = Work::Thenable { target, depth, phase: ThenablePhase::Queued(callback) };
+        let work = Work::Thenable { target, depth, phase };
         state.jobs.insert(job, Job { work, tx });
     } else {
         let runner = engine.clone();
         Engine::track_task(&mut state, tokio::spawn(async move {
-            let V::Function(function, captured, _) = callback else { unreachable!() };
-            let outcome = runner.function(function, captured, thenable_args(target), depth + 1).await;
-            let result = finish_executor(&runner, target, outcome.map(drop)).map(|_| Ok(V::Undefined));
+            let outcome = async {
+                let (receiver, callback) = match phase {
+                    ThenablePhase::Callback { receiver, callback } => (receiver, callback),
+                    ThenablePhase::Getter { receiver, getter } => {
+                        let callback = runner.call(getter, vec![receiver.clone()], depth).await?;
+                        (receiver, callback)
+                    }
+                    _ => unreachable!("new thenable invocation"),
+                };
+                if let Some(callback) = bind_then(&runner, callback, receiver.clone())? {
+                    runner.call(callback, thenable_args(target), depth).await?;
+                } else {
+                    fulfill_unadopted(&runner, target, receiver)?;
+                }
+                Ok(())
+            }.await;
+            let result = finish_executor(&runner, target, outcome).map(|_| Ok(V::Undefined));
             let _ = commit(&runner, job, tx, result);
         }));
     }
     Ok(V::Promise(target))
+}
+
+fn fulfill_unadopted(engine: &Engine, target: usize, receiver: V) -> R<()> {
+    if let Some(Job { tx, .. }) = take_open_resolver(engine, target)? {
+        commit(engine, target, tx, Ok(Ok(receiver)))?;
+    }
+    Ok(())
 }
 
 // Polling for readiness has no script side effects and does not repeatedly
@@ -775,6 +803,7 @@ impl Work {
             Work::Branch { at, depth, stop: Stop::Explicit, .. } => Some((*at, *depth)),
             Work::Reaction { phase: ReactionPhase::Running { at, site_depth, stop: Stop::Explicit, .. }, .. } => Some((*at, *site_depth)),
             Work::Thenable { phase: ThenablePhase::Running { at, site_depth, stop: Stop::Explicit, .. }, .. } => Some((*at, *site_depth)),
+            Work::Thenable { phase: ThenablePhase::Reading { at, site_depth, stop: Stop::Explicit, .. }, .. } => Some((*at, *site_depth)),
             Work::GeneratorPull { active: Some(PullActivation { at, site_depth, stop: Stop::Explicit, .. }), .. } => Some((*at, *site_depth)),
             Work::ArrayFromAsync(job) => job.owner_site(),
             _ => None,
@@ -785,9 +814,11 @@ impl Work {
         match self {
             Self::OpenResolver | Self::OpenThenableResolver { .. } => false,
             Self::Thenable { phase, .. } => match phase {
-                ThenablePhase::Queued(_) => true,
-                ThenablePhase::Running { stop: Stop::Wait(value, depth), .. } => is_ready(engine, value, *depth),
-                ThenablePhase::Running { stop, .. } => matches!(stop, Stop::Parked),
+                ThenablePhase::Queued(_) | ThenablePhase::Callback { .. } | ThenablePhase::Getter { .. } => true,
+                ThenablePhase::Running { stop, .. } | ThenablePhase::Reading { stop, .. } => match stop {
+                    Stop::Wait(value, depth) => is_ready(engine, value, *depth),
+                    _ => matches!(stop, Stop::Parked),
+                },
             },
             Self::ArrayFromAsync(job) => job.runnable(engine),
             Self::GeneratorPull { request: Request::AwaitReturn(slot) | Request::AwaitInjectedReturn(slot), depth, .. } => is_ready(engine, &V::Promise(*slot), *depth),
@@ -868,7 +899,7 @@ async fn advance(engine: &Engine, id: usize, job: Job, value: &Value, pause: &Pa
         Work::Thenable { target, depth, phase } => {
             let result = match phase {
                 ThenablePhase::Queued(callback) => {
-                    if !valid_thenable_callback(&callback)
+                    if !matches!(&callback, V::Function(f, ..) if !f.asynchronous && !f.generator)
                         || !continuation::valid_saved_value(&callback, &engine.state.lock().unwrap(), engine.limits.max_depth.min(64))
                     {
                         return Err(fault("checkpoint", "Invalid thenable callback", 0, true));
@@ -876,6 +907,28 @@ async fn advance(engine: &Engine, id: usize, job: Job, value: &Value, pause: &Pa
                     continuation::start_reaction_call(engine, callback, thenable_args(target), depth, pause).await
                 }
                 ThenablePhase::Running { state, .. } => continuation::resume_call(engine, state, value, depth, pause, false).await,
+                ThenablePhase::Callback { receiver, callback } => start_then(engine, target, receiver, callback, depth, pause).await,
+                ThenablePhase::Getter { .. } | ThenablePhase::Reading { .. } => {
+                    let (receiver, getter, read) = match phase {
+                        ThenablePhase::Getter { receiver, getter } => {
+                            let read = continuation::start_reaction_call(engine, getter.clone(), vec![receiver.clone()], depth, pause).await;
+                            (receiver, getter, read)
+                        }
+                        ThenablePhase::Reading { receiver, getter, state, .. } => {
+                            let read = continuation::resume_call(engine, state, value, depth, pause, false).await;
+                            (receiver, getter, read)
+                        }
+                        _ => unreachable!(),
+                    };
+                    match read {
+                        Ok(Call::Suspend { state, at, depth: site_depth, stop }) => {
+                            let phase = ThenablePhase::Reading { receiver, getter, state, at, site_depth, stop };
+                            return commit(engine, id, job.tx, Ok(Err(Work::Thenable { target, depth, phase })));
+                        }
+                        Ok(Call::Value(callback)) => start_then(engine, target, receiver, callback, depth, pause).await,
+                        Err(error) => Err(error),
+                    }
+                }
             };
             match result {
                 Ok(Call::Suspend { state, at, depth: site_depth, stop }) => {
@@ -909,6 +962,21 @@ async fn advance(engine: &Engine, id: usize, job: Job, value: &Value, pause: &Pa
         },
     };
     commit(engine, id, job.tx, outcome)
+}
+
+async fn start_then(engine: &Engine, target: usize, receiver: V, callback: V, depth: usize, pause: &PauseHandle) -> R<Call> {
+    let Some(callback) = bind_then(engine, callback, receiver.clone())? else {
+        fulfill_unadopted(engine, target, receiver)?;
+        return Ok(Call::Value(V::Undefined));
+    };
+    match callback {
+        V::Function(function, captured, _) if function.asynchronous && !function.generator => {
+            // Invoke the async function, but do not treat its discarded promise
+            // as a resolver call or forward its catchable rejection.
+            start(engine, function, captured, thenable_args(target), depth, pause).await.map(Call::Value)
+        }
+        callback => continuation::start_reaction_call(engine, callback, thenable_args(target), depth, pause).await,
+    }
 }
 
 async fn advance_generator_pull(

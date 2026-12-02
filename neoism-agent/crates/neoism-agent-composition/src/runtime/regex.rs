@@ -1,9 +1,12 @@
 //! A checkpointable RegExp subset. Oxc parses ECMAScript syntax; a whitelist
-//! translates it to a Thompson PikeVM (no backtracking or lazy DFA).
+//! translates regular terms to PikeVM; straight-line assertions/references use
+//! an owned deterministic sequence matcher. Neither path backtracks.
 use super::*;
 use oxc_allocator::Allocator;
 use oxc_regular_expression::{ast, LiteralParser, Options};
-use regex_automata::{nfa::thompson::{pikevm::PikeVM, Config, WhichCaptures}, util::{captures::Captures, syntax}, Anchored, Input};
+use regex_automata::{nfa::thompson::{pikevm::PikeVM, Config, WhichCaptures}, util::syntax, Anchored, Input};
+mod sequence;
+use sequence::{Matcher, Groups};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
@@ -31,6 +34,8 @@ struct Spec {
 struct MatchData {
     index: usize,
     input: Arc<String>,
+    #[serde(default)]
+    unit_spans: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     groups: BTreeMap<String, Option<(usize, usize)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,19 +75,22 @@ impl Heap {
             && self.specs.iter().all(|spec| check_source(&spec.source, &spec.flags).is_ok())
             && self.last_indices.iter().all(|(&id, &bits)| self.contains(id) && bits != 0)
             && self.matches.iter().all(|(id, data)| {
-                *id < arrays && data.input.len() <= MAX_INPUT && data.index <= data.input.len()
+                if data.input.len() > MAX_INPUT { return false; }
+                let units = data.input.encode_utf16().count();
+                let boundary = |p| if data.unit_spans { p <= units } else { data.input.is_char_boundary(p) };
+                *id < arrays && data.index <= units
                     && data.groups.len() <= MAX_CAPTURES && data.groups.iter().all(|(name, span)| {
                         !name.is_empty() && name.len() <= MAX_PATTERN && !blocked(name)
                             && span.is_none_or(|(start, end)| start <= end
-                                && data.input.is_char_boundary(start) && data.input.is_char_boundary(end))
+                                && boundary(start) && boundary(end))
                     }) && data.indices.as_ref().is_none_or(|indices| {
                         !indices.is_empty() && indices.len() <= MAX_CAPTURES + 1
-                            && indices[0].is_some_and(|(start, _)| data.input.is_char_boundary(start)
-                                && data.input[..start].encode_utf16().count() == data.index)
+                            && indices[0].is_some_and(|(start, _)| boundary(start)
+                                && (if data.unit_spans { start } else { data.input[..start].encode_utf16().count() }) == data.index)
                             && indices.iter().flatten().all(|&(start, end)| start <= end
-                                && data.input.is_char_boundary(start) && data.input.is_char_boundary(end))
+                                && boundary(start) && boundary(end))
                     }) && data.index_view.is_none_or(|parent| {
-                        parent < *id && data.indices.is_none() && data.groups.is_empty() && data.input.is_empty()
+                        parent < *id && !data.unit_spans && data.indices.is_none() && data.groups.is_empty() && data.input.is_empty()
                             && data.index == 0 && self.matches.get(&parent).is_some_and(|m| m.indices.is_some() && m.index_view.is_none() && !m.groups.is_empty())
                     })
             })
@@ -127,15 +135,15 @@ impl MatchCursor {
 }
 
 impl GlobalScan {
-    fn new(re: &PikeVM, sticky: bool) -> Self {
-        let nfa = re.get_nfa();
+    fn new(re: &Matcher, sticky: bool) -> Self {
         Self { next: 0, work: 0,
-            factor: (nfa.states().len() + 1).saturating_mul(nfa.group_info().slot_len().max(1)),
+            factor: re.factor(),
             anchored: if sticky { Anchored::Yes } else { Anchored::No } }
     }
 
     fn input<'a>(&mut self, engine: &Engine, text: &'a str, depth: usize) -> R<Option<Input<'a>>> {
         if self.next > text.len() { return Ok(None); }
+        engine.step(0, depth)?;
         let next_work = (text.len() - self.next + 1).saturating_mul(self.factor);
         self.work = self.work.saturating_add(next_work);
         if self.work > MAX_WORK { return Err(error("limit", "RegExp global scan work limit exceeded")); }
@@ -189,7 +197,7 @@ impl Replacement {
         let (global, sticky, unicode, extra) = match (self.regex, &self.literal) {
             (Some(id), None) => {
                 let Some(spec) = heap.and_then(|heap| heap.specs.get(id)) else { return false; };
-                (spec.flags.contains('g'), spec.flags.contains('y'), spec.flags.contains('u'), 0)
+                (spec.flags.contains('g'), spec.flags.contains('y'), spec.flags.contains(['u','v']), 0)
             }
             (None, Some((needle, all))) if count == 0 && self.names.is_empty() && needle.len() <= self.input.len() => {
                 let spans = self.input.match_indices(needle.as_str()).take(if *all { usize::MAX } else { 1 });
@@ -224,7 +232,7 @@ impl Replacement {
             if m.start < next_start || (global && sticky && m.start != next_start) || m.start > m.end
                 || !self.input.is_char_boundary(m.start) || !self.input.is_char_boundary(m.end)
                 || m.captures.len() != count || !m.captures.iter().flatten().all(|&(start, end)| {
-                    m.start <= start && start <= end && end <= m.end
+                    start <= end
                         && self.input.is_char_boundary(start) && self.input.is_char_boundary(end)
                 })
             {
@@ -296,7 +304,8 @@ pub(super) fn replacement_callable(value: &V) -> bool {
 }
 
 fn check_source(source: &str, flags: &str) -> R<()> {
-    if source.len() > MAX_PATTERN || source.bytes().filter(|byte| *byte == b'(').count() > MAX_GROUP_OPENS {
+    if flags.len() > 8 { return Err(error("syntax", "Invalid RegExp flags")); }
+    if source.len() > MAX_PATTERN || source.bytes().filter(|byte| *byte == b'(').count() > MAX_GROUP_OPENS || flags.contains('v') && source.bytes().filter(|&b| b == b'[').count() > 32 {
         return Err(error("limit", "RegExp pattern size or nesting limit exceeded"));
     }
     let mut seen = 0u8;
@@ -306,7 +315,7 @@ fn check_source(source: &str, flags: &str) -> R<()> {
             b'd' => 16,
             b'y' => 32,
             b'g' => 64,
-            b'v' => return Err(error("unsupported", "Unsupported RegExp flag v")),
+            b'v' => 128,
             _ => return Err(error("syntax", "Invalid RegExp flag")),
         };
         if seen & bit != 0 {
@@ -314,6 +323,7 @@ fn check_source(source: &str, flags: &str) -> R<()> {
         }
         seen |= bit;
     }
+    if seen & 136 == 136 { return Err(error("syntax", "RegExp flags u and v are mutually exclusive")); }
     Ok(())
 }
 
@@ -360,7 +370,7 @@ impl Translation {
     }
 
     fn term(&mut self, node: &ast::Term<'_>, repeating: bool, expansion: usize) -> R<()> {
-        use ast::{BoundaryAssertionKind::*, CharacterClassContents as C, Term::*};
+        use ast::{BoundaryAssertionKind::*, Term::*};
         if self.text.len() > MAX_TRANSLATED {
             return Err(error("limit", "RegExp translated pattern size limit exceeded"));
         }
@@ -379,27 +389,7 @@ impl Translation {
                 r"[^\r\n\u{2028}\u{2029}]"
             }),
             CharacterClassEscape(class) => self.shorthand(class.kind),
-            CharacterClass(class) if class.kind == ast::CharacterClassContentsKind::Union => {
-                if class.body.is_empty() {
-                    self.text.push_str(if class.negative { "(?s:.)" } else { "[a&&b]" });
-                } else {
-                    self.text.push('[');
-                    if class.negative { self.text.push('^'); }
-                    for element in &class.body {
-                        match element {
-                            C::Character(c) => self.character(c.value)?,
-                            C::CharacterClassEscape(c) => self.shorthand(c.kind),
-                            C::CharacterClassRange(range) => {
-                                self.character(range.min.value)?;
-                                self.text.push('-');
-                                self.character(range.max.value)?;
-                            }
-                            _ => return Err(unsupported()),
-                        }
-                    }
-                    self.text.push(']');
-                }
-            }
+            CharacterClass(class) => self.class(class, 0)?,
             CapturingGroup(group) => {
                 self.captures += 1;
                 if self.captures > MAX_CAPTURES {
@@ -457,7 +447,32 @@ impl Translation {
     }
 }
 
-fn compile(engine: &Engine, spec: &Spec, capture: bool, depth: usize) -> R<(PikeVM, usize, BTreeMap<String, usize>, ast::Modifier)> {
+impl Translation {
+    fn class(&mut self, class: &ast::CharacterClass<'_>, depth: usize) -> R<()> {
+        use ast::{CharacterClassContents as C, CharacterClassContentsKind::*};
+        if depth > 32 { return Err(error("limit", "RegExp class nesting limit exceeded")); }
+        if class.body.is_empty() {
+            self.text.push_str(if class.negative { "[\\s\\S]" } else { "[a&&b]" });
+            return Ok(());
+        }
+        self.text.push('[');
+        if class.negative { self.text.push('^'); }
+        for (i, element) in class.body.iter().enumerate() {
+            if i > 0 { self.text.push_str(match class.kind { Union => "", Intersection => "&&", Subtraction => "--" }); }
+            match element {
+                C::Character(c) => self.character(c.value)?,
+                C::CharacterClassEscape(c) => self.shorthand(c.kind),
+                C::CharacterClassRange(r) => { self.character(r.min.value)?; self.text.push('-'); self.character(r.max.value)?; }
+                C::NestedCharacterClass(c) => self.class(c, depth + 1)?,
+                _ => return Err(unsupported()),
+            }
+        }
+        self.text.push(']');
+        Ok(())
+    }
+}
+
+fn compile(engine: &Engine, spec: &Spec, capture: bool, unit_mode: bool, depth: usize) -> R<(Matcher, usize, BTreeMap<String, usize>, ast::Modifier)> {
     check_source(&spec.source, &spec.flags)?;
     engine.step(0, depth)?;
     engine.charge_steps(&mut engine.state.lock().unwrap(), 0, depth, COMPILE_FUEL)?;
@@ -470,6 +485,11 @@ fn compile(engine: &Engine, spec: &Spec, capture: bool, depth: usize) -> R<(Pike
         if spec.flags.contains(ch) { active |= flag; }
     }
     let mut translated = Translation { text: String::new(), captures: 0, names: BTreeMap::new(), repeated_capture: false, expanded_terms: 0, active, required: active };
+    if unit_mode || sequence::needed(&pattern.body) {
+        let (seq, count, names) = sequence::compile(&pattern.body, active)?;
+        engine.step(0, depth)?;
+        return Ok((Matcher::Sequence(seq), count, names, active));
+    }
     translated.disjunction(&pattern.body, false, 1)?;
     if translated.text.len() > MAX_TRANSLATED {
         return Err(error("limit", "RegExp translated pattern size limit exceeded"));
@@ -487,7 +507,7 @@ fn compile(engine: &Engine, spec: &Spec, capture: bool, depth: usize) -> R<(Pike
             unsupported()
         })?;
     engine.step(0, depth)?;
-    Ok((re, translated.captures, translated.names, translated.required))
+    Ok((Matcher::Regular(re), translated.captures, translated.names, translated.required))
 }
 
 fn primitive(engine: &Engine, value: &V) -> R<Arc<String>> {
@@ -544,7 +564,7 @@ impl Engine {
         }
         match key {
             "lastIndex" => Ok(V::Num(self.regexp_last_index(id))),
-            "flags" => self.string("dgimsuy".chars().filter(|&flag| spec.flags.contains(flag)).collect()),
+            "flags" => self.string("dgimsuvy".chars().filter(|&flag| spec.flags.contains(flag)).collect()),
             "source" if spec.source.is_empty() => self.string("(?:)".into()),
             "source" => {
                 self.reserve(spec.source.len().saturating_mul(6))?;
@@ -613,6 +633,16 @@ impl Engine {
         Ok(())
     }
 
+    // Byte-oriented compound consumers cannot represent an initial offset
+    // between surrogate halves. Do not silently turn it into end-of-input.
+    fn compound_input<'a>(&self, spec: &Spec, text: &'a str, id: usize) -> R<Option<Input<'a>>> {
+        let input = self.regexp_input(spec, text, Some(id));
+        if input.is_none() && self.regexp_last_index(id).trunc() < text.encode_utf16().count() as f64 {
+            return Err(error("unsupported", "Compound RegExp operation starts inside a surrogate pair"));
+        }
+        Ok(input)
+    }
+
     pub(super) fn regexp_construct(&self, value: V, flags: Option<&V>, depth: usize, copy: bool) -> R<V> {
         let flags = flags.filter(|arg| !matches!(arg, V::Undefined));
         let id = if let V::RegExp(id) = &value { Some(*id) } else { None };
@@ -643,7 +673,7 @@ impl Engine {
     }
 
     fn regexp_spec(&self, spec: Spec, depth: usize) -> R<V> {
-        compile(self, &spec, false, depth)?;
+        compile(self, &spec, false, false, depth)?;
         self.reserve(128)?;
         let mut state = self.state.lock().unwrap();
         let id = state.regex.specs.len();
@@ -706,7 +736,7 @@ impl Engine {
         if !spec.flags.contains('g') { return Err(error("type", "matchAll requires a global RegExp")); }
         if input.len() > MAX_INPUT { return Err(error("limit", "RegExp input size limit exceeded")); }
         self.charge_steps(&mut self.state.lock().unwrap(), 0, depth, input.len() as u64)?;
-        let position = self.regexp_input(&spec, &input, Some(id)).map(|input| input.start());
+        let position = self.compound_input(&spec, &input, id)?.map(|input| input.start());
         self.regex_iterator(MatchCursor { spec: id, input, work: 0 }, position)
     }
 
@@ -732,31 +762,28 @@ impl Engine {
         Ok(Some((value, scan.next)))
     }
 
-    fn regexp_matcher(&self, spec: &Spec, input: &str, capture: bool, depth: usize) -> R<(PikeVM, usize, BTreeMap<String, usize>)> {
+    fn regexp_matcher(&self, spec: &Spec, input: &str, capture: bool, depth: usize) -> R<(Matcher, usize, BTreeMap<String, usize>)> {
         if input.len() > MAX_INPUT {
             return Err(error("limit", "RegExp input size limit exceeded"));
         }
-        if !spec.flags.contains('u') && input.chars().any(|c| c.len_utf16() > 1) {
+        if !spec.flags.contains(['u','v']) && input.chars().any(|c| c.len_utf16() > 1) {
             return Err(error("unsupported", "RegExp input with astral characters requires the u flag"));
         }
         // Rebuild the same bounded native state on each operation, whether or
         // not a checkpoint intervened. No compiled or cached state is durable.
-        let (re, capture_count, names, modifiers) = compile(self, spec, capture, depth)?;
+        let (re, capture_count, names, modifiers) = compile(self, spec, capture, false, depth)?;
         if modifiers.contains(ast::Modifier::I) && !input.is_ascii() {
             return Err(error("unsupported", "RegExp ignore-case matching requires ASCII input"));
         }
         if modifiers.contains(ast::Modifier::M) && input.contains(['\r', '\u{2028}', '\u{2029}']) {
             return Err(error("unsupported", "RegExp multiline matching supports LF line breaks only"));
         }
-        let nfa = re.get_nfa();
-        let states = nfa.states().len().saturating_add(1);
-        let slots = nfa.group_info().slot_len();
-        let work = (input.len() + 1).saturating_mul(states).saturating_mul(slots.max(1));
+        let work = (input.len() + 1).saturating_mul(re.factor());
         if work > MAX_WORK {
             return Err(error("limit", "RegExp match work limit exceeded"));
         }
         self.charge_steps(&mut self.state.lock().unwrap(), 0, depth, (work as u64).div_ceil(64))?;
-        self.reserve(states.saturating_mul(128 + slots.saturating_mul(16)) + 512)?;
+        self.reserve(re.scratch_bytes())?;
         Ok((re, capture_count, names))
     }
 
@@ -766,8 +793,7 @@ impl Engine {
         let (re, count, _) = self.regexp_matcher(&spec, &input, true, depth)?;
         let mut cache = re.create_cache();
         let mut captures = re.create_captures();
-        let nfa = re.get_nfa();
-        let factor = nfa.states().len().saturating_add(1).saturating_mul(nfa.group_info().slot_len().max(1));
+        let factor = re.factor();
         let mut work = (input.len() + 1).saturating_mul(factor);
         let mut pieces = Vec::new();
         let mut push = |text: Option<&str>| -> R<()> {
@@ -830,7 +856,7 @@ impl Engine {
         let mut matches = Vec::new();
         let (mut previous, mut offset) = (0, 0);
         loop {
-            let search = if global { scan.input(self, &input, depth)? } else { self.regexp_input(&spec, &input, Some(id)) };
+            let search = if global { scan.input(self, &input, depth)? } else { self.compound_input(&spec, &input, id)? };
             let full = search.and_then(|search| {
                 re.captures(&mut cache, search, &mut captures);
                 captures.get_group(0)
@@ -894,7 +920,7 @@ impl Engine {
         let mut tail = 0;
         let mut matched = false;
         loop {
-            let search = if global { scan.input(self, &input, depth)? } else { self.regexp_input(&spec, &input, Some(id)) };
+            let search = if global { scan.input(self, &input, depth)? } else { self.compound_input(&spec, &input, id)? };
             let full = if let Some(search) = search {
                 re.captures(&mut cache, search, &mut captures);
                 captures.get_group(0)
@@ -951,26 +977,34 @@ impl Engine {
 
     fn regexp_match(&self, spec: Arc<Spec>, id: Option<usize>, method: &str, input: Arc<String>, depth: usize) -> R<V> {
         let capture = method == "exec";
+        if input.len() > MAX_INPUT { return Err(error("limit", "RegExp input size limit exceeded")); }
+        let search = self.regexp_input(&spec, &input, id);
+        let unicode = spec.flags.contains(['u','v']);
+        if !unicode && input.chars().any(|c| c.len_utf16() > 1) || search.is_none() && id.is_some_and(|i| self.regexp_last_index(i).trunc() < input.encode_utf16().count() as f64) {
+            let pos = id.filter(|_| spec.flags.contains(['g','y'])).map_or(0, |i| self.regexp_last_index(i).trunc().max(0.0) as usize);
+            let (re, count, names, flags) = compile(self, &spec, capture, true, depth)?;
+            if flags.contains(ast::Modifier::I) && !input.is_ascii() { return Err(unsupported()); }
+            let work = (input.len()+1).saturating_mul(re.factor());
+            if work > MAX_WORK { return Err(error("limit", "RegExp match work limit exceeded")); }
+            self.charge_steps(&mut self.state.lock().unwrap(), 0, depth, (work as u64).div_ceil(64))?;
+            self.reserve(2*input.len() + re.scratch_bytes())?;
+            let units: Vec<_> = input.encode_utf16().collect();
+            let Matcher::Sequence(seq) = re else { unreachable!() };
+            let slots = seq.units(&units, pos, unicode, spec.flags.contains('y'));
+            self.step(0, depth)?;
+            if let Some(i) = id.filter(|_| spec.flags.contains(['g','y'])) { self.regexp_set_last_index(i, &V::Num(slots[0].map_or(0, |s| s.end) as f64))?; }
+            if method == "search" { return Ok(V::Num(slots[0].map_or(-1.0, |s| s.start as f64))); }
+            if !capture { return Ok(V::Bool(slots[0].is_some())); }
+            let Some(full) = slots[0] else { return Ok(V::Null); };
+            let values = slots[..=count].iter().map(|s| match s { Some(s) => self.unit_string(units[s.start..s.end].iter().copied(), s.len()), None => Ok(V::Undefined) }).collect::<R<_>>()?;
+            let value = self.array(values)?;
+            let V::Array(slot) = value else { unreachable!() };
+            let span = |i: usize| slots[i].map(|s| (s.start,s.end));
+            self.state.lock().unwrap().regex.matches.insert(slot, MatchData { index: full.start, input, unit_spans: true, groups: names.into_iter().map(|(k,i)| (k,span(i))).collect(), indices: spec.flags.contains('d').then(|| (0..=count).map(span).collect()), index_view: None });
+            return Ok(value);
+        }
         let (re, capture_count, names) = self.regexp_matcher(&spec, &input, capture, depth)?;
         let mut cache = re.create_cache();
-        let search = self.regexp_input(&spec, &input, id);
-        // A start inside a pair has no PikeVM byte offset. PsychoScript
-        // consumes the trailing unit, not the preceding Unicode scalar.
-        if let (None, Some(id)) = (&search, id) {
-            let start = self.regexp_last_index(id).trunc().max(0.0) as usize;
-            if let Some(unit @ 0xdc00..=0xdfff) = input.encode_utf16().nth(start) {
-                if spec.source.as_str() != "." || spec.flags.contains('d') { return Err(unsupported()); }
-                self.regexp_set_last_index(id, &V::Num((start + 1) as f64))?;
-                if !capture { return Ok(V::Bool(true)); }
-                let value = self.unit_string([unit].into_iter(), 1)?;
-                let result = self.array(vec![value])?;
-                let V::Array(slot) = result else { unreachable!() };
-                self.state.lock().unwrap().regex.matches.insert(slot, MatchData {
-                    index: start, input, groups: BTreeMap::new(), indices: None, index_view: None,
-                });
-                return Ok(result);
-            }
-        }
         if method == "search" {
             let found = search.and_then(|search| re.find(&mut cache, search));
             self.step(0, depth)?;
@@ -990,7 +1024,7 @@ impl Engine {
         self.regexp_capture_array(&spec, input, capture_count, names, &captures, full.start)
     }
 
-    fn regexp_capture_array(&self, spec: &Spec, input: Arc<String>, capture_count: usize, names: BTreeMap<String, usize>, captures: &Captures, start: usize) -> R<V> {
+    fn regexp_capture_array(&self, spec: &Spec, input: Arc<String>, capture_count: usize, names: BTreeMap<String, usize>, captures: &Groups, start: usize) -> R<V> {
         let index = input[..start].encode_utf16().count();
         let count = capture_count + 1;
         self.reserve(count * std::mem::size_of::<V>() + 128)?;
@@ -1011,15 +1045,16 @@ impl Engine {
         let indices = spec.flags.contains('d').then(|| (0..count).map(|n| {
             captures.get_group(n).map(|span| (span.start, span.end))
         }).collect());
-        self.state.lock().unwrap().regex.matches.insert(id, MatchData { index, input, groups, indices, index_view: None });
+        self.state.lock().unwrap().regex.matches.insert(id, MatchData { index, input, unit_spans: false, groups, indices, index_view: None });
         Ok(result)
     }
 
     pub(super) fn regexp_match_property(&self, id: usize, key: &str) -> R<V> {
         let state = self.state.lock().unwrap();
         if let Some(data) = state.regex.matches.get(&id) {
-            let offset_pair = |input: &str, span: Option<(usize, usize)>| -> R<V> {
+            let offset_pair = |input: &str, units: bool, span: Option<(usize, usize)>| -> R<V> {
                 let Some((start, end)) = span else { return Ok(V::Undefined); };
+                if units { return self.array(vec![V::Num(start as f64), V::Num(end as f64)]); }
                 let start_units = input[..start].encode_utf16().count();
                 let end_units = start_units + input[start..end].encode_utf16().count();
                 self.array(vec![V::Num(start_units as f64), V::Num(end_units as f64)])
@@ -1028,6 +1063,7 @@ impl Engine {
                 let parent = &state.regex.matches[&parent_id];
                 if key != "groups" || parent.groups.is_empty() { return Ok(V::Undefined); }
                 let input = parent.input.clone();
+                let units = parent.unit_spans;
                 let bytes = parent.groups.keys().map(|key| 128 + key.len()).sum();
                 let work = input.len() * parent.groups.len();
                 let mut state = state;
@@ -1035,7 +1071,7 @@ impl Engine {
                 self.admit(&mut state, bytes)?;
                 let groups = state.regex.matches[&parent_id].groups.clone();
                 drop(state);
-                return self.object(groups.into_iter().map(|(key, span)| Ok((key, offset_pair(&input, span)?))).collect::<R<_>>()?);
+                return self.object(groups.into_iter().map(|(key, span)| Ok((key, offset_pair(&input, units, span)?))).collect::<R<_>>()?);
             }
             return match key {
                 "index" => Ok(V::Num(data.index as f64)),
@@ -1044,19 +1080,27 @@ impl Engine {
                     let input = data.input.clone();
                     let indices = data.indices.clone().unwrap();
                     let named = !data.groups.is_empty();
+                    let units = data.unit_spans;
                     drop(state);
                     self.charge_steps(&mut self.state.lock().unwrap(), 0, 0, (input.len() * indices.len()) as u64 / 16 + 1)?;
-                    let result = self.array(indices.into_iter().map(|span| offset_pair(&input, span)).collect::<R<_>>()?)?;
+                    let result = self.array(indices.into_iter().map(|span| offset_pair(&input, units, span)).collect::<R<_>>()?)?;
                     if named {
                         self.reserve(INDEX_VIEW_BYTES)?;
                         let V::Array(view) = result else { unreachable!() };
                         self.state.lock().unwrap().regex.matches.insert(view, MatchData {
-                            index: 0, input: Arc::default(), groups: BTreeMap::new(), indices: None, index_view: Some(id),
+                            index: 0, input: Arc::default(), unit_spans: false, groups: BTreeMap::new(), indices: None, index_view: Some(id),
                         });
                     }
                     Ok(result)
                 }
                 "groups" if !data.groups.is_empty() => {
+                    if data.unit_spans {
+                        let input = data.input.clone();
+                        let groups = data.groups.clone();
+                        drop(state);
+                        self.charge_steps(&mut self.state.lock().unwrap(), 0, 0, (input.len()*groups.len()) as u64 / 16 + 1)?;
+                        return self.object(groups.into_iter().map(|(k,s)| Ok((k, match s { Some((a,b)) => self.unit_string(input.encode_utf16().skip(a).take(b-a), b-a)?, None => V::Undefined }))).collect::<R<_>>()?);
+                    }
                     let bytes = data.groups.iter().map(|(key, span)| 128 + key.len() + span.map_or(0, |(start, end)| end - start)).sum();
                     let mut state = state;
                     self.admit(&mut state, bytes)?;

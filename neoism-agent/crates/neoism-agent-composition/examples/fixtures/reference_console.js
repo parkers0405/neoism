@@ -1,0 +1,17 @@
+console.group('outer');
+console.count();
+console.groupCollapsed();
+console.debug('a\nb');
+console.groupEnd();
+console.countReset();
+console.count();
+console.countReset('missing');
+console.assert(true, 'ignored');
+console.assert(false, 'check', 2);
+console.dir('first', 'ignored');
+console.table([{name:'Ada', n:1}, {n:2}], ['n','name']);
+console.trace('done');
+console.groupEnd();
+console.groupEnd();
+console.warn('w'); console.error('e'); console.info('i'); console.log('l');
+return 7;

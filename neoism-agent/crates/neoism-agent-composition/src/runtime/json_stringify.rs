@@ -140,7 +140,7 @@ impl Node {
                 });
                 engine.charge_steps(&mut state, 0, depth, len as u64)?;
                 engine.admit(&mut state, bytes)?;
-                Self::Object { id: *id, keys: state.objects[*id].keys().cloned().collect(), next: 0, emitted: BTreeMap::new() }
+                Self::Object { id: *id, keys: state.objects[*id].keys().filter(|k| state.enumerable(*id,k)).cloned().collect(), next: 0, emitted: BTreeMap::new() }
             }
             _ => unreachable!(),
         };
@@ -252,6 +252,7 @@ impl Iteration {
                             Value::String(s) => (k, Output::String(s)), _ => unreachable!("Error projection contains only text"),
                         }).collect())
                     }
+                    Value::Object(entries) if entries.is_empty() => Output::Object(BTreeMap::new()),
                     _ => unreachable!(),
                 })
             }

@@ -44,6 +44,7 @@ fn engine() -> Engine {
             allocated: 0,
             logs: vec![],
             log_bytes: 0,
+            console: Default::default(),
             records: vec![],
             promises: vec![],
             generators: vec![],

@@ -62,6 +62,18 @@ pub(super) fn callback(slot: &V, write: bool) -> Option<(&Arc<Function>, usize, 
 }
 
 impl Engine {
+    pub(super) fn keyed_getter_record(&self, mut values: std::vec::IntoIter<V>) -> R<V> {
+        let invalid = || fault("checkpoint", "Invalid computed accessor operands", usize::MAX, true);
+        self.reserve(values.len().saturating_mul(64))?;
+        let mut entries = Vec::with_capacity(values.len()/2);
+        while let Some(key) = values.next() {
+            let V::Str(key) = key else { return Err(invalid()); };
+            if blocked(&key) { return Err(invalid()); }
+            self.reserve(key.len())?;
+            entries.push(((*key).clone(), values.next().ok_or_else(invalid)?));
+        }
+        self.getter_record(entries)
+    }
     pub(super) fn getter_record(&self, entries: impl IntoIterator<Item=(String, V)>) -> R<V> {
         let mut fields = BTreeMap::new();
         for (key, value) in entries {
@@ -91,12 +103,13 @@ impl Engine {
     }
 
     pub(super) fn is_accessor(&self, id: usize, key: &str) -> bool {
-        self.state.lock().unwrap().getters.get(&id).is_some_and(|keys| keys.contains(key))
+        let s = self.state.lock().unwrap();
+        prototype::owner(&s.prototypes,&s.objects,id,key).and_then(|i| s.getters.get(&i)).is_some_and(|keys| keys.contains(key))
     }
 
     pub(super) fn accessor_target<'a>(&self, reference: &'a Reference) -> Option<(V, &'a str)> {
         match reference {
-            Reference::Object(id, key) if self.is_accessor(*id, key) => Some((V::GetterRecord(*id), key)),
+            Reference::Object(id, key) if self.is_accessor(*id, key) => Some((self.state.lock().unwrap().record_handle(*id), key)),
             _ => None,
         }
     }
@@ -119,18 +132,23 @@ impl Engine {
     pub(super) fn setter_for(&self, reference: &Reference) -> R<Option<(V,V)>> {
         let Reference::Object(id, key) = reference else { return Ok(None); };
         let state = self.state.lock().unwrap();
-        if !state.getters.get(id).is_some_and(|keys| keys.contains(key)) { return Ok(None); }
-        let (f,e,n) = state.objects[*id].get(key).and_then(|v| callback(v,true)).ok_or_else(|| fault("type", "Property has no setter", usize::MAX, false))?;
-        Ok(Some((V::Function(f.clone(),e,n), V::GetterRecord(*id))))
+        let Some(holder) = prototype::owner(&state.prototypes,&state.objects,*id,key) else { return Ok(None); };
+        if !state.getters.get(&holder).is_some_and(|keys| keys.contains(key)) {
+            if holder != *id { state.check_write("object",holder,key,true)?; }
+            return Ok(None);
+        }
+        let (f,e,n) = state.objects[holder].get(key).and_then(|v| callback(v,true)).ok_or_else(|| fault("type", "Property has no setter", usize::MAX, false))?;
+        Ok(Some((V::Function(f.clone(),e,n), state.record_handle(*id))))
     }
 
     pub(super) fn own_getter(&self, base: &V, key: &str) -> R<Option<V>> {
-        let V::GetterRecord(id) = base else { return Ok(None); };
+        let (V::GetterRecord(id) | V::Object(id)) = base else { return Ok(None); };
         if blocked(key) { return Err(fault("security", "Prototype access is forbidden", usize::MAX, false)); }
         let state = self.state.lock().unwrap();
         let invalid = || fault("checkpoint", "Invalid script getter descriptor", usize::MAX, true);
-        let object = state.objects.get(*id).ok_or_else(invalid)?;
-        if !state.getters.get(id).ok_or_else(invalid)?.contains(key) { return Ok(None); }
+        let Some(id) = prototype::owner(&state.prototypes,&state.objects,*id,key) else { return Ok(None); };
+        let object = state.objects.get(id).ok_or_else(invalid)?;
+        if !state.getters.get(&id).is_some_and(|names| names.contains(key)) { return Ok(None); }
         let slot = object.get(key).ok_or_else(invalid)?;
         match callback(slot,false) {
             Some((f, env, n)) if env < state.envs.len() && n < state.function_ids => Ok(Some(V::Function(f.clone(),env,n))),

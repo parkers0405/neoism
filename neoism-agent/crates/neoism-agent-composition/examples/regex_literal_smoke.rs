@@ -45,7 +45,7 @@ async fn main() {
 
     // The parser does not compile the pattern: unsupported constructs still
     // follow the constructor's runtime error behavior, including catchability.
-    let result = run("try { const re = /(?=x)/; } catch (e) { return e.kind; }").await;
+    let result = run("try { const re = /(?=x*)/; } catch (e) { return e.kind; }").await;
     assert!(result.ok, "{:?}", result.error);
     assert_eq!(result.value, json!("unsupported"));
 

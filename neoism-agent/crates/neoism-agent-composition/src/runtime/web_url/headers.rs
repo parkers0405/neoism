@@ -7,6 +7,7 @@ const COOKIE: &str = "set-cookie";
 #[derive(Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(in crate::runtime) struct Heap(pub(super) Vec<Pairs>);
+impl Heap { pub(in crate::runtime) fn contains(&self, id: usize) -> bool { id < self.0.len() } }
 
 fn token(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))

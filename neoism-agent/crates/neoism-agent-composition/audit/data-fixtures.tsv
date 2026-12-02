@@ -1,0 +1,73 @@
+fixture	holder	observed keys
+date_smoke	Date	@global parse UTC
+date_smoke	Date.prototype	getTime valueOf toISOString toJSON getUTCFullYear getUTCMonth getUTCDate getUTCDay getUTCHours getUTCMinutes getUTCSeconds getUTCMilliseconds toUTCString toGMTString toString toDateString toTimeString getFullYear getMonth getDate getDay getHours getMinutes getSeconds getMilliseconds getTimezoneOffset setUTCMonth setUTCFullYear setMonth setUTCHours setSeconds
+url_smoke	URL	@global parse canParse
+url_smoke	URL.prototype	toJSON toString href origin protocol username password host hostname port pathname search hash searchParams
+url_search_params_smoke	URLSearchParams	@global
+url_search_params_smoke	URLSearchParams.prototype	size get getAll has append delete set sort toString
+url_search_params_iteration_smoke	URLSearchParams.prototype	keys values entries forEach Symbol(Symbol.iterator)
+url_search_params_iteration_smoke	Object	groupBy fromEntries
+reference_number	Number	@global isNaN
+reference_number	Number.prototype	toExponential toPrecision toString toFixed
+reference_number	isNaN	@global
+reference_number	isFinite	@global
+reference_number	parseInt	@global
+reference_number	BigInt.prototype	toString
+reference_number	BigInt	asIntN
+reference_number	String	fromCodePoint fromCharCode
+reference_number	String.prototype	padStart padEnd
+reference_number_locale	BigInt.prototype	toLocaleString
+reference_number_locale	Number.prototype	toLocaleString
+reference_string_aliases	String.prototype	substr toString valueOf toLocaleLowerCase toLocaleUpperCase localeCompare codePointAt repeat
+reference_string_aliases	Array	@global
+reference_string_aliases	Array.prototype	join toString
+reference_string_aliases	Object	@global hasOwn keys values entries
+reference_string_aliases	parseFloat	@global
+reference_utf16_search	String.prototype	indexOf lastIndexOf startsWith endsWith includes slice substring at charAt
+reference_regex_sequence	RegExp	@global
+reference_regex_sequence	RegExp.prototype	exec test flags unicodeSets lastIndex
+reference_regex_sequence	String.prototype	charCodeAt match replace search split
+reference_sparse_arrays	Array.prototype	map find sort reduceRight unshift reverse shift push copyWithin splice slice concat flat toReversed includes indexOf lastIndexOf
+reference_headers	Headers	@global
+reference_headers	Headers.prototype	keys values entries forEach
+reference_errors	Error	@global isError
+reference_errors	Error.prototype	toString
+reference_errors	EvalError	@global
+reference_errors	RangeError	@global
+reference_errors	URIError	@global
+reference_errors	TypeError	@global
+reference_errors	SyntaxError	@global
+reference_errors	AggregateError	@global
+reference_errors	ReferenceError	@global
+reference_smoke	Object	is assign
+reference_smoke	JSON	parse stringify
+reference_smoke	Array	from fromAsync
+reference_smoke	Map	groupBy
+reference_smoke	Set.prototype	union values
+reference_smoke	Math	f16round sumPrecise
+reference_smoke	BigInt	asUintN
+reference_smoke	Boolean	@global
+reference_smoke	RegExp	escape
+reference_smoke	RegExp.prototype	toString
+reference_smoke	String.prototype	normalize isWellFormed toWellFormed
+reference_smoke	String	raw
+reference_smoke	Number.prototype	valueOf
+reference_smoke	encodeURI	@global
+reference_smoke	decodeURI	@global
+reference_smoke	encodeURIComponent	@global
+reference_smoke	decodeURIComponent	@global
+realm_collections	Map	@global
+realm_collections	Map.prototype	set get has getOrInsert getOrInsertComputed forEach entries values keys Symbol(Symbol.iterator) size delete clear
+realm_collections	Set	@global
+realm_collections	Set.prototype	union intersection difference symmetricDifference isSubsetOf isSupersetOf isDisjointFrom add forEach keys entries values Symbol(Symbol.iterator) delete clear size has
+realm_lists	Array.prototype	forEach every some filter findIndex findLast findLastIndex reduce flatMap toSorted toSpliced with at entries keys values Symbol(Symbol.iterator) pop fill
+realm_primitives	String.prototype	trim trimStart trimEnd trimLeft trimRight toLowerCase toUpperCase concat replaceAll Symbol(Symbol.iterator)
+realm_primitives	String	@global
+realm_primitives	Number	parseInt parseFloat isInteger isSafeInteger
+realm_primitives	BigInt	@global
+realm_primitives	BigInt.prototype	valueOf
+regex_match_all	String.prototype	matchAll
+realm_weak	WeakMap	@global
+realm_weak	WeakMap.prototype	delete get getOrInsert getOrInsertComputed has set
+realm_weak	WeakSet	@global
+realm_weak	WeakSet.prototype	add has delete

@@ -3611,11 +3611,6 @@ async fn dispatch_workflow_compose(
     let DirectAction::Compose { code, tool_ids } = action.action() else {
         bail!("Not a fixed compose action");
     };
-    let rules = [PermissionRule {
-        permission: "docs".into(),
-        pattern: "*".into(),
-        action: PermissionAction::Allow,
-    }];
     let result = if crate::tool_composition::metadata::is_metadata(tool_ids) {
         anyhow::ensure!(!state.services().hosted && state.services().workspace_worker.is_none(),
             "metadata composition requires a local runtime");
@@ -3623,8 +3618,20 @@ async fn dispatch_workflow_compose(
             state, &projection.workspace_root, runtime.snapshot(), tool_ids, code, approval_identity,
         ).await?
     } else {
+        // The operator's grant replaces the default ask, not an explicit
+        // workspace restriction. Check both the admitted and current policy.
+        let snapshot = runtime.snapshot();
+        let current = neoism_agent_builtins::plugin::config::load(state.services(), &projection.workspace_root)
+            .map_err(|_| anyhow::anyhow!("Direct compose workspace policy unavailable"))?.0;
+        let grant = PermissionRule { permission: "docs".into(), pattern: "*".into(), action: PermissionAction::Allow };
+        for policy in [&snapshot.config().permission, &current.permission] {
+            let mut rules = vec![grant.clone()];
+            rules.extend(crate::permission::from_config_map(policy));
+            anyhow::ensure!(crate::permission::evaluate("docs", "*", &rules).action == PermissionAction::Allow,
+                "Direct compose docs listing restricted by workspace policy");
+        }
         crate::tool_composition::unattended::run(
-            state, runtime.snapshot(), &rules, tool_ids, code, Default::default(),
+            state, snapshot, &[grant], tool_ids, code, Default::default(),
         ).await.map_err(anyhow::Error::msg)?
     };
     anyhow::ensure!(result.ok, "Direct compose program failed");

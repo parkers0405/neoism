@@ -153,6 +153,13 @@ impl Host {
 }
 
 impl ToolHost for Host {
+    fn input_schema(&self, path: &str) -> Option<&Value> {
+        static DEFINED: std::sync::LazyLock<Value> = std::sync::LazyLock::new(||
+            serde_json::from_slice(DEFINITION).expect("static metadata definition"));
+        if path != PATH || self.check().is_err() { return None; }
+        DEFINED.get("inputSchema")
+    }
+
     fn catalog(&self) -> Vec<ToolDescriptor> {
         if self.check().is_err() { return vec![]; }
         vec![ToolDescriptor {

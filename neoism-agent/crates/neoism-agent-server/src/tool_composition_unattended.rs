@@ -53,7 +53,7 @@ pub(crate) async fn run(
     Ok(neoism_agent_composition::execute(code, Arc::new(host), limits(), cancel).await)
 }
 
-pub(super) fn limits() -> Limits {
+pub(crate) fn limits() -> Limits {
     Limits {
         wall_clock: Duration::from_secs(5),
         max_steps: 20_000,
@@ -322,6 +322,14 @@ mod tests {
 }
 
 impl ToolHost for Host {
+    fn input_schema(&self, path: &str) -> Option<&Value> {
+        static SCHEMA: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| json!({
+            "type": "object", "properties": {"operation": {"const": "list"}},
+            "required": ["operation"], "additionalProperties": false
+        }));
+        (path == DOCS_PATH && Self::check(&self.generation, &self.permissions).is_ok()).then(|| &*SCHEMA)
+    }
+
     fn catalog(&self) -> Vec<ToolDescriptor> {
         if Self::check(&self.generation, &self.permissions).is_err() {
             return Vec::new();

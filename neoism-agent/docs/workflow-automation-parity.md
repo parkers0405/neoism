@@ -1,6 +1,6 @@
 # Workflow automation parity
 
-This is an implementation note, not a description of released Neoism behavior. The reference is [OpenCode v2.4.0](https://opencode.ai/changelog/v2.4.0#automations).
+This is an implementation note, not a description of released Neoism behavior. The reference is [OpenCode v2.4.0](https://opencode.ai/changelog/v2.4.0#automations). For the implemented subset, deliberate differences, and executable evidence, see the [composition product audit](composition-product-audit.md).
 
 ## What OpenCode actually implements
 

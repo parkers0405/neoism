@@ -46,7 +46,12 @@ impl DirectAction {
                 } else {
                     crate::tool_composition::unattended::validate_inputs(code, tool_ids)
                 }
-                .map_err(anyhow::Error::msg)
+                .map_err(anyhow::Error::msg)?;
+                // Validate immutable source before offering an approval identity.
+                // Compilation has no host and is never a capability grant.
+                neoism_agent_composition::compile(code, &crate::tool_composition::unattended::limits())
+                    .map(|_| ())
+                    .map_err(|error| anyhow::anyhow!("Invalid workflow composition: {}", error.message))
             }
         }
     }

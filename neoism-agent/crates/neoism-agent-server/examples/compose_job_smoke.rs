@@ -89,7 +89,13 @@ async fn fake_model(
 
 fn compose_call(prompt: &str) -> Option<(&'static str, Value)> {
     let simple = |answer| json!({"background":true,"code":"return input.answer;","input":{"answer":answer}});
-    if prompt == FIRST {
+    if prompt == "SDK retained result budget" {
+        Some(("call_large", json!({"background":true,"code":r#"
+            const schema = JSON.parse(describe('tools.neoism.read').inputSchemaJson);
+            if (!schema.properties.filePath || describe('neoism.compose') !== null) throw 'bad catalog';
+            for(let i=0;i<18;i++){await tools.neoism.read({filePath:'large.txt'});}return 1;
+        "#})))
+    } else if prompt == FIRST {
         Some(("call_before_restart", simple(41)))
     } else if prompt == SECOND {
         Some(("call_after_restart", simple(42)))
@@ -747,6 +753,29 @@ async fn main() -> Result<()> {
         }))
     };
     let agent = EmbeddedAgent::open(options()?).await?;
+    if std::env::args().nth(1).as_deref() == Some("--sdk-http") {
+        // Only the SDK slice; do not repeat the restart or reviewed-provider suites.
+        std::fs::write(workspace.join("large.txt"), "0123456789abcdef".repeat(1536))?;
+        let owner = new_session(&agent, &query, "SDK owner").await?;
+        let other = new_session(&agent, &query, "SDK non-owner").await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let app = agent.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(move |req: Request<Body>| {
+                let app = app.clone();
+                async move { app.request(req).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE) }
+            })).await
+        });
+        let status = tokio::process::Command::new("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdk/typescript/scripts/compose-http.mjs"))
+            .args([&url, owner.rsplit('/').next().unwrap(), other.rsplit('/').next().unwrap()])
+            .kill_on_drop(true).status().await?;
+        server.abort();
+        agent.close().await?;
+        ensure!(status.success(), "SDK HTTP lifecycle failed");
+        return Ok(());
+    }
     let before = async {
         let session = new_session(&agent, &query, "Ephemeral compose smoke").await?;
         let job = launch_and_finish(&agent, &session, FIRST, 41).await?;

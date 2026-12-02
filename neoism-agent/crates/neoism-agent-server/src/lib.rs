@@ -1,5 +1,8 @@
 #![recursion_limit = "512"]
 
+#[cfg(feature = "reviewed-store-smoke")]
+pub use tool_composition::run_reviewed_store_smoke;
+
 #[cfg(test)]
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;

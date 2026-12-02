@@ -3,12 +3,24 @@ use std::sync::{Arc, Mutex};
 use axum::{extract::State, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, routing::post, Json, Router};
 
 use super::*;
+use crate::mcp::CredentialFreeRemote;
 
 const ENDPOINT: &str = "https://reviewed.example/mcp";
 const RAW: &str = r#"{"name":"metadata","inputSchema":{"type":"object","properties":{"data":{"type":"string","maxLength":5}},"additionalProperties":false},"outputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}"#;
 
 fn review() -> Review<'static> {
-    Review { server: "fixture_server", tool: "metadata", endpoint: ENDPOINT, definition_sha256: Sha256::digest(RAW).into() }
+    static PROVIDER: std::sync::LazyLock<ProviderPin> = std::sync::LazyLock::new(|| ProviderPin {
+        provider_id: "reviewed-fixture".into(),
+        revision: "v1".into(),
+    });
+    Review { server: "fixture_server", tool: "metadata", endpoint: ENDPOINT, provider: &PROVIDER, definition_sha256: Sha256::digest(RAW).into() }
+}
+
+async fn verify_definition(remote: &mut CredentialFreeRemote, tool: &str, expected: [u8; 32]) -> Result<()> {
+    let raw = remote.reviewed_definition(tool).await?;
+    let actual: [u8; 32] = Sha256::digest(raw.get().as_bytes()).into();
+    ensure!(actual == expected, "reviewed MCP tool definition changed");
+    Ok(())
 }
 
 fn rule(permission: &str, pattern: &str, action: PermissionAction) -> PermissionRule {
@@ -52,6 +64,9 @@ fn selection_is_exact_and_does_not_promote_defaults_or_external_config() {
     let valid = json!({"type":"remote", "url":ENDPOINT, "enabled":true,"oauth":false});
     let vetted = review();
     assert!(selected_config(&config(valid.clone()), &vetted).is_ok());
+    let invalid_pin = ProviderPin { revision: String::new(), ..vetted.provider.clone() };
+    let invalid_review = Review { provider: &invalid_pin, ..review() };
+    assert!(selected_config(&config(valid.clone()), &invalid_review).is_err());
     for (key, value) in [
         ("url", json!("https://reviewed.example/other")),
         ("enabled", json!(false)),

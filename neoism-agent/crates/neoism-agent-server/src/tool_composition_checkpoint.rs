@@ -1,5 +1,8 @@
 //! Checkpoints are private agent state, never client-provided bytes or artifacts.
-use super::{text, AppState, SqlValue};
+use super::{
+    run_recovery::{fresh_interactive_claim_params, FRESH_INTERACTIVE_CLAIM},
+    text, AppState, SqlValue,
+};
 use crate::tool_composition::background::{Owner, RestartMode, WaitAuthority};
 use neoism_agent_composition::MAX_CHECKPOINT_BYTES;
 use neoism_agent_core::Id;
@@ -27,6 +30,13 @@ pub(super) const CREATE_SESSION_CHECKPOINT_TABLE: &str = "CREATE TABLE IF NOT EX
     session_id TEXT NOT NULL, id TEXT NOT NULL, directory TEXT NOT NULL,
     snapshot BLOB NOT NULL, authority TEXT NOT NULL, origin_run TEXT NOT NULL, PRIMARY KEY (session_id, id)
 )";
+
+// One retention budget, including private associated rows that must survive lookup.
+pub(super) const HAS_ROOM: &str = "(SELECT COUNT(*) FROM composition_checkpoints WHERE session_id = ?)
+    + (SELECT COUNT(*) FROM composition_detached_checkpoints WHERE session_id = ?)
+    + (SELECT COUNT(*) FROM composition_detached_wait_checkpoints WHERE session_id = ?)
+    + (SELECT COUNT(*) FROM composition_detached_session_checkpoints WHERE session_id = ?)
+    + (SELECT COUNT(*) FROM composition_reviewed_intents_v1 WHERE session_id = ?) < 4";
 
 pub(crate) enum Mode<'a> {
     Foreground,
@@ -69,14 +79,11 @@ pub(crate) async fn save(
     } else {
         ("", "")
     };
-    params.extend([text(session), text(session), text(session), text(session), text(session)]);
+    params.extend((0..6).map(|_| text(session))); // session existence + five quota counts
     let count = state.inner.store.db.execute(
         &format!("INSERT INTO {table} (session_id, id, directory, snapshot{column})
          SELECT ?, ?, ?, ?{slot} WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?)
-         AND (SELECT COUNT(*) FROM composition_checkpoints WHERE session_id = ?)
-              + (SELECT COUNT(*) FROM composition_detached_checkpoints WHERE session_id = ?)
-               + (SELECT COUNT(*) FROM composition_detached_wait_checkpoints WHERE session_id = ?)
-               + (SELECT COUNT(*) FROM composition_detached_session_checkpoints WHERE session_id = ?) < 4"),
+         AND {HAS_ROOM}"),
          params,
     ).await.map_err(|_| "could not save composition checkpoint")?;
     if count != 1 {
@@ -87,7 +94,7 @@ pub(crate) async fn save(
 
 // Compare the session row and association state again in the deleting statement.
 // The fresh-turn claim is also part of the conditional write, not just a prior read.
-const SESSION_STAMP: &str = "SELECT json_array(s.info_json, s.tenant_id,
+pub(super) const SESSION_STAMP: &str = "SELECT json_array(s.info_json, s.tenant_id,
     (SELECT workspace_id FROM hosted_chat_sessions WHERE session_id = s.id),
     (SELECT workspace_id FROM hosted_chat_revocations WHERE session_id = s.id),
     (SELECT d.directory FROM hosted_chat_directories d JOIN hosted_chat_sessions h
@@ -142,12 +149,13 @@ pub(crate) async fn take_restartable(
         return Err("background composition handoff cancelled".into());
     }
     let mut params = params;
-    params.extend([text(session), text(&stamp), text(session), text(active)]);
+    params.extend([text(session), text(&stamp)]);
+    params.extend(fresh_interactive_claim_params(session, active));
     let deleted = db.execute(
         &format!("DELETE FROM {table}
          WHERE session_id = ? AND id = ? AND directory = ? AND authority = ? AND origin_run <> ?
            AND ({SESSION_STAMP}) = ?
-           AND EXISTS (SELECT 1 FROM session_run_claims WHERE session_id = ? AND run_id = ? AND attempts = 0)"),
+           AND EXISTS ({FRESH_INTERACTIVE_CLAIM})"),
         params,
     ).await.map_err(|_| "could not claim restartable background checkpoint")?;
     if deleted != 1 {

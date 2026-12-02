@@ -183,6 +183,9 @@ mod event_writer_lifecycle_tests;
 #[cfg(test)]
 mod run_handoff_tests;
 mod run_recovery;
+mod reviewed_intents;
+#[cfg(feature = "reviewed-store-smoke")]
+pub(crate) use reviewed_intents::FirstAssociation;
 #[path = "tool_composition_checkpoint.rs"]
 pub(crate) mod composition_checkpoints;
 #[path = "tool_composition_wait.rs"]
@@ -2287,6 +2290,7 @@ impl SessionStore {
         self.db.execute(composition_checkpoints::CREATE_DETACHED_TABLE, Vec::new()).await?;
         self.db.execute(composition_checkpoints::CREATE_WAIT_CHECKPOINT_TABLE, Vec::new()).await?;
         self.db.execute(composition_checkpoints::CREATE_SESSION_CHECKPOINT_TABLE, Vec::new()).await?;
+        self.db.execute(reviewed_intents::CREATE, Vec::new()).await?;
         self.db.execute(composition_wait::CREATE_TABLE, Vec::new()).await?;
         // List metadata lives in a compact sidecar. Creating it is constant
         // time even for legacy databases whose session JSON is many gigabytes.
@@ -5427,6 +5431,7 @@ impl SessionStore {
             "composition_detached_checkpoints",
             "composition_detached_wait_checkpoints",
             "composition_detached_session_checkpoints",
+            "composition_reviewed_intents_v1",
             "composition_waits",
         ] {
             statements.push((

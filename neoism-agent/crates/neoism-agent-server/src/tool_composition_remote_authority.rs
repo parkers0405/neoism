@@ -1,6 +1,5 @@
-//! Preparation for a detached remote MCP binding, not a dispatch API. An
-//! ordinary `tools/call` cannot condition execution on the tool definition that
-//! was reviewed. A reqwest client also does not pin one physical connection.
+//! Preparation for a detached remote MCP binding, not a dispatch API. Require
+//! explicit cooperative negotiation; catalog inspection is still not a permit.
 //! Do not let this evidence claim a checkpoint or execute an MCP tool.
 
 use std::{path::Path, sync::atomic::Ordering, time::Duration};
@@ -15,12 +14,12 @@ use sha2::{Digest, Sha256};
 
 use super::background::{self, Owner};
 use crate::{
-    mcp::{tool_runtime_id, CredentialFreeRemote},
+    mcp::{tool_runtime_id, DetachedBinding, DetachedRemote, ProviderPin},
     state::AppState,
     workspace_runtime::PluginGenerationLease,
 };
 
-const MODE: &str = "detached_no_auth_remote_candidate_v1";
+const MODE: &str = "detached_no_auth_remote_candidate_v3";
 const OPT_IN: &str = "no_auth_remote";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -31,6 +30,7 @@ pub(super) struct Review<'a> {
     pub server: &'a str,
     pub tool: &'a str,
     pub endpoint: &'a str,
+    pub provider: &'a ProviderPin,
     pub definition_sha256: [u8; 32],
 }
 
@@ -41,9 +41,7 @@ pub(super) struct Authority {
     turn: Value,
     stored: Value,
     config: McpConfig,
-    server: String,
-    tool: String,
-    definition: [u8; 32],
+    binding: DetachedBinding,
     metadata: Value,
 }
 
@@ -71,6 +69,7 @@ fn check_rules(rules: &[PermissionRule], id: &str) -> Result<()> {
 }
 
 fn selected_config<'a>(config: &'a AgentConfigDocument, review: &Review<'_>) -> Result<&'a McpConfig> {
+    review.provider.validate()?;
     ensure!(safe_name(review.server) && safe_name(review.tool), "unsupported raw MCP names");
     ensure!(!matches!(review.server, "computer" | "browser_chrome" | "browser_firefox"), "built-in MCP is not eligible");
     let server_id = tool_runtime_id(review.server, "probe");
@@ -135,10 +134,17 @@ impl Authority {
             "directory": directory, "project": session.project_id, "workspace": session.workspace_id,
             "turn": turn, "stored": stored,
             "remote": {"transport": "credential_free_streamable_https", "config": config,
-                "server": review.server, "tool": review.tool, "definitionSha256": review.definition_sha256},
+                "server": review.server, "tool": review.tool, "provider": review.provider,
+                "definitionSha256": review.definition_sha256},
         });
-        Ok(Self { owner, tenant, generation, turn, stored, config, server: review.server.into(),
-            tool: review.tool.into(), definition: review.definition_sha256, metadata })
+        let binding = DetachedBinding {
+            provider: review.provider.clone(),
+            raw_tool_name: review.tool.into(),
+            definition_sha256: review.definition_sha256,
+            // Only a digest crosses the wire, never session/model/rule data.
+            authority_sha256: Sha256::digest(serde_json::to_vec(&metadata)?).into(),
+        };
+        Ok(Self { owner, tenant, generation, turn, stored, config, binding, metadata })
     }
 
     pub(super) fn metadata(&self) -> &Value {
@@ -168,49 +174,90 @@ impl Authority {
         Ok(())
     }
 
-    /// Prepare against the saved authority before touching the configured
-    /// endpoint. A future claimant must still atomically compare the session
-    /// stamp and fresh prompt claim, and require provider-side conditional dispatch.
+    /// Local only: neither saving a new snapshot nor rejecting a mismatched
+    /// checkpoint should disclose anything to the configured endpoint.
     pub(super) async fn prepare(
-        self, state: &AppState, active: &str, expected: &Value,
+        self, state: &AppState, active: &str,
     ) -> Result<Prepared> {
-        ensure!(&self.metadata == expected, "remote composition checkpoint authority changed");
         tokio::time::timeout(TIMEOUT, async {
             self.check_local(state, active).await?;
-            let mut remote = CredentialFreeRemote::connect(&self.config, TIMEOUT).await?;
-            verify_definition(&mut remote, &self.tool, self.definition).await?;
-            self.check_local(state, active).await?;
-            Ok(Prepared { authority: self, remote, active: active.into() })
+            Ok(Prepared { authority: self, active: active.into() })
         }).await.context("remote composition preparation timed out")?
     }
 }
 
-/// Keeps the inspected MCP session private. Deliberately has no call method,
-/// raw transport accessor, or conversion into an executable tool descriptor.
-pub(super) struct Prepared {
+/// Local turn authority. No call method, raw transport accessor, or conversion
+/// into an executable tool descriptor.
+pub(crate) struct Prepared {
     authority: Authority,
-    remote: CredentialFreeRemote,
     active: String,
 }
 
 impl Prepared {
-    pub(super) async fn recheck(mut self, state: &AppState, rules: &[PermissionRule], model: &UserModel) -> Result<Self> {
+    /// Validate the actual unhydrated row used for the SQL compare, not just a
+    /// separate get_session read. This first storage mode excludes all hosted
+    /// associations (including revoked ones) and non-local database tenants.
+    pub(crate) fn check_store_stamp(&self, state: &AppState, stamp: &str) -> Result<()> {
+        let (raw, tenant, hosted, revoked, directory): (String, String, Option<String>, Option<String>, Option<String>) = serde_json::from_str(stamp)?;
+        ensure!(tenant == "local" && self.authority.tenant == tenant && hosted.is_none() && revoked.is_none() && directory.is_none(), "reviewed storage requires an unassociated local session");
+        let session: SessionInfo = serde_json::from_str(&raw)?;
+        self.authority.owner.ensure_dispatch(state, &session, &self.authority.owner.directory, &self.authority.generation).map_err(anyhow::Error::msg)?;
+        ensure!(stored_authority(&session) == self.authority.stored, "reviewed store grants changed");
+        Ok(())
+    }
+
+    /// Only captured/rechecked server state, never strings supplied by a claimant.
+    /// The authority includes exact owner, ordered grants, model and HTTPS config;
+    /// bind the full wire binding too, not just its human-readable tool name.
+    pub(crate) fn store_scope(&self) -> (&Owner, &str, String) {
+        (&self.authority.owner, &self.active, json!({
+            "authority": &self.authority.metadata, "binding": &self.authority.binding,
+        }).to_string())
+    }
+
+    pub(crate) async fn recheck(&self, state: &AppState, rules: &[PermissionRule], model: &UserModel) -> Result<()> {
         ensure!(self.authority.turn == turn_authority(rules, model), "remote composition turn authority changed");
+        tokio::time::timeout(TIMEOUT, self.authority.check_local(state, &self.active)).await.context("remote composition recheck timed out")?
+    }
+
+    /// Called only once the pending row, snapshot and local authority match.
+    /// No operation identity or arguments are sent during negotiation.
+    pub(crate) async fn check_claim_provider(&self) -> Result<()> {
         tokio::time::timeout(TIMEOUT, async {
-            self.authority.check_local(state, &self.active).await?;
-            verify_definition(&mut self.remote, &self.authority.tool, self.authority.definition).await?;
-            self.authority.check_local(state, &self.active).await?;
-            Ok(self)
-        }).await.context("remote composition recheck timed out")?
+            let mut remote = DetachedRemote::connect(&self.authority.config, TIMEOUT, self.authority.binding.clone()).await?;
+            remote.verify_lookup_protocol().await
+        }).await.context("reviewed provider preclaim timed out")?
+    }
+
+    /// No identity can be supplied by a caller. A pending checkpoint is known
+    /// unsent; a miss or failure after association never transitions it back.
+    pub(super) async fn recover(&self, state: &AppState, rules: &[PermissionRule], model: &UserModel,
+        id: &str, limits: &neoism_agent_composition::Limits) -> Result<Recovery> {
+        let Some(key) = self.lookup_reviewed(state, rules, model, id, limits).await? else {
+            return Ok(Recovery::Unsent);
+        };
+        let observed = tokio::time::timeout(TIMEOUT, async {
+            let mut remote = DetachedRemote::connect(&self.authority.config, TIMEOUT, self.authority.binding.clone()).await?;
+            remote.verify_lookup_protocol().await?;
+            // Reauthorize after negotiation, before disclosing the key. Also
+            // reauthorize after the response, before releasing provider data.
+            ensure!(self.lookup_reviewed(state, rules, model, id, limits).await? == Some(key), "operation scope changed");
+            let result = remote.lookup_result_once(key).await?;
+            ensure!(self.lookup_reviewed(state, rules, model, id, limits).await? == Some(key), "operation scope changed");
+            Ok::<_, anyhow::Error>(result)
+        }).await;
+        Ok(match observed {
+            Ok(Ok(result)) => Recovery::Observed(result),
+            _ => Recovery::Uncertain,
+        })
     }
 }
 
-async fn verify_definition(remote: &mut CredentialFreeRemote, tool: &str, expected: [u8; 32]) -> Result<()> {
-    let raw = remote.reviewed_definition(tool).await?;
-    let actual: [u8; 32] = Sha256::digest(raw.get().as_bytes()).into();
-    ensure!(actual == expected, "reviewed MCP tool definition changed");
-    Ok(())
-}
+pub(super) enum Recovery { Unsent, Uncertain, Observed(Value) }
+
+#[cfg(feature = "reviewed-store-smoke")]
+#[path = "reviewed_store_smoke.rs"]
+pub(super) mod smoke;
 
 #[cfg(test)]
 #[path = "tool_composition_remote_authority_tests.rs"]

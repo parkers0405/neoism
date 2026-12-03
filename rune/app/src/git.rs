@@ -21,6 +21,7 @@ use review::Scope;
 use review::{review_key, ROW};
 
 pub const WIDTH: f32 = 340.0;
+pub(crate) const WATCH_TOKEN: &str = "neoism-rune-git-status";
 
 #[derive(Default)]
 pub struct State {
@@ -119,6 +120,7 @@ impl State {
 impl App {
     pub fn reset_git_panel(&mut self) {
         let open = self.git_panel.open;
+        self.git = None;
         self.git_panel = State { open, ..State::default() };
         if open { self.refresh_git_panel(); }
     }
@@ -227,7 +229,15 @@ impl App {
         // Watch events are scoped independently from request/reply traffic. Never accept a
         // previous workspace's broadcast, even if it arrives after its panel was reset.
         if let GitServerMessage::RepoStatus { token, snapshot } = &message {
-            if token != "neoism-rune-git-status" || snapshot.workspace_root != self.cwd { return; }
+            if token != WATCH_TOKEN || snapshot.workspace_root != self.cwd { return; }
+            if snapshot.error.is_none() {
+                self.tree.apply_git(snapshot);
+                self.git_panel.repo_root = snapshot.repo_root.clone();
+                self.refresh_editor_git_bases();
+            }
+            if self.git_panel.pending.is_none() {
+                self.update_git_summary(snapshot.branch.as_deref(), &snapshot.files);
+            }
             if (self.git_panel.open || self.git_panel.review_open()) && self.git_panel.pending.is_none() {
                 self.git_panel.upstream = snapshot.upstream.clone();
                 let changed = self.git_panel.set_files(snapshot.files.clone(), snapshot.branch.clone());
@@ -252,6 +262,7 @@ impl App {
         if matches!(pending.kind, Operation::Remote) { return self.git_remote_reply(message, true); }
         match message {
             GitServerMessage::ChangedFiles { files, branch, upstream, error } => {
+                self.update_git_summary(branch.as_deref(), &files);
                 self.git_panel.upstream = upstream;
                 // Don't erase text edited while the commit was in flight, or after a failure.
                 if error.is_none() {
@@ -775,6 +786,41 @@ mod tests {
         app.git_panel.pending = Some(Pending { id: 7, cwd: app.cwd.clone(), kind: Operation::Commit("Next commit draft".into()) });
         app.apply_git_panel(reply(None), 7);
         assert!(app.git_panel.message.text.is_empty());
+    }
+
+    #[test]
+    fn status_bar_follows_the_current_git_panel_checkout() {
+        let mut app = App::new();
+        fixture(&mut app, false);
+        app.update_git_summary(Some("old"), &[]);
+        app.reset_git_panel();
+        assert!(app.git.is_none());
+
+        app.cwd = "/current".into();
+        app.git_panel.pending = Some(Pending { id: 21, cwd: app.cwd.clone(), kind: Operation::Refresh });
+        let reply = |branch: &str| GitServerMessage::ChangedFiles {
+            files: vec![GitFileChange { path: "file".into(), status: GitChangeStatus::Modified, additions: 4, deletions: 2, staged: false }],
+            branch: Some(branch.into()), upstream: None, error: None,
+        };
+        app.apply_git_panel(reply("stale"), 20);
+        assert!(app.git.is_none());
+        app.apply_git_panel(reply("main"), 21);
+        let status = app.git.as_ref().unwrap();
+        assert_eq!(Some(status.branch.as_str()), app.git_panel.branch.as_deref());
+        assert_eq!((status.branch.as_str(), status.added, status.deleted), ("main", 4, 2));
+
+        let snapshot = |root: &str, branch: Option<&str>| GitServerMessage::RepoStatus {
+            token: WATCH_TOKEN.into(),
+            snapshot: neoism_protocol::git::GitRepoStatus {
+                workspace_root: root.into(), repo_root: branch.map(|_| root.into()),
+                branch: branch.map(str::to_owned), upstream: None, files: vec![], error: None,
+            },
+        };
+        app.apply_git_panel(snapshot("/previous", Some("old")), 0);
+        assert_eq!(app.git.as_ref().unwrap().branch, "main");
+        app.apply_git_panel(snapshot("/current", None), 0);
+        assert!(app.git.is_none());
+        assert!(app.git_panel.branch.is_none());
     }
 
     #[test]

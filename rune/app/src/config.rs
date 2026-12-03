@@ -181,15 +181,3 @@ pub fn strip_comments(source: &str) -> String {
     }
     out
 }
-
-pub fn git_branch() -> Option<String> {
-    // Unit tests build windows by the dozen: no `git` children (a child forked mid-test holds
-    // the registry tests' file locks until it execs).
-    if cfg!(test) { return None; }
-    // A Mac without the developer tools answers `git` with an install prompt: only ask git
-    // where there is a repository to ask about.
-    let mut dir = std::env::current_dir().ok()?;
-    while !dir.join(".git").exists() { if !dir.pop() { return None; } }
-    let output = crate::cli::quiet("git").args(["rev-parse", "--abbrev-ref", "HEAD"]).output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned()).filter(|b| !b.is_empty())
-}

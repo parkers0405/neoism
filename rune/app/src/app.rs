@@ -4,7 +4,6 @@
 use crate::agent::Session;
 use crate::daemon::{Daemon, Family, Inbound, Inbox};
 use crate::ui::status::GitSummary;
-use neoism_protocol::git::GitRepoStatus;
 use serde_json::json;
 use crate::home::Terminal;
 use crate::tabs::{Tab, TabKind};
@@ -81,7 +80,6 @@ pub enum Focus {
     Workspaces(usize),
 }
 
-const GIT_WATCH_TOKEN: &str = "neoism-rune-git-status";
 
 pub struct App {
     pub(crate) mobile: bool,
@@ -530,7 +528,7 @@ impl App {
             background_job_versions: Default::default(), background_jobs: Default::default(), background_started: Default::default(),
             header_hover: None,
             // The local branch until the daemon's Git watch reports counts.
-            git: if mobile { None } else { crate::config::git_branch().map(|branch| crate::ui::status::GitSummary { branch, ..Default::default() }) },
+            git: None,
             git_panel: Default::default(),
             splash: Default::default(),
             terminals: HashMap::new(),
@@ -621,7 +619,6 @@ impl App {
                 if let Ok(typed) = serde_json::from_value::<PtyServer>(message) { self.apply_pty(typed, request_id == 0); }
             }
             Inbound::Reply { family, message, request_id } if family == "Git" => {
-                if let Some(status) = message.get("RepoStatus") { self.apply_git_status(status); }
                 if let Ok(typed) = serde_json::from_value(message) { self.apply_git_panel(typed, request_id); }
             }
             Inbound::Reply { family, message, .. } if family == "Search" => {
@@ -672,22 +669,15 @@ impl App {
     /// Subscribe to the workspace's Git status (branch and changed line counts).
     pub(crate) fn watch_git(&self) {
         if let Some(daemon) = &self.daemon {
-            daemon.send_scoped(Family::Git, json!({"WatchStatus": {"token": GIT_WATCH_TOKEN}}), &self.cwd);
+            daemon.send_scoped(Family::Git, json!({"WatchStatus": {"token": crate::git::WATCH_TOKEN}}), &self.cwd);
         }
     }
 
-    fn apply_git_status(&mut self, status: &serde_json::Value) {
-        if status["token"] != GIT_WATCH_TOKEN { return; }
-        let Ok(snapshot) = serde_json::from_value::<GitRepoStatus>(status["snapshot"].clone()) else { return };
-        if snapshot.workspace_root != self.cwd { return; }
-        if snapshot.error.is_some() { return; }
-        self.tree.apply_git(&snapshot);
-        self.git_panel.repo_root = snapshot.repo_root.clone();
-        self.refresh_editor_git_bases();
-        self.git = snapshot.branch.filter(|_| snapshot.repo_root.is_some()).map(|branch| GitSummary {
-            branch,
-            added: snapshot.files.iter().map(|f| u64::from(f.additions)).sum(),
-            deleted: snapshot.files.iter().map(|f| u64::from(f.deletions)).sum(),
+    pub(crate) fn update_git_summary(&mut self, branch: Option<&str>, files: &[neoism_protocol::git::GitFileChange]) {
+        self.git = branch.map(|branch| GitSummary {
+            branch: branch.to_owned(),
+            added: files.iter().map(|f| u64::from(f.additions)).sum(),
+            deleted: files.iter().map(|f| u64::from(f.deletions)).sum(),
         });
     }
 }

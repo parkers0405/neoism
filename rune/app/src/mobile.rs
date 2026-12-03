@@ -320,6 +320,7 @@ pub fn run() {
             ("history", |app| { fixture(app); open_history(app); }),
             ("history-menu", |app| { fixture(app); open_history(app); app.open_chat_context("preview-history-3", [100.0, 280.0]); }),
             ("links", |app| { fixture(app); app.load_fixture("mobile-links", "Website links", r#"[{"id":"links","kind":"Assistant","role":"Assistant","text":"Open [Example](https://example.com) in the in-app browser."}]"#); }),
+            ("timeline-pdf", |app| { fixture(app); crate::agent::pdf::scene(app); }),
             ("models", |app| app.open_selection(crate::agent::slash::Kind::Model)),
             ("systems", |app| { fixture(app); open_history(app); app.mobile_pairing.saved.push(Device { name: "Studio / neoism".into(), endpoint: "wss://example.com/session".into(), token: String::new(), profile: None }); open_systems(app); }),
             ("crafting", |app| {
@@ -515,7 +516,7 @@ fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
 fn native_header_visible(app: &App) -> bool {
     app.settings.is_none() && !app.mobile_pairing.gate && !app.mobile_pairing.adding
         // Keep Rune's overlay drawing order and let its scrims receive the first tap.
-        && app.modal.is_none() && app.attach.preview.is_none() && app.picker.is_none()
+        && app.modal.is_none() && app.attach.preview.is_none() && !app.attach.pdf.is_open() && app.picker.is_none()
         && app.browser.is_none() && app.form.is_none() && app.prompt.is_none()
         && app.project_add.is_none() && app.project_menu.is_none() && app.context.is_none()
         && app.composer.picker.is_none() && !app.mobile_composer_menu && !app.has_prompt()
@@ -599,6 +600,7 @@ fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(app.context.is_some(), || crate::ui::context::menu_view(app))
         .child_if(app.prompt.is_some(), || crate::ui::context::prompt_view(app))
         .child_if(app.server.progress().is_some(), || crate::servers::flow::progress_view(app))
+        .child(crate::agent::pdf::preview(app, [top, right, bottom, left]))
 }
 
 fn sidebar(app: &App) -> El {

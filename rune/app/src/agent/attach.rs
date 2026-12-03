@@ -53,6 +53,7 @@ pub struct Preview {
 
 #[derive(Default)]
 pub struct Attachments {
+    pub pdf: super::pdf::State,
     /// Each tab's attachments, until its draft is sent.
     pub pending: HashMap<u64, Vec<Attached>>,
     /// Decoded images by key (`None`: unreadable). Rune decodes on its own worker.
@@ -108,7 +109,12 @@ pub fn token_for(name: &str, mime: &str, index: usize) -> String {
 }
 
 /// A user message's text without its `[image…]` anchors (`user_message_display_text`).
-pub fn display_text(text: &str) -> String {
+#[cfg(test)]
+fn display_text(text: &str) -> String {
+    display_attachment_text(text, true, false)
+}
+
+pub fn display_attachment_text(text: &str, images: bool, pdfs: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('[') {
@@ -116,7 +122,8 @@ pub fn display_text(text: &str) -> String {
         let after = &rest[start..];
         let Some(end) = after.find(']') else { out.push_str(after); return tidy(&out) };
         let label = after[1..end].trim().to_ascii_lowercase();
-        let anchor = label.strip_prefix("image").is_some_and(|s| s.is_empty() || s.starts_with(':') || s.starts_with(|c: char| c.is_ascii_digit()));
+        let anchor = (images && label.strip_prefix("image").is_some_and(|s| s.is_empty() || s.starts_with(':') || s.starts_with(|c: char| c.is_ascii_digit())))
+            || (pdfs && label.strip_prefix("pdf").is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())));
         if !anchor { out.push_str(&after[..=end]); }
         rest = &after[end + 1..];
     }
@@ -209,7 +216,7 @@ impl App {
         self.attach.preview = Some(Preview { key: format!("inline:{path}"), name: name.to_owned() });
     }
 
-    /// The paperclip opens the file browser in picture mode.
+    /// The attachment button opens the file browser for chat media.
     pub fn request_attach(&mut self) {
         self.open_file_browser(crate::browser::Mode::AttachImage);
     }
@@ -375,6 +382,10 @@ impl App {
 
     /// Esc closes the preview. Returns whether the key was taken.
     pub fn image_preview_key(&mut self, event: &KeyEvent) -> bool {
+        if self.attach.pdf.key(event) {
+            if self.attach.pdf.is_open() && matches!(event.key, rune::Key::Left | rune::Key::Right) { super::pdf::start_reader(self); }
+            return true;
+        }
         if self.attach.preview.is_none() { return false; }
         if event.key == rune::Key::Escape { self.attach.preview = None; }
         if event.key == rune::Key::Right { self.step_image_preview(1); }
@@ -403,7 +414,7 @@ fn thumb(app: &App, image: Option<rune::Image>, size: f32) -> El {
     el().padding(2.0 * s).radius(13.0 * s).fill(rgb(p.border).alpha(0.9)).child(inner)
 }
 
-fn inline_path(src: &str, cwd: &str) -> Option<String> {
+pub(super) fn inline_path(src: &str, cwd: &str) -> Option<String> {
     // Normalize the base before URL joining: otherwise a trailing `..` is
     // treated as a directory name when a relative image also climbs a level.
     use std::path::{Component, Path, PathBuf};
@@ -465,6 +476,19 @@ pub fn composer_strip(app: &App, tab: u64) -> Option<El> {
 
 /// A standalone photo or a fanned, swipeable stack. Every image remains reachable.
 pub fn message_strip(app: &App, message_id: &str, attachments: &[HistoryAttachment], max_w: f32) -> Option<El> {
+    let photos = photo_strip(app, message_id, attachments, max_w);
+    let mut cards = attachments.iter().enumerate().filter(|(_, a)| super::pdf::is_pdf(a)).map(|(i, a)| {
+        super::pdf::attachment_card(app, message_id, i, a, max_w)
+    });
+    let Some(first) = cards.next() else { return photos };
+    let mut strip = col().items_end().gap(8.0 * app.ty.scale());
+    if let Some(photos) = photos { strip = strip.child(photos); }
+    strip = strip.child(first);
+    for card in cards { strip = strip.child(card); }
+    Some(strip)
+}
+
+fn photo_strip(app: &App, message_id: &str, attachments: &[HistoryAttachment], max_w: f32) -> Option<El> {
     let s = app.ty.scale();
     let images: Vec<(usize, &HistoryAttachment)> = attachments.iter().enumerate().filter(|(_, a)| a.mime.starts_with("image/")).collect();
     if images.is_empty() { return None; }
@@ -662,6 +686,7 @@ mod tests {
         assert_eq!(display_text("look [image1] at this"), "look at this");
         assert_eq!(display_text("[image1] [image2]"), "");
         assert_eq!(display_text("keep [pdf1] and [link]"), "keep [pdf1] and [link]");
+        assert_eq!(display_attachment_text("look [pdf1] [image2]", false, true), "look [image2]");
         assert_eq!(display_text("a [image: shot.png] b"), "a b");
     }
 

@@ -1141,6 +1141,10 @@ async fn expression(
         stack.pop();
         sites.pop();
         (stack, sites, Some(Some(value)))
+    } else if !needs_continuation(root) {
+        // The root would immediately delegate to eval and pop both stacks.
+        // Keep eval's normal checkpoints without allocating transient frames.
+        return engine.eval(root, env, depth).await.map(Expression::Value);
     } else {
         (vec![Operand::new(vec![])], vec![OperandSite::new(root, depth)], None)
     };

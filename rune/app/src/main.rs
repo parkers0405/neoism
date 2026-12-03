@@ -205,6 +205,7 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if app.running_tools() || app.server.progress().is_some() || app.sidebar_working() || app.project_job.is_some()
         || app.tabs.iter().any(|t| agent::sidebar::Status::for_tab(app, &t.kind).animated()) {
         app.tools.spinner.tick(clock, app.ty.scale());
+        if let Some(letters) = app.tools.script_letters.get() { letters.tick(clock as f32, app.ty.scale(), app.pal); }
         wake!("spinner", std::time::Duration::from_millis(45));
     }
     // A chat table under the turning wheel shows its scroll bar.
@@ -322,7 +323,8 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         app.fps_live.set(ui::status::fps_label(fps.unwrap_or(0)));
     }
     let images_changed = app.inline_images_changed();
-    let rerun = spelling_changed || diagrams_changed || images_changed || animating || changed || tree_drag_changed || table_changed || scroll_restoring || family_changed || shared_changed || presence_changed || stream_due || fps_changed || caret_changed || focus_changed || panes_changed || skit || activity_changed || flashing || mouse_changed || mode_changing || rail_bottom;
+    let pdf_changed = app.attach.pdf.poll(app.waker.clone());
+    let rerun = spelling_changed || diagrams_changed || images_changed || pdf_changed || animating || changed || tree_drag_changed || table_changed || scroll_restoring || family_changed || shared_changed || presence_changed || stream_due || fps_changed || caret_changed || focus_changed || panes_changed || skit || activity_changed || flashing || mouse_changed || mode_changing || rail_bottom;
     // `NEOISM_RUNE_TRACE_POLL=1`: which term re-ran the views (each is a full view run).
     if *TRACE_POLL && (rerun || !wakes.is_empty()) {
         let terms = [("animating", animating), ("changed", changed), ("stream", stream_due), ("fps", fps_changed), ("caret", caret_changed),
@@ -361,6 +363,7 @@ fn app_spec() -> AppSpec<App> {
                     "id": "inline-image", "role": "Assistant", "kind": "Assistant", "text": source,
                 }]).to_string());
             }),
+            ("timeline-pdf", agent::pdf::scene),
             ("welcome-fire", |s| {
                 s.wordmark.fire_enabled = true;
             }),

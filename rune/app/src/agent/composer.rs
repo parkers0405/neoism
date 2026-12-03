@@ -257,10 +257,9 @@ pub fn composer(app: &App, max_w: f32) -> El {
                 _ => if !s.submit_command(tx) { s.submit(); },
             }
         });
-    // The paperclip: a button the send button's size, its glyph as large as the chips' text.
-    let attach = el().key("composer-attach").label("Attach a picture").w(send_size).h(send_size).radius(8.0).center()
+    let attach = el().key("composer-attach").label(if app.mobile { "Attach a photo" } else { "Attach an image or PDF" }).w(send_size).h(send_size).radius(8.0).center()
         .fill(if app.composer_attach_hover == Some(tab_id) { rgb(p.hover) } else { rgb(p.hover).alpha(0.0) })
-        .child(icon(app, glyph::PAPERCLIP, 1.5, rgb(if app.composer_attach_hover == Some(tab_id) { p.fg } else { p.dim })))
+        .child(icon(app, glyph::PLUS, 1.5, rgb(if app.composer_attach_hover == Some(tab_id) { p.fg } else { p.dim })))
         .on_hover_change(move |s: &mut App, inside: bool, _: &mut Tx| {
             if inside { s.composer_attach_hover = Some(tab_id); } else if s.composer_attach_hover == Some(tab_id) { s.composer_attach_hover = None; }
         })
@@ -423,6 +422,7 @@ pub fn overlay(app: &App, safe_area: [f32; 4]) -> El {
         .child(super::slash::effect_layer(app))
         .child(if app.has_prompt() { super::prompts::card(app) } else { super::slash::picker_card(app, safe_area) })
         .child(super::attach::preview(app, safe_area))
+        .child_opt((!app.mobile).then(|| super::pdf::preview(app, safe_area)))
 }
 
 impl App {

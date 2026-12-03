@@ -100,6 +100,51 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
     Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
 }
 
+fn letter_wave(time: f32, i: usize, scale: f32) -> [f32; 2] {
+    let phase = time * 5.6 + i as f32 * 0.82;
+    let motion = time * 3.0;
+    [(motion.sin() * 1.8 + phase.cos() * 1.5) * scale,
+     -(phase.sin() * 2.4 + (motion * 0.72).cos() * 0.8) * scale]
+}
+
+pub(crate) const SCRIPT_LABEL: &str = "Silly Script";
+pub(crate) struct ScriptLetters([(Live<[f32; 2]>, Live<Color>); SCRIPT_LABEL.len()]);
+
+fn script_ink(p: &Palette, phase: f32) -> Color {
+    let inks = [p.magenta, p.blue, p.cyan, p.green, p.yellow, p.red];
+    let n = phase.floor() as usize % inks.len();
+    mix(rgb(inks[n]), rgb(inks[(n + 1) % inks.len()]), phase.fract())
+}
+
+impl ScriptLetters {
+    pub(crate) fn new(p: &Palette) -> Self {
+        Self(std::array::from_fn(|i| (Live::new([0.0, 0.0]), Live::new(script_ink(p, i as f32 * 0.8)))))
+    }
+
+    pub(crate) fn tick(&self, time: f32, scale: f32, p: &Palette) {
+        for (i, (offset, color)) in self.0.iter().enumerate() {
+            offset.set(letter_wave(time, i, scale));
+            color.set(script_ink(p, time * 1.5 + i as f32 * 0.8));
+        }
+    }
+
+    pub(crate) fn view(p: &Palette, size: f32, width: f32, live: Option<&Self>) -> El {
+        let font = flames::font(size);
+        let mut letters = row().w(width).h(size);
+        for (i, ch) in SCRIPT_LABEL.chars().take((width / size) as usize).enumerate() {
+            let layer = |dx, ink| text(ch.to_string()).font(font).absolute(dx, dx).color(ink);
+            let mut cell = el().w(size).h(size);
+            let mut face = layer(0.0, script_ink(p, i as f32 * 0.8));
+            if let Some(bindings) = live {
+                cell = cell.live_offset(&bindings.0[i].0);
+                face = face.live_text_color(&bindings.0[i].1);
+            }
+            letters = letters.child(cell.child(layer(size * 0.25, rgb(p.bg))).child(layer(size * 0.13, rgb(p.dim))).child(face));
+        }
+        letters
+    }
+}
+
 /// The instant a server timestamp (milliseconds since the epoch) stands for on this clock.
 /// `None` for a timestamp that is not a plausible start of running work.
 pub fn instant_from_epoch_millis(epoch_millis: u64) -> Option<Instant> {
@@ -136,7 +181,7 @@ impl Activity {
         let fg = rgb(crate::wordmark::tint_for(p));
         let count = self.glyphs.len().max(1);
         let motion = time * 3.0;
-        let (drift_x, drift_y) = (motion.sin() * 1.8 * scale, (motion * 0.72).cos() * 0.8 * scale);
+        let drift_x = motion.sin() * 1.8 * scale;
         let mut trailing = accent;
         let colors = fire::colors(p);
         for (i, glyph) in self.glyphs.iter().enumerate() {
@@ -160,12 +205,11 @@ impl Activity {
             trailing = color;
             // Motion: locked letters sway on a travelling wave; scrambling ones shake.
             let phase = time * 5.6 + i as f32 * 0.82;
-            let (sway, lift) = if locked {
-                (phase.cos() * 1.5 * scale, phase.sin() * 2.4 * scale + drift_y)
+            glyph.offset.set(if locked {
+                letter_wave(time, i, scale)
             } else {
-                ((phase * 1.7).sin() * 0.8 * scale, (phase * 1.9).cos() * 0.9 * scale)
-            };
-            glyph.offset.set([drift_x + sway, -lift]);
+                [drift_x + (phase * 1.7).sin() * 0.8 * scale, -(phase * 1.9).cos() * 0.9 * scale]
+            });
         }
         for (i, dot) in self.dots.iter().enumerate() {
             let phase = time * 4.0 + i as f32 * 0.95;

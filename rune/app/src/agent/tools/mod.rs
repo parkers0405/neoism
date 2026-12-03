@@ -42,6 +42,7 @@ const FALLBACK_TEXT_WIDTH: f32 = 860.0;
 /// Expansion, child selection and the measured column, kept across frames.
 #[derive(Default)]
 pub struct ToolState {
+    pub(crate) script_letters: std::cell::OnceCell<super::activity::ScriptLetters>,
     completion_bumps: HashMap<String, rune::Live<[f32; 2]>>,
     expanded: HashSet<String>,
     selected_child: HashMap<String, String>,

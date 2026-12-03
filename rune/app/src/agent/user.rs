@@ -59,7 +59,9 @@ pub fn view(app: &App, id: &str, message: &str, attachments: &[neoism_protocol::
     let pad = pad_x(width, s);
     let radius = 22.0 * s;
     let strip = super::attach::message_strip(app, id, attachments, max_w.max(1.0));
-    let message = if strip.is_some() { super::attach::display_text(message) } else { message.to_owned() };
+    let message = if strip.is_some() {
+        super::attach::display_attachment_text(message, attachments.iter().any(|a| a.mime.starts_with("image/")), attachments.iter().any(super::pdf::is_pdf))
+    } else { message.to_owned() };
     // A decoded image can change size after mounting. Keep a definite wrapping width and
     // do not let its caption shrink vertically or inherit animated layout changes.
     let mut content = col().w(max_w).items_end().gap(8.0 * s).instant_changes();

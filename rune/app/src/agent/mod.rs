@@ -7,6 +7,7 @@ mod activity;
 pub(crate) use activity::flames as activity_flames;
 mod anchor;
 pub mod attach;
+pub mod pdf;
 mod composer;
 mod composer_tokens;
 pub(crate) mod prompts;

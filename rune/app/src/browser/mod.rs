@@ -20,7 +20,7 @@ pub enum Mode {
 
 impl Mode {
     pub fn title(self) -> &'static str {
-        match self { Mode::ChooseDirectory => "Choose a folder", Mode::AttachImage => "Attach a picture" }
+        match self { Mode::ChooseDirectory => "Choose a folder", Mode::AttachImage => "Attach an image or PDF" }
     }
     pub fn action(self) -> &'static str {
         match self { Mode::ChooseDirectory => "Select", Mode::AttachImage => "Attach" }
@@ -147,7 +147,8 @@ impl Browser {
                     if name.starts_with('.') { return None; }
                     let meta = std::fs::metadata(e.path()).ok()?;
                     let is_dir = meta.is_dir();
-                    let keep = is_dir || (self.mode == Mode::AttachImage && is_image(&name));
+                    let keep = is_dir || (self.mode == Mode::AttachImage && (is_image(&name)
+                        || Path::new(&name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))));
                     keep.then(|| Entry { name, is_dir, size: meta.is_file().then(|| meta.len()) })
                 }).collect();
                 entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));

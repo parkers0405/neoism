@@ -16,6 +16,23 @@ impl ToolHost for Empty {
 async fn main() {
     let mut source = String::new();
     io::stdin().read_to_string(&mut source).unwrap();
+    if std::env::args().nth(1).as_deref() == Some("--bench-loop") {
+        let limits = Limits::default();
+        let program = neoism_agent_composition::compile(&source, &limits).unwrap();
+        let host = Arc::new(Empty);
+        let mut samples = Vec::new();
+        for i in 0..111 {
+            let start = std::time::Instant::now();
+            let result = program.execute(None, host.clone(), limits.clone(), Arc::new(AtomicBool::new(false))).await;
+            let elapsed = start.elapsed();
+            assert!(result.ok, "{:?}", result.error);
+            assert_eq!(result.value, serde_json::json!(124750));
+            if i >= 10 { samples.push(elapsed); }
+        }
+        samples.sort_unstable();
+        println!("compiled loop median {:?} (p10 {:?}, p90 {:?})", samples[50], samples[10], samples[90]);
+        return;
+    }
     let result = if std::env::args().nth(1).as_deref() == Some("--byte-receivers") {
         checkpoint_receivers(&source).await
     } else { execute(&source, Arc::new(Empty), Limits::default(), Arc::new(AtomicBool::new(false))).await };

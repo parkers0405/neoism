@@ -65,14 +65,7 @@ fn google_url(raw: &str) -> Option<Url> {
 }
 
 pub(super) fn open(url: &Url) -> std::io::Result<()> {
-    #[cfg(not(windows))]
-    { crate::cli::open_external(url.as_str()) }
-    #[cfg(windows)]
-    {
-        // Do not send OAuth query strings through cmd.exe.
-        std::process::Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", url.as_str()]).spawn().map(|_| ())
-    }
+    crate::cli::open_external(url.as_str())
 }
 
 #[cfg(test)]

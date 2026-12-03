@@ -141,7 +141,8 @@ pub fn open_external(target: &str) -> std::io::Result<()> {
     let mut command = if cfg!(target_os = "macos") {
         let mut c = Command::new("open"); c.arg(target); c
     } else if cfg!(windows) {
-        let mut c = quiet("cmd"); c.args(["/C", "start", "", target]); c
+        // OAuth URLs contain shell metacharacters and percent escapes. Never pass them through cmd.
+        let mut c = quiet("rundll32.exe"); c.args(["url.dll,FileProtocolHandler", target]); c
     } else {
         let mut c = Command::new("xdg-open"); c.arg(target); c
     };

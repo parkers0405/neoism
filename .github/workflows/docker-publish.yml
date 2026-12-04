@@ -58,7 +58,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
             type=raw,value=${{ steps.release.outputs.version }},enable=${{ inputs.release_tag != '' }}
-            type=raw,value=nightly,enable=${{ contains(github.ref_name, '-nightly.') || inputs.release_tag != '' }}
+            type=raw,value=nightly,enable=${{ (contains(github.ref_name, '-nightly.') || inputs.release_tag != '') && !contains(github.ref_name, '-nightly.sillyscript.') && !contains(inputs.release_tag, '-nightly.sillyscript.') }}
 
       - uses: docker/build-push-action@v6
         with:

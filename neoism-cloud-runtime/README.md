@@ -11,7 +11,7 @@ The parent workspace registers:
 "neoism-cloud-runtime"
 
 # [workspace.dependencies]
-neoism-cloud-runtime = { path = "neoism-cloud-runtime", version = "0.7.176" }
+neoism-cloud-runtime = { path = "neoism-cloud-runtime", version = "0.7.178-nightly.sillyscript.20261203.1" }
 
 # consuming crate's [dependencies]
 neoism-cloud-runtime.workspace = true

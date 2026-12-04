@@ -23,7 +23,7 @@ permissions:
   contents: write
 jobs:
   dispatch-nightly:
-    if: github.event_name == 'push' && contains(github.ref_name, '-nightly.')
+    if: github.event_name == 'push' && contains(github.ref_name, '-nightly.') && !contains(github.ref_name, '-nightly.sillyscript.')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -41,7 +41,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: python scripts/dispatch-nightly-release.py
   prepare:
-    if: github.event_name != 'push' || !contains(github.ref_name, '-nightly.')
+    if: github.event_name != 'push' || !contains(github.ref_name, '-nightly.') || contains(github.ref_name, '-nightly.sillyscript.')
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.release.outputs.tag }}

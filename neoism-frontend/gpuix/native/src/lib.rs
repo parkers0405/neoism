@@ -42,6 +42,7 @@ mod tree_glyphs;
 mod menu_actions;
 mod server_management;
 mod service_process;
+#[path = "../../../shared/src/host/fast_servers.rs"]
 mod fast_servers;
 mod agent_composer;
 mod splash;

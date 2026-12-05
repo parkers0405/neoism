@@ -419,9 +419,12 @@ fn inline_path(src: &str, cwd: &str) -> Option<String> {
     }
     let path = if src.starts_with("file:") {
         url::Url::parse(src).ok()?.to_file_path().ok()?
+    } else if cfg!(windows) && Path::new(src).is_absolute() {
+        // A Windows drive prefix is not a URL scheme.
+        PathBuf::from(src)
     } else {
         // Web URLs and other schemes must never become local filesystem paths.
-        if src.contains(':') && !std::path::Path::new(src).is_absolute() { return None; }
+        if src.contains(':') && !Path::new(src).is_absolute() { return None; }
         // Markdown destinations may percent-encode spaces/non-ASCII filenames.
         // URL joining is lexical and performs no filesystem or network work.
         if let Ok(url) = url::Url::from_directory_path(&base) {
@@ -564,7 +567,7 @@ mod tests {
         use neoism_protocol::agent::{AgentClientMessage, AgentServerMessage};
 
         let mut app = App::new();
-        app.mobile = true;
+        app.chat_first = true;
         app.server.link.current = Some(crate::servers::Selection {
             endpoint: "wss://desk.example.ts.net/mobile-device/session".into(),
             ..Default::default()
@@ -677,10 +680,10 @@ mod tests {
         let cwd = root.to_str().unwrap();
         let absolute = root.join("preview.png").to_string_lossy().into_owned();
         assert_eq!(inline_path(&absolute, cwd), Some(absolute.clone()));
-        assert_eq!(inline_path("images/preview.png", cwd), Some(root.join("images/preview.png").to_string_lossy().into_owned()));
+        let relative = root.join("images").join("preview.png");
+        assert_eq!(inline_path("images/preview.png", cwd).map(std::path::PathBuf::from), Some(relative.clone()));
         let dotted = root.join("notes").join("..");
-        assert_eq!(inline_path("images/preview.png", dotted.to_str().unwrap()),
-            Some(root.join("images/preview.png").to_string_lossy().into_owned()));
+        assert_eq!(inline_path("images/preview.png", dotted.to_str().unwrap()).map(std::path::PathBuf::from), Some(relative));
         assert_eq!(inline_path("../preview.png", dotted.to_str().unwrap()),
             Some(root.parent().unwrap().join("preview.png").to_string_lossy().into_owned()));
         let spaced = root.join("a b.png");
@@ -695,7 +698,9 @@ mod tests {
     fn inline_local_image_decodes_refreshes_and_opens_in_the_existing_viewer() {
         let mut app = App::new();
         app.images = Some(rune::ImageCache::new(Arc::new(|| {})));
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/splash/neoism-wordmark.png");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/splash/neoism-wordmark.png");
+        let url = url::Url::from_file_path(path).unwrap();
+        let path = url.as_str();
         let source = format!("![Splash preview]({path})");
         let images = app.markdown_images(&source);
         let image = &images[path];

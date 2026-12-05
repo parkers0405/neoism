@@ -25,7 +25,8 @@ mod home;
 mod image_viewer;
 mod keys;
 mod mermaid;
-mod mobile;
+mod shells;
+use shells::chat_first;
 mod link_dispatch;
 mod mobile_photo;
 mod device_pair;
@@ -39,16 +40,16 @@ mod replay;
 mod panes;
 mod servers;
 mod settings;
-// GPUiX's native server and SSH layers, compiled in as they are (`neoism-frontend/gpuix/native`);
-// they sit at the crate root because they name each other through `crate::`.
+// Renderer-neutral host modules shared with GPUiX. Keep the crate-root names for
+// the shared code's `crate::ssh_hosts` and `crate::service_process` references.
 #[allow(dead_code)]
-#[path = "../../../neoism-frontend/gpuix/native/src/ssh_hosts.rs"]
+#[path = "../../../neoism-frontend/shared/src/host/ssh_hosts.rs"]
 mod ssh_hosts;
 #[allow(dead_code)]
-#[path = "../../../neoism-frontend/gpuix/native/src/system_registry.rs"]
+#[path = "../../../neoism-frontend/shared/src/host/system_registry.rs"]
 mod system_registry;
 #[allow(dead_code)]
-#[path = "../../../neoism-frontend/gpuix/native/src/fast_servers.rs"]
+#[path = "../../../neoism-frontend/shared/src/host/fast_servers.rs"]
 mod fast_servers;
 #[allow(dead_code)]
 #[path = "servers/service_process.rs"]
@@ -79,9 +80,12 @@ mod touch_tests;
 use rune::{AppSpec, ImageCache, KeyEvent, Tx};
 use app::App;
 
+// Reuse the checked-in Geist Sans source asset (SIL OFL 1.1) for offline releases.
+const GEIST_SANS: &[u8] =
+    include_bytes!("../../../neoism-agent/sdk/typescript/packages/gui/scripts/assets/geist/Geist-Variable.ttf");
+
 pub const FONTS: &[&[u8]] = &[
-    // Reuse the repository's licensed Geist Sans asset; embed it for offline releases.
-    include_bytes!("../../../neoism-paint/src/font/resources/Geist/Geist-Variable.ttf"),
+    GEIST_SANS,
     include_bytes!("../assets/fonts/GeistMono-Regular.otf"),
     include_bytes!("../assets/fonts/GeistMono-Bold.otf"),
     include_bytes!("../assets/fonts/GeistMono-Italic.otf"),
@@ -98,13 +102,13 @@ fn setup(app: &mut App, waker: rune::Waker) {
     app.tools.icons.load(&images);
     app.images = Some(images);
     // Headless renders (`--snap`, `--tree`) draw the reference look without a daemon.
-    if !app.mobile && std::env::var_os("NEOISM_RUNE_OFFLINE").is_none() {
+    if !app.chat_first && std::env::var_os("NEOISM_RUNE_OFFLINE").is_none() {
         let wake = waker.clone();
         let (daemon, inbox) = daemon::Daemon::start(move || wake());
         app.daemon = Some(daemon);
         app.inbox = Some(inbox);
     }
-    if app.mobile { crate::mobile::restore_device(app); return; }
+    if app.chat_first { crate::shells::chat_first::restore_device(app); return; }
     #[cfg(target_os = "macos")]
     let documents = app.launch_documents.take();
     #[cfg(target_os = "macos")]
@@ -167,7 +171,7 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let changed = changed | reconnect_changed;
     let fonts_changed = app.sync_font_families(tx);
     let changed = changed | inbound_changed | fonts_changed | app.take_decoded_previews() | app.poll_server() | app.sync_terminals(tx);
-    let changed = changed | (app.mobile && (crate::mobile::poll_pairing(app) | app.poll_background_import()));
+    let changed = changed | (app.chat_first && crate::shells::chat_first::poll_pairing(app)) | app.poll_background_import();
     let changed = changed | crate::ui::phone_share::poll(app, tx);
     #[cfg(target_os = "ios")]
     let changed = changed | crate::mobile_dictation::poll(app);
@@ -215,7 +219,7 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let table_changed = table_changed | marquee_changed;
     if table_held { wake!("table-bar", std::time::Duration::from_millis(300)); }
     // The input bar's stars sparkle while one is on screen (live opacities, ten steps a second).
-    if !app.mobile && app.tick_stars(clock) { wake!("stars", std::time::Duration::from_millis(100)); }
+    if !app.chat_first && app.tick_stars(clock) { wake!("stars", std::time::Duration::from_millis(100)); }
     // Presence orbs flow (at 30 Hz) while one is in view.
     if app.orbs_on_screen() && let Some(next) = app.orbs.tick() { wake!("orbs", next); }
     app.editor_follow_cursor(tx);
@@ -1135,7 +1139,7 @@ fn app_spec() -> AppSpec<App> {
             }),
             ("timeline-tools", |s| s.load_fixture("fixture-tools", "Inspect Git History and GPU Sources; Edit Scratchpad", include_str!("../fixtures/tools-timeline.json"))),
         ],
-        ..AppSpec::new("Neoism", (1252.0, 674.0), App::new, ui::chrome::root)
+        ..AppSpec::new("Neoism", (1252.0, 674.0), App::new, shells::full_workspace::root)
     }
 }
 
@@ -1144,7 +1148,7 @@ fn window_app(init: impl FnOnce() -> App + 'static) -> rune::App<App> {
     // caption buttons; on Linux the compositor's frame stays and there is no band.
     let fps_meter = std::rc::Rc::new(std::cell::RefCell::new(ui::fps::Meter::default()));
     let state_meter = fps_meter.clone();
-    let mut app = rune::App::new(app_spec()).titlebar(rune::Titlebar::new(ui::chrome::TITLEBAR_H)).init(move || {
+    let mut app = rune::App::new(app_spec()).titlebar(rune::Titlebar::new(shells::full_workspace::TITLEBAR_H)).init(move || {
         let mut state = init();
         state.fps_meter = state_meter;
         state
@@ -1194,7 +1198,7 @@ fn window_app(init: impl FnOnce() -> App + 'static) -> rune::App<App> {
 fn main() {
     startup::record_crashes();
     if cfg!(target_os = "ios") {
-        mobile::run();
+        chat_first::run();
         return;
     }
     // `neoism --version`, `neoism update` and the rest answer before any window or daemon.
@@ -1202,11 +1206,12 @@ fn main() {
     let launch = match cli::dispatch(&args) { Ok(launch) => launch, Err(code) => std::process::exit(code) };
     startup::apply(&launch);
     let chat_first_default = option_env!("NEOISM_CHAT_FIRST_DEFAULT") == Some("1");
-    if std::env::var_os("NEOISM_MOBILE").is_some()
+    // The old name is still used by phone preview scripts and existing desktop launches.
+    if std::env::var_os("NEOISM_CHAT_FIRST").is_some() || std::env::var_os("NEOISM_MOBILE").is_some()
         || (chat_first_default && std::env::var_os("NEOISM_WORKSPACE_UI").is_none() && launch.files.is_empty())
     {
         install_app_icon();
-        mobile::run();
+        chat_first::run();
         return;
     }
     // A distinct id per instance lets several builds run side by side (and be found by class).

@@ -163,7 +163,8 @@ fn import_into(source: Source, dir: &Path) -> Result<PathBuf, Box<dyn std::error
 }
 
 #[cfg(not(target_os = "ios"))]
-pub(super) fn choose_picture(_: &mut App, tx: &mut Tx) {
+pub(super) fn choose_picture(app: &mut App, tx: &mut Tx) {
+    app.mobile_backgrounds.error = None;
     let options = rune::FileDialogOptions { title: "Choose a background picture".into(), ..Default::default() }
         .filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif", "bmp"]);
     tx.open_file(options, |app: &mut App, result, _| match result {

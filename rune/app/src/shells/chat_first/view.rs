@@ -1,0 +1,249 @@
+//! Responsive chat-first layout and shell chrome composition.
+
+#[cfg(target_os = "ios")]
+use super::native_header;
+use super::{
+    navigation::{
+        close_history, compact_width, new_chat, new_terminal_tab, open_settings, switch_sidebar,
+        toggle_history, toggle_sidebar,
+    },
+    pairing::{device_picker, pairing_view},
+    preferences::{HeaderStyle, header_palette},
+};
+use crate::app::{App, Connection, Focus, Sidebar};
+use crate::tabs::TabKind;
+use crate::ui::{ChildIf, feather::Icon, theme::rgb};
+use rune::{Cx, El, col, el, row, text};
+
+pub(super) const HEADER_HEIGHT: f32 = 56.0;
+pub(super) const HEADER_INSET: f32 = 12.0;
+pub(super) const HEADER_BUTTON: f32 = 44.0;
+
+pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
+    let p = app.pal;
+    let [top, right, bottom, left] = cx.safe_area();
+    let chrome = cx.chrome_insets();
+    let native_titlebar = chrome.height > 0.0 && (chrome.leading > 0.0 || chrome.trailing > 0.0);
+    let history = app.sidebar == Some(Sidebar::Conversations);
+    let files = !cfg!(target_os = "ios") && app.sidebar == Some(Sidebar::Files);
+    #[cfg(target_os = "ios")]
+    let glass = native_header::update(app, history);
+    #[cfg(not(target_os = "ios"))]
+    let glass = false;
+    if app.settings.is_some() {
+        if native_titlebar { cx.caption_color(rgb(p.fg)); }
+        return col().key("app-shell").w_full().h_full().fill(rgb(p.bg))
+            .pt(top).pr(right).pb(bottom).pl(left)
+            .on_layout(|a: &mut App, [_, _, w, h]: [f32; 4]| a.window = [w, h])
+            .child_if(native_titlebar, || el().key("settings-titlebar").w_full().h(chrome.height).window_drag())
+            .child(crate::settings::mobile_view(app, left + right).grow(1.0).shrink())
+            .children(crate::settings::view::chrome_dropdown(app))
+            .child_if(app.modal.is_some(), || crate::ui::modal::view(app));
+    }
+    let pairing = app.mobile_pairing.gate || app.mobile_pairing.adding;
+    let tool = !cfg!(target_os = "ios") && !matches!(app.active_tab().kind, TabKind::Agent { .. });
+    let show_wallpaper = !pairing && (!tool || matches!(app.active_tab().kind, TabKind::Editor { .. } | TabKind::Terminal)) && app.wallpaper.active();
+    let session = match &app.active_tab().kind {
+        TabKind::Agent { session } => session.as_deref(),
+        _ => None,
+    };
+    let link = if app.daemon.is_none() { "Not paired" } else { match &app.connection {
+        Connection::Connected if app.workspace_ready => "Connected",
+        Connection::Connected | Connection::Connecting => "Connecting",
+        Connection::Reconnecting { .. } => "Reconnecting",
+        Connection::Disconnected(_) => "Retrying",
+    }};
+    let desktop_chrome = !cfg!(target_os = "ios") && !pairing;
+    let header_colors = if desktop_chrome { header_palette(app) } else { p };
+    let header_fill = rgb(header_colors.bg).alpha(if desktop_chrome && show_wallpaper && app.chat_chrome.header == HeaderStyle::Wallpaper { 0.72 } else { 1.0 });
+    if native_titlebar { cx.caption_color(rgb(header_colors.fg)); }
+    let available = (app.window[0] - left - right).max(0.0);
+    let compact = compact_width(app.window[0]);
+    let side_open = history || files;
+    let docked = side_open && (!compact || tool);
+    const SIDEBAR_KEY: &str = "chat-shell";
+    let default_sidebar_width = if side_open && tool && compact { available * 0.42 }
+        else if compact { (available - 48.0).clamp(0.0, 380.0) } else { 350.0 };
+    let min_sidebar_width = if compact { 180.0 } else { 220.0 };
+    let max_sidebar_width = if docked { available - if compact { 200.0 } else { 280.0 } } else { available - 48.0 };
+    let max_sidebar_width = max_sidebar_width.min(600.0);
+    let resizable = desktop_chrome && side_open;
+    let sidebar_width = if resizable {
+        crate::ui::sidebar::width(app, SIDEBAR_KEY, default_sidebar_width, min_sidebar_width, max_sidebar_width)
+    } else { default_sidebar_width };
+    let show_git = desktop_chrome && app.git_panel.open;
+    let git_max = crate::ui::sidebar::chrome_max(app).min((available - if docked { sidebar_width } else { 0.0 } - 220.0).max(0.0));
+    let git_default = crate::git::WIDTH * app.ty.scale();
+    let git_width = if show_git { crate::ui::sidebar::width(app, "git", git_default, 180.0, git_max) } else { 0.0 };
+    let chat_width = (available - git_width - if docked && !pairing { sidebar_width } else { 0.0 }).max(0.0);
+    let workspace_tabs = desktop_chrome && app.chat_chrome.workspace_tabs;
+    let content_tabs = desktop_chrome && app.chat_chrome.content_tabs;
+    let tabs_visible = workspace_tabs || content_tabs;
+    let nav_height = if workspace_tabs && content_tabs { 84.0 } else { HEADER_HEIGHT };
+    let titlebar_height = if native_titlebar { chrome.height } else if desktop_chrome { 30.0 } else { 0.0 };
+    let header_bottom = top + nav_height + titlebar_height;
+    let has_title = session.is_some() && (!history || docked) && !(desktop_chrome && app.chat_chrome.hide_chat_title);
+    let show_link = app.server.link.current.is_some() && link != "Connected";
+    let title_below_tabs = tabs_visible && (has_title || show_link);
+    let title_height = 40.0;
+    let with_sidebar_divider = |panel: El| if title_below_tabs {
+        panel.child(el().key("sidebar-divider").pin(None, Some(title_height), Some(0.0), Some(0.0))
+            .w(1.0).fill(rgb(p.border)))
+    } else { panel.border_sides([0.0, 1.0, 0.0, 0.0], rgb(p.border)) };
+    let sidebar_frame = |panel: El| {
+        let panel = with_sidebar_divider(panel);
+        if resizable {
+            crate::ui::sidebar::view(app, SIDEBAR_KEY, panel, default_sidebar_width, min_sidebar_width, max_sidebar_width, false)
+        } else { panel.w(sidebar_width) }
+    };
+    let heading = || col().min_w(0.0).px(12.0).items_center().gap(2.0)
+        .child_if(has_title, || text(app.tab_title(app.active_tab())).key("mobile-chat-title")
+            .max_w(f32::INFINITY).font(app.ty.sans(15.0, 600.0)).color(rgb(header_colors.fg)).truncate())
+        .child_if(show_link, || text(link).font(app.ty.sans(11.0, 550.0)).color(rgb(header_colors.dim)));
+    let sidebar_switch = desktop_chrome && side_open;
+    let switch_gap = 6.0;
+    let switch_width = if sidebar_switch { HEADER_BUTTON + switch_gap } else { 0.0 };
+    let nav = row().key("mobile-controls").w_full().h(nav_height).px(HEADER_INSET).center_y()
+        .child(if glass { el().w(HEADER_BUTTON) } else {
+            if desktop_chrome { button(app, "mobile-history", if side_open { "Close sidebar" } else { "Open sidebar" }, Icon::Menu, true).on_press(toggle_sidebar) }
+            else { button(app, "mobile-history", if history { "Close chats" } else { "Open chats" }, Icon::Menu, desktop_chrome).on_press(toggle_history) }
+        })
+        .child_if(sidebar_switch, || button(app, "mobile-sidebar-switch", if files { "Show Chats" } else { "Show Files" },
+            if files { Icon::Sparkles } else { Icon::Folder }, desktop_chrome).ml(switch_gap).on_press(switch_sidebar))
+        .child_if(docked, || el().w(if desktop_chrome {
+            (sidebar_width - HEADER_INSET - HEADER_BUTTON - switch_width).max(0.0)
+        } else { (sidebar_width - switch_width).max(0.0) }))
+        .child_if(desktop_chrome && !content_tabs, || tab_arrows(app, header_colors).ml(12.0))
+        .child(if tabs_visible {
+            col().key("desktop-header-tabs").grow(1.0).shrink().min_w(0.0)
+                .child_if(workspace_tabs, || crate::ui::workspace_tabs::view(app, false))
+                .child_if(content_tabs, || row().w_full().center_y()
+                    .child(tab_arrows(app, header_colors).ml(12.0))
+                    .child(crate::panes::tab_row(app, app.layout.focused(), false).w(0.0).grow(1.0).min_w(0.0)))
+        } else { heading().grow(1.0).shrink() })
+        .child_if(desktop_chrome, || button(app, "mobile-new-terminal", "New terminal tab", Icon::Terminal, true)
+            .mr(6.0).on_press(new_terminal_tab))
+        .child(if (history && !desktop_chrome) || glass { el().w(HEADER_BUTTON) }
+            else { button(app, "mobile-new-chat", "New chat", Icon::Edit, desktop_chrome).on_press(new_chat) });
+    let chat = row().key("mobile-chat-body").w_full().grow(1.0).shrink().clip_rounded(0.0)
+        .child_if(history && !pairing, || sidebar_frame(sidebar(app)))
+        .child_if(files && !pairing, || sidebar_frame(col().h_full().fill(rgb(p.bg))
+            .child(crate::tree::view(app).h(0.0).grow(1.0).shrink())
+            .child(sidebar_settings(app))))
+        .child(col().key("mobile-chat-content").h_full().w(chat_width).clip_rounded(0.0)
+            // On a phone, push the full-width chat offscreen rather than crushing its layout.
+            .min_w(chat_width)
+            .child_if(cfg!(target_os = "ios") && show_wallpaper, || crate::ui::wallpaper::view(app))
+            .child_if(title_below_tabs, || row().key("desktop-content-header").w_full().h(title_height)
+                .fill(header_fill).center().child(heading().w_full().shrink()))
+            .child(if pairing {
+                let height = app.window[1] - top - bottom - titlebar_height;
+                pairing_view(app, chat_width, height)
+            } else { match &app.active_tab().kind {
+                TabKind::Editor { .. } => crate::editor::view(app),
+                TabKind::Image { path } => crate::image_viewer::view(app, path),
+                TabKind::Terminal => crate::home::view(app),
+                TabKind::GitDiff => crate::git::review(app),
+                _ => crate::agent::timeline::mobile_pane(app, session, chat_width),
+            } }.w_full().grow(1.0).shrink())
+            .child_if(side_open && !docked && !pairing, || el().key("mobile-close-chats-edge").label("Close sidebar")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(close_history)))
+        .child_if(show_git, || crate::ui::sidebar::view(app, "git", crate::git::view(app).fill(rgb(p.bg)), git_default, 180.0, git_max, true));
+    if !cfg!(target_os = "ios") { crate::ui::window_cursor::track_caret(app, cx); }
+    col().key("app-shell").w_full().h_full().fill(rgb(p.bg))
+        .pt(top).pr(right).pb(bottom).pl(left)
+        .on_layout(|a: &mut App, [_, _, w, h]: [f32; 4]| a.window = [w, h])
+        .child_if(!cfg!(target_os = "ios") && show_wallpaper, || crate::ui::wallpaper::view(app))
+        .child_if(desktop_chrome, || el().key("mobile-chrome-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), None)
+            .h(header_bottom).fill(header_fill)
+            .corners(if !side_open && !title_below_tabs { [0.0, 0.0, 16.0, 16.0] } else { [0.0; 4] }))
+        .child_if(titlebar_height > 0.0, || el().key("mobile-titlebar").w_full().h(titlebar_height).window_drag()
+            .child_if(desktop_chrome, || row().h(titlebar_height).gap(5.0).center_y()
+                .pin(None, Some(0.0), Some(chrome.trailing + 8.0), None)
+                .child(crate::ui::phone_share::button(app, titlebar_height))
+                .children(crate::collab::view::titlebar_peers(app))))
+        .child_if(!pairing, || nav)
+        .child(chat)
+        .child_if(desktop_chrome && app.chat_chrome.status_bar, || crate::ui::status::view(app))
+        .child_if(desktop_chrome && app.tab_drag.is_some(), || crate::ui::tab_drag::overlay(app))
+        .child_if(desktop_chrome && app.picker.is_none() && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::window_cursor::cursor_quad(app))
+        .child_if(tool && !pairing, || crate::editor::lsp_view::overlay(app))
+        .child_if(tool && !pairing, || crate::home::block_menu_overlay(app))
+        .child_if(tool && !pairing && app.diag_popup.is_some(), || crate::editor::diag_popup::view(app))
+        .child_if(!cfg!(target_os = "ios") && app.context.is_some(), || crate::ui::context::menu_view(app))
+        .child_if(!cfg!(target_os = "ios") && app.prompt.is_some(), || crate::ui::context::prompt_view(app))
+        .child_if(files && !pairing && app.tree_dnd.is_some(), || crate::tree::drag::ghost(app))
+        .child_if(history && app.mobile_pairing.devices && !pairing, || device_picker(app, header_bottom, bottom))
+        .child_if((!history || !compact) && !pairing, || crate::agent::overlay(app, [top, right, bottom, left]))
+        .child_if(app.mobile_composer_menu && (!history || !compact) && !pairing, || crate::agent::mobile_menu(app))
+        .child_if(app.project_menu.is_some(), || crate::agent::project_menu(app))
+        .child_if(app.project_add.is_some(), || crate::agent::project_add(app))
+        .child_if(app.picker.is_some(), || crate::palette::view(app))
+        .child_if(desktop_chrome && app.picker.is_some() && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::window_cursor::cursor_quad(app))
+        .child_if(app.browser.is_some(), || crate::browser::view::view(app))
+        .child_if(app.form.is_some(), || crate::servers::form::view(app))
+        .child_if(app.modal.is_some(), || crate::ui::modal::view(app))
+        .child_if(app.context.is_some(), || crate::ui::context::menu_view(app))
+        .child_if(app.prompt.is_some(), || crate::ui::context::prompt_view(app))
+        .child_if(app.server.progress().is_some(), || crate::servers::flow::progress_view(app))
+        .child_if(!cfg!(target_os = "ios"), || app.heartbeat.view())
+        .children(crate::ui::phone_share::copy_toast(app))
+}
+
+fn sidebar(app: &App) -> El {
+    let p = app.pal;
+    col().key("mobile-chat-sidebar").h_full().fill(rgb(p.bg))
+        .child(row().w_full().h(39.0).px(16.0).center_y()
+            .child(text("Chats").font(app.ty.sans(20.0, 650.0)).color(rgb(p.fg)).grow(1.0)))
+        .child(crate::agent::sidebar::conversations(app).w_full().grow(1.0).shrink())
+        .child(sidebar_settings(app))
+}
+
+fn tab_arrows(app: &App, p: &crate::ui::theme::Palette) -> El {
+    let pane = app.layout.focused();
+    let back = pane.active.checked_sub(1).and_then(|i| pane.tabs.get(i)).copied();
+    let forward = pane.tabs.get(pane.active + 1).copied();
+    row().key("desktop-tab-arrows").h(32.0).px(2.0).gap(1.0).center_y()
+        .children([
+            ("desktop-prev-tab", "Previous tab", Icon::ArrowLeft, back),
+            ("desktop-next-tab", "Next tab", Icon::ArrowRight, forward),
+        ].into_iter().map(|(key, label, icon, target)| {
+            let arrow = el().key(key).label(label).w(30.0).h(28.0).radius(7.0).center()
+                .child(crate::ui::feather::view(app, icon, 16.0, p.fg).opacity(if target.is_some() { 0.9 } else { 0.32 }));
+            if let Some(id) = target {
+                arrow.hover(rgb(p.hover)).cursor(rune::Cursor::Pointer).on_press(move |a: &mut App| {
+                    a.close_prompt_picker();
+                    a.select_tab(id);
+                    a.focus = Focus::Content;
+                })
+            } else { arrow }
+        }))
+}
+
+fn sidebar_settings(app: &App) -> El {
+    let p = app.pal;
+    row().key("mobile-settings").label("Settings").w_full().h(54.0).px(18.0).gap(10.0).center_y()
+        .fill(rgb(p.bg)).border_sides([1.0, 0.0, 0.0, 0.0], rgb(p.border)).hover(rgb(p.hover))
+        .child(crate::ui::feather::view(app, Icon::Settings, 17.0, p.fg))
+        .child(text("Settings").font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)).grow(1.0))
+        .child(crate::ui::feather::view(app, Icon::Right, 14.0, p.dim))
+        .on_press(open_settings)
+}
+
+pub(crate) fn welcome(app: &App) -> El {
+    let tab = app.active_tab().id;
+    let available = app.rects.get(&format!("agent-area:{tab}")).map_or(app.window[0], |r| r[2]);
+    col().items_center().justify_center()
+        .child(crate::wordmark::view(app, &crate::wordmark::host_key("agent", tab), splash_width(available)))
+}
+
+pub(super) fn splash_width(available: f32) -> f32 { (available - 72.0).clamp(100.0, 460.0) }
+
+pub(super) fn button(app: &App, key: &'static str, label: &'static str, icon: Icon, desktop_chrome: bool) -> El {
+    let p = if desktop_chrome { header_palette(app) } else { app.pal };
+    let (bg, fg, hover) = (p.bg, p.fg, p.hover);
+    el().key(key).label(label).w(HEADER_BUTTON).h(HEADER_BUTTON).radius(HEADER_BUTTON / 2.0).center()
+        .backdrop_blur(8.0).fill(rgb(bg).mix(rgb(fg), 0.07).alpha(0.78))
+        .border(1.0, rgb(fg).alpha(0.16)).shadow(2.0, 8.0, rune::Color::BLACK.alpha(0.12)).hover(rgb(hover))
+        .child(crate::ui::feather::view(app, icon, 18.0, fg))
+}

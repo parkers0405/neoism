@@ -124,7 +124,7 @@ impl App {
             let title = super::sidebar::project_name(&path);
             rows.push(ProjectRow { value: format!("project:{path}"), title, description: path.clone(), footer: String::new(), current: !self.conv_all && path == current, disabled: false });
         }
-        if !self.mobile && self.conversations_dashboard() && !self.paired_chat_device() {
+        if !self.chat_first && self.conversations_dashboard() && !self.paired_chat_device() {
             rows.push(ProjectRow { value: ADD_WORKSPACE.into(), title: "Add workspace…".into(), description: "Choose a project folder".into(), footer: String::new(), current: false, disabled: false });
         }
         rows
@@ -154,7 +154,7 @@ impl App {
         self.conv_selected = 0;
         self.conv_header = None;
         if value == ALL_PROJECTS {
-            if self.mobile && !cfg!(target_os = "ios") && !self.server.remote() && !self.paired_chat_device() {
+            if self.chat_first && !cfg!(target_os = "ios") && !self.server.remote() && !self.paired_chat_device() {
                 self.reset_project_directory();
                 return;
             }
@@ -213,7 +213,7 @@ pub fn view(app: &App) -> El {
     let margin = 8.0 * s;
     let w = (WIDTH * s).min((app.window[0] - 2.0 * margin).max(0.0));
     let row_h = ROW_H * s;
-    let add_new = app.mobile && !app.paired_chat_device();
+    let add_new = app.chat_first && !app.paired_chat_device();
     let h = 2.0 + INPUT_H * s + SEPARATOR * s + 2.0 * pad + row_h * (visible as f32 + if add_new { 1.0 } else { 0.0 });
     let x = anchor[0].clamp(margin, (app.window[0] - margin - w).max(margin));
     let y = (anchor[1] + anchor[3] + 6.0 * s).clamp(margin, (app.window[1] - margin - h).max(margin));
@@ -235,7 +235,7 @@ pub fn view(app: &App) -> El {
     let reset = menu.query.text.clone();
     let content_h = rows.len().max(1) as f32 * row_h;
     let mut content = col().key(format!("project-menu-content:{reset}")).w(body_w).h(content_h).min_h(content_h);
-    if !app.mobile {
+    if !app.chat_first {
         content = content.absolute(0.0, 0.0).offset(0.0, -(menu.top as f32) * row_h).offset_motion(MOTION);
     }
     if rows.is_empty() {
@@ -284,7 +284,7 @@ pub fn view(app: &App) -> El {
     }
     let list = col().key(LIST_KEY).w(body_w).h(visible as f32 * row_h).clip_rounded(7.0 * s)
         .on_layout(|a: &mut App, r: [f32; 4]| { a.rects.insert(LIST_KEY.into(), r); });
-    let list = if app.mobile {
+    let list = if app.chat_first {
         list.child(col().key(format!("project-scroll:{reset}")).w_full().h(visible as f32 * row_h)
             .scroll(rune::ScrollSpec { stick_bottom: false }).blur_after_touch_scroll().child(content))
     } else {

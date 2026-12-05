@@ -320,12 +320,12 @@ pub fn view(app: &App) -> El {
         .on_submit(|a: &mut App, _: &mut Tx| a.project_add_accept())
         .on_input_key(|a: &mut App, e: &KeyEvent, _: &mut Tx| {
             // UIKit's software Return arrives as text, not a physical Enter key.
-            if a.mobile && matches!(&e.key, Key::Text(text) if text == "\n" || text == "\r") {
+            if a.chat_first && matches!(&e.key, Key::Text(text) if text == "\n" || text == "\r") {
                 a.project_add_accept();
                 true
             } else { a.project_add_key(e) }
         });
-    let input = if app.mobile { input.touch_edit_menu() } else { input };
+    let input = if app.chat_first { input.touch_edit_menu() } else { input };
     let header = row().w_full().h(52.0 * s).px(18.0 * s).gap(12.0 * s).center_y()
         .child(el().w(24.0 * s).h(24.0 * s).radius(6.0 * s).center().hover(rgb(p.fg).alpha(0.08)).cursor(rune::Cursor::Pointer)
             .child(icon("\u{f004d}", 15.0, p.dim))

@@ -102,7 +102,7 @@ mod tests {
             .write_to(&mut png, image::ImageFormat::Png).unwrap();
         let image = rune::ClipboardImage::from_png(png.into_inner()).unwrap();
         let content = rune::ClipboardContent::default().with_image(image.clone());
-        let mut rt = rune::Runtime::new(app, crate::ui::chrome::root, (900.0, 600.0), rune::Env::new(true, 1.0));
+        let mut rt = rune::Runtime::new(app, crate::shells::full_workspace::root, (900.0, 600.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);
         assert!(!rt.has_focus());
         rt.paste_content(content);

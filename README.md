@@ -12,7 +12,7 @@ Run commands, delegate coding tasks, and make changes yourself. Move between she
 
 [Download](https://github.com/parkers0405/neoism/releases) · [Get started](docs/README.md) · [Agent SDK](neoism-agent/sdk/typescript/README.md) · [Art](https://neoism.ai/art)
 
-> **Frontend rewrite in progress.** The UI is being rebuilt natively in Rust on [Rune](https://github.com/anomalyco/rune).
+> **Local development defaults to Rune.** The workspace UI is built natively in Rust on [Rune](https://github.com/anomalyco/rune).
 > The plan, design spec and reference screenshots live in [`rune/`](rune/README.md); agents start with [`AGENTS.md`](AGENTS.md).
 
 ## Build with agents. Stay in control.
@@ -73,32 +73,35 @@ A normal launch reuses the local workspace daemon or starts one when needed. To 
 
 ## Build and develop
 
-The root Makefile provides the local Linux workflow. Install Node.js/npm, a C/C++ toolchain, pkg-config, Fontconfig/FreeType, GBM, xkbcommon, Wayland/X11 development libraries, and the Vulkan loader. Scripts install project-local Bun and fetch the pinned Blaze, GPUIX, and Ghostty toolchains as needed.
+The root Makefile builds and runs the Rune workspace from a Linux or macOS checkout. Use Rustup and your platform's native build tools (a C/C++ toolchain and pkg-config on Linux, Xcode Command Line Tools on macOS). Cargo uses the root toolchain for the daemon and Agent CLI; [`rune/app/build.sh`](rune/app/build.sh) selects the app's separate pinned toolchain.
 
 Clone with `git clone --recurse-submodules https://github.com/parkers0405/neoism.git`, or initialize the pinned shared docs in an existing checkout with `make docs-init`. `make docs` builds the local handbook and API site without compiling the application. Documentation source is maintained in [neoism-docs](https://github.com/parkers0405/neoism-docs), shared with the website through pinned Git submodules.
 
 ```sh
-make build                       # build services and the native bundle
-./neoism-frontend/gpuix/dist/neoism
-make run                         # build services/core, then run from source
-make dev                         # source frontend with hot replacement
-make check                       # types, design, Rust, and dependency checks
-make test                        # workspace, bridge, and frontend tests
+make                             # debug build of Rune, the workspace daemon, and Agent CLI
+make dev                         # build and launch the debug workspace
+make run                         # build and launch the optimized workspace
+make check                       # Cargo checks for the app and services
+make test                        # Cargo tests for the app and services
+scripts/dev-neoism.sh dev -- --new-window  # pass arguments directly to Rune
 ```
 
-For a Linux source installation, `./install.sh` builds and installs into `~/.local/lib/neoism-gpuix/bin`, leaving `~/.local/bin/neoism` and existing desktop shortcuts untouched. Launch it with `~/.local/lib/neoism-gpuix/bin/neoism`. To install at the usual user prefix instead, use `./install.sh --prefix "$HOME/.local"`; this replaces that launcher's bundle.
+Builds go under `target/dev-neoism-rune/`. Launch with `make dev` or `make run` to keep daemon discovery, the workspace registry, and window recovery under `.tmp/dev-neoism-rune/` instead of using the installed app's state. Launches still use your normal configuration by default; set `NEOISM_DEV_FULL_ISOLATION=1` for a fresh profile. Rune development builds don't hot-reload or install an application bundle.
 
-Local Makefile builds and tests use `scripts/blaze.sh`; the native bridge defaults to Blaze but supports an explicitly selected Cargo build. Published release CI uses Cargo for both services and the bridge on Linux, macOS, and Windows through [`scripts/build-gpuix-release.mjs`](scripts/build-gpuix-release.mjs), with platform packaging in [`release-neoism.yml`](.github/workflows/release-neoism.yml). These are distinct workflows, not automatic compiler fallbacks. The [frontend guide](neoism-frontend/gpuix/README.md#run) documents bridge selection, build profiles, native-window checks, and performance measurement.
+Terminal rendering needs `libghostty-vt` at runtime. Set `NEOISM_GHOSTTY_VT` to an existing library, or build the pinned library with Bun via `(cd neoism-frontend/gpuix && bun scripts/build-ghostty.ts)`. Rune discovers that artifact automatically; you don't need to build the GPUiX frontend.
 
-Nix users can run a built Linux bundle with `nix run .#neoism-runtime -- /path/to/neoism`. The Nix source package provides daemon/Agent services; build the desktop bundle through `make build`. Building those services with Blaze uses `nix build .#neoism-services --option sandbox relaxed` and requires a trusted Nix user; `nix develop` runs the pinned compiler outside that filesystem sandbox.
+For GPUiX compatibility and testing, use `make gpuix-build`, `make gpuix-run`, `make gpuix-dev`, `make gpuix-check`, or `make gpuix-test`; `scripts/dev-neoism.sh --gpuix dev` retains the legacy isolated launcher. The existing Linux source installer is also legacy: `make gpuix-install` (or the compatibility alias `make install`) calls `./install.sh`, which still defaults to `~/.local/lib/neoism-gpuix/bin` and accepts the same flags. Use `./install.sh --help` for options or see the [GPUiX guide](neoism-frontend/gpuix/README.md#run). For an installed Rune application, use the [native bundles](#install).
+
+Nix users can run a built Linux bundle with `nix run .#neoism-runtime -- /path/to/neoism`. The Nix source package provides daemon/Agent services; building those services with Blaze uses `nix build .#neoism-services --option sandbox relaxed` and requires a trusted Nix user. `nix develop` runs the pinned compiler outside that filesystem sandbox.
 
 ## Architecture and extensions
 
-The native frontend combines SolidJS with GPUIX/GPUI rendering, shared Rust editor engines, and Ghostty terminal emulation. Workspace services and the embeddable agent runtime live behind the desktop interface.
+The local Rune desktop frontend is written in Rust and uses Ghostty for terminal emulation. Both Rune and the legacy SolidJS/GPUiX frontend connect to the same workspace services and embeddable Agent runtime.
 
 | Path | Responsibility |
 |---|---|
-| [`neoism-frontend/gpuix`](neoism-frontend/gpuix/README.md) | Native GPUIX application, window, input, composition, and Ghostty adapter |
+| [`rune/app`](rune/README.md) | Native Rune application and workspace UI |
+| [`neoism-frontend/gpuix`](neoism-frontend/gpuix/README.md) | Legacy GPUIX application and Ghostty adapter |
 | `neoism-frontend/shared` | Shared editor, Markdown, panel state, layout, interaction, and paint interfaces |
 | `neoism-paint` | CPU fonts, shaping, glyph rasters, image data, and retained document layout |
 | `neoism-workspace-daemon` | Workspace services, PTYs, transport, persistence, and collaboration |

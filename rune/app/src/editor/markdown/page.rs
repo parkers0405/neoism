@@ -257,7 +257,7 @@ mod tests {
         app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
         app.markdown_image_at(cover, "/notes").unwrap().wait().unwrap();
         app.inline_images_changed();
-        let mut rt = rune::Runtime::new(app, crate::ui::chrome::root,
+        let mut rt = rune::Runtime::new(app, crate::shells::full_workspace::root,
             (900.0, 800.0), rune::Env::new(true, 1.0));
         rt.on_key = Some(crate::on_key);
         for _ in 0..4 { rt.frame(1.0 / 60.0); }

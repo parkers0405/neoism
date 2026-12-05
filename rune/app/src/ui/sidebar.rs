@@ -5,7 +5,7 @@ use super::theme::rgb;
 use rune::{Cursor, Drag, El, Phase, Tx, col, el};
 
 pub fn chrome_max(app: &App) -> f32 {
-    let available = (app.window[0] - super::chrome::RAIL_W - 240.0).max(0.0);
+    let available = (app.window[0] - crate::shells::full_workspace::RAIL_W - 240.0).max(0.0);
     let count = if app.sidebar.is_some() && app.git_panel.open { 2.0 } else { 1.0 };
     (available / count).min(600.0)
 }

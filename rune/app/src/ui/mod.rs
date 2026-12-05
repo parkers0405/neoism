@@ -1,6 +1,5 @@
-//! Shared look: theme, palettes, the window chrome, and small element helpers.
+//! Shared widgets, theme, and rendering helpers for both shells.
 
-pub mod chrome;
 pub mod cursor;
 pub mod feather;
 pub mod fire;
@@ -24,6 +23,8 @@ pub mod selection;
 pub mod status;
 pub mod theme;
 pub mod tab_drag;
+pub(crate) mod window_cursor;
+pub(crate) mod workspace_tabs;
 
 use crate::app::App;
 use rune::{Color, El, el, text};

@@ -2,6 +2,7 @@
 //! Public ingress exposes authenticated filtered WS and workspace-scoped agent HTTP/SSE.
 //! Trusted collaborators' shells/agents run with the host user's privileges.
 //! Directory-scoped file APIs are NOT an execution sandbox. Root is a handoff page only.
+// Resolve this child relative to the shared file in both frontends' path imports.
 #[path = "fast_servers/invite_page.rs"]
 pub(crate) mod invite_page;
 

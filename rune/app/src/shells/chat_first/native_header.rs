@@ -1,5 +1,9 @@
 //! UIKit owns the glass and hit testing; Rune owns the control row and the chat actions.
-use super::{App, HEADER_BUTTON, HEADER_HEIGHT, HEADER_INSET, Sidebar, native_header_visible};
+use super::{
+    navigation::{new_chat, toggle_history},
+    view::{HEADER_BUTTON, HEADER_HEIGHT, HEADER_INSET},
+};
+use crate::app::{App, Sidebar};
 use std::{cell::{Cell, RefCell}, ffi::c_void};
 
 unsafe extern "C" {
@@ -40,13 +44,23 @@ extern "C" fn press(new_chat: bool) {
 }
 
 pub(super) fn poll(app: &mut App) -> bool {
-    let Some(new_chat) = ACTION.take() else { return false };
+    let Some(start_chat) = ACTION.take() else { return false };
     if !native_header_visible(app) { return false; }
-    if new_chat {
+    if start_chat {
         if app.sidebar == Some(Sidebar::Conversations) { return false; }
-        super::new_chat(app);
+        new_chat(app);
     } else {
-        super::toggle_history(app);
+        toggle_history(app);
     }
     true
+}
+
+fn native_header_visible(app: &App) -> bool {
+    app.settings.is_none() && !app.mobile_pairing.gate && !app.mobile_pairing.adding
+        // Keep Rune's overlay drawing order and let its scrims receive the first tap.
+        && app.modal.is_none() && app.attach.preview.is_none() && app.picker.is_none()
+        && app.browser.is_none() && app.form.is_none() && app.prompt.is_none()
+        && app.project_add.is_none() && app.project_menu.is_none() && app.context.is_none()
+        && app.composer.picker.is_none() && !app.mobile_composer_menu && !app.has_prompt()
+        && app.server.progress().is_none()
 }

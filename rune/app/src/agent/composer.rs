@@ -188,21 +188,24 @@ pub fn composer(app: &App, max_w: f32) -> El {
     let p = app.pal;
     let tab = app.active_tab();
     let tab_id = tab.id;
-    let mobile_draft = app.mobile && matches!(&tab.kind, TabKind::Agent { session: None });
-    let compact = app.mobile && !mobile_draft;
+    let mobile_draft = app.chat_first && matches!(&tab.kind, TabKind::Agent { session: None });
+    let compact = app.chat_first && !mobile_draft;
+    let desktop_chat = app.chat_first && !cfg!(target_os = "ios");
+    // The original block extends past the insertion point, including at the end of a wrapped line.
+    let cursor_room = if desktop_chat { (app.ty.chat_composer().size * 0.6).max(2.0) } else { 0.0 };
     let streaming = !app.has_prompt() && matches!(&tab.kind, TabKind::Agent { session: Some(id) } if app.sessions.get(id).is_some_and(|s| s.streaming));
     let input = rune::text_input(&tab.draft, app.ty.chat_composer());
-    let input = if app.mobile { input.touch_edit_menu() } else { input }
+    let input = if app.chat_first { input.touch_edit_menu() } else { input }
         // Keys through this field (list arrows, wheel-free navigation) commit animated: without
         // it Rune lands every change in the commit at once, cutting the slides mid-list.
         .animate_edit_layout()
         .key(format!("composer:{}", tab.id))
-        .caret(if app.mobile && cfg!(target_os = "ios") { rgb(p.fg) } else { Color::TRANSPARENT }, crate::ui::cursor::selection(app))
+        .caret(if app.chat_first && !desktop_chat { rgb(p.fg) } else { Color::TRANSPARENT }, crate::ui::cursor::selection(app))
         .placeholder("Ask anything", rgb(p.dim))
-        .color(rgb(p.fg)).w_full().min_h(26.0)
+        .color(rgb(p.fg)).w_full().min_h(if desktop_chat { (app.ty.size * 1.6).max(26.0) } else { 26.0 })
         .pill_colors(rgb(p.blue).alpha(0.2), Some(rgb(p.blue)))
         .on_layout(move |s: &mut App, rect| {
-            if s.mobile && !cfg!(target_os = "ios") { s.rects.insert(format!("composer:{tab_id}"), rect); }
+            if s.chat_first && !cfg!(target_os = "ios") { s.rects.insert(format!("composer:{tab_id}"), rect); }
         })
         .on_edit(move |s: &mut App| { s.select_tab(tab_id); s.composer_edit() })
         .on_input_change(move |s: &mut App, tx: &mut Tx| {
@@ -211,7 +214,7 @@ pub fn composer(app: &App, max_w: f32) -> El {
                 let slash_open = |s: &App| s.composer.picker.as_ref().is_some_and(|p| p.kind == Kind::Slash);
                 let was_open = slash_open(s);
                 s.composer_changed();
-                if s.mobile && was_open != slash_open(s) { tx.animated(); }
+                if s.chat_first && was_open != slash_open(s) { tx.animated(); }
             }
         })
         .on_input_key(move |s: &mut App, e: &rune::KeyEvent, tx: &mut Tx| { s.select_tab(tab_id); s.image_preview_key(e) || s.agent_composer_key(e, tx) || s.timeline_jump_key(e, tx) || s.composer_interrupt_key(e) || crate::keys::shortcut(s, e, tx) })
@@ -230,7 +233,7 @@ pub fn composer(app: &App, max_w: f32) -> El {
         }
         None => app.model.clone(),
     };
-    let model = row().key("composer-model").label("Choose model").h(if app.mobile { 44.0 } else { 30.0 * cs }).gap(7.0 * cs).center_y().shrink()
+    let model = row().key("composer-model").label("Choose model").h(if app.chat_first { 44.0 } else { 30.0 * cs }).gap(7.0 * cs).center_y().shrink()
         .px(if mobile_draft { 8.0 } else { 0.0 }).radius(8.0).hover(rgb(p.hover))
         .child(super::slash::provider_mark(app, 14.0 * cs))
         .child(text(model_label).font(app.ty.sans(13.5, 500.0)).color(rgb(p.fg)).truncate().shrink())
@@ -240,22 +243,23 @@ pub fn composer(app: &App, max_w: f32) -> El {
             s.mobile_composer_menu = false;
             if s.composer.picker.as_ref().is_some_and(|picker| picker.kind == Kind::Model) { s.close_prompt_picker(); } else { s.open_selection(Kind::Model); }
         });
-    let send_size = if app.mobile { 44.0 } else { 36.0 };
+    let send_size = if app.chat_first { 44.0 } else { 36.0 };
     let has_draft = !tab.draft.text.trim().is_empty();
-    let stop = streaming && !(app.mobile && has_draft);
-    let highlighted = streaming || (app.mobile && has_draft);
+    let stop = streaming && !(app.chat_first && has_draft);
+    let highlighted = streaming || (app.chat_first && has_draft);
+    let send_icon_scale = if app.chat_first { 0.9_f32.min(20.0 / app.ty.size) } else { 0.9 };
     let send = el().key("composer-send").label(if stop { "Stop response" } else if streaming { "Queue message" } else { "Send message" })
         .w(send_size).h(send_size).radius(if compact { 22.0 } else { 8.0 }).center()
         .fill(if highlighted { rgb(p.fg) } else { rgb(p.muted).alpha(0.6) })
-        .child(icon(app, if stop { glyph::STOP } else { glyph::ARROW_UP }, 0.9, if highlighted { rgb(p.bg) } else { rgb(p.fg) }))
+        .child(icon(app, if stop { glyph::STOP } else { glyph::ARROW_UP }, send_icon_scale, if highlighted { rgb(p.bg) } else { rgb(p.fg) }))
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             s.select_tab(tab_id);
             if s.submit_pending_prompt() { return; }
             let i = s.active;
             match s.tabs[i].kind.clone() {
                 TabKind::Agent { session: Some(id) } if s.sessions.get(&id).is_some_and(|x| x.streaming)
-                    && (!s.mobile || s.tabs[i].draft.text.trim().is_empty()) => {
-                        if s.mobile { s.interrupt_like_escape(&id); } else { s.stop(&id); }
+                    && (!s.chat_first || s.tabs[i].draft.text.trim().is_empty()) => {
+                        if s.chat_first { s.interrupt_like_escape(&id); } else { s.stop(&id); }
                     }
                 _ => if !s.submit_command(tx) { s.submit(); },
             }
@@ -269,10 +273,10 @@ pub fn composer(app: &App, max_w: f32) -> El {
         })
         .on_press_tx(move |s: &mut App, tx| {
             s.select_tab(tab_id);
-            if s.mobile { crate::mobile_photo::choose(s, tx); } else { s.request_attach(); }
+            if s.chat_first { crate::mobile_photo::choose(s, tx); } else { s.request_attach(); }
         });
     let plus = || el().key("mobile-composer-options").label("Add photo").w(44.0).h(44.0).radius(22.0).center().hover(rgb(p.hover))
-        .child(text("+").font(app.ty.sans(25.0, 400.0)).color(rgb(p.fg)))
+        .child(text("+").font(rune::TextStyle::new((25.0 * cs).min(30.0), 400.0)).color(rgb(p.fg)))
         .on_press(|a: &mut App| {
             a.close_prompt_picker();
             a.tabs[a.active].draft.focused = false;
@@ -280,7 +284,7 @@ pub fn composer(app: &App, max_w: f32) -> El {
         });
     let mic = || -> Option<El> {
         #[cfg(target_os = "ios")]
-        if app.mobile {
+        if app.chat_first {
             let recording = app.mobile_dictation.is_some();
             return Some(el().key("composer-mic").role("button").label(if recording { "Finish dictation" } else { "Dictate message" })
                 .w(40.0).h(44.0).radius(20.0).center().hover(rgb(p.hover))
@@ -290,16 +294,18 @@ pub fn composer(app: &App, max_w: f32) -> El {
         None
     };
     let bar = if compact {
-        row().key("composer-pill").min_h(56.0).w_full().px(5.0).py(6.0).gap(6.0).center_y().radius(28.0)
+        let inset = if desktop_chat { (app.ty.size * 0.25).max(6.0) } else { 6.0 };
+        let single_line_height = (app.ty.size * 1.6).max(send_size) + 2.0 * inset;
+        row().key("composer-pill").min_h(single_line_height).w_full().px(inset).py(inset).gap(inset).center_y().radius(single_line_height / 2.0)
             .backdrop_blur(10.0).fill(rgb(p.bg).mix(rgb(p.surface), 0.42).alpha(if cfg!(target_os = "ios") { 0.97 } else { 0.78 }))
             .border(1.0, rgb(p.fg).alpha(0.13)).shadow(3.0, 14.0, Color::BLACK.alpha(0.14))
             .child(plus())
-            .child(rune::auto_grow(input, 1, 6).w(0.0).grow(1.0).min_w(0.0))
+            .child(rune::auto_grow(input, 1, 6).w(0.0).grow(1.0).min_w(0.0).mr(cursor_room))
             .child_opt(mic())
             .child(send)
     } else {
         col().w_full().gap(if mobile_draft { 8.0 } else { 22.0 })
-            .child(if mobile_draft { input.min_h(52.0) } else { input })
+            .child(if mobile_draft { col().w_full().pr(cursor_room).child(input.min_h((app.ty.size * 1.6).max(52.0))) } else { input })
             .child(row().key("composer-chip-row").w_full().gap(6.0).center_y()
                 .child(if mobile_draft { plus() } else { attach }.ml(-8.0)).child(el().grow(1.0)).child(model.mr(8.0)).child_opt(mic()).child(send))
     };

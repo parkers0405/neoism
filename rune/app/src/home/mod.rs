@@ -57,7 +57,7 @@ impl App {
     }
 
     pub(crate) fn terminal_wordmark(&self, id: u64) -> bool {
-        self.mobile && !cfg!(target_os = "ios") && self.terminals.get(&id).is_some_and(|term| {
+        self.chat_first && !cfg!(target_os = "ios") && self.terminals.get(&id).is_some_and(|term| {
             !term.raw() && !term.direct()
         })
     }

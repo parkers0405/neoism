@@ -107,7 +107,7 @@ impl App {
             Action::SaveTab(id) => self.save_and_close(id),
             Action::CancelConnect => self.cancel_connect(),
             Action::ConfirmRemove => self.confirm_remove(),
-            Action::ForgetDevice => crate::mobile::forget_device(self),
+            Action::ForgetDevice => crate::shells::chat_first::forget_device(self),
             Action::CopyServerInvite | Action::CopyDeviceInvite => {},
             Action::Workflow(operation) => self.confirm_workflow_operation(operation),
         }
@@ -146,7 +146,7 @@ pub fn view(app: &App) -> El {
     let p = app.pal;
     let s = app.ty.scale();
     let can_copy_invite = modal.buttons.iter().any(|b| b.action == Action::CopyServerInvite);
-    let desktop_qr = !app.mobile && can_copy_invite;
+    let desktop_qr = !app.chat_first && can_copy_invite;
     let device_qr = modal.title == super::phone_share::QR_TITLE && app.device_qr.is_some();
     let qr_card = desktop_qr || device_qr;
     let mut body = col().w_full().mt(10.0 * s);

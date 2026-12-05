@@ -178,11 +178,11 @@ mod tests {
             SessionProjectSummary { directory: "/projects/recent".into(), updated_ms: 2 },
         ];
         app.apply_session_projects(IDENTITY, projects(), vec![]);
-        crate::mobile::new_chat(&mut app);
+        crate::shells::chat_first::new_chat(&mut app);
         assert_eq!(app.new_chat_directory(), None);
         app.activate_project("project:/projects/older");
         app.apply_session_projects(IDENTITY, projects(), vec![]);
-        crate::mobile::new_chat(&mut app);
+        crate::shells::chat_first::new_chat(&mut app);
         assert_eq!(app.new_chat_directory().as_deref(), Some("/projects/older"));
         app.activate_project("project:~");
         assert_eq!(app.new_chat_directory(), None);

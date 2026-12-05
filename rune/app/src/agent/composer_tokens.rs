@@ -159,7 +159,7 @@ mod tests {
     fn skills_runtime() -> Runtime<App> {
         let mut app = App::new();
         app.load_fixture("skills", "Skills", "[]");
-        let mut rt = Runtime::new(app, crate::ui::chrome::root, (900.0, 600.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(app, crate::shells::full_workspace::root, (900.0, 600.0), Env::new(true, 1.0));
         rt.on_key = Some(crate::on_key);
         rt.poll = Some(crate::poll);
         for _ in 0..4 { rt.frame(1.0 / 60.0); }

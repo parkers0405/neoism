@@ -875,7 +875,7 @@ mod tests {
             b.doc.mode = Mode::Normal;
             b.doc.cursor_line = 2;
             b.doc.cursor_col = 1;
-            let mut rt = rune::Runtime::with_text(app, crate::ui::chrome::root, (900.0, 600.0), rune::Env::new(true, 1.0),
+            let mut rt = rune::Runtime::with_text(app, crate::shells::full_workspace::root, (900.0, 600.0), rune::Env::new(true, 1.0),
                 rune::text::TextSystem::new(crate::FONTS, ("Geist", "Geist Mono")));
             let now = std::time::Instant::now();
             for frame in 0..40 {
@@ -1052,7 +1052,7 @@ mod tests {
         b.doc.mode = mode;
         b.doc.cursor_col = edit::cells(&b.doc.lines[0])[cell].start;
         if mode == Mode::Visual { b.doc.visual_anchor = Some(b.doc.cursor()); }
-        let mut rt = rune::Runtime::new(app, crate::ui::chrome::root,
+        let mut rt = rune::Runtime::new(app, crate::shells::full_workspace::root,
             (620.0, 500.0), rune::Env::new(true, 1.0));
         rt.on_key = Some(crate::on_key);
         for _ in 0..4 { rt.frame(1.0 / 60.0); }
@@ -1110,7 +1110,7 @@ mod tests {
     #[test]
     fn markdown_uses_configured_body_size_and_refreshes_geometry_when_it_changes() {
         let raw = "# Heading\nbody 世界 text\n\n| head | value |\n| --- | --- |\n| body | text |\n\n```rust\nlet value = 2;\n```\n";
-        let mut rt = rune::Runtime::new(app(raw), crate::ui::chrome::root,
+        let mut rt = rune::Runtime::new(app(raw), crate::shells::full_workspace::root,
             (620.0, 500.0), rune::Env::new(true, 1.0));
         for _ in 0..4 { rt.frame(1.0 / 60.0); }
         let mut previous = None;

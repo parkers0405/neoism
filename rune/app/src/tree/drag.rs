@@ -63,7 +63,7 @@ impl App {
     /// The row under a window point, and whether the point is inside the tree panel at all.
     fn tree_row_at(&self, tree: &Tree, point: [f32; 2]) -> (Option<Row>, bool) {
         let Some([x, y, w, h]) = self.rects.get(super::view::SCROLL_KEY).copied() else { return (None, false) };
-        let header = if self.mobile && self.sidebar == Some(Sidebar::Files) { 87.0 } else { super::view::HEADER_H * self.ty.scale() };
+        let header = if self.chat_first && self.sidebar == Some(Sidebar::Files) { 87.0 } else { super::view::HEADER_H * self.ty.scale() };
         let inside = point[0] >= x && point[0] < x + w && point[1] >= y - header && point[1] < y + h;
         if !inside || point[1] < y { return (None, inside); }
         let row_h = super::view::row_height(self);

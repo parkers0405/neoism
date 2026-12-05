@@ -62,7 +62,7 @@ fn is_mobile_subpage(category: Category) -> bool {
 pub(crate) fn mobile_back(app: &mut App) {
     if let Some(settings) = app.settings.as_mut().filter(|s| is_mobile_subpage(s.category)) {
         settings.category = Category::General;
-        settings.chrome_dropdown = false;
+        settings.chrome_dropdown = None;
         settings.rebinding = None;
         settings.binding_error = None;
         settings.theme_hover = None;
@@ -176,49 +176,91 @@ fn desktop_preferences(app: &App, s: f32) -> El {
 fn layout_preferences(app: &App, settings: &Settings, s: f32) -> El {
     let p = app.pal;
     let value = CHROME_OPTIONS.iter().find(|(_, _, style)| *style == app.chat_chrome.header).map_or("Match theme", |(_, label, _)| *label);
+    let width = CHAT_WIDTH_OPTIONS.iter().find(|(_, _, width)| *width == app.chat_chrome.chat_width_percent).map_or("Auto", |(_, label, _)| *label);
     let body = col().w_full().padding(20.0).gap(10.0)
         .child(text("Header").font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
         .child(row().w_full().h(54.0).px(14.0).gap(10.0).center_y()
             .radius(10.0).fill(rgb(p.surface)).border(1.0, rgb(p.border))
             .child(text("Header style").font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)).grow(1.0))
-            .child(row().key("top-chrome-style").label(format!("Header style: {value}")).w(166.0).shrink().h(34.0).px(10.0).gap(8.0).center_y()
-                .radius(7.0).fill(rgb(p.bg)).border(1.0, rgb(if settings.chrome_dropdown { p.accent } else { p.border }))
-                .hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
-                .child(text(value).font(app.ty.sans(14.0, 500.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
-                .child(feather::view(app, Icon::Down, 14.0, p.dim))
-                .on_layout(|a: &mut App, rect| { a.rects.insert("top-chrome-style".into(), rect); })
-                .on_press(|a: &mut App| if let Some(s) = a.settings.as_mut() { s.chrome_dropdown = !s.chrome_dropdown; })))
+            .child(layout_trigger(app, settings, LayoutDropdown::Header, "top-chrome-style", "Header style", value)))
         .child(mobile_toggle(app, s, "mobile-layout-chat-title", "Show chat title", !app.chat_chrome.hide_chat_title)
-            .on_press(|a: &mut App| { a.chat_chrome.hide_chat_title = !a.chat_chrome.hide_chat_title; a.chat_chrome.save(); }))
+             .on_press(|a: &mut App| { a.chat_chrome.hide_chat_title = !a.chat_chrome.hide_chat_title; a.chat_chrome.save(); }))
+        .child(row().key("chat-width-setting").w_full().h(54.0).px(14.0).gap(10.0).center_y()
+            .radius(10.0).fill(rgb(p.surface)).border(1.0, rgb(p.border))
+            .child(text("Chat width").font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
+            .child(layout_trigger(app, settings, LayoutDropdown::ChatWidth, "chat-width-trigger", "Chat width", width)))
         .child(desktop_preferences(app, s));
     col().key("top-chrome-settings-scroll").w_full().h(0.0).grow(1.0).min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false }).child(body)
 }
 
-use crate::mobile::HeaderStyle;
+fn layout_trigger(app: &App, settings: &Settings, dropdown: LayoutDropdown, key: &'static str, label: &str, value: &str) -> El {
+    let p = app.pal;
+    row().key(key).label(format!("{label}: {value}")).w(166.0).shrink().h(34.0).px(10.0).gap(8.0).center_y()
+        .radius(7.0).fill(rgb(p.bg)).border(1.0, rgb(if settings.chrome_dropdown == Some(dropdown) { p.accent } else { p.border }))
+        .hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
+        .child(text(value).font(app.ty.sans(14.0, 500.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
+        .child(feather::view(app, Icon::Down, 14.0, p.dim))
+        .on_layout(move |a: &mut App, rect| { a.rects.insert(key.into(), rect); })
+        .on_press(move |a: &mut App| if let Some(s) = a.settings.as_mut() {
+            s.chrome_dropdown = (s.chrome_dropdown != Some(dropdown)).then_some(dropdown);
+        })
+}
+
+use super::LayoutDropdown;
+use crate::shells::chat_first::HeaderStyle;
 const CHROME_OPTIONS: [(&str, &str, HeaderStyle); 3] = [("top-chrome-theme", "Match theme", HeaderStyle::Theme),
     ("top-chrome-black", "Black", HeaderStyle::Black), ("top-chrome-wallpaper", "Wallpaper", HeaderStyle::Wallpaper)];
+const CHAT_WIDTH_OPTIONS: [(&str, &str, Option<u8>); 13] = [
+    ("chat-width:auto", "Auto", None),
+    ("chat-width:45", "45%", Some(45)), ("chat-width:50", "50%", Some(50)),
+    ("chat-width:55", "55%", Some(55)), ("chat-width:60", "60%", Some(60)),
+    ("chat-width:65", "65%", Some(65)), ("chat-width:70", "70%", Some(70)),
+    ("chat-width:75", "75%", Some(75)), ("chat-width:80", "80%", Some(80)),
+    ("chat-width:85", "85%", Some(85)), ("chat-width:90", "90%", Some(90)),
+    ("chat-width:95", "95%", Some(95)), ("chat-width:100", "100%", Some(100)),
+];
 
 pub(crate) fn chrome_dropdown(app: &App) -> Option<El> {
-    if !app.settings.as_ref().is_some_and(|s| s.category == Category::Layout && s.chrome_dropdown) { return None; }
-    let [x, y, width, height] = *app.rects.get("top-chrome-style")?;
+    let dropdown = app.settings.as_ref().filter(|s| s.category == Category::Layout)?.chrome_dropdown?;
+    let (trigger, menu_key, options): (_, _, Vec<_>) = match dropdown {
+        LayoutDropdown::Header => ("top-chrome-style", "top-chrome-dropdown",
+            CHROME_OPTIONS.into_iter().map(|(key, label, style)| (key, label, app.chat_chrome.header == style)).collect()),
+        LayoutDropdown::ChatWidth => ("chat-width-trigger", "chat-width-dropdown",
+            CHAT_WIDTH_OPTIONS.into_iter().map(|(key, label, width)| (key, label, app.chat_chrome.chat_width_percent == width)).collect()),
+    };
+    let [x, y, width, height] = *app.rects.get(trigger)?;
     let p = app.pal;
     let below = y + height + 4.0;
-    let y = if below + 112.0 <= app.window[1] - 8.0 { below } else { (y - 116.0).max(8.0) };
-    let menu = col().key("top-chrome-dropdown").absolute(x, y).w(width).padding(4.0).radius(8.0)
-        .fill(rgb(panel_bg(p))).border(1.0, rgb(p.border)).shadow(4.0, 16.0, rune::Color::BLACK.alpha(0.2))
-        .on_press(|_: &mut App| {})
-        .children(CHROME_OPTIONS.into_iter().map(|(key, label, style)| {
+    let room_below = (app.window[1] - 8.0 - below).max(0.0);
+    let room_above = (y - 12.0).max(0.0);
+    let full_height = 10.0 + 34.0 * options.len() as f32;
+    let prefer_below = room_below >= full_height.min(282.0) || room_below >= room_above;
+    let menu_height = full_height.min(282.0).min(if prefer_below { room_below } else { room_above });
+    let y = if prefer_below { below } else { y - menu_height - 4.0 };
+    let rows = col().w_full()
+        .children(options.into_iter().enumerate().map(|(index, (key, label, selected))| {
             row().key(key).label(label).w_full().h(34.0).px(8.0).gap(6.0).center_y().radius(5.0).hover(rgb(p.hover))
                 .child(text(label).font(app.ty.sans(14.0, 500.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
-                .child_if(app.chat_chrome.header == style, || icon(glyph::CHECK, 12.0, p.accent))
+                .child_if(selected, || icon(glyph::CHECK, 12.0, p.accent))
                 .on_press(move |a: &mut App| {
-                    if a.chat_chrome.header != style { a.chat_chrome.header = style; a.chat_chrome.save(); }
-                    if let Some(s) = a.settings.as_mut() { s.chrome_dropdown = false; }
+                    if !selected {
+                        match dropdown {
+                            LayoutDropdown::Header => a.chat_chrome.header = CHROME_OPTIONS[index].2,
+                            LayoutDropdown::ChatWidth => a.chat_chrome.chat_width_percent = CHAT_WIDTH_OPTIONS[index].2,
+                        }
+                        a.chat_chrome.save();
+                    }
+                    if let Some(s) = a.settings.as_mut() { s.chrome_dropdown = None; }
                 })
         }));
+    let menu = col().key(menu_key).absolute(x, y).w(width).h(menu_height).padding(4.0).radius(8.0)
+        .fill(rgb(panel_bg(p))).border(1.0, rgb(p.border)).shadow(4.0, 16.0, rune::Color::BLACK.alpha(0.2))
+        .on_press(|_: &mut App| {})
+        .child(col().key("layout-dropdown-scroll").w_full().h(0.0).grow(1.0).min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false }).child(rows));
     Some(el().key("top-chrome-dropdown-dismiss").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .on_press(|a: &mut App| if let Some(s) = a.settings.as_mut() { s.chrome_dropdown = false; })
+        .on_press(|a: &mut App| if let Some(s) = a.settings.as_mut() { s.chrome_dropdown = None; })
         .child(menu))
 }
 
@@ -351,7 +393,7 @@ fn content(app: &App, settings: &Settings, s: f32) -> El {
 
 fn content_with_inset(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) -> El {
     let p = app.pal;
-    let mut page = col().w_full().px(if app.mobile { 18.0 } else { 28.0 * s }).pt(24.0 * s).pb(28.0 * s);
+    let mut page = col().w_full().px(if app.chat_first { 18.0 } else { 28.0 * s }).pt(24.0 * s).pb(28.0 * s);
     let visible = settings.visible();
     if settings.searching() {
         page = page.child(page_title(app, "Search", &format!("{} matching settings", visible.len()), s));
@@ -421,7 +463,7 @@ fn themes(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) -> El {
     let p = app.pal;
     let shown = settings.theme_hover.map(crate::ui::theme::palette).unwrap_or(p);
     let gap = 12.0 * s;
-    let (columns, card_w) = if app.mobile {
+    let (columns, card_w) = if app.chat_first {
         let width = ((app.window[0] - horizontal_inset).min(MOBILE_SETTINGS_MAX_W) - 36.0).max(1.0);
         let columns = ((width + gap) / (132.0 * s)).floor().clamp(1.0, 5.0);
         (columns as usize, ((width - gap * (columns - 1.0)) / columns).floor())
@@ -451,7 +493,7 @@ fn themes(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) -> El {
             .on_press(move |a: &mut App| a.write_setting("appearance.theme", serde_json::json!(name)))
     };
     let query = settings.theme_search.text.trim().to_lowercase();
-    let matches: Vec<_> = crate::ui::theme::PALETTES.iter().filter(|t| !app.mobile || query.is_empty()
+    let matches: Vec<_> = crate::ui::theme::PALETTES.iter().filter(|t| !app.chat_first || query.is_empty()
         || t.name.contains(&query) || crate::palette::theme_display_name(t.name).to_lowercase().contains(&query)).collect();
     let mut grid = col().w_full().gap(gap);
     for line in matches.chunks(columns) {
@@ -460,8 +502,8 @@ fn themes(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) -> El {
         grid = grid.child(cards);
     }
     col().w_full().gap(18.0 * s)
-        .child(if app.mobile && app.window[0] < 640.0 { mock_phone(app, shown, s) } else { mock_window(app, shown, None, s) })
-        .child_if(app.mobile, || row().w_full().h(44.0).px(12.0).gap(9.0).center_y().radius(10.0)
+        .child(if app.chat_first && app.window[0] < 640.0 { mock_phone(app, shown, s) } else { mock_window(app, shown, None, s) })
+        .child_if(app.chat_first, || row().w_full().h(44.0).px(12.0).gap(9.0).center_y().radius(10.0)
             .fill(rgb(p.surface)).border(1.0, rgb(p.border))
             .child(feather::view(app, Icon::Search, 16.0, p.muted))
             .child(rune::text_input(&settings.theme_search, app.ty.chat_sized(13.5))
@@ -562,7 +604,7 @@ fn backgrounds(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) ->
     let current = settings.background();
     let device_local = !app.uses_shared_desktop_settings();
     let image = &settings.values["ui"]["window"]["background-image"];
-    let opacity = image["opacity"].as_f64().map_or(if app.wallpaper.active() { app.wallpaper.opacity } else if app.mobile { 0.35 } else { 1.0 }, |o| o as f32).clamp(0.0, 1.0);
+    let opacity = image["opacity"].as_f64().map_or(if app.wallpaper.active() { app.wallpaper.opacity } else if app.chat_first { 0.35 } else { 1.0 }, |o| o as f32).clamp(0.0, 1.0);
     let cover = image["fit"].as_str() != Some("contain");
     let effects = Effects::from_image(image);
     let blur = f32::from(effects.blur);
@@ -573,13 +615,13 @@ fn backgrounds(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) ->
     let shown = settings.background_hover.and_then(|i| settings.backgrounds.get(i)).map(|b| b.choice.clone()).unwrap_or_else(|| current.clone());
     let picture = match &shown { Choice::Image(path) => app.background_image(path, effects).or_else(|| app.background_preview(path)), _ => None };
     let wallpaper = picture.as_ref().map(|image| (image, opacity, cover));
-    let preview = if app.mobile { mobile_background_preview(app, wallpaper, s) } else { mock_window(app, p, wallpaper, s) };
+    let preview = if app.chat_first { mobile_background_preview(app, wallpaper, s) } else { mock_window(app, p, wallpaper, s) };
 
     let words = |title: &'static str, note: &'static str| col().grow(1.0).shrink().min_w(0.0).gap(3.0 * s)
         .child(text(title).font(app.ty.sans(13.5, 500.0).lh(19.0 * s)).color(rgb(p.fg)))
         .child(text(note).font(app.ty.chat_sized(12.0).lh(17.0 * s)).color(rgb(p.muted)).wrap());
     let line = |title: &'static str, note: &'static str, control: El| {
-        if app.mobile {
+        if app.chat_first {
             return row().w_full().min_h(44.0).px(12.0).gap(8.0).center_y().help(note)
                 .child(text(title).font(app.ty.sans(13.5, 550.0)).color(rgb(p.fg)).grow(1.0).shrink().wrap())
                 .child(control);
@@ -589,14 +631,14 @@ fn backgrounds(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) ->
     };
     // A track to drag: the window follows it, and the setting is written when it is let go.
     let width = ((app.window[0] - horizontal_inset).min(MOBILE_SETTINGS_MAX_W) - 36.0).max(1.0);
-    let track_w = if app.mobile { (width * 0.42).clamp(48.0, 200.0 * s) } else { 200.0 * s };
+    let track_w = if app.chat_first { (width * 0.42).clamp(48.0, 200.0 * s) } else { 200.0 * s };
     let knob = 16.0 * s;
     let slider = |key: &'static str, at: f32, reading: String, field: &'static str, value_at: fn(f32) -> f64| row().center_y().gap(12.0 * s)
         .child(text(reading).font(app.ty.sized(12.0)).color(rgb(p.dim)).w(44.0 * s))
-        .child(el().key(key).w(track_w).h(if app.mobile { 44.0 } else { 24.0 * s }).cursor(rune::Cursor::Pointer)
-            .child(el().w(track_w).h(4.0 * s).radius(2.0 * s).fill(rgb(p.fg).alpha(0.12)).absolute(0.0, if app.mobile { 22.0 - 2.0 * s } else { 10.0 * s }))
-            .child(el().w(track_w * at).h(4.0 * s).radius(2.0 * s).fill(rgb(p.blue)).absolute(0.0, if app.mobile { 22.0 - 2.0 * s } else { 10.0 * s }))
-            .child(el().w(knob).h(knob).radius(knob / 2.0).fill(rgb(p.fg)).absolute((track_w - knob) * at, if app.mobile { 22.0 - knob / 2.0 } else { 4.0 * s }))
+        .child(el().key(key).w(track_w).h(if app.chat_first { 44.0 } else { 24.0 * s }).cursor(rune::Cursor::Pointer)
+            .child(el().w(track_w).h(4.0 * s).radius(2.0 * s).fill(rgb(p.fg).alpha(0.12)).absolute(0.0, if app.chat_first { 22.0 - 2.0 * s } else { 10.0 * s }))
+            .child(el().w(track_w * at).h(4.0 * s).radius(2.0 * s).fill(rgb(p.blue)).absolute(0.0, if app.chat_first { 22.0 - 2.0 * s } else { 10.0 * s }))
+            .child(el().w(knob).h(knob).radius(knob / 2.0).fill(rgb(p.fg)).absolute((track_w - knob) * at, if app.chat_first { 22.0 - knob / 2.0 } else { 4.0 * s }))
             .on_drag(move |a: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
                 a.set_background_field(field, serde_json::json!(value_at((d.x / d.w.max(1.0)).clamp(0.0, 1.0))), d.phase == rune::Phase::Up);
                 tx.instant();
@@ -625,7 +667,7 @@ fn backgrounds(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) ->
     ], s);
 
     let gap = 12.0 * s;
-    let (columns, card_w) = if app.mobile {
+    let (columns, card_w) = if app.chat_first {
         let columns = ((width + gap) / (146.0 * s)).floor().clamp(2.0, 4.0);
         (columns as usize, ((width - gap * (columns - 1.0)) / columns).floor())
     } else { gallery(app, s, gap) };
@@ -663,12 +705,10 @@ fn backgrounds(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) ->
     let mut tiles: Vec<_> = settings.backgrounds.iter().enumerate().filter(|(_, b)| b.choice != Choice::Inherit)
         .map(|(index, b)| tile(index, b)).collect();
     let busy = app.mobile_backgrounds.busy;
-    if device_local {
-        tiles.insert(1.min(tiles.len()), frame("background-upload".into(),
-            thumb().center().child(feather::view(app, Icon::Upload, 22.0 * s, p.muted)), "Upload".into(), false)
-            .label("Upload background picture").opacity(if busy { 0.5 } else { 1.0 })
-            .on_press_tx(move |a: &mut App, tx| if !busy { super::mobile_backgrounds::choose_picture(a, tx); }));
-    }
+    tiles.insert(0, frame("background-upload".into(),
+        thumb().center().child(feather::view(app, Icon::Upload, 22.0 * s, p.muted)), "Upload".into(), false)
+        .label("Upload background picture").opacity(if busy { 0.5 } else { 1.0 })
+        .on_press_tx(|a: &mut App, tx| if !a.mobile_backgrounds.busy { super::mobile_backgrounds::choose_picture(a, tx); }));
     let mut tiles = tiles.into_iter().peekable();
     while tiles.peek().is_some() {
         grid = grid.child(row().w_full().gap(gap).children(tiles.by_ref().take(columns)));
@@ -679,10 +719,9 @@ fn backgrounds(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) ->
         .child(options)
         .child(section_heading(app, "Gallery", false, s))
         .child(grid)
-        .child_if(device_local && busy, || text("Importing picture...").mt(10.0).font(app.ty.chat_sized(12.0)).color(rgb(p.dim)))
-        .child_if(device_local && app.mobile_backgrounds.error.is_some(), || text(app.mobile_backgrounds.error.as_deref().unwrap().to_owned())
-            .mt(10.0).font(app.ty.chat_sized(12.0)).color(rgb(p.red)).wrap())
-        .child_if(!device_local, || text("Add pictures to the bg folder in Neoism's config directory to see them here.").font(app.ty.chat_sized(12.0)).color(rgb(p.muted)).mt(14.0 * s))
+        .child_if(busy, || text("Importing picture...").mt(10.0).font(app.ty.chat_sized(12.0)).color(rgb(p.dim)))
+        .child_if(app.mobile_backgrounds.error.is_some(), || text(app.mobile_backgrounds.error.as_deref().unwrap().to_owned())
+             .mt(10.0).font(app.ty.chat_sized(12.0)).color(rgb(p.red)).wrap())
 }
 
 fn mobile_picture_controls(app: &App, enabled: bool, has_image: bool, s: f32) -> El {
@@ -819,7 +858,7 @@ fn keybind_rows(app: &App, settings: &Settings, s: f32) -> El {
     let mut group: Option<KeyGroup> = None;
     let mut rows: Vec<El> = Vec::new();
     for (index, def) in KEYBINDS.iter().enumerate() {
-        let label = if app.mobile {
+        let label = if app.chat_first {
             let Some(label) = super::rebind::chat_label(def.action) else { continue; };
             label
         } else { def.label };
@@ -829,11 +868,11 @@ fn keybind_rows(app: &App, settings: &Settings, s: f32) -> El {
             list = list.child(text(def.group.title()).font(app.ty.sans(12.0, 600.0)).color(rgb(p.dim)).mt(22.0 * s).mb(8.0 * s).ml(2.0 * s));
         }
         let combo = if settings.rebinding == Some(index) { "Press shortcut · Esc cancels".into() }
-            else if app.mobile { let hint = app.binding_hint(def.action); if hint.is_empty() { "Not bound".into() } else { hint } }
+            else if app.chat_first { let hint = app.binding_hint(def.action); if hint.is_empty() { "Not bound".into() } else { hint } }
             else { settings.keybind(def) };
         let mut words = col().grow(1.0).shrink().min_w(0.0).gap(3.0 * s)
             .child(text(label).font(app.ty.sans(13.5, 500.0).lh(19.0 * s)).color(rgb(p.fg)).wrap());
-        if !app.mobile && !def.action.is_empty() {
+        if !app.chat_first && !def.action.is_empty() {
             words = words.child(text(def.action).font(app.ty.sized(11.5).lh(16.0 * s)).color(rgb(p.muted)));
         }
         if settings.rebinding == Some(index) && let Some(error) = &settings.binding_error {

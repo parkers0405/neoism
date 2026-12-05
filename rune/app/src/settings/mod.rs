@@ -341,7 +341,7 @@ pub struct Settings {
     pub focused: usize,
     /// The row whose dropdown is open, and its highlighted option.
     pub dropdown: Option<(usize, usize)>,
-    pub(crate) chrome_dropdown: bool,
+    pub(crate) chrome_dropdown: Option<LayoutDropdown>,
     /// The row being edited as text.
     pub editing: Option<(usize, TextEdit)>,
     pub loading: bool,
@@ -366,9 +366,12 @@ impl Default for Settings {
     fn default() -> Settings {
         let mut search = TextEdit::new("");
         search.focused = true;
-        Settings { rows: Vec::new(), values: Value::Null, category: Category::General, search, focused: 0, dropdown: None, chrome_dropdown: false, editing: None, loading: true, rebinding: None, binding_error: None, scroll: Default::default(), reveal: false, theme_hover: None, theme_search: TextEdit::new(""), backgrounds: Vec::new(), background_hover: None, background_choice: None, background_dragging: false }
+        Settings { rows: Vec::new(), values: Value::Null, category: Category::General, search, focused: 0, dropdown: None, chrome_dropdown: None, editing: None, loading: true, rebinding: None, binding_error: None, scroll: Default::default(), reveal: false, theme_hover: None, theme_search: TextEdit::new(""), backgrounds: Vec::new(), background_hover: None, background_choice: None, background_dragging: false }
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayoutDropdown { Header, ChatWidth }
 
 impl Settings {
     /// Visible schema rows: settings-visible, no wildcard paths, ordered by category then label.
@@ -511,7 +514,7 @@ fn set_value(root: &mut Value, path: &str, value: Value) {
 
 impl App {
     /// The mobile-shaped desktop preview is a second view of desktop preferences, not an iOS client.
-    pub(crate) fn uses_shared_desktop_settings(&self) -> bool { !self.mobile || !cfg!(target_os = "ios") }
+    pub(crate) fn uses_shared_desktop_settings(&self) -> bool { !self.chat_first || !cfg!(target_os = "ios") }
 
     /// Change the rendered theme without writing it (config replies must never write it back).
     pub(crate) fn show_theme(&mut self, name: &str) -> bool {
@@ -534,7 +537,7 @@ impl App {
     /// Config has no push subscription. Fetch on the daemon thread at most once a second,
     /// including while Settings is closed; never read or parse the file on a frame.
     pub(crate) fn poll_config_reload(&mut self, tx: &mut rune::Tx) {
-        if self.daemon.is_none() || (self.mobile && self.uses_shared_desktop_settings() && self.server.remote()) { return; }
+        if self.daemon.is_none() || (self.chat_first && self.uses_shared_desktop_settings() && self.server.remote()) { return; }
         let interval = std::time::Duration::from_secs(1);
         let now = std::time::Instant::now();
         let elapsed = self.config_poll_at.map(|at| now.duration_since(at));
@@ -559,13 +562,13 @@ impl App {
             let path = settings.values["ui"]["window"]["background-image"]["path"].as_str();
             settings.backgrounds = crate::palette::backgrounds::catalog(&crate::config::dir(), path);
             // The compact preview only uses the local galleries, which need no schema to render.
-            if self.mobile { settings.loading = false; }
+            if self.chat_first { settings.loading = false; }
         }
         self.settings = Some(settings);
         if let Some(daemon) = &self.daemon {
-            if !(self.mobile && self.uses_shared_desktop_settings() && self.server.remote()) {
+            if !(self.chat_first && self.uses_shared_desktop_settings() && self.server.remote()) {
                 daemon.send(Family::Config, json!("GetConfig"));
-                if !self.mobile { daemon.send(Family::Config, json!("GetConfigSchema")); }
+                if !self.chat_first { daemon.send(Family::Config, json!("GetConfigSchema")); }
             }
         }
     }
@@ -584,7 +587,8 @@ impl App {
             if !value.is_object() { return false; }
             let shared = self.uses_shared_desktop_settings();
             let remote = self.server.remote();
-            if self.mobile && shared && remote { return false; }
+            if self.chat_first && shared && remote { return false; }
+            if let Some(size) = self.desktop_zoom { set_value(&mut value, "appearance.fonts.size", json!(size)); }
             let dragging = self.settings.as_ref().filter(|settings| settings.background_dragging);
             if let Some(source) = dragging.map(|s| &s.values)
                 .or_else(|| (!shared && self.settings.is_some()).then_some(&self.mobile_backgrounds.config)) {
@@ -637,8 +641,12 @@ impl App {
 
     /// Write one setting, mirror it locally, and apply what the app shows live.
     pub fn write_setting(&mut self, path: &str, value: Value) {
+        if path == "appearance.fonts.size" {
+            if let Some(size) = value.as_f64() { self.set_font_size(size as f32); }
+            return;
+        }
         let shared = self.uses_shared_desktop_settings();
-        if shared && self.mobile && !self.desktop_config_available() { return; }
+        if shared && self.chat_first && !self.desktop_config_available() { return; }
         if shared && path == "appearance.theme" {
             let Some(name) = value.as_str() else { return };
             if self.server.remote() && !self.desktop_config_available() { return; }
@@ -652,7 +660,6 @@ impl App {
         if let Some(settings) = &mut self.settings { settings.set_local(path, value.clone()); }
         match path {
             "appearance.theme" => if let Some(name) = value.as_str() { self.apply_theme(name); return },
-            "appearance.fonts.size" => if let Some(size) = value.as_f64() { self.ty.size = (size as f32).clamp(8.0, 40.0); },
             "appearance.fonts.weight" => if let Some(weight) = value.as_f64() { self.ty.weight = (weight as f32).clamp(100.0, 900.0); },
             "appearance.chat-font-family" | "appearance.fonts.family" => {
                 if let Some(name) = value.as_str().map(str::trim).filter(|name| !name.is_empty()) {
@@ -703,7 +710,7 @@ impl App {
     /// The Backgrounds gallery: pick a picture, the pack's, or none.
     pub fn choose_background(&mut self, choice: crate::palette::backgrounds::Choice) {
         if !self.uses_shared_desktop_settings() { self.choose_mobile_background(choice); return; }
-        if self.mobile && !self.desktop_config_available() { return; }
+        if self.chat_first && !self.desktop_config_available() { return; }
         let image = self.apply_background(&choice);
         if let Some(settings) = &mut self.settings {
             settings.set_local("ui.window.background-image", image);
@@ -715,7 +722,7 @@ impl App {
     /// once; `commit` writes it (a slider commits when it is let go).
     pub fn set_background_field(&mut self, field: &str, value: Value, commit: bool) {
         if !self.uses_shared_desktop_settings() { self.set_mobile_background_field(field, value, commit); return; }
-        if self.mobile && !self.desktop_config_available() { return; }
+        if self.chat_first && !self.desktop_config_available() { return; }
         let Some(settings) = &mut self.settings else { return };
         let mut image = settings.values["ui"]["window"]["background-image"].clone();
         settings.background_dragging = !commit;
@@ -795,6 +802,7 @@ impl App {
             Key::Left if !settings.searching() => { settings.category = categories[(at + categories.len() - 1) % categories.len()]; settings.focused = 0; }
             Key::Right if !settings.searching() => { settings.category = categories[(at + 1) % categories.len()]; settings.focused = 0; }
             Key::Enter => if let Some(&index) = visible.get(settings.focused) { self.toggle_setting(index) },
+            Key::Escape if settings.chrome_dropdown.is_some() => settings.chrome_dropdown = None,
             Key::Escape => if settings.searching() { settings.search.replace_text(""); settings.focused = 0; } else { self.settings = None },
             _ => return false,
         }
@@ -804,6 +812,18 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desktop_zoom_survives_workspace_switch_and_config_refresh() {
+        if cfg!(target_os = "ios") { return; }
+        let mut app = crate::app::App::new_surface("/test".into(), true);
+        app.desktop_zoom = Some(32.0);
+        app.ty.size = 32.0;
+        app.new_workspace();
+        app.open_tab(crate::tabs::TabKind::Agent { session: None });
+        app.select_workspace(0);
+        app.apply_config_reply(0, &serde_json::json!({"Config":{"value":{"appearance":{"fonts":{"size":12}}}}}));
+        assert_eq!(app.ty.size, 32.0);
+    }
     use super::*;
 
     #[test]
@@ -876,7 +896,9 @@ mod tests {
         for mobile in [false, true] {
             if mobile && cfg!(target_os = "ios") { continue; }
             let mut app = App::new();
-            app.mobile = mobile;
+            // Exercise the config fallback independently of this machine's saved zoom.
+            app.desktop_zoom = None;
+            app.chat_first = mobile;
             app.pal = crate::ui::theme::palette("neoism_dark");
             let configured = json!({"Config": {"value": {
                 "appearance": {"theme": "neoism_light", "fonts": {"size": 18, "weight": 550}},

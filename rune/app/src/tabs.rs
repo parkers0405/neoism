@@ -74,7 +74,7 @@ impl App {
     }
 
     pub(crate) fn open_tab_with_terminal_command(&mut self, kind: TabKind, command: Option<(&'static str, &'static [&'static str])>) -> usize {
-        if self.mobile && !(matches!(kind, TabKind::Agent { .. }) || (!cfg!(target_os = "ios")
+        if self.chat_first && !(matches!(kind, TabKind::Agent { .. }) || (!cfg!(target_os = "ios")
             && matches!(kind, TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Terminal | TabKind::GitDiff))) { return self.active; }
         let id = self.next_tab;
         self.next_tab += 1;
@@ -127,7 +127,7 @@ impl App {
             if !self.tabs.iter().any(|t| t.kind == removed.kind) { self.databases.remove(path); }
         }
         if !self.layout.remove(removed.id) {
-            self.open_tab(if self.mobile { TabKind::Agent { session: None } } else { TabKind::Home });
+            self.open_tab(if self.chat_first { TabKind::Agent { session: None } } else { TabKind::Home });
             return;
         }
         self.show_focused_pane();
@@ -172,7 +172,7 @@ impl App {
     pub fn submit(&mut self) {
         let index = self.active;
         let text = self.expanded_composer_text(index).trim().to_owned();
-        if self.mobile && matches!(self.tabs[index].kind, TabKind::Agent { .. }) {
+        if self.chat_first && matches!(self.tabs[index].kind, TabKind::Agent { .. }) {
             if text.is_empty() || self.tabs[index].pending_prompt.is_some() { return; }
             if !matches!(self.connection, crate::app::Connection::Connected) || !self.workspace_ready {
                 self.modal = Some(crate::ui::modal::Modal::notice("Not connected", "Your message is still in the composer. Connect to a Neoism host before sending."));
@@ -180,7 +180,7 @@ impl App {
             }
         }
         if text.is_empty() { self.replay_empty_wordmark(); return; }
-        if !self.mobile && matches!(self.tabs[index].kind, TabKind::Agent { .. }) {
+        if !self.chat_first && matches!(self.tabs[index].kind, TabKind::Agent { .. }) {
             if let Some(command) = CloseCommand::parse(&text) {
                 self.tabs[index].draft.clear();
                 self.run_close_command(command);
@@ -233,7 +233,7 @@ impl App {
 
     /// Animate every visible pane's wordmark using the exact key its view draws.
     pub fn visible_wordmarks(&self) -> Vec<String> {
-        if let Some(key) = crate::mobile::pairing_wordmark(self) { return vec![key]; }
+        if let Some(key) = crate::shells::chat_first::pairing_wordmark(self) { return vec![key]; }
         self.layout.panes().iter().filter_map(|pane| {
             let id = pane.active_tab()?;
             let tab = self.tabs.iter().find(|tab| tab.id == id)?;

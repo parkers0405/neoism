@@ -12,7 +12,7 @@ fn runtime(path: &str) -> Runtime<App> {
     let mut app = App::new();
     app.open_file(path, None);
     app.apply_opened_file(path, TEXT.as_bytes());
-    let mut rt = Runtime::new(app, crate::ui::chrome::root, (900.0, 600.0), rune::Env::new(true, 1.0));
+    let mut rt = Runtime::new(app, crate::shells::full_workspace::root, (900.0, 600.0), rune::Env::new(true, 1.0));
     // This is the production AppSpec callback, not a direct Document/editor key call.
     rt.on_key = Some(crate::on_key);
     for _ in 0..4 { frame(&mut rt); }
@@ -162,7 +162,7 @@ fn native_text_click_reclaims_keyboard_from_a_rune_field() {
     let mut rt = Runtime::new(app, |a, cx| {
         // A native field models the still-mounted composer in a neighbouring split.
         // All editor events still run through the production root and AppSpec callback.
-        crate::ui::chrome::root(a, cx).child(
+        crate::shells::full_workspace::root(a, cx).child(
             rune::text_input(&a.tabs[0].draft, rune::TextStyle::new(14.0, 400.0))
                 .key("native-focus-probe").w(100.0).h(24.0).absolute(780.0, 0.0)
                 .on_edit(|a: &mut App| &mut a.tabs[0].draft)

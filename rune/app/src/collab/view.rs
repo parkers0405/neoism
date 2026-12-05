@@ -55,7 +55,7 @@ pub fn rail(app: &App) -> Vec<El> {
         let id = peer.peer_id.clone();
         let hovered = app.peer_hover.as_deref() == Some(id.as_str());
         let track = id.clone();
-        let mut slot = el().key(format!("presence:{id}")).w(crate::ui::chrome::RAIL_W).h(SLOT_H).center()
+        let mut slot = el().key(format!("presence:{id}")).w(crate::shells::full_workspace::RAIL_W).h(SLOT_H).center()
             .child(el().center().child(ringed(app, &peer.display_name, RAIL_ORB))
                 .scale(if hovered { 1.12 } else { 1.0 }).scale_motion(rune::Spring::new(0.22, 0.0)))
             .on_hover_change(move |a: &mut App, inside: bool, _: &mut rune::Tx| {
@@ -65,12 +65,12 @@ pub fn rail(app: &App) -> Vec<El> {
             // The name, beside the rail and level with the orb, over whatever is there.
             slot = slot.child(row().key("presence-tooltip").h(20.0 * s).px(7.0 * s).center_y().radius(5.0 * s).fill(rgb(p.surface))
                 .child(text(tooltip_text(peer)).font(app.ty.sized(11.0)).color(rgb(p.fg)))
-                .absolute(crate::ui::chrome::RAIL_W + 4.0 * s, (SLOT_H - 20.0 * s) / 2.0).raise());
+                .absolute(crate::shells::full_workspace::RAIL_W + 4.0 * s, (SLOT_H - 20.0 * s) / 2.0).raise());
         }
         slots.push(slot);
     }
     if peers.len() > RAIL_CAP {
-        slots.push(el().key("presence-more").w(crate::ui::chrome::RAIL_W).center()
+        slots.push(el().key("presence-more").w(crate::shells::full_workspace::RAIL_W).center()
             .child(text(format!("+{}", peers.len() - RAIL_CAP)).font(app.ty.sized(13.0 * 0.82)).color(rgb(p.dim))));
     }
     slots
@@ -89,7 +89,7 @@ pub(crate) fn titlebar_peers(app: &App) -> Option<El> {
     if peers.len() > RAIL_CAP {
         let names = peers.iter().skip(RAIL_CAP).map(tooltip_text).collect::<Vec<_>>().join(", ");
         group = group.child(row().px(3.0).center_y().label(names.clone()).help(names)
-            .child(text(format!("+{}", peers.len() - RAIL_CAP)).font(app.ty.sans(11.0, 550.0)).color(rgb(crate::mobile::header_palette(app).fg))));
+            .child(text(format!("+{}", peers.len() - RAIL_CAP)).font(app.ty.sans(11.0, 550.0)).color(rgb(crate::shells::chat_first::header_palette(app).fg))));
     }
     Some(group)
 }

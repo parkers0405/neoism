@@ -34,7 +34,7 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if app.settings.is_some() { return app.settings_key(event); }
     if app.git_panel_key(event, tx) { return true; }
     // A full-screen program or running command in the Home pane owns the keyboard.
-    if (!app.mobile || app.focus == Focus::Content) && app.terminal_key(event) { return true; }
+    if (!app.chat_first || app.focus == Focus::Content) && app.terminal_key(event) { return true; }
     if app.focus == Focus::Content && matches!(app.active_tab().kind, TabKind::Editor { .. }) && app.editor_key(event, tx) {
         return true;
     }
@@ -58,7 +58,7 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         (Key::Enter, Focus::Buffers(index)) => {
             match app.tabs.get(index).map(|t| t.id) {
                 Some(tab) => app.select_tab(tab),
-                None if app.mobile => crate::mobile::new_chat_tab(app),
+                None if app.chat_first => crate::shells::chat_first::new_chat_tab(app),
                 None => { app.open_tab(TabKind::Home); }
             }
             true
@@ -102,7 +102,7 @@ fn zoom_action(logical: Option<char>, cmd_base: Option<char>) -> Option<crate::p
 /// use Alt on every platform. Option+arrows retain the app-wide focus ladder, and Option+Shift
 /// arrows reorder the active tab unless the workspace strip has focus.
 pub fn shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if app.mobile { return zoom_shortcut(app, event, tx) || crate::mobile::desktop_shortcut(app, event, tx); }
+    if app.chat_first { return zoom_shortcut(app, event, tx) || crate::shells::chat_first::desktop_shortcut(app, event, tx); }
     if app.modal.is_some() { return crate::ui::modal::keys(app, event, tx); }
     if app.workflows.is_some() {
         app.workflows_key(event, tx);
@@ -284,10 +284,10 @@ pub(crate) fn focus_up(app: &mut App) {
     let focus = app.focus;
     app.focus = match focus {
         Focus::Workspaces(i) => Focus::Workspaces(i),
-        Focus::Buffers(i) if app.mobile && !app.chat_chrome.workspace_tabs => Focus::Buffers(i),
+        Focus::Buffers(i) if app.chat_first && !app.chat_chrome.workspace_tabs => Focus::Buffers(i),
         Focus::Buffers(_) => Focus::Workspaces(app.workspace_active),
         Focus::Content if app.focus_split_toward(Direction::Up) => Focus::Content,
-        Focus::Content | Focus::Sidebar | Focus::Details if app.mobile && !app.chat_chrome.content_tabs => {
+        Focus::Content | Focus::Sidebar | Focus::Details if app.chat_first && !app.chat_chrome.content_tabs => {
             if app.chat_chrome.workspace_tabs { Focus::Workspaces(app.workspace_active) } else { focus }
         }
         Focus::Content | Focus::Sidebar | Focus::Details => Focus::Buffers(app.active),
@@ -296,7 +296,7 @@ pub(crate) fn focus_up(app: &mut App) {
 
 pub(crate) fn focus_down(app: &mut App) {
     app.focus = match app.focus {
-        Focus::Workspaces(_) if app.mobile && !app.chat_chrome.content_tabs => Focus::Content,
+        Focus::Workspaces(_) if app.chat_first && !app.chat_chrome.content_tabs => Focus::Content,
         Focus::Workspaces(_) => Focus::Buffers(app.active),
         Focus::Content => { app.focus_split_toward(Direction::Down); Focus::Content }
         _ => Focus::Content,
@@ -393,18 +393,21 @@ impl App {
             Focus::Buffers(i) => {
                 use crate::ui::tab_drag::Source;
                 let key = self.tabs.get(i).map_or_else(|| format!("pane-new:{}", self.layout.focus), |t| Source::Buffer(t.id).rect_key());
-                self.rects.get(&key).map(|r| tab_bar(*r, if self.mobile { 7.0 } else { 16.0 }, scale, i >= self.tabs.len()))
+                self.rects.get(&key).map(|r| tab_bar(*r, if self.chat_first { 7.0 } else { 16.0 }, scale, i >= self.tabs.len()))
             }
             Focus::Workspaces(i) => {
                 use crate::ui::tab_drag::Source;
                 let key = self.workspaces.get(i).map_or_else(|| "workspace-new".to_owned(), |w| Source::Workspace(w.id.clone()).rect_key());
-                self.rects.get(&key).map(|r| tab_bar(*r, if self.mobile { 6.0 } else { 14.0 }, scale, i >= self.workspaces.len()))
+                self.rects.get(&key).map(|r| tab_bar(*r, if self.chat_first { 6.0 } else { 14.0 }, scale, i >= self.workspaces.len()))
             }
             Focus::Content if matches!(self.active_tab().kind, TabKind::Editor { .. }) => self.active_buffer().and_then(|b| crate::editor::view::cursor_rect(self, b)),
             Focus::Sidebar if self.active_tree().is_some_and(|tree| tree.query.focused) => None,
             Focus::Sidebar if self.active_tree().is_some() => self.rects.get("tree-row").map(|r| crate::tree::view::cursor_rect(self, *r)),
             Focus::Sidebar if self.sidebar == Some(crate::app::Sidebar::Conversations) && (self.conv_header.is_some() || !self.threads.is_empty()) => self.conversation_cursor(),
-            Focus::Content if self.mobile && cfg!(target_os = "ios") && matches!(self.active_tab().kind, TabKind::Agent { .. }) => None,
+            Focus::Content if self.chat_first && matches!(self.active_tab().kind, TabKind::Agent { .. }) => {
+                if cfg!(target_os = "ios") || !self.active_tab().draft.focused { return None; }
+                self.cursor.caret_block()
+            }
             Focus::Details | Focus::Sidebar | Focus::Content => self.cursor.caret_block(),
         }
     }
@@ -427,14 +430,15 @@ impl App {
             Focus::Buffers(_) => self.rects.get(&format!("pane-tab-strip:{}", self.layout.focus)).copied(),
             Focus::Workspaces(_) => self.rects.get("workspace-tabs").copied(),
             Focus::Content if matches!(self.active_tab().kind, TabKind::Editor { .. }) => self.active_buffer().and_then(|b| b.view_rect),
-            Focus::Content if self.mobile && matches!(self.active_tab().kind, TabKind::Agent { .. }) && self.active_tab().draft.focused => {
+            Focus::Content if self.chat_first && matches!(self.active_tab().kind, TabKind::Agent { .. }) && self.active_tab().draft.focused => {
                 let id = self.active_tab().id;
                 let [x, y, w, h] = self.rects.get(&format!("composer:{id}")).copied()?;
-                let pad = 6.0 * self.ty.scale();
+                let pad = (self.ty.size * 0.25).max(6.0);
                 let (top, bottom) = self.rects.get(&format!("composer-card:{id}")).map_or((y, y + h), |card| {
                     ((y - pad).max(card[1]), (y + h + pad).min(card[1] + card[3]))
                 });
-                Some([x, top, w, (bottom - top).max(0.0)])
+                let right = (self.ty.chat_composer().size * 0.6).max(2.0) + pad;
+                Some([x - pad, top, w + pad + right, (bottom - top).max(0.0)])
             }
             Focus::Sidebar if self.active_tree().is_some() => self.rects.get("file-tree-rows").copied(),
             // The header stops sit above the scrolled list: unclipped there.
@@ -531,7 +535,7 @@ mod tests {
             app.apply_opened_file("zoom.md", b"# Zoom heading\neditable text\n");
             app.buffers.get_mut("zoom.md").unwrap().doc.mode = crate::editor::Mode::Insert;
             app.buffers.get_mut("zoom.md").unwrap().doc.cursor_line = 1;
-            let mut runtime = rune::Runtime::new(app, crate::ui::chrome::root,
+            let mut runtime = rune::Runtime::new(app, crate::shells::full_workspace::root,
                 (800.0, 500.0), rune::Env::new(true, 1.0));
             runtime.on_key = Some(crate::on_key);
             for _ in 0..3 { runtime.frame(1.0 / 60.0); }
@@ -642,7 +646,7 @@ mod tests {
                 app.cursor.tick(Some(target), std::time::Instant::now());
                 assert!(app.cursor.placed());
                 #[cfg(target_os = "macos")]
-                assert!(crate::ui::chrome::glass_cursor_allowed(&app));
+                assert!(crate::shells::full_workspace::glass_cursor_allowed(&app));
             }
         }
     }
@@ -707,7 +711,7 @@ mod tests {
         let editor = app.active_tab().id;
         app.new_workspace();
         app.select_workspace(0);
-        let mut rt = Runtime::new(app, crate::ui::chrome::root, (1000.0, 700.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(app, crate::shells::full_workspace::root, (1000.0, 700.0), Env::new(true, 1.0));
         rt.on_key = Some(on_key);
         for _ in 0..30 { rt.frame(1.0 / 120.0); }
         let (x, y) = rt.find(&format!("pane-tab:{editor}")).unwrap();
@@ -758,7 +762,7 @@ mod tests {
             }
             let active = app.active_tab().id;
             app.sync_field_focus();
-            let mut rt = Runtime::new(app, crate::ui::chrome::root, (1000.0, 700.0), Env::new(true, 1.0));
+            let mut rt = Runtime::new(app, crate::shells::full_workspace::root, (1000.0, 700.0), Env::new(true, 1.0));
             rt.on_key = Some(on_key);
             for _ in 0..30 { rt.frame(1.0 / 120.0); }
             if surface == "question" {

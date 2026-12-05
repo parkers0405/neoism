@@ -1,0 +1,63 @@
+//! Saved chrome, theme, and zoom preferences for the chat-first shell.
+
+use crate::app::App;
+
+pub(crate) const DEFAULT_FONT_SIZE: f32 = if cfg!(target_os = "ios") { 17.0 } else { 16.0 };
+
+#[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub(crate) struct DesktopChrome {
+    pub content_tabs: bool,
+    pub workspace_tabs: bool,
+    pub status_bar: bool,
+    pub hide_chat_title: bool,
+    pub chat_width_percent: Option<u8>,
+    pub header: HeaderStyle,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum HeaderStyle { #[default] Theme, Black, Wallpaper }
+
+pub(crate) fn header_palette(app: &App) -> &'static crate::ui::theme::Palette {
+    if app.chat_first && app.chat_chrome.header == HeaderStyle::Black { crate::ui::theme::palette("pastel_dark") } else { app.pal }
+}
+
+impl DesktopChrome {
+    fn path() -> std::path::PathBuf { crate::config::dir().join("chat-chrome.json") }
+
+    pub(super) fn load() -> Self {
+        std::fs::read(Self::path()).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
+    }
+
+    pub(crate) fn save(self) {
+        let path = Self::path();
+        let result = (|| -> std::io::Result<()> {
+            let parent = path.parent().expect("config directory");
+            std::fs::create_dir_all(parent)?;
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
+            serde_json::to_writer(file.as_file_mut(), &self)?;
+            file.persist(path)?;
+            Ok(())
+        })();
+        if let Err(error) = result { eprintln!("could not save desktop layout preferences: {error}"); }
+    }
+}
+
+pub(crate) fn theme_path() -> std::path::PathBuf { crate::config::dir().join("mobile-theme") }
+
+pub(super) fn zoom_path() -> std::path::PathBuf { crate::config::dir().join("mobile-zoom") }
+
+pub(crate) fn save_zoom(size: f32) {
+    use std::io::Write;
+    let path = zoom_path();
+    let Some(dir) = path.parent() else { return };
+    let result = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        writeln!(file, "{size}")?;
+        file.persist(&path)?;
+        Ok(())
+    })();
+    if let Err(error) = result { eprintln!("could not save mobile zoom: {error}"); }
+}

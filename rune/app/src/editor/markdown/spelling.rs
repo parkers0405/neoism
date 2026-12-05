@@ -161,7 +161,7 @@ mod tests {
         let mut app = super::super::tests::app(raw);
         app.markdown_spellcheck = true;
         app.window = [900.0, 600.0];
-        let mut rt = rune::Runtime::with_text(app, crate::ui::chrome::root, (900.0, 600.0), rune::Env::new(true, 1.0),
+        let mut rt = rune::Runtime::with_text(app, crate::shells::full_workspace::root, (900.0, 600.0), rune::Env::new(true, 1.0),
             rune::text::TextSystem::new(crate::FONTS, ("Geist", "Geist Mono")));
         rt.on_key = Some(crate::on_key);
         for _ in 0..4 { rt.frame(1.0 / 60.0); }
@@ -209,7 +209,7 @@ mod tests {
         let mut app = super::super::tests::app(raw);
         app.markdown_spellcheck = false;
         app.window = [900.0, 600.0];
-        let mut rt = rune::Runtime::with_text(app, crate::ui::chrome::root, (900.0, 600.0), rune::Env::new(true, 1.0),
+        let mut rt = rune::Runtime::with_text(app, crate::shells::full_workspace::root, (900.0, 600.0), rune::Env::new(true, 1.0),
             rune::text::TextSystem::new(crate::FONTS, ("Geist", "Geist Mono")));
         for _ in 0..4 { rt.frame(1.0 / 60.0); }
         let marks = |rt: &rune::Runtime<App>| rt.elements().into_iter().filter_map(|e| e.key)

@@ -298,7 +298,7 @@ mod tests {
             for source in EXAMPLE.split("```mermaid\n").skip(1).map(|s| s.split("```").next().unwrap()) {
                 assert!(matches!(app.mermaid_cache.request(fence_source(source), app.pal, None), Entry::Ready { .. }), "diagnostic requires rendered charts, not placeholders");
             }
-            let mut rt = Runtime::with_text(app, crate::ui::chrome::root, (1252.0, 1100.0), rune::Env::new(true, 1.0),
+            let mut rt = Runtime::with_text(app, crate::shells::full_workspace::root, (1252.0, 1100.0), rune::Env::new(true, 1.0),
                 rune::text::TextSystem::new(crate::FONTS, ("Geist", "Geist Mono")));
             for _ in 0..120 { rt.frame(1.0 / 60.0); }
             let epoch = rt.state.mermaid_cache.epoch();

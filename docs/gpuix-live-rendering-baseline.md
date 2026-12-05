@@ -149,7 +149,7 @@ Working daemon regression command:
 CARGO_BUILD_JOBS=2 cargo test -q -p neoism-workspace-daemon --config 'profile.test.package.neoism-agent-server.opt-level=0' --config 'profile.test.package.neoism-workspace-daemon.opt-level=0' --lib sessions::tests::lifecycle_ -- --test-threads=1
 ```
 
-Local production packaging uses `make build`; `node scripts/launch-gpuix-preview.mjs --user-config /home/parkersettle/projects/neoism` launches the resulting frontend with its newly built daemon, user configuration, and private runtime/state without replacing the existing running chat.
+Local GPUiX packaging uses `make gpuix-build`; `node scripts/launch-gpuix-preview.mjs --user-config /home/parkersettle/projects/neoism` launches the resulting frontend with its newly built daemon, user configuration, and private runtime/state without replacing the existing running chat.
 
 ## Background timeline interpretation
 

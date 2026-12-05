@@ -103,7 +103,7 @@ mod native {
         app.mobile_qr = None;
         match answer {
             Ok(None) => false,
-            Ok(Some(text)) => { crate::mobile::accept_scanned_invite(app, &text); true }
+            Ok(Some(text)) => { crate::shells::chat_first::accept_scanned_invite(app, &text); true }
             Err(error) => { notice(app, &error); true }
         }
     }

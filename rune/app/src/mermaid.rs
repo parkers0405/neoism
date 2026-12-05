@@ -215,7 +215,7 @@ impl Engine {
     fn load_fonts() -> Result<Self, String> {
         use merman::svg::export::{NativeFontContext, NativeFontLimits};
         let mut bytes = vec![
-            include_bytes!("../../../neoism-paint/src/font/resources/Geist/Geist-Variable.ttf").to_vec(),
+            crate::GEIST_SANS.to_vec(),
             include_bytes!("../assets/fonts/GeistMono-Regular.otf").to_vec(),
             include_bytes!("../assets/fonts/CascadiaCodeNF-Regular.otf").to_vec(),
         ];

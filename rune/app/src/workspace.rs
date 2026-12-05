@@ -119,7 +119,7 @@ impl App {
     }
 
     pub(crate) fn change_project_directory(&mut self, path: &str) {
-        self.change_directory_inner(path, self.mobile.then_some(false));
+        self.change_directory_inner(path, self.chat_first.then_some(false));
     }
 
     pub(crate) fn reset_project_directory(&mut self) {
@@ -583,9 +583,9 @@ impl App {
             return;
         }
         let Opening { id, title, cwd, target, link } = opening;
-        if self.mobile && cfg!(target_os = "ios") && target.is_none() { return; }
+        if self.chat_first && cfg!(target_os = "ios") && target.is_none() { return; }
         let server = link.current.as_ref().map(|s| s.id.clone());
-        let mut fresh = if self.mobile { App::new_surface(cwd.clone(), true) } else { App::new() };
+        let mut fresh = if self.chat_first { App::new_surface(cwd.clone(), true) } else { App::new() };
         fresh.workspace_id = id;
         fresh.cwd = cwd;
         fresh.workspace_name = title;
@@ -595,8 +595,8 @@ impl App {
         fresh.tabs.clear();
         fresh.layout = Default::default();
         fresh.terminals.clear();
-        fresh.open_tab(if self.mobile { TabKind::Agent { session: None } } else { TabKind::Home });
-        if self.mobile {
+        fresh.open_tab(if self.chat_first { TabKind::Agent { session: None } } else { TabKind::Home });
+        if self.chat_first {
             fresh.conv_all = true;
             fresh.tabs[0].draft.focused = false;
         }
@@ -1240,9 +1240,11 @@ mod tests {
         let mut app = App::new();
         let home = app.active_tab().id;
         app.terminals.get_mut(&home).unwrap().shell.session = Some("shell".into());
-        app.terminals.get_mut(&home).unwrap().shell.cwd = "/".into();
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        app.cwd = std::path::Path::new(root).join("child").to_string_lossy().into_owned();
+        app.terminals.get_mut(&home).unwrap().shell.cwd = root.into();
         assert!(app.follow_main_terminal());
-        assert_eq!(app.cwd, "/");
+        assert_eq!(app.cwd, root);
     }
 
     #[test]

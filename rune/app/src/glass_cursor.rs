@@ -93,7 +93,7 @@ pub fn update(app: &mut App, target: Option<[f32; 4]>) -> bool {
         let clip = app.cursor_clip().unwrap_or([0.0, 0.0, app.window[0], app.window[1]]);
         // A final native pass cannot sit between Rune draw calls. Preserve popup occlusion
         // by using Rune's ordinary cursor whenever an underlying caret has popups over it.
-        let enabled = app.cursor.liquid_glass && crate::ui::chrome::glass_cursor_allowed(app);
+        let enabled = app.cursor.liquid_glass && crate::shells::full_workspace::glass_cursor_allowed(app);
         // The original four independent corner springs own geometry for BOTH renderers.
         // carry() already transported every corner; Swift must not spring or scroll it again.
         let quad = app.cursor.trail.quad();

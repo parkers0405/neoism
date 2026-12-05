@@ -80,7 +80,7 @@ mod tests {
     fn authentication_survives_background_click_focus_resize_and_selection_restore() {
         for kind in [Kind::ConnectSecret, Kind::McpActions] {
             let app = app(kind);
-            let mut rt = Runtime::new(app, crate::ui::chrome::root, (1252.0, 674.0), Env::new(true, 1.0));
+            let mut rt = Runtime::new(app, crate::shells::full_workspace::root, (1252.0, 674.0), Env::new(true, 1.0));
             for _ in 0..4 { rt.frame(1.0 / 60.0); }
             assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("prompt-picker")));
             rt.pointer_down(10.0, 10.0);
@@ -128,7 +128,7 @@ mod tests {
         assert_eq!(app.composer.picker.as_ref().unwrap().activity.as_ref().unwrap().status, "Connected");
         if let Some(path) = std::env::var_os("NEOISM_RUNE_MCP_CONNECTED_PNG") {
             use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};
-            let mut rt = Runtime::new(app, crate::ui::chrome::root, (1252.0, 674.0), Env::new(true, 1.0));
+            let mut rt = Runtime::new(app, crate::shells::full_workspace::root, (1252.0, 674.0), Env::new(true, 1.0));
             for _ in 0..30 { rt.frame(1.0 / 60.0); }
             let gpu = Gpu::headless();
             let target = Offscreen::with_format(&gpu.device, 1252, 674, OFFSCREEN_FORMAT);

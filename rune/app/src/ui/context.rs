@@ -282,7 +282,7 @@ pub fn menu_view(app: &App) -> El {
     let Some(menu) = &app.context else { return el() };
     let p = app.pal;
     let s = app.ty.scale();
-    let item_h = if app.mobile { (ITEM_H * s).max(44.0) } else { ITEM_H * s };
+    let item_h = if app.chat_first { (ITEM_H * s).max(44.0) } else { ITEM_H * s };
     let height = item_h * menu.items.len() as f32 + PAD_Y * s * 2.0;
     let x = menu.at[0].min((app.window[0] - WIDTH * s - 4.0).max(0.0));
     let y = menu.at[1].min((app.window[1] - height - 4.0).max(0.0));
@@ -299,7 +299,7 @@ pub fn menu_view(app: &App) -> El {
             .child(row().w_full().h_full().px(8.0 * s).center_y().justify_between().radius(radius)
                 .fill(if selected { rgb(p.hover) } else { Color::TRANSPARENT })
                 .child(text(item.label(&menu.target)).font(app.ty.chat_sized(FONT)).color(rgb(if matches!(item, Command::Delete | Command::DeleteChat) { p.red } else { p.fg })))
-                .children((!app.mobile).then(|| text(item.hint().to_string()).font(app.ty.sized(FONT)).color(rgb(p.muted))))));
+                .children((!app.chat_first).then(|| text(item.hint().to_string()).font(app.ty.sized(FONT)).color(rgb(p.muted))))));
     }
     el().key("context-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .on_press(|a: &mut App| a.context = None)
@@ -335,10 +335,10 @@ pub fn prompt_view(app: &App) -> El {
     }
     let button = |label: &str, key: &str, ink: u32, accept: bool| row()
         .key(if accept { "context-prompt-accept" } else { "context-prompt-cancel" })
-        .h(if app.mobile { (30.0 * s).max(44.0) } else { 30.0 * s }).px(12.0 * s).gap(8.0 * s).center_y().radius(6.0 * s)
+        .h(if app.chat_first { (30.0 * s).max(44.0) } else { 30.0 * s }).px(12.0 * s).gap(8.0 * s).center_y().radius(6.0 * s)
         .fill(if accept { rgb(p.hover) } else { Color::TRANSPARENT }).hover(rgb(p.hover))
         .child(text(label.to_owned()).font(app.ty.chat_sized(13.0)).color(rgb(ink)))
-        .children((!app.mobile).then(|| text(key.to_owned()).font(app.ty.sized(12.0)).color(rgb(p.muted))))
+        .children((!app.chat_first).then(|| text(key.to_owned()).font(app.ty.sized(12.0)).color(rgb(p.muted))))
         .on_press(move |a: &mut App| if accept { a.accept_prompt() } else { a.prompt = None });
     let danger = matches!(prompt.command, Command::Delete | Command::DeleteChat);
     card = card.child(row().w_full().justify_end().gap(6.0 * s).mt(6.0 * s)
@@ -412,7 +412,7 @@ mod tests {
         app.notes.root = Some("/vault".into());
         app.apply_dir_listing("/vault", &serde_json::json!([{"name":"Agenda.md", "is_dir":false}]));
         app.tabs.iter_mut().for_each(|t| t.draft.focused = false);
-        let mut rt = rune::Runtime::new(app, crate::ui::chrome::root, (900.0, 600.0), rune::Env::new(true, 1.0));
+        let mut rt = rune::Runtime::new(app, crate::shells::full_workspace::root, (900.0, 600.0), rune::Env::new(true, 1.0));
         rt.on_key = Some(crate::on_key);
         for _ in 0..4 { rt.frame(1.0 / 60.0); }
         rt.key(key(Key::Text("e".into())));

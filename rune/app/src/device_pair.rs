@@ -17,7 +17,7 @@ pub(crate) fn is_session(endpoint: &str) -> bool {
 
 impl crate::app::App {
     pub(crate) fn paired_chat_device(&self) -> bool {
-        self.mobile && self.server.link.current.as_ref().is_some_and(|server| is_session(&server.endpoint))
+        self.chat_first && self.server.link.current.as_ref().is_some_and(|server| is_session(&server.endpoint))
     }
 }
 pub(crate) type Reply<T> = Arc<Mutex<Option<Result<T, String>>>>;

@@ -206,7 +206,7 @@ impl App {
     /// Dial a server (or a system, or Local Server) and switch to it once it answers.
     pub fn connect_server(&mut self, selection: Selection) {
         if selection.id == self.server.current_id() && selection.system.is_none()
-            && !(self.mobile && crate::device_pair::is_session(&selection.endpoint)
+            && !(self.chat_first && crate::device_pair::is_session(&selection.endpoint)
                 && self.server.link.current.as_ref().is_some_and(|current| current.auth_token != selection.auth_token))
         { return; }
         let id = selection.system.as_ref().map_or_else(|| selection.id.clone(), |s| format!("system:{s}"));
@@ -315,7 +315,7 @@ impl App {
         };
         if let Some(index) = self.workspace_on(Some(&selection.id)) {
             self.select_workspace(index);
-            if self.mobile && self.workspace_active == index && crate::device_pair::is_session(&selection.endpoint)
+            if self.chat_first && self.workspace_active == index && crate::device_pair::is_session(&selection.endpoint)
                 && self.server.link.current.as_ref().is_some_and(|current| current.auth_token != selection.auth_token)
             {
                 // Renew the socket without throwing away this Mac's open chats and drafts.
@@ -371,7 +371,7 @@ impl App {
     /// `+ Add Server`: host this project, or join (`beginServer`).
     pub fn open_server_form(&mut self) {
         let directory = if self.server.remote() { crate::startup::home() } else { self.cwd.clone() };
-        self.form = Some(Form::server(Draft { host: !self.mobile, directory, ..Draft::default() }));
+        self.form = Some(Form::server(Draft { host: !self.chat_first, directory, ..Draft::default() }));
     }
 
     pub fn open_edit_server(&mut self, id: &str) {

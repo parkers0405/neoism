@@ -5,6 +5,7 @@ on:
       - '**/*.rs'
       - '**/Cargo.toml'
       - '**/Cargo.lock'
+      - 'rune/**'
       - 'neoism-frontend/gpuix/**'
       - 'neoism-agent/sdk/typescript/**'
       - '.github/workflows/test.yml'
@@ -43,5 +44,25 @@ jobs:
       - run: bash scripts/blaze.sh check --locked --workspace --all-targets
       - name: Guard the frontend boundary
         run: bash scripts/check-frontend-deps.sh
-  frontend:
+  rune:
+    name: Rune frontend
+    runs-on: ubuntu-24.04
+    env:
+      NEOISM_CHAT_FIRST_DEFAULT: '1'
+      NEOISM_RUNE_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install the pinned Rune toolchain
+        working-directory: rune/app
+        run: rustup show active-toolchain && rustup which rustc
+      - name: Install native app dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libfontconfig1-dev libfreetype-dev libgbm-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev libwayland-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers
+      - name: Run the app test suite
+        run: bash rune/app/build.sh test --locked --bin neoism-rune -- --test-threads=1
+  gpuix-compatibility:
+    name: Legacy GPUiX compatibility
     uses: ./.github/workflows/build-stack.yml

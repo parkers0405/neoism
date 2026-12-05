@@ -1,30 +1,34 @@
 # Neoism Rune frontend
 
-Branch `rune-frontend` replaces the GPUiX frontend (`neoism-frontend/gpuix`: Solid/TypeScript over GPUI) and the
-Sugarloaf-era painter it carries (`neoism-ui` display lists shipped through JSON into GPUiX `<canvas>`) with a
-single native Rust app built on [Rune](https://github.com/anomalyco/rune). Everything is drawn with Rune elements;
-nothing is painted by `neoism-ui`/Sugarloaf and no JavaScript runs.
+The native frontend is a single Rust app built on [Rune](https://github.com/anomalyco/rune). Both layouts are drawn with Rune elements; neither uses the GPUiX JavaScript renderer or the Sugarloaf display bridge. The old GPUiX frontend still lives in `neoism-frontend/gpuix` for compatibility and historical reference.
 
 The backend does not change. The app is a client of the workspace daemon (`neoism-workspace-daemon`) and speaks the
 typed wire protocol in `neoism-protocol`. Daemon, agent server, PTYs, LSP, git and storage stay where they are.
 
-**Goal: look and behave exactly like the current app.** `reference/` holds screenshots of the shipping GPUiX build
-(v0.7.148, 1252x674 logical at scale 2, `pastel_dark`). Match structure, spacing, colors, fonts and motion; when in
-doubt, open the current app next to the Rune build and compare.
+`reference/` holds full-workspace screenshots from the earlier GPUiX build (v0.7.148, 1252x674 logical at scale 2, `pastel_dark`). Use them for full-workspace visual parity. The responsive chat-first layout has its own headless preview scenes.
 
 ## Layout
 
 ```
 rune/
-  README.md        this plan, the look and behavior spec
-  reference/       screenshots of the current app (source of truth for looks)
+  README.md        architecture, development, and visual reference
+  reference/       historical full-workspace visual baseline
   app/             the Rune app crate (`neoism-rune`), its own Cargo workspace
+    src/
+      main.rs                 launch selection and shared runtime
+      app.rs                  shared application state
+      shells/chat_first/      responsive desktop and phone shell
+      shells/full_workspace.rs  IDE-style workspace shell
+      ui/                     shared widgets, theme, and rendering helpers
+      agent/, editor/, tree/   features reused across shells
+      workspace.rs, daemon.rs workspace state and daemon transport, not a layout
 ```
 
-`rune/app` is deliberately outside the root Cargo workspace: Rune pins Rust 1.99.1 and its own dependency graph,
-and the existing services must keep building unchanged until the cutover.
+`rune/app` has its own Cargo workspace because Rune pins a separate Rust toolchain and dependency graph. The repository root builds the existing services.
 
-## Steps
+Set `NEOISM_CHAT_FIRST=1` to open chat-first or `NEOISM_WORKSPACE_UI=1` to open the full workspace in a chat-first build. `NEOISM_MOBILE` is still accepted as a compatibility alias for chat-first. iOS always uses chat-first. Do not rename legacy preference files, scene IDs, or element keys just to match the source layout.
+
+## Original migration plan
 
 1. **Reference capture** (done) - screenshots below, scroll/animation constants in [Motion](#motion).
 2. **Skeleton** - `rune/app` window with the chrome: activity rail, workspace tab row, pane tab row, status line,
@@ -106,7 +110,7 @@ video so agents can read the motion without playing it. Extract any frame with
 - **Fonts**: UI and code in the configured family (`~/.config/neoism/config.json`, default Geist Mono 15);
   icons from Cascadia Code NF (`neoism-paint/src/font/resources/CascadiaCode`); "Pinned", "Recent", "Crafting"
   and the wordmark style use Press Start 2P (`neoism-paint/src/font/resources/PressStart2P`).
-  Chat prose, user bubbles and composer input deliberately use a proportional sans at regular weight, with bold Markdown headings/emphasis. Its default is the platform's own interface font, as t3code's is (`ui/fonts.rs` `CHAT`: San Francisco, named `System Font`, on macOS; Segoe UI on Windows), and every choice falls back to Geist Sans, which is also the default on Linux. The existing licensed variable font in `neoism-paint/src/font/resources/Geist` is embedded in the app, without a runtime download. Chat-only styles live in `app/src/agent/typography.rs`; inline/fenced code, editor, terminals, tool grids, tables and composer chips retain their monospaced styles and metrics.
+  Chat prose, user bubbles and composer input deliberately use a proportional sans at regular weight, with bold Markdown headings/emphasis. Its default is the platform's own interface font, as t3code's is (`ui/fonts.rs` `CHAT`: San Francisco, named `System Font`, on macOS; Segoe UI on Windows), and every choice falls back to Geist Sans, which is also the default on Linux. The app embeds the repository's checked-in [Geist Sans variable font](../neoism-agent/sdk/typescript/packages/gui/scripts/assets/geist/README.md) (SIL OFL 1.1), without a runtime download. Chat-only styles live in `app/src/agent/typography.rs`; inline/fenced code, editor, terminals, tool grids, tables and composer chips retain their monospaced styles and metrics.
   Settings > Appearance separates **Chat font family** (`appearance.chat-font-family`, default the platform interface font; the daemon's schema still says `Geist` and Rune overrides it) from **Monospace font family** (`appearance.fonts.family`, default `Geist Mono` in Rune). Both offer bundled and installed families, apply without restarting, and persist through the daemon. Chat changes leave code and fixed-width UI alone; monospace changes update those surfaces and their editor/terminal cell widths. Icon and pixel-art fonts stay fixed.
 - **Chrome**: 55 px activity rail of drawn line icons (`ui/feather.rs`: files, notes, agent, servers with green
   dot, settings); workspace tab row (folder icon + name, close, `+`); pane tab row (icon, title, close, `+`,

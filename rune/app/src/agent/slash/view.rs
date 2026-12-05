@@ -118,7 +118,7 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
         .transition(composer_transition(s))
         .clip_rounded(RADIUS * s)
         .on_press(|_: &mut App| {})
-        .preserve_focus_on_press(app.mobile).on_drag(drag_rows(ROW_H * s))
+        .preserve_focus_on_press(app.chat_first).on_drag(drag_rows(ROW_H * s))
         .on_wheel(move |a: &mut App, e: WheelEvent, tx: &mut Tx| {
             // Notches step a row each; trackpad distance adds up to whole rows. Either way the
             // window slides on the list spring.
@@ -284,7 +284,7 @@ fn drag_rows(row_h: f32) -> impl Fn(&mut App, &mut rune::Drag, &mut Tx) + 'stati
         let Some(picker) = a.composer.picker.as_mut() else { return };
         if d.phase == rune::Phase::Down { d.data = 0.0; picker.dragged = false; return; }
         if d.dy.abs() > 4.0 { picker.dragged = true; }
-        if a.mobile && d.phase == rune::Phase::Up && !d.cancelled() && picker.dragged {
+        if a.chat_first && d.phase == rune::Phase::Up && !d.cancelled() && picker.dragged {
             tx.blur();
         }
         let steps = ((d.dy - d.data) / row_h.max(1.0)).trunc();
@@ -313,7 +313,7 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
     let (p, s) = (app.pal, app.ty.scale());
     // Opened out, the card is a modal in the middle of the window with room for more models.
     let modal = app.composer.card_modal;
-    let footer_h = if app.mobile { (58.0 * s).max(50.0) } else { 0.0 };
+    let footer_h = if app.chat_first { (58.0 * s).max(50.0) } else { 0.0 };
     let [cx, cy, cw, _] = if modal {
         let width = app.window[0] - safe_left - safe_right;
         let w = (820.0 * s).min((width - 48.0).max(1.0));
@@ -323,21 +323,21 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
     let usable_bottom = app.window[1] - safe_bottom - 12.0;
     let anchored_bottom = (cy - 6.0 * s).min(usable_bottom);
     // A centered New Chat composer can leave almost no room above it when the keyboard is up.
-    let bottom = if app.mobile && !modal && anchored_bottom - top < SEARCH_H * s + footer_h + 3.0 * MODEL_H * s {
+    let bottom = if app.chat_first && !modal && anchored_bottom - top < SEARCH_H * s + footer_h + 3.0 * MODEL_H * s {
         usable_bottom
     } else { anchored_bottom };
     let list_space = bottom - top - SEARCH_H * s - footer_h;
-    let fit = ((if app.mobile { list_space - 8.0 * s } else { cy - top - 6.0 * s - SEARCH_H * s }) / (MODEL_H * s)).floor().max(2.0) as usize;
+    let fit = ((if app.chat_first { list_space - 8.0 * s } else { cy - top - 6.0 * s - SEARCH_H * s }) / (MODEL_H * s)).floor().max(2.0) as usize;
     let visible = fit.min(if modal { 11 } else { 7 });
     let list_h = visible as f32 * MODEL_H * s + 8.0 * s;
-    let list_h = if app.mobile { list_h.min(list_space.max(0.0)) } else { list_h };
-    picker.limit.set(if app.mobile { ((list_h - 8.0 * s) / (MODEL_H * s)).floor().max(1.0) as usize } else { visible });
+    let list_h = if app.chat_first { list_h.min(list_space.max(0.0)) } else { list_h };
+    picker.limit.set(if app.chat_first { ((list_h - 8.0 * s) / (MODEL_H * s)).floor().max(1.0) as usize } else { visible });
     let body_h = SEARCH_H * s + list_h;
     let height = body_h + footer_h;
     let favorites = app.favorite_models();
-    let y = if app.mobile && modal { (top + (bottom - top - height) / 2.0).max(top) }
+    let y = if app.chat_first && modal { (top + (bottom - top - height) / 2.0).max(top) }
         else if modal { ((app.window[1] - height) / 2.0).max(top) }
-        else if app.mobile { (bottom - height).max(top) }
+        else if app.chat_first { (bottom - height).max(top) }
         else { (cy - height - 6.0 * s).max(top) };
     let glyph = |g: &'static str, size: f32, color: u32| text(g).font(TextStyle::new(size * s, 400.0).family(NERD)).color(rgb(color));
 
@@ -371,18 +371,18 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
             .scroll(rune::ScrollSpec { stick_bottom: false }).blur_after_touch_scroll().child(strip))
         .child(super::subagent_models::rail_actions(app, false));
 
-    let side_w = if app.mobile { 0.0 } else { (SIDE * s).min(cw * 0.34) };
+    let side_w = if app.chat_first { 0.0 } else { (SIDE * s).min(cw * 0.34) };
     let list_w = (cw - STRIP * s - side_w).max(1.0);
-    let close_w = if app.mobile { 32.0 * s } else { 0.0 };
+    let close_w = if app.chat_first { 32.0 * s } else { 0.0 };
     let expand_w = close_w;
     let search = el().key("picker-header").w(list_w).h(SEARCH_H * s).min_h(SEARCH_H * s).instant_changes()
         .child(glyph(crate::ui::theme::glyph::SEARCH_LINE, 14.0, p.muted).absolute(16.0 * s, 15.0 * s))
         .child(query_row(app, picker, (list_w - 60.0 * s - close_w - expand_w).max(1.0)).absolute(40.0 * s, 13.0 * s))
-        .child_if(app.mobile, || el().key("model-card-expand").role("button").label(if modal { "Collapse model selector" } else { "Expand model selector" })
+        .child_if(app.chat_first, || el().key("model-card-expand").role("button").label(if modal { "Collapse model selector" } else { "Expand model selector" })
             .w(expand_w).h(SEARCH_H * s).center().absolute(list_w - close_w - expand_w, 0.0)
             .child(glyph(if modal { "\u{f0615}" } else { "\u{f0616}" }, 14.0, p.dim))
             .on_press_tx(App::toggle_picker_modal))
-        .child_if(app.mobile, || el().key("model-card-close").label("Close model selector")
+        .child_if(app.chat_first, || el().key("model-card-close").label("Close model selector")
             .w(close_w).h(SEARCH_H * s).center().absolute(list_w - close_w, 0.0)
             .child(glyph("\u{f0156}", 15.0, p.dim)).on_press(|a: &mut App| a.close_prompt_picker()))
         .child(el().w(list_w - 28.0 * s).h(1.5 * s).fill(rgb(p.blue).alpha(0.75)).absolute(14.0 * s, SEARCH_H * s - 2.0 * s));
@@ -424,7 +424,7 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
             .child(el().w(22.0 * s).h(22.0 * s).radius(6.0 * s).center().hover(rgb(p.red).alpha(0.15)).child(text("\u{f0156}").font(rune::tok::TextStyle::new(14.0 * s, 400.0).family(crate::ui::theme::NERD)).color(rgb(p.red))).key("model-card-close").on_press(|a: &mut App| a.close_prompt_picker())))
         .child(el().h(1.0).mx(8.0 * s).mb(6.0 * s).fill(rgb(p.fg).alpha(0.08)));
     let mut options = rune::col().w_full();
-    let footer = app.mobile.then(|| {
+    let footer = app.chat_first.then(|| {
         let selected = levels.iter().position(|level| level.current).unwrap_or(0);
         let label = levels.get(selected).filter(|_| levels.len() > 1).map(|level| thinking_label(&level.title))
             .unwrap_or_else(|| "Unavailable".into());
@@ -476,7 +476,7 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
         .on_drag(swallow_drag)
         .on_wheel(|_: &mut App, _, tx: &mut Tx| { tx.live_only(); true })
         .child(rune::row().w(cw).h(body_h).child(strip).child(rune::col().w(list_w).h(body_h).child(search).child(list))
-            .child_if(!app.mobile, || side))
+            .child_if(!app.chat_first, || side))
         .children(footer);
     let scrim = el().key("prompt-picker-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(if modal { Color::BLACK.alpha(0.4) } else { Color::TRANSPARENT })
@@ -517,12 +517,12 @@ fn model_row(app: &App, index: usize, width: f32, favorites: &[String]) -> El {
     let selected = index == picker.selected;
     let provider = row.value.split_once('/').map(|(provider, _)| provider).unwrap_or_default();
     // Leave the title room up to the trailing controls, not a fixed desktop-sized gutter.
-    let title_right = if app.mobile { if row.current { 72.0 } else { 48.0 } } else { 146.0 };
+    let title_right = if app.chat_first { if row.current { 72.0 } else { 48.0 } } else { 146.0 };
     let mut item = item.child_if(selected, || el().key("picker-highlight").w(width - 16.0 * s).h((MODEL_H - 4.0) * s)
         .radius(8.0 * s).fill(rgb(p.fg).alpha(0.07)).absolute(8.0 * s, 2.0 * s))
         .child(model_mark(app, provider, &row.section, 16.0).absolute(18.0 * s, (MODEL_H - 16.0) * 0.5 * s))
         .child(text(row.title.clone()).font(sans(14.0 * s, 500.0)).color(rgb(p.fg)).truncate()
-            .max_w(if app.mobile { (width - (44.0 + title_right) * s).max(1.0) } else { (width - 190.0 * s).max(60.0) })
+            .max_w(if app.chat_first { (width - (44.0 + title_right) * s).max(1.0) } else { (width - 190.0 * s).max(60.0) })
             .absolute(44.0 * s, 10.0 * s));
     if row.current {
         item = item.child(glyph(crate::ui::theme::glyph::CHECK, 12.0, p.dim).absolute(width - 66.0 * s, 13.0 * s));
@@ -572,7 +572,7 @@ pub(super) fn query_row(app: &App, picker: &Picker, width: f32) -> El {
         })
         .on_input_key(|a: &mut App, e: &rune::KeyEvent, tx: &mut Tx| a.picker_key(e, tx))
         .on_submit(|a: &mut App, tx: &mut Tx| a.accept_picker_row(None, tx));
-    if app.mobile && picker.kind == Kind::Model { input = input.single_line(); }
+    if app.chat_first && picker.kind == Kind::Model { input = input.single_line(); }
     if picker.kind == Kind::ConnectSecret { input = input.secure(); }
     input
 }

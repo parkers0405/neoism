@@ -1,0 +1,247 @@
+//! Window launch and headless preview scenes.
+
+#[cfg(target_os = "ios")]
+use super::native_header;
+use super::{
+    navigation::{new_chat, on_key, open_history, open_settings},
+    pairing::preview_system,
+    preferences::{DEFAULT_FONT_SIZE, DesktopChrome, theme_path, zoom_path},
+    view::root,
+};
+use crate::app::{App, Sidebar};
+use rune::AppSpec;
+
+const WINDOW_SIZE: (f32, f32) = if cfg!(target_os = "ios") { (390.0, 844.0) } else { (1252.0, 674.0) };
+
+pub fn run() {
+    if cfg!(target_os = "ios") { rune::set_app_id("ai.neoism.mobile"); } else {
+        let app_id = std::env::var("NEOISM_RUNE_APP_ID").unwrap_or_else(|_| "ai.neoism.rune".into());
+        rune::set_app_id(Box::leak(app_id.into_boxed_str()));
+    }
+    let spec = AppSpec {
+        min_size: Some((300.0, 360.0)),
+        fonts: crate::FONTS,
+        families: (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO),
+        setup: Some(crate::setup),
+        poll: Some(|app, clock, tx| {
+            #[cfg(target_os = "ios")]
+            let header = native_header::poll(app);
+            #[cfg(not(target_os = "ios"))]
+            let header = false;
+            crate::poll(app, clock, tx) | header
+        }),
+        on_key: Some(on_key),
+        scenes: &[
+            ("welcome", |_| {}),
+            ("composer-zoom", |app| { app.ty.size = 32.0; app.tabs[0].draft.focused = true; }),
+            ("composer-zoom-chat", |app| { fixture(app); app.ty.size = 40.0; app.tabs[app.active].draft.focused = true; }),
+            ("pair", |app| app.mobile_pairing.gate = true),
+            ("pair-add", |app| { fixture(app); open_history(app); app.mobile_pairing.adding = true; }),
+            ("splash-replay", |app| { app.replay_empty_wordmark(); }),
+            ("settings", |app| { fixture(app); open_history(app); open_settings(app); }),
+            ("layout-settings", |app| { open_settings(app); app.settings.as_mut().unwrap().category = crate::settings::Category::Layout; }),
+            ("layout-chat-width", |app| {
+                open_settings(app);
+                if let Some(settings) = &mut app.settings {
+                    settings.category = crate::settings::Category::Layout;
+                    settings.chrome_dropdown = Some(crate::settings::LayoutDropdown::ChatWidth);
+                }
+            }),
+            ("chat-padding", |app| { fixture(app); app.chat_chrome.chat_width_percent = Some(85); }),
+            ("themes", |app| { fixture(app); open_history(app); open_settings(app); app.settings.as_mut().unwrap().category = crate::settings::Category::Themes; }),
+            ("backgrounds", |app| { fixture(app); open_history(app); open_settings(app); app.settings.as_mut().unwrap().category = crate::settings::Category::Backgrounds; }),
+            ("composer-menu", |app| { fixture(app); app.mobile_composer_menu = true; }),
+            ("chat", fixture),
+            ("chat-title-hidden", |app| {
+                fixture(app);
+                app.chat_chrome.content_tabs = true;
+                app.chat_chrome.hide_chat_title = true;
+            }),
+            ("desktop-git-review", |app| {
+                fixture(app);
+                open_history(app);
+                app.chat_chrome.status_bar = true;
+                crate::git::fixture(app, true);
+            }),
+            ("desktop-presence", |app| {
+                use neoism_protocol::crdt::{CrdtCursorPosition, CrdtPeerPresence, CrdtPresenceColor};
+                fixture(app);
+                app.sidebar = Some(Sidebar::Files);
+                app.apply_dir_listing("", &serde_json::json!([{"name":"shared.rs","is_dir":false}]));
+                app.open_file("shared.rs", None);
+                app.apply_opened_file("shared.rs", b"fn main() {\n    let shared = true;\n}\n");
+                app.collab.stage(vec![CrdtPeerPresence {
+                    buffer_id: App::buffer_id(&format!("{}/shared.rs", app.cwd.trim_end_matches('/'))),
+                    peer_id: "ada@scene".into(), display_name: "Ada".into(), client_os: None,
+                    color: CrdtPresenceColor { r: 97, g: 175, b: 239 },
+                    cursor: CrdtCursorPosition { line: 1, column: 8, offset: None }, selection: None,
+                    insert: true, rainbow: false, updated_at_ms: 0,
+                }]);
+            }),
+            ("workspace-phone-share", |app| {
+                fixture(app);
+                let invite = include_str!("../../../fixtures/device-v2-qr.txt").trim();
+                app.modal = Some(crate::ui::phone_share::ready(app, invite.into()));
+            }),
+            ("chat-tabs", |app| {
+                fixture(app);
+                open_history(app);
+                app.chat_chrome.workspace_tabs = true;
+                app.chat_chrome.content_tabs = true;
+            }),
+            ("chat-tab-navigation", |app| {
+                fixture(app);
+                open_history(app);
+                app.chat_chrome.content_tabs = false;
+                app.chat_chrome.workspace_tabs = false;
+            }),
+            ("chat-tab-reorder", |app| {
+                fixture(app);
+                app.open_workspace(crate::workspace::Opening { id: "preview-second".into(), title: "Second project".into(), cwd: "/projects/second".into(), target: None, link: Default::default() });
+                app.select_workspace(0);
+                open_history(app);
+                app.chat_chrome.workspace_tabs = true;
+                app.chat_chrome.content_tabs = true;
+            }),
+            ("themed-chrome", |app| {
+                fixture(app);
+                app.pal = crate::ui::theme::palette("tokyo_night");
+                app.chat_chrome.workspace_tabs = true;
+                app.chat_chrome.content_tabs = true;
+            }),
+            ("workspace-picker", |app| {
+                fixture(app);
+                app.cwd = env!("CARGO_MANIFEST_DIR").into();
+                app.chat_chrome.workspace_tabs = true;
+                new_chat(app);
+            }),
+            ("vi-settings", |app| {
+                fixture(app);
+                open_settings(app);
+                app.settings.as_mut().unwrap().category = crate::settings::Category::Vi;
+            }),
+            ("top-chrome-settings", |app| {
+                fixture(app);
+                open_settings(app);
+            }),
+            ("chat-wallpaper", |app| {
+                fixture(app);
+                app.pal = crate::ui::theme::palette("neoism_light");
+                app.chat_chrome.content_tabs = true;
+                open_history(app);
+                let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../neoism-frontend/shared/assets/illuminated/public-domain/reusable-art/A.jpeg");
+                app.reload_wallpaper_from(Some(serde_json::json!({"ui": {"window": {"background-image": {"path": path, "opacity": 0.6}}}})));
+            }),
+            ("editor-scroll", |app| {
+                if cfg!(target_os = "ios") { return; }
+                fixture(app);
+                app.set_editor_vi(true);
+                app.chat_chrome.content_tabs = true;
+                app.chat_chrome.workspace_tabs = true;
+                app.apply_dir_listing("", &serde_json::json!([
+                    {"name": "src", "is_dir": true}, {"name": "Cargo.toml", "is_dir": false}, {"name": "README.md", "is_dir": false}
+                ]));
+                app.open_link("src/scroll.rs:20");
+                let source: String = (1..=120).map(|n| format!("let row_{n:03} = {n};\n")).collect();
+                app.apply_opened_file("src/scroll.rs", source.as_bytes());
+            }),
+            ("editor-markdown", |app| {
+                fixture(app);
+                app.open_file("example.md", None);
+                app.apply_opened_file("example.md", b"# Markdown heading\n\n- [x] Use the shared renderer\n\nA **bold** word and a [link](https://example.com).\n");
+            }),
+            ("queued", |app| {
+                fixture(app);
+                app.apply_agent(neoism_protocol::agent::AgentServerMessage::CatalogActivity { session_id: "mobile-preview".into(), activity: "running".into() });
+                app.apply_agent(neoism_protocol::agent::AgentServerMessage::QueueUpdate {
+                    session_id: "mobile-preview".into(), count: 2, preview: None, started_at: None,
+                });
+            }),
+            ("history", |app| { fixture(app); open_history(app); }),
+            ("history-menu", |app| { fixture(app); open_history(app); app.open_chat_context("preview-history-3", [100.0, 280.0]); }),
+            ("links", |app| { fixture(app); app.load_fixture("mobile-links", "Website links", r#"[{"id":"links","kind":"Assistant","role":"Assistant","text":"Open [Example](https://example.com) in the in-app browser."}]"#); }),
+            ("models", |app| app.open_selection(crate::agent::slash::Kind::Model)),
+            ("systems", |app| { fixture(app); open_history(app); preview_system(app); }),
+            ("crafting", |app| {
+                fixture(app);
+                app.apply_agent(neoism_protocol::agent::AgentServerMessage::CatalogActivity { session_id: "mobile-preview".into(), activity: "running".into() });
+            }),
+        ],
+        ..AppSpec::new("Neoism", WINDOW_SIZE, init, root)
+    };
+    let app = rune::App::new(spec);
+    #[cfg(target_os = "ios")]
+    let app = app.on_window(native_header::attach);
+    #[cfg(target_os = "macos")]
+    let app = {
+        use crate::palette::commands::Action;
+        use rune::MenuItem;
+        // AppKit handles Command key equivalents before sending keys to the focused view.
+        app.titlebar(rune::Titlebar::new(44.0))
+            .on_window(crate::glass_cursor::attach)
+            .menu_item(MenuItem::new("Zoom In", |a: &mut App, tx| a.run_action(Action::IncreaseFontSize, tx))
+                .menu("View").key_equivalent("cmd+=".parse().unwrap()))
+            .menu_item(MenuItem::new("Zoom In (+)", |a: &mut App, tx| a.run_action(Action::IncreaseFontSize, tx))
+                .menu("View").key_equivalent("cmd+shift+=".parse().unwrap()))
+            .menu_item(MenuItem::new("Zoom Out", |a: &mut App, tx| a.run_action(Action::DecreaseFontSize, tx))
+                .menu("View").key_equivalent("cmd+-".parse().unwrap()))
+            .menu_item(MenuItem::new("Reset Zoom", |a: &mut App, tx| a.run_action(Action::ResetFontSize, tx))
+                .menu("View").key_equivalent("cmd+0".parse().unwrap()))
+    };
+    app
+        .on_close(|app, _| app.close_window_resources())
+        .on_quit(|app, _| app.close_window_resources())
+        .run();
+    crate::workspace::finish_window_cleanup();
+}
+
+fn init() -> App {
+    let directory = std::env::current_dir().map(|path| path.display().to_string()).unwrap_or_default();
+    let mut app = App::new_surface(directory, true);
+    if !cfg!(target_os = "ios") {
+        let name = crate::startup::hostname();
+        let short_name = name.split('.').next().filter(|name| !name.is_empty());
+        app.mobile_pairing.local_name = Some(short_name.unwrap_or("This computer").to_owned());
+        app.chat_chrome = DesktopChrome::load();
+    }
+    if !app.uses_shared_desktop_settings() {
+        app.load_mobile_background();
+        if let Ok(theme) = std::fs::read_to_string(theme_path()) {
+            if let Some(theme) = crate::ui::theme::PALETTES.iter().find(|p| p.name == theme.trim()) { app.pal = theme; }
+        }
+        app.ty.size = std::fs::read_to_string(zoom_path()).ok()
+            .and_then(|text| text.trim().parse::<f32>().ok())
+            .filter(|size| (8.0..=40.0).contains(size))
+            .unwrap_or(DEFAULT_FONT_SIZE);
+        app.ty.weight = 450.0;
+    }
+    app.window = [WINDOW_SIZE.0, WINDOW_SIZE.1];
+    app.focused_view = true;
+    app.conv_all = true;
+    app.tabs[0].draft.focused = false;
+    app
+}
+
+pub(super) fn fixture(app: &mut App) {
+    app.cwd = "/projects/neoism".into();
+    app.workspace_name = "neoism".into();
+    for (id, title, directory) in [
+        ("preview-history-3", "Review the release notes", "/projects/neoism"),
+        ("preview-history-2", "Map the agent event flow", "/projects/neoism"),
+        ("preview-history-1", "Plan the next release", "/projects/studio"),
+    ] {
+        app.cwd = directory.into();
+        app.load_fixture(id, title, "[]");
+    }
+    app.cwd = "/projects/neoism".into();
+    app.load_fixture("mobile-preview", "A calmer onboarding", r#"[
+        {"id":"prompt","kind":"User","role":"User","text":"How could we make onboarding feel lighter?"},
+        {"id":"answer","kind":"Assistant","role":"Assistant","text":"Start with one action: **open a workspace**. Show the rest when it is useful.\n\n- Keep the first screen quiet.\n- Explain what the agent can do in context.\n- Make every setup step skippable."}
+    ]"#);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    for (index, thread) in app.threads.iter_mut().enumerate() {
+        thread.updated_at = now.saturating_sub((index as u64 + 1) * 3_600_000);
+    }
+    app.threads.iter_mut().find(|thread| thread.session_id == "preview-history-3").unwrap().pinned = true;
+    app.tabs[app.active].draft.focused = false;
+}

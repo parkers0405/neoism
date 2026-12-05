@@ -82,12 +82,12 @@ pub enum Focus {
 
 
 pub struct App {
-    pub(crate) mobile: bool,
-    pub(crate) chat_chrome: crate::mobile::DesktopChrome,
+    pub(crate) chat_first: bool,
+    pub(crate) chat_chrome: crate::shells::chat_first::DesktopChrome,
     pub(crate) chat_sidebar_last: Sidebar,
     pub(crate) editor_vi: bool,
     pub(crate) mobile_composer_menu: bool,
-    pub(crate) mobile_pairing: crate::mobile::Pairing,
+    pub(crate) mobile_pairing: crate::shells::chat_first::Pairing,
     pub(crate) device_invite: Option<crate::ui::phone_share::PendingInvite>,
     pub(crate) pairing_copy: Option<rune::SecretCopy>,
     pub(crate) pairing_copied_until: Option<std::time::Instant>,
@@ -122,7 +122,7 @@ pub struct App {
     pub settle_pending: bool,
     /// Keeps Rune drawing every vblank while the app steps a motion itself (a wheel glide, a
     /// trackpad coast, the cursor trail), so `poll` steps it once a frame.
-    pub heartbeat: crate::ui::chrome::Heartbeat,
+    pub heartbeat: crate::shells::full_workspace::Heartbeat,
     /// The question-rail tick under the pointer: (conversation, tick).
     pub question_hover: Option<(String, usize)>,
     /// The status line's mode pill transition (scramble and colour cross-fade).
@@ -327,6 +327,7 @@ pub struct App {
     pub connection: Connection,
     pub pal: &'static Palette,
     pub ty: Type,
+    pub(crate) desktop_zoom: Option<f32>,
     pub workspace_name: String,
     pub cwd: String,
     pub threads: Vec<ThreadSummary>,
@@ -387,8 +388,9 @@ impl App {
         Self::new_surface(cwd, false)
     }
 
-    pub(crate) fn new_surface(cwd: String, mobile: bool) -> App {
+    pub(crate) fn new_surface(cwd: String, chat_first: bool) -> App {
         let config = crate::config::load();
+        let desktop_zoom = if cfg!(target_os = "ios") { None } else { crate::config::desktop_zoom() };
         let mut wordmark = Wordmark::default();
         wordmark.fire_enabled = config.wordmark_fire;
         let mut cursor = crate::ui::cursor::Cursor::default();
@@ -397,7 +399,7 @@ impl App {
         let workspace_name = std::path::Path::new(&cwd).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("~".into());
         let local_name = crate::ui::orb::local_display_name(config.display_name.as_deref());
         let mut app = App {
-            mobile,
+            chat_first,
             chat_chrome: Default::default(),
             chat_sidebar_last: Sidebar::Conversations,
             editor_vi: config.editor_vi,
@@ -429,7 +431,8 @@ impl App {
             images: None,
             connection: Connection::Connecting,
             pal: palette(&config.theme),
-            ty: Type { size: config.font_size, weight: config.font_weight, code_family: crate::ui::fonts::code_family(&config.font_families.1) },
+            ty: Type { size: desktop_zoom.unwrap_or(config.font_size), weight: config.font_weight, code_family: crate::ui::fonts::code_family(&config.font_families.1) },
+            desktop_zoom,
             font_families: config.font_families,
             turn_at_top: config.turn_at_top,
             work_dots: rune::LiveText::new(""), work_ink: rune::Live::new(rune::Color::WHITE),
@@ -544,7 +547,7 @@ impl App {
             terminals: HashMap::new(),
             pending_pty: Default::default(),
         };
-        app.open_tab(if mobile { TabKind::Agent { session: None } } else { TabKind::Home });
+        app.open_tab(if chat_first { TabKind::Agent { session: None } } else { TabKind::Home });
         app.workspaces.push(crate::workspace::Entry { id: app.workspace_id.clone(), title: app.workspace_name.clone(), server: None, state: None });
         app
     }

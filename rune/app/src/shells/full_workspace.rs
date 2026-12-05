@@ -1,17 +1,14 @@
-//! The window chrome around every surface, and the root view. Geometry follows
+//! The full workspace layout: activity rail, tabs, and pane composition. Geometry follows
 //! `rune/reference/` at the reference window (1252x674 logical): 55.5 pt activity rail, two
 //! 30 pt tab rows (workspaces here, pane tabs in `panes`), 23.5 pt status line.
 
-use super::feather::Icon;
-use super::theme::{glyph, rgb};
-use super::{ChildIf, icon};
+use crate::ui::{self, ChildIf, feather::Icon, theme::rgb};
 use crate::agent;
 use crate::app::{App, Sidebar};
-use crate::tabs::TabKind;
+use crate::ui::window_cursor::{cursor_quad, track_caret};
 use rune::{Cx, El, col, el, row, text};
 
 pub const RAIL_W: f32 = 55.5;
-pub const TAB_ROW_H: f32 = 30.0;
 pub const SIDEBAR_W: f32 = 350.0;
 /// The band the app draws for the window's own controls where it replaces the system title
 /// bar: the macOS traffic lights at its leading end, the Windows caption buttons at its trailing.
@@ -24,9 +21,9 @@ pub fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child(rail(app))
         .child_if(app.sidebar.is_some(), || sidebar(app))
         .child(col().grow(1.0).shrink().h_full()
-            .child(workspace_tabs(app, top_chrome.is_none()))
+            .child(ui::workspace_tabs::view(app, top_chrome.is_none()))
             .child(crate::panes::view(app, cx)))
-        .child_if(app.git_panel.open, || super::sidebar::view(app, "git", crate::git::view(app), crate::git::WIDTH * app.ty.scale(), 180.0, super::sidebar::chrome_max(app), true));
+        .child_if(app.git_panel.open, || ui::sidebar::view(app, "git", crate::git::view(app), crate::git::WIDTH * app.ty.scale(), 180.0, ui::sidebar::chrome_max(app), true));
     track_caret(app, cx);
     let shell = col().key("app-shell").w_full().h_full().fill(rgb(p.bg))
         .on_layout(|a: &mut App, [_, _, w, h]: [f32; 4]| a.window = [w, h]);
@@ -36,11 +33,11 @@ pub fn root(app: &App, cx: &mut Cx<App>) -> El {
         shell.on_paste(|a: &mut App, text, _| a.paste_content(text))
     };
     shell
-        .child(super::wallpaper::view(app))
+        .child(ui::wallpaper::view(app))
         .children(top_chrome)
         .child(body)
-        .child(super::status::view(app))
-        .child(super::tab_drag::overlay(app))
+        .child(ui::status::view(app))
+        .child(ui::tab_drag::overlay(app))
         .child(crate::goal_celebration::view(app))
         .child(crate::connection_celebration::view(app))
         // The cursor sits with what it marks: on a tab, a tree row or a caret it goes under the
@@ -57,34 +54,17 @@ pub fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(app.browser.is_some(), || crate::browser::view::view(app))
         .child_if(app.form.is_some(), || crate::servers::form::view(app))
         .child_if(app.workflows.is_some(), || crate::workflows::view(app))
-        .child_if(app.modal.is_some(), || super::modal::view(app))
-        .child_if(app.menu.is_some(), || super::menu::view(app))
+        .child_if(app.modal.is_some(), || ui::modal::view(app))
+        .child_if(app.menu.is_some(), || ui::menu::view(app))
         .child_if(app.tree_dnd.is_some(), || crate::tree::drag::ghost(app))
-        .child_if(app.context.is_some(), || super::context::menu_view(app))
-        .child_if(app.prompt.is_some(), || super::context::prompt_view(app))
+        .child_if(app.context.is_some(), || ui::context::menu_view(app))
+        .child_if(app.prompt.is_some(), || ui::context::prompt_view(app))
         .child_if(app.settings.is_some(), || crate::settings::view(app))
         .child_if(app.server.progress().is_some(), || crate::servers::flow::progress_view(app))
         .child_if(app.cursor.placed() && !app.cursor.native_glass && cursor_in_overlay(app), || cursor_quad(app))
         .child(app.heartbeat.view())
 }
 
-/// Report the focused field's caret line (and its font) so `poll` can trail the block to it.
-pub(crate) fn track_caret(app: &App, cx: &mut Cx<App>) {
-    let line = cx.caret("app-shell");
-    let font = if app.picker.is_some() {
-        app.ty.sized(14.0).size
-    } else {
-        match app.active_tab().kind {
-            TabKind::Agent { .. } => app.ty.chat_composer().size,
-            TabKind::Home | TabKind::Terminal | TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Database { .. } | TabKind::GitDiff => app.ty.small().size,
-        }
-    };
-    app.cursor.caret_font.set(font);
-    if app.cursor.caret_line.get() != line {
-        app.cursor.caret_line.set(line);
-        if let Some(wake) = &app.waker { wake(); }
-    }
-}
 
 /// Whether the cursor marks a row inside an overlay (the palette, finder, a menu, settings, the
 /// project menu): then it's drawn over them; otherwise under every popup.
@@ -175,40 +155,6 @@ fn glass_cursor_stays_enabled_for_composer_pickers() {
     }
 }
 
-/// The trailing cursor in the accent colour.
-pub(crate) fn cursor_quad(app: &App) -> El {
-    let quad = app.cursor.trail.quad();
-    let (qx, qy) = quad.iter().fold((f32::MAX, f32::MAX), |(x, y), p| (x.min(p[0]), y.min(p[1])));
-    let (x1, y1) = quad.iter().fold((f32::MIN, f32::MIN), |(x, y), p| (x.max(p[0]), y.max(p[1])));
-    let (w, h) = ((x1 - qx).max(1.0), (y1 - qy).max(1.0));
-    let points: Vec<[f32; 2]> = quad.iter().map(|p| [p[0] - qx, p[1] - qy]).collect();
-    // Built where `poll` last settled it; from there it rides a live offset (`Cursor::place`).
-    let [x0, y0] = app.cursor.base;
-    let quad = rune::canvas(rune::Shape::new().view_box(w, h).fill(points, rgb(app.pal.accent))).w(w).h(h);
-    // Settled on an editor cell, the block shows its character in the background colour.
-    let glyph = app.editor_cursor_glyph().filter(|_| !app.cursor.trail.animating());
-    let cursor_font = app.active_buffer().filter(|b| crate::editor::markdown::enabled(b) && b.prompt.is_none())
-        .map_or_else(|| app.ty.code(), |b| crate::editor::markdown::cursor_font(app, b));
-    // Mounted while placed and blinking by a live opacity: a half period repaints the block
-    // alone. Re-running the views for it cost a whole commit twice a second, a missed refresh
-    // whenever something else was moving.
-    let block = |x: f32, y: f32| el().key("window-cursor").w(w).h(h).absolute(x, y)
-        .live_opacity(&app.cursor.blink).live_offset(&app.cursor.offset).instant_changes()
-        .child(quad)
-        .child_if(glyph.is_some(), || text(glyph.clone().unwrap_or_default())
-            .font(cursor_font.lh(h)).color(rgb(app.pal.bg)).absolute(0.0, 0.0));
-    // Inside a scroll view the block is clipped to it (its trail too), never over the chrome.
-    // Focus changes must not let the trail paint over headers or neighbouring surfaces either.
-    let clip = app.cursor_clip();
-    // A blink is one frame on, one off: the default enter/exit fade would repaint the window
-    // for 0.2 s of every 0.53 s half period while the cursor sits still.
-    match clip {
-        Some([cx0, cy0, cw, ch]) => el().key("window-cursor-clip").w(cw).h(ch).absolute(cx0, cy0).clip_rounded(0.0)
-            .transition(rune::Transition::none())
-            .child(block(x0 - cx0, y0 - cy0)),
-        None => block(x0, y0).transition(rune::Transition::none()),
-    }
-}
 
 /// The rail icons' hover growth and press dip, on a quick critically damped spring.
 const RAIL_HOVER_SCALE: f32 = 1.14;
@@ -230,7 +176,7 @@ fn titlebar(app: &App, cx: &mut Cx<App>) -> Option<El> {
         .child(el().grow(1.0))
         .child(text(app.workspace_name.clone()).font(app.ty.sans(12.0, 500.0)).color(rgb(p.muted)).truncate().shrink())
         .child(el().grow(1.0))
-        .child(super::phone_share::button(app, insets.height).pin(left.then_some(insets.leading + 8.0), Some(0.0), (!left).then_some(insets.trailing + 8.0), None)))
+        .child(ui::phone_share::button(app, insets.height).pin(left.then_some(insets.leading + 8.0), Some(0.0), (!left).then_some(insets.trailing + 8.0), None)))
 }
 
 fn rail(app: &App) -> El {
@@ -250,7 +196,7 @@ fn rail(app: &App) -> El {
             .w(RAIL_W).h(51.5).hover(rgb(p.hover)).hover_group_shared(key)
     });
     // Drawn line icons, the weight of the panels' own, rather than solid font glyphs.
-    let line = |icon: Icon, active: bool| super::feather::view(app, icon, 19.0 * app.ty.scale().min(1.4), if active { p.fg } else { p.muted });
+    let line = |icon: Icon, active: bool| ui::feather::view(app, icon, 19.0 * app.ty.scale().min(1.4), if active { p.fg } else { p.muted });
     let button = |key: &'static str, g: Icon, active: bool, press: fn(&mut App)| {
         el().key(key).w(RAIL_W).h(51.5).center()
             .child(grow(key, line(g, active)))
@@ -327,84 +273,9 @@ fn sidebar(app: &App) -> El {
         Some(Sidebar::Notes) => ("notes", crate::tree::view(app)),
         _ => ("conversations", agent::conversations(app)),
     };
-    super::sidebar::view(app, key, content, SIDEBAR_W, 180.0, super::sidebar::chrome_max(app), false)
+    ui::sidebar::view(app, key, content, SIDEBAR_W, 180.0, ui::sidebar::chrome_max(app), false)
 }
 
-/// A vertical wheel over an overflowing tab strip scrolls it sideways (a horizontal wheel or
-/// trackpad keeps its own direction): notches glide on the follow spring, retargeting
-/// mid-glide; trackpads move 1:1.
-pub fn strip_wheel(app: &mut App, key: &str, e: &rune::WheelEvent, tx: &mut rune::Tx) -> bool {
-    let delta = if e.dx.abs() > e.dy.abs() { e.dx } else { e.dy };
-    let Some([offset, max]) = app.chrome_scroll.borrow().get(key).copied() else { return false };
-    if delta == 0.0 || max <= 0.0 { return false; }
-    let base = app.strip_target.as_ref().filter(|(k, t, at)| k == key && at.elapsed().as_secs_f32() < 0.6 && (t - offset).abs() > 0.5)
-        .map_or(offset, |(_, t, _)| *t);
-    let step = if e.precise { delta } else { delta / 40.0 * 96.0 };
-    let target = (base - step).clamp(0.0, max);
-    app.strip_target = Some((key.to_owned(), target, std::time::Instant::now()));
-    if e.precise { tx.scroll_to(key.to_owned(), target, 0.0); } else { tx.scroll_to_with(key.to_owned(), target, 0.0, crate::ui::follow::SPRING); }
-    tx.live_only();
-    true
-}
-
-pub(crate) fn workspace_tabs(app: &App, show_qr: bool) -> El {
-    let p = crate::mobile::header_palette(app);
-    let mirror = app.chrome_scroll.clone();
-    let bar_h = if app.mobile { 40.0 } else { TAB_ROW_H };
-    let mut strip = row().key("workspace-tabs").grow(1.0).min_w(0.0).shrink().h(bar_h).scroll_x()
-        .on_scroll_offset(move |pos| { mirror.borrow_mut().insert("workspace-tabs".into(), [pos.offset[0],pos.max[0]]); })
-        .on_layout(|a: &mut App, r: [f32; 4]| { a.rects.insert("workspace-tabs".into(), r); }).fill(rgb(p.surface)).items_end()
-        .on_wheel(|a: &mut App, e: rune::WheelEvent, tx: &mut rune::Tx| strip_wheel(a, "workspace-tabs", &e, tx));
-    if app.mobile { strip = strip.px(12.0).gap(6.0).center_y().fill(rune::Color::TRANSPARENT); }
-    for (index, entry) in app.workspaces.iter().enumerate() {
-        let active = index == app.workspace_active;
-        let title = if active { app.workspace_name.clone() } else { entry.title.clone() };
-        let identity = entry.id.clone();
-        let drag_identity = identity.clone();
-        let hover_identity = identity.clone();
-        let press_identity = identity.clone();
-        let close_identity = identity.clone();
-        let hovered = app.workspace_hover.as_deref() == Some(identity.as_str());
-        // A workspace on a server or an SSH system wears a cloud, a local one its folder.
-        let remote = entry.server.is_some();
-        let title_key = format!("workspace-tab:{identity}");
-        let (title_w, hover_key) = (super::marquee::natural(&title, app.ty.tab()), title_key.clone());
-        let tab = row().key(format!("workspace-tab:{identity}")).h(if app.mobile { 30.0 } else { TAB_ROW_H }).px(if app.mobile { 10.0 } else { 14.0 }).gap(8.0).center_y()
-            .fill(rgb(if active { p.bg } else { p.surface })).corners([6.0, 6.0, 0.0, 0.0])
-            .child(icon(app, if remote { glyph::CLOUD } else { glyph::FOLDER }, 1.25, rgb(p.folder)))
-            .child(app.title(&title_key, title, app.ty.tab(), rgb(if active { p.fg } else { p.dim }), Some(180.0)))
-            // Touch has no prior hover: retain the hit target, only hide the glyph.
-            .child(el().key(format!("workspace-close:{index}")).w(18.0).h(20.0).center()
-                .child_if(hovered, || icon(app, glyph::CLOSE, 0.6, rgb(if app.mobile { p.dim } else { p.red })))
-                .on_press(move |a: &mut App| {
-                    if let Some(index) = a.workspaces.iter().position(|w| w.id == close_identity) { a.close_workspace(index); }
-                }))
-            .on_hover_change(move |a: &mut App, inside: bool, _: &mut rune::Tx| {
-                if inside { a.workspace_hover = Some(hover_identity.clone()); } else if a.workspace_hover.as_deref() == Some(hover_identity.as_str()) { a.workspace_hover = None; }
-                a.title_hover(&hover_key, title_w, inside);
-            })
-            .on_press(move |a: &mut App| { if !std::mem::take(&mut a.suppress_tab_press) { if let Some(index) = a.workspaces.iter().position(|w| w.id == press_identity) { a.select_workspace(index); } } })
-            .on_layout(move |a: &mut App, r: [f32; 4]| {
-                a.rects.insert(super::tab_drag::Source::Workspace(identity.clone()).rect_key(), r);
-            });
-        let tab = if app.mobile { tab.corners([12.0; 4]).cursor(rune::Cursor::Pointer)
-            .fill(rgb(if active { p.surface } else { p.bg })).hover(rgb(p.hover)).border(1.0, rgb(p.fg).alpha(if active { 0.18 } else { 0.10 })) } else { tab };
-        let tab = if !app.mobile || !cfg!(target_os = "ios") {
-            tab.on_drag(move |a: &mut App, d: &mut rune::Drag, tx: &mut rune::Tx| a.drag_tab(super::tab_drag::Source::Workspace(drag_identity.clone()), d, tx))
-        } else { tab };
-        strip = strip.child(app.tab_slide(super::tab_drag::Source::Workspace(entry.id.clone()), tab));
-    }
-    let add = el().key("workspace-new").w(32.0).h(if app.mobile { 30.0 } else { TAB_ROW_H }).center();
-    let add = if app.mobile { add.label("New workspace tab").radius(10.0).hover(rgb(p.hover)).cursor(rune::Cursor::Pointer) } else { add };
-    let strip = strip.child(add.child(icon(app, glyph::PLUS, 0.8, rgb(if app.mobile { p.dim } else { p.muted })))
-        .on_press(App::new_workspace)
-        .on_layout(|a: &mut App, r: [f32; 4]| { a.rects.insert("workspace-new".into(), r); }));
-    // The action stays visible even when the workspace tabs overflow horizontally.
-    row().w_full().h(bar_h).fill(if app.mobile { rune::Color::TRANSPARENT } else { rgb(p.surface) })
-        .child_if(show_qr && cfg!(windows), || super::phone_share::button(app, TAB_ROW_H))
-        .child(strip)
-        .child_if(show_qr && !cfg!(windows), || super::phone_share::button(app, TAB_ROW_H))
-}
 
 /// Keeps Rune drawing every vblank while the app steps a motion itself (`App::keep_vsync`).
 ///

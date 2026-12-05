@@ -87,11 +87,11 @@ fn divider_view(app: &App, divider: Divider) -> El {
 
 /// A pane's tab strip. Only the focused pane's tabs carry the chrome cursor's rects.
 pub(crate) fn tab_row(app: &App, pane: &Pane, framed: bool) -> El {
-    let p = crate::mobile::header_palette(app);
+    let p = crate::shells::chat_first::header_palette(app);
     let s = app.ty.scale();
-    let bar_h = if app.mobile { 44.0 } else { TAB_ROW_H };
+    let bar_h = if app.chat_first { 44.0 } else { TAB_ROW_H };
     let mut tabs = row().key(format!("pane-tabs:{}", pane.id)).w_full().h(bar_h);
-    tabs = if app.mobile { tabs.px(12.0).gap(6.0).center_y() } else {
+    tabs = if app.chat_first { tabs.px(12.0).gap(6.0).center_y() } else {
         tabs.fill(rgb(p.surface)).border_sides([0.0, 0.0, 1.0, 0.0], rgb(p.border))
     };
     if framed { tabs = tabs.corners([6.0 * s, 6.0 * s, 0.0, 0.0]); }
@@ -112,14 +112,14 @@ pub(crate) fn tab_row(app: &App, pane: &Pane, framed: bool) -> El {
                 (glyph, rgb(color))
             }
         };
-        let fg = rgb(if selected { p.fg } else if app.mobile { p.dim } else { p.muted });
+        let fg = rgb(if selected { p.fg } else if app.chat_first { p.dim } else { p.muted });
         let tab_id = *tab_id;
         // A title cut short slides to show the rest while the pointer is on its tab.
         let (title, title_key) = (app.tab_title(tab), format!("pane-tab:{tab_id}"));
         let (title_w, hover_key) = (crate::ui::marquee::natural(&title, app.ty.tab()), title_key.clone());
-        let mut item = row().key(format!("pane-tab:{tab_id}")).h(if app.mobile { 34.0 } else { TAB_ROW_H }).px(if app.mobile { 11.0 } else { 16.0 }).gap(if app.mobile { 8.0 } else { 10.0 }).center_y()
+        let mut item = row().key(format!("pane-tab:{tab_id}")).h(if app.chat_first { 34.0 } else { TAB_ROW_H }).px(if app.chat_first { 11.0 } else { 16.0 }).gap(if app.chat_first { 8.0 } else { 10.0 }).center_y()
             .max_w(212.5)
-            .fill(if selected { rgb(if app.mobile { p.surface } else { p.bg }) } else { Color::TRANSPARENT })
+            .fill(if selected { rgb(if app.chat_first { p.surface } else { p.bg }) } else { Color::TRANSPARENT })
             .child(if let Some(program) = app.tab_program(tab_id).filter(|_| matches!(tab.kind, TabKind::Home | TabKind::Terminal)) {
                 // A coding-agent TUI shows its own logo until it exits.
                 match app.tools.icons.agent(Some(program)) {
@@ -135,9 +135,9 @@ pub(crate) fn tab_row(app: &App, pane: &Pane, framed: bool) -> El {
                 a.title_hover(&hover_key, title_w, inside);
             })
             .on_press(move |a: &mut App| { if !std::mem::take(&mut a.suppress_tab_press) { a.select_tab(tab_id); a.focus = Focus::Content; } });
-        item = if app.mobile { item.radius(10.0).cursor(Cursor::Pointer).hover(rgb(p.hover))
+        item = if app.chat_first { item.radius(10.0).cursor(Cursor::Pointer).hover(rgb(p.hover))
             .border(1.0, if selected { rgb(p.fg).alpha(0.18) } else { Color::TRANSPARENT }) } else { item };
-        if !app.mobile || !cfg!(target_os = "ios") {
+        if !app.chat_first || !cfg!(target_os = "ios") {
             item = item.on_drag(move |a: &mut App, d: &mut Drag, tx: &mut Tx| a.drag_tab(crate::ui::tab_drag::Source::Buffer(tab_id), d, tx));
         }
         // By the tab's id, never its index: an index changes meaning when a tab elsewhere
@@ -158,8 +158,8 @@ pub(crate) fn tab_row(app: &App, pane: &Pane, framed: bool) -> El {
             // Unsaved: a yellow dot in a soft halo takes the close glyph's place (`buffer_tabs`).
             close = close.child(el().w(12.0).h(12.0).radius(6.0).center().fill(rgb(p.yellow).alpha(0.22))
                 .child(el().w(8.0).h(8.0).radius(4.0).fill(rgb(p.yellow))));
-        } else if app.tab_hover == Some(tab_id) || (app.mobile && selected) {
-            close = close.child(icon(app, glyph::CLOSE, 0.6, rgb(if app.mobile { p.dim } else { p.red })));
+        } else if app.tab_hover == Some(tab_id) || (app.chat_first && selected) {
+            close = close.child(icon(app, glyph::CLOSE, 0.6, rgb(if app.chat_first { p.dim } else { p.red })));
         }
         item = item.child(close);
         tabs = tabs.child(app.tab_slide(crate::ui::tab_drag::Source::Buffer(tab_id), item));
@@ -168,20 +168,20 @@ pub(crate) fn tab_row(app: &App, pane: &Pane, framed: bool) -> El {
     if let Some((tab, home, was_framed)) = app.tab_drag.as_ref().and_then(|d| d.anchor()) {
         if home == pane_id && was_framed == framed && !pane.tabs.contains(&tab) { tabs = tabs.child(anchor_tab(tab)); }
     }
-    let mut new_tab = el().key(format!("pane-new:{pane_id}")).w(32.0).h(if app.mobile { 32.0 } else { TAB_ROW_H }).center()
-        .child(icon(app, glyph::PLUS, 0.8, rgb(if app.mobile { p.dim } else { p.muted })))
+    let mut new_tab = el().key(format!("pane-new:{pane_id}")).w(32.0).h(if app.chat_first { 32.0 } else { TAB_ROW_H }).center()
+        .child(icon(app, glyph::PLUS, 0.8, rgb(if app.chat_first { p.dim } else { p.muted })))
         .on_press(move |a: &mut App| {
             a.focus_pane(pane_id);
-            if a.mobile { crate::mobile::new_chat_tab(a); } else { a.open_tab(TabKind::Home); }
+            if a.chat_first { crate::shells::chat_first::new_chat_tab(a); } else { a.open_tab(TabKind::Home); }
         });
-    if app.mobile { new_tab = new_tab.label("New chat tab").radius(10.0).hover(rgb(p.hover)).cursor(Cursor::Pointer); }
+    if app.chat_first { new_tab = new_tab.label("New chat tab").radius(10.0).hover(rgb(p.hover)).cursor(Cursor::Pointer); }
     new_tab = new_tab.on_layout(move |a: &mut App, r: [f32; 4]| { a.rects.insert(format!("pane-new:{pane_id}"), r); });
     let strip_key = format!("pane-tab-strip:{}:{pane_id}", app.workspace_id);
     let mirror = app.chrome_scroll.clone();
     let mirror_key = strip_key.clone();
     let wheel_key = strip_key.clone();
     el().key(strip_key).w_full().h(bar_h).scroll_x()
-        .on_wheel(move |a: &mut App, e: rune::WheelEvent, tx: &mut Tx| crate::ui::chrome::strip_wheel(a, &wheel_key, &e, tx))
+        .on_wheel(move |a: &mut App, e: rune::WheelEvent, tx: &mut Tx| crate::ui::workspace_tabs::strip_wheel(a, &wheel_key, &e, tx))
         .on_scroll_offset(move |pos| { mirror.borrow_mut().insert(mirror_key.clone(), [pos.offset[0],pos.max[0]]); })
         .on_layout(move |a: &mut App, r: [f32; 4]| { a.rects.insert(format!("pane-tab-strip:{pane_id}"), r); })
         .child(tabs.child(new_tab))

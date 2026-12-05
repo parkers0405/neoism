@@ -486,7 +486,7 @@ impl App {
     }
 
     pub fn open_conversation(&mut self, session_id: &str) {
-        crate::mobile::select_chat_from_history(self);
+        crate::shells::chat_first::select_chat_from_history(self);
         // Opening a finished conversation reads it.
         self.finished.remove(session_id);
         if let Some(index) = self.tabs.iter().position(|t| t.kind == TabKind::Agent { session: Some(session_id.into()) }) {

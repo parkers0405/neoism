@@ -5,6 +5,26 @@ pub const DEFAULT_FONT_SIZE: f32 = 15.0;
 
 use serde_json::Value;
 
+fn desktop_zoom_path() -> std::path::PathBuf { dir().join("desktop-zoom") }
+
+pub(crate) fn desktop_zoom() -> Option<f32> {
+    std::fs::read_to_string(desktop_zoom_path()).ok()?.trim().parse::<f32>().ok()
+        .filter(|size| (8.0..=40.0).contains(size))
+}
+
+pub(crate) fn save_desktop_zoom(size: f32) {
+    use std::io::Write;
+    let result = (|| -> std::io::Result<()> {
+        let dir = dir();
+        std::fs::create_dir_all(&dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        writeln!(file, "{size}")?;
+        file.persist(desktop_zoom_path())?;
+        Ok(())
+    })();
+    if let Err(error) = result { eprintln!("could not save desktop zoom: {error}"); }
+}
+
 pub struct Config {
     /// `presence.display-name`.
     pub display_name: Option<String>,

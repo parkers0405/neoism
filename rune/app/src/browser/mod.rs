@@ -341,7 +341,7 @@ mod tests {
         b.mode = Mode::ChooseDirectory;
         b.load(&root_s);
         assert_eq!(b.entries.len(), 2);
-        assert!(b.navigate(&format!("{root_s}/zeta")));
+        assert!(b.navigate(std::path::Path::new(&root_s).join("zeta").to_str().unwrap()));
         b.go_up();
         assert_eq!(b.current, root_s);
         b.go_back();

@@ -189,7 +189,7 @@ impl App {
                 && (supported(other.action) || (other.action.is_empty() && other.literal.is_empty()))
                 && same(binding(&self.keybindings, other), (&mods, &key))
         });
-        let reserved = self.mobile && (
+        let reserved = self.chat_first && (
             (same((&mods, &key), ("alt", &key)) && matches!(key.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "left" | "right" | "up" | "down"))
             || (matches!(key.as_str(), "left" | "right")
                 && ["control | shift", "control | alt", "alt | shift", "control | alt | shift"].into_iter().any(|m| same((&mods, &key), (m, &key))))

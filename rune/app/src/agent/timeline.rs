@@ -13,8 +13,25 @@ use rune_kit::markdown::{CodeFrame, Markdown, MarkdownStyle};
 use rune_kit::syntax::{Syntax, SyntaxTheme};
 
 pub const COLUMN_PAD_X: f32 = 102.0;
-const MOBILE_COLUMN_PAD: f32 = 14.0;
-const MOBILE_COLUMN_MAX: f32 = 600.0;
+const CHAT_COLUMN_PAD: f32 = 14.0;
+const CHAT_COLUMN_MAX: f32 = 600.0;
+
+fn chat_side_padding(custom: Option<u8>, width: f32) -> f32 {
+    custom.map_or_else(|| ((width - CHAT_COLUMN_MAX) / 2.0).max(CHAT_COLUMN_PAD), |n| {
+        // Keep some room for the composer even in a narrow split pane.
+        let column = (width * f32::from(n.clamp(45, 100)) / 100.0).max(240.0);
+        ((width - column) / 2.0).max(0.0)
+    })
+}
+
+#[test]
+fn custom_chat_side_padding_uses_the_full_column_without_crushing_narrow_panes() {
+    assert_eq!(chat_side_padding(None, 1000.0), 200.0);
+    assert_eq!(chat_side_padding(Some(45), 1000.0), 275.0);
+    assert_eq!(chat_side_padding(Some(85), 1000.0), 75.0);
+    assert_eq!(chat_side_padding(Some(100), 1000.0), 0.0);
+    assert_eq!(chat_side_padding(Some(45), 300.0), 30.0);
+}
 /// The composer's height over the transcript's foot before its first layout reports it, and
 /// the room left under the last row at rest.
 const FOOT: f32 = 159.0;
@@ -34,13 +51,17 @@ pub(crate) fn mobile_pane(app: &App, session: Option<&str>, width: f32) -> El {
 fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     let p = app.pal;
     let tab_id = app.active_tab().id;
-    let available = width.unwrap_or_else(|| app.rects.get(&format!("agent-area:{tab_id}")).map_or(app.window[0] - if app.mobile { 0.0 } else { 55.5 }, |r| r[2]));
+    let available = width.unwrap_or_else(|| app.rects.get(&format!("agent-area:{tab_id}")).map_or(app.window[0] - if app.chat_first { 0.0 } else { 55.5 }, |r| r[2]));
+    let custom = if cfg!(target_os = "ios") { None } else { app.chat_chrome.chat_width_percent };
+    let chat_pad = chat_side_padding(custom, available);
+    let composer_pad = if custom.is_some() { chat_pad } else { CHAT_COLUMN_PAD };
+    let composer_max = if custom.is_some() { available.max(1.0) } else { CHAT_COLUMN_MAX };
     let Some(session_id) = session else {
-        if app.mobile {
-            return col().key("agent-pane").w_full().h_full().justify_center().items_center().px(MOBILE_COLUMN_PAD).pb(10.0).gap(22.0)
+        if app.chat_first {
+            return col().key("agent-pane").w_full().h_full().justify_center().items_center().px(composer_pad).pb(10.0).gap(22.0)
                 .on_layout(move |a: &mut App, r| { a.rects.insert(format!("agent-area:{tab_id}"), r); })
-                .child(crate::mobile::welcome(app).w_full())
-                .child(composer(app, MOBILE_COLUMN_MAX).key("agent-composer-shell"));
+                .child(crate::shells::chat_first::welcome(app).w_full())
+                .child(composer(app, composer_max).key("agent-composer-shell"));
         }
         return col().key("agent-pane").w_full().h_full().fill(app.surface(p.bg)).items_center().justify_center()
             .on_layout(move |a: &mut App, r| { a.rects.insert(format!("agent-area:{tab_id}"), r); })
@@ -51,7 +72,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     let session = app.sessions.get(session_id);
     let messages = session.map(|s| s.messages.as_slice()).unwrap_or(&[]);
     let live_from = session.and_then(|s| s.live_from).unwrap_or(usize::MAX);
-    let pad = if app.mobile { ((available - MOBILE_COLUMN_MAX) / 2.0).max(MOBILE_COLUMN_PAD) }
+    let pad = if app.chat_first { chat_pad }
         else if available >= 700.0 { COLUMN_PAD_X } else { 24.0 };
     let rows_pad = pad;
     let width_id = session_id.to_owned();
@@ -81,8 +102,8 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     // (With a fixed 200 pt the row sat 41 pt above the pinned line: a band of nothing between
     // the reply and "Crafting".)
     let foot = transcript_foot(app, tab_id);
-    let rest_gap = if app.mobile { 12.0 } else { REST_GAP };
-    let rows = col().key(format!("timeline:{session_id}")).w_full().px(rows_pad).pt(if app.mobile { 12.0 } else { 16.0 })
+    let rest_gap = if app.chat_first { 12.0 } else { REST_GAP };
+    let rows = col().key(format!("timeline:{session_id}")).w_full().px(rows_pad).pt(if app.chat_first { 12.0 } else { 16.0 })
         .pb(if activity { foot } else { foot + rest_gap }).gap(0.0);
     // A just-sent message rests at the top of the view: room for that, whatever the reply
     // under it has come to so far (`turn.rs`). No floor at all otherwise.
@@ -98,7 +119,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         .on_visible_rows(move |a: &mut App, range: std::ops::Range<usize>| a.timeline_rows_visible(&visible_id, &visible_items, &question_rows, range))
         // The rows move on every frame of a scroll; only a new width re-runs the views.
         .on_layout_tx(move |a: &mut App, [_, _, w, _]: [f32; 4], tx: &mut Tx| {
-            let width = if a.mobile { (w - 2.0 * MOBILE_COLUMN_PAD).clamp(0.0, MOBILE_COLUMN_MAX) }
+            let width = if a.chat_first { (w - 2.0 * chat_side_padding(custom, w)).max(0.0) }
                 else { (w - 2.0 * rows_pad).max(0.0) };
             match a.sessions.get_mut(&width_id) {
                 Some(session) if (session.width - width).abs() > 0.5 => session.width = width,
@@ -118,7 +139,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     let rows = if session.is_none_or(|s| s.arriving()) { rows.instant_changes() } else { rows };
     let scroll_key = format!("conversation:{session_id}");
     let mirror = session.map(|s| s.scroll.clone()).unwrap_or_default();
-    let touch_scrolled_up = session.filter(|_| app.mobile).map(|s| s.touch_scrolled_up.clone());
+    let touch_scrolled_up = session.filter(|_| app.chat_first).map(|s| s.touch_scrolled_up.clone());
     let following_bottom = session.map(|s| s.following_bottom.clone()).unwrap_or_default();
     let wheel_id = session_id.to_owned();
     let view_id = session_id.to_owned();
@@ -185,18 +206,18 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         }
         _ => el(),
     };
-    let timeline = if app.mobile { timeline.clip_rounded(0.0) } else { timeline };
+    let timeline = if app.chat_first { timeline.clip_rounded(0.0) } else { timeline };
     let pane = pane.child(timeline)
-        .children(app.mobile.then(|| {
+        .children(app.chat_first.then(|| {
             let bg = rgb(p.bg);
             el().key("mobile-chat-title-fade").pin(Some(0.0), Some(fade_top), Some(0.0), None).h(14.0)
                 .gradient(bg.alpha(if app.wallpaper.active() { 0.5 } else { 1.0 }), bg.alpha(0.0))
         }))
         .child(pinned).child(rail).child(jump);
     if child { return pane; }
-    if app.mobile {
-        let bar = col().key("agent-composer-overlay").w_full().px(MOBILE_COLUMN_PAD).pb(10.0).items_center()
-            .child(composer(app, MOBILE_COLUMN_MAX));
+    if app.chat_first {
+        let bar = col().key("agent-composer-overlay").w_full().px(composer_pad).pb(10.0).items_center()
+            .child(composer(app, composer_max));
         return pane.child(if cfg!(target_os = "ios") { bar } else { bar.pin(Some(0.0), None, Some(0.0), Some(0.0)) });
     }
     pane.child(col().w_full().px((pad - 16.0).max(12.0)).pb(6.0)
@@ -216,7 +237,7 @@ fn composer_top(app: &App, tab_id: u64) -> Option<f32> {
 /// that much of it.
 fn transcript_foot(app: &App, tab_id: u64) -> f32 {
     // The mobile composer is outside the scroll viewport, not overlaid on the rows.
-    if app.mobile && cfg!(target_os = "ios") { return 6.0; }
+    if app.chat_first && cfg!(target_os = "ios") { return 6.0; }
     let Some(top) = composer_top(app, tab_id) else { return FOOT };
     // Measured from the transcript's own view and from the pane the input bar is pinned to the
     // bottom of, whichever says more: one of the two can be a frame behind the other while the
@@ -549,9 +570,10 @@ fn timeline_width(app: &App) -> f32 {
     if let crate::tabs::TabKind::Agent { session: Some(id) } = &app.active_tab().kind {
         if let Some(session) = app.sessions.get(id).filter(|s| s.width > 0.0) { return session.width; }
     }
-    if app.mobile {
+    if app.chat_first {
         let width = app.rects.get(&format!("agent-area:{}", app.active_tab().id)).map_or(app.window[0], |rect| rect[2]);
-        (width - 2.0 * MOBILE_COLUMN_PAD).clamp(1.0, MOBILE_COLUMN_MAX)
+        let custom = if cfg!(target_os = "ios") { None } else { app.chat_chrome.chat_width_percent };
+        (width - 2.0 * chat_side_padding(custom, width)).max(1.0)
     } else { 830.0 }
 }
 
@@ -874,7 +896,7 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
                                      let name = if frame.alt.is_empty() { "Image preview" } else { frame.alt }.to_owned();
                                      image.on_press(move |app: &mut App| app.preview_inline_image(&src, &name))
                                  })
-                                 .highlights(if app.mobile { Vec::new() } else { prose::highlights(piece, p) })
+                                 .highlights(if app.chat_first { Vec::new() } else { prose::highlights(piece, p) })
                                 .streaming(arriving)
                                 // Words land at full ink: a per-word fade kept the newest line half
                                 // transparent the whole time a reply streamed.
@@ -997,13 +1019,14 @@ impl App {
             }
             return;
         }
-        if self.mobile && cfg!(target_os = "ios") { return; }
+        if self.chat_first && cfg!(target_os = "ios") { return; }
         let Some((path, line, anchor)) = file_link(url) else { return };
-        let path = crate::editor::markdown::links::normalize(&std::path::Path::new(&self.cwd).join(path));
+        use crate::editor::markdown::links::{editor_link_path, normalize};
+        let path = editor_link_path(self, &normalize(&std::path::Path::new(&self.cwd).join(path)));
         if let Some(anchor) = anchor {
-            self.open_file_anchor(&path.to_string_lossy(), Some(&anchor));
+            self.open_file_anchor(&path, Some(&anchor));
         } else {
-            self.open_file(&path.to_string_lossy(), line);
+            self.open_file(&path, line);
         }
     }
 }
@@ -1111,6 +1134,8 @@ mod reasoning_tests {
     fn folded_activity_follows_streaming_content_without_jumping_on_hidden_calls() {
         use neoism_protocol::agent::AgentServerMessage as M;
         let mut app = App::new();
+        // This fixture's overflow thresholds must not depend on the user's saved zoom.
+        app.ty.size = crate::config::DEFAULT_FONT_SIZE;
         app.focused_view = true;
         app.load_fixture("work", "Work", r#"[{"id":"ask","kind":"User","role":"User","text":"Check it"}]"#);
         app.set_streaming("work", true);
@@ -1216,9 +1241,9 @@ mod link_tests {
 
     #[test]
     fn native_agent_links_open_sections_in_prose_and_tables_without_losing_edits() {
+        let workspace = tempfile::tempdir().unwrap();
         for (table, loaded) in [(false, false), (true, true)] {
-            let mut app = App::new();
-            app.cwd = "/workspace".into();
+            let mut app = App::new_at(workspace.path().to_string_lossy().into_owned());
             let raw = format!("# Start\n\n{}\n## **Hé 世界**\n\n## Repeat\n\n## Repeat\n", "paragraph\n\n".repeat(45));
             if loaded {
                 app.open_file("notes/a#b.md", None);
@@ -1234,7 +1259,7 @@ mod link_tests {
             } else { "See [Section](notes/a%23b.md#H%C3%A9%20%E4%B8%96%E7%95%8C)." };
             let fixture = serde_json::json!([{"id":"reference", "role":"Assistant", "kind":"Assistant", "text":body}]);
             app.load_fixture("references", "References", &fixture.to_string());
-            let mut rt = rune::Runtime::with_text(app, crate::ui::chrome::root, (900.0, 600.0), rune::Env::new(true, 1.0),
+            let mut rt = rune::Runtime::with_text(app, crate::shells::full_workspace::root, (900.0, 600.0), rune::Env::new(true, 1.0),
                 rune::text::TextSystem::new(crate::FONTS, ("Geist", "Geist Mono")));
             rt.on_key = Some(crate::on_key);
             rt.poll = Some(crate::poll);

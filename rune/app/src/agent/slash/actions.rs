@@ -446,7 +446,7 @@ impl App {
 
     pub(super) fn toggle_picker_modal(&mut self, tx: &mut Tx) {
         self.composer.card_modal = !self.composer.card_modal;
-        if self.mobile {
+        if self.chat_first {
             if let Some(picker) = &mut self.composer.picker { picker.query.focused = false; }
             self.tabs[self.active].draft.focused = false;
             tx.blur();
@@ -584,7 +584,7 @@ impl App {
                     return;
                 }
                 self.tabs[i].draft.clear();
-                let original = self.mobile.then(|| self.active_session()).flatten();
+                let original = self.chat_first.then(|| self.active_session()).flatten();
                 self.run_slash(&row.value, tx);
                 // A picker can dismiss the keyboard and resize the transcript. Keep the
                 // reader's place rather than re-centering on another part of the chat.

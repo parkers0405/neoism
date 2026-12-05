@@ -305,9 +305,9 @@ impl App {
 
     /// `Alt+C`, the rail button and the splash "Agent panel" entry.
     pub fn toggle_conversations(&mut self) {
-        if self.mobile {
-            if self.sidebar == Some(crate::app::Sidebar::Conversations) { crate::mobile::close_history(self); }
-            else { crate::mobile::open_history(self); }
+        if self.chat_first {
+            if self.sidebar == Some(crate::app::Sidebar::Conversations) { crate::shells::chat_first::close_history(self); }
+            else { crate::shells::chat_first::open_history(self); }
             return;
         }
         // From the file or notes tree it switches to the agent panel; only the agent panel
@@ -344,7 +344,7 @@ pub fn conversations(app: &App) -> El {
     let meta = app.ty.chat_sized(12.0);
     let title_font = TextStyle::new(14.0 * s, 600.0);
     // Mobile focuses the drawer for input routing, not desktop keyboard-row selection.
-    let focused = !app.mobile && app.focus == crate::app::Focus::Sidebar && !app.conv_query.focused;
+    let focused = !app.chat_first && app.focus == crate::app::Focus::Sidebar && !app.conv_query.focused;
     let keyboard_row = |index: usize, item: El| {
         // Each row's place in the scrolled content (window y plus the scroll at layout time), so
         // the follow stays exact while the list glides between layouts.
@@ -369,7 +369,7 @@ pub fn conversations(app: &App) -> El {
         // A title cut short slides to show the rest while the pointer is on its row.
         let (title_key, title_w) = (format!("thread:{}", t.session_id), crate::ui::marquee::natural(&t.title, title_font) * 0.86);
         let open = matches!(&app.active_tab().kind, TabKind::Agent { session: Some(s) }
-            if *s == t.session_id || (app.mobile && app.families.root_of(s) == t.session_id));
+            if *s == t.session_id || (app.chat_first && app.families.root_of(s) == t.session_id));
         let keyboard = focused && app.conv_header.is_none() && index == app.conv_selected;
         let directory = t.directory.as_deref().unwrap_or_default().trim_end_matches('/');
         let home = crate::startup::home();
@@ -379,7 +379,7 @@ pub fn conversations(app: &App) -> El {
         let item = keyboard_row(index, item);
         // A conversation at work turns the loader beside its age: the theme's ink while it
         // runs, red for background work, yellow while it waits on a permission.
-        let status = if app.mobile { Status::for_conversation(app, &t.session_id, Some(app.activity_of(t))) }
+        let status = if app.chat_first { Status::for_conversation(app, &t.session_id, Some(app.activity_of(t))) }
             else { Status::for_session(app, &t.session_id, app.activity_of(t)) };
         let item = item.fill(if open { rgb(p.surface).alpha(0.45) } else if keyboard { rgb(p.hover) } else { Color::TRANSPARENT })
             .hover(if open { rgb(p.surface).alpha(0.45) } else { rgb(p.hover).alpha(0.7) })
@@ -395,7 +395,7 @@ pub fn conversations(app: &App) -> El {
             .on_press({ let id = id.clone(); move |s: &mut App| s.open_conversation(&id) })
             // Right-click or a mobile long press: pin, rename or delete the chat.
             .on_secondary_press(move |a: &mut App, at: rune::PointerPress, _: &mut rune::Tx| a.open_chat_context(&id, [at.x, at.y]));
-        if app.mobile { item.touch_context_menu() } else { item }
+        if app.chat_first { item.touch_context_menu() } else { item }
     };
     // A sub-agent under its conversation (`render_subagent_row`): one 24 pt step in per level,
     // joined to the row above by a line that turns in to its title; the last one ends the line.
@@ -484,12 +484,12 @@ pub fn conversations(app: &App) -> El {
         .on_input_change(|a: &mut App, _: &mut rune::Tx| { a.conv_selected = 0; })
         .on_input_key(|a: &mut App, e: &rune::KeyEvent, tx: &mut rune::Tx| {
             if crate::keys::shortcut(a, e, tx) { return true; }
-            if a.mobile && !cfg!(target_os = "ios") && matches!(e.key, rune::Key::Down | rune::Key::Tab) {
+            if a.chat_first && !cfg!(target_os = "ios") && matches!(e.key, rune::Key::Down | rune::Key::Tab) {
                 a.focus = crate::app::Focus::Sidebar;
             }
             a.conversation_search_key(e)
         });
-    let header = row().key("sidebar-heading").w_full().h(if app.mobile { 48.0 } else { 46.0 * s }).pl(16.0 * s).pr(10.0 * s).center_y().gap(2.0 * s)
+    let header = row().key("sidebar-heading").w_full().h(if app.chat_first { 48.0 } else { 46.0 * s }).pl(16.0 * s).pr(10.0 * s).center_y().gap(2.0 * s)
         .child(text(glyph::SEARCH_LINE).font(app.ty.icon_sized(13.0)).color(rgb(p.muted)).mr(8.0 * s))
         .child(search);
     let header = header
@@ -504,14 +504,14 @@ pub fn conversations(app: &App) -> El {
         .child(header_button(app, ConvHeader::NewChat, glyph::COMPOSE, 12.5, false).key("new-chat")
             .on_press(|s: &mut App| {
                 s.conv_query.focused = false;
-                if s.mobile { crate::mobile::new_chat(s); }
+                if s.chat_first { crate::shells::chat_first::new_chat(s); }
                 else { s.open_tab(TabKind::Agent { session: None }); s.focus = crate::app::Focus::Content; }
             }));
     let sidebar = col().key("sidebar");
-    let sidebar = if app.mobile { sidebar.min_h(0.0) } else { sidebar.h_full().fill(rgb(p.bg)).border_sides([0.0, 1.0, 0.0, 0.0], rgb(p.border)) };
+    let sidebar = if app.chat_first { sidebar.min_h(0.0) } else { sidebar.h_full().fill(rgb(p.bg)).border_sides([0.0, 1.0, 0.0, 0.0], rgb(p.border)) };
     sidebar
         .child(header)
-        .children(app.mobile.then(|| crate::mobile::device_trigger(app)))
+        .children(app.chat_first.then(|| crate::shells::chat_first::device_trigger(app)))
         .child(col().key(LIST_KEY).w_full().grow(1.0).shrink().scroll(ScrollSpec { stick_bottom: false })
             .on_scroll_offset(move |pos| mirror.set((pos.offset[1], pos.max[1], pos.viewport[1])))
             .on_layout(|a: &mut App, r: [f32; 4]| { a.rects.insert(LIST_KEY.into(), r); })
@@ -607,7 +607,7 @@ impl App {
     /// that shows the family, else a new one. The sub-agent already showing goes back to the
     /// conversation (`openThread` on the viewed child).
     pub fn open_child(&mut self, root: &str, child: &str) {
-        crate::mobile::select_chat_from_history(self);
+        crate::shells::chat_first::select_chat_from_history(self);
         let family = |kind: &TabKind| matches!(kind, TabKind::Agent { session: Some(id) } if self.families.root_of(id) == root || id == root);
         let tab = self.tabs.iter().find(|t| family(&t.kind)).map(|t| t.id);
         match tab {

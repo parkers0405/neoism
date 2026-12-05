@@ -15,11 +15,11 @@ npm run build:core
 npm start
 ```
 
-Blaze is the default Rust builder for the local Makefile workflow, native bridge, workspace test runner, and Nix services package. Repository-root `scripts/blaze.sh` and `scripts/setup-blaze.mjs` install the exact published release and verify its SHA-256 against this frontend's `native/blaze-pin.json`.
+Blaze is the default Rust builder for the legacy GPUiX Makefile targets, native bridge, workspace test runner, and Nix services package. Repository-root `scripts/blaze.sh` and `scripts/setup-blaze.mjs` install the exact published release and verify its SHA-256 against this frontend's `native/blaze-pin.json`.
 
-The root Makefile workflow is Linux-oriented: `make build` builds the services, native bridge, and native application bundle; `make run` builds services/core and runs from source, and `make dev` enables hot replacement. Root `./install.sh` installs the Linux bundle in `~/.local/lib/neoism-gpuix/bin`, preserving `~/.local/bin/neoism` and existing desktop shortcuts. An explicit `--prefix "$HOME/.local"` installs at the usual user prefix instead.
+The legacy root Makefile workflow is Linux-oriented: `make gpuix-build` builds the services, native bridge, and native application bundle; `make gpuix-run` runs from source, and `make gpuix-dev` enables hot replacement. `make gpuix-install` calls the unchanged root `./install.sh`, which installs the Linux preview in `~/.local/lib/neoism-gpuix/bin`, preserving `~/.local/bin/neoism` and existing desktop shortcuts. An explicit `./install.sh --prefix "$HOME/.local"` installs at the usual user prefix instead.
 
-Application builds never automatically fall back to another compiler. For an explicitly selected optimized native bridge, use `NEOISM_GPUIX_RUST_BUILDER=cargo NEOISM_GPUIX_BUILD_PROFILE=release npm run build:core`, then `npm run build -- --reuse-core` to package that verified library. This selects the bridge compiler only; root Makefile service builds still use Blaze. The bridge's Cargo output is isolated in `target/gpuix-core-cargo`.
+Application builds never automatically fall back to another compiler. For an explicitly selected optimized native bridge, use `NEOISM_GPUIX_RUST_BUILDER=cargo NEOISM_GPUIX_BUILD_PROFILE=release npm run build:core`, then `npm run build -- --reuse-core` to package that verified library. This selects the bridge compiler only; service builds under `make gpuix-build` still use Blaze. The bridge's Cargo output is isolated in `target/gpuix-core-cargo`.
 
 Published release CI uses Cargo for services, native bridge, and updater tests on all three platforms, through repository-root `node scripts/build-gpuix-release.mjs`. The script explicitly selects the Cargo bridge builder and release profile, validates and tests the native bundle, and invokes platform packaging. The release workflow additionally builds and validates the Windows MSI; Windows release CI does not bootstrap or test with Blaze.
 

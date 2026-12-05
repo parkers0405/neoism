@@ -54,7 +54,7 @@ fn finger_tab_close_requires_a_tap_not_a_drag_or_cancel() {
         let workspace_id = app.workspace_id.clone();
         let tab_key = if workspace { format!("workspace-tab:{workspace_id}") } else { format!("pane-tab:{tab}") };
         let close_key = if workspace { format!("workspace-close:{}", app.workspace_active) } else { format!("pane-close:{tab}") };
-        let mut rt = Runtime::new(app, crate::ui::chrome::root, (1000.0, 700.0), Env::new(true, 2.0));
+        let mut rt = Runtime::new(app, crate::shells::full_workspace::root, (1000.0, 700.0), Env::new(true, 2.0));
         for _ in 0..30 { rt.frame(1.0 / 120.0); }
         let (x, y) = rt.find(&tab_key).unwrap();
         rt.pointer_move(x, y);

@@ -1,0 +1,137 @@
+//! Pairing persistence, invite parsing, and chat identity tests.
+
+use super::{
+    App, ChatProfile, Device, accept_scanned_invite, ask_forget, claim_body, forget_at, pair_device,
+    parse_invite, remember_device_at, select_device,
+};
+
+#[test]
+fn forget_system_cancels_safely_and_drops_only_the_confirmed_saved_connection() {
+    let mut app = App::new_surface(String::new(), true);
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("mobile-devices.json");
+    let device = |host: &str| Device { name: "Studio".into(), endpoint: format!("wss://{host}.invalid/session"), token: host.into(), profile: None };
+    let first = device("one");
+    let other = device("two");
+    app.mobile_pairing.saved = vec![first.clone(), other.clone()];
+    select_device(&mut app, first.clone());
+    ask_forget(&mut app, &first.endpoint);
+    app.run_modal_action(crate::ui::modal::Action::Close);
+    assert_eq!(app.mobile_pairing.saved.len(), 2);
+    ask_forget(&mut app, &first.endpoint);
+    forget_at(&mut app, &path);
+    let saved: Vec<Device> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].endpoint, other.endpoint);
+    assert_eq!(app.server.link.current.as_ref().unwrap().endpoint, other.endpoint);
+    assert!(!app.workspaces.iter().any(|w| w.server.as_deref() == Some(&first.selection().id)));
+    ask_forget(&mut app, &other.endpoint);
+    forget_at(&mut app, &path);
+    assert!(app.mobile_pairing.gate && app.mobile_pairing.saved.is_empty());
+    assert!(app.server.link.current.is_none());
+    assert_eq!(std::fs::read(&path).unwrap(), b"[]");
+}
+
+#[test]
+fn scan_pinned_v2_immediately_starts_a_claim_and_retains_the_ca_for_reconnect() {
+    let mut app = App::new_surface(String::new(), true);
+    app.mobile_pairing.gate = true;
+    let base = include_str!("../../../fixtures/device-v2-qr.txt").trim().replace("studio.example.invalid", "127.0.0.1:1");
+    let profile = ChatProfile { author: "Párker".into(), gold: true };
+    let qr = crate::device_pair::with_profile(&base, &profile).unwrap();
+    let invite = crate::device_pair::parse(&qr).unwrap();
+    let ca = invite.ca.as_deref().unwrap();
+    assert_eq!(claim_body(&invite, "stale password"), serde_json::json!({"code":"fixture", "device_label":"Neoism Mobile"}));
+    accept_scanned_invite(&mut app, &qr);
+    let pending = app.mobile_pairing.claim.as_ref().unwrap();
+    assert_eq!(pending.endpoint, format!("wss://127.0.0.1:1/mobile-device/session#{ca}"));
+    assert_eq!(pending.profile.as_ref(), Some(&profile));
+    assert!(app.mobile_pairing.saved.is_empty());
+    assert!(app.mobile_pairing.password.text.is_empty());
+}
+
+#[test]
+fn chat_profile_refresh_is_persisted_and_scoped_to_the_paired_credential() {
+    let mut app = App::new_surface(String::new(), true);
+    app.local_name = "Phone".into();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("mobile-devices.json");
+    app.mobile_pairing.saved = serde_json::from_str(r#"[
+        {"name":"Studio","endpoint":"wss://desk.invalid/mobile-device/session","token":"old"},
+        {"name":"Studio","endpoint":"wss://other.invalid/mobile-device/session","token":"other"}
+    ]"#).unwrap();
+    let mut updated = app.mobile_pairing.saved[0].clone();
+    let other = app.mobile_pairing.saved[1].selection();
+    app.server.link.current = Some(updated.selection());
+    assert_eq!(app.chat_author(), "Phone");
+    updated.profile = Some(ChatProfile { author: "Exact desktop".into(), gold: true });
+    updated.token = "new".into();
+    remember_device_at(&mut app.mobile_pairing.saved, updated.clone(), &path).unwrap();
+    app.mobile_pairing.saved = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(app.mobile_pairing.saved.len(), 2);
+    assert_eq!(app.chat_author(), "Phone", "old credential must not select the new profile");
+    app.server.link.current = Some(updated.selection());
+    assert_eq!(app.chat_author(), "Exact desktop");
+    assert_eq!(app.chat_orb_identity(Some("Exact desktop")), ("Exact desktop", true));
+    assert_eq!(app.chat_orb_identity(Some("Exact desktop ")), ("Exact desktop", false));
+    assert_eq!(app.chat_orb_identity(Some("Phone")), ("Phone", false));
+    assert_eq!(app.chat_orb_identity(None), ("unknown-user", false));
+    app.submit_prompt("profile-test", "hello".into());
+    assert_eq!(app.sessions["profile-test"].messages[0].author.as_deref(), Some("Exact desktop"));
+
+    // Even a palette-only refresh on an otherwise identical saved device is a write.
+    updated.profile.as_mut().unwrap().gold = false;
+    remember_device_at(&mut app.mobile_pairing.saved, updated, &path).unwrap();
+    app.mobile_pairing.saved = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(app.chat_orb_identity(Some("Exact desktop")), ("Exact desktop", false));
+    app.server.link.current = Some(other);
+    assert_eq!(app.chat_author(), "Phone", "same host label is not a match");
+    app.server.link.current = None;
+    assert_eq!(app.chat_author(), "Phone");
+}
+
+#[test]
+fn scan_only_starts_claim_immediately_and_never_sends_stale_password() {
+    let mut app = App::new_surface(String::new(), true);
+    app.mobile_pairing.gate = true;
+    // Reserve a local port; never contact a real host or save a credential.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let legacy = format!("neoism://device?origin=https://{}&code=sample", listener.local_addr().unwrap());
+    accept_scanned_invite(&mut app, &legacy);
+    pair_device(&mut app);
+    assert!(app.mobile_pairing.claim.is_none());
+    assert_eq!(claim_body(&crate::device_pair::parse(&legacy).unwrap(), "secret")["password"], "secret");
+    let scan = format!("{legacy}&v=2");
+    app.mobile_pairing.password.replace_text("stale");
+    accept_scanned_invite(&mut app, &scan);
+    assert!(app.mobile_pairing.claim.is_some());
+    assert_eq!(claim_body(&crate::device_pair::parse(&scan).unwrap(), "stale"), serde_json::json!({"code":"sample", "device_label":"Neoism Mobile"}));
+}
+
+#[test]
+fn password_protected_desktop_qr_is_accepted_before_password_entry() {
+    let mut app = App::new_surface(String::new(), true);
+    app.mobile_pairing.gate = true;
+    let invite = "https://sample.opentunnel.xyz/?name=Studio";
+    accept_scanned_invite(&mut app, invite);
+    assert!(app.modal.is_none());
+    assert_eq!(app.mobile_pairing.invite.text, invite);
+    assert!(parse_invite(&app.mobile_pairing.invite.text, "").is_err());
+    let device = parse_invite(&app.mobile_pairing.invite.text, "host-password").unwrap();
+    assert_eq!(device.endpoint, "wss://sample.opentunnel.xyz/session");
+    assert_eq!(device.token, "host-password");
+
+    accept_scanned_invite(&mut app, "not a pairing link");
+    assert!(app.modal.is_some());
+    assert_eq!(app.mobile_pairing.invite.text, invite);
+}
+
+#[test]
+fn qr_capability_is_kept_out_of_the_endpoint() {
+    let token = "a".repeat(64);
+    let device = parse_invite(&format!("https://example.com/?name=Studio#neoism-fast={token}"), "").unwrap();
+    assert_eq!(device.name, "Studio");
+    assert_eq!(device.endpoint, "wss://example.com/session");
+    assert_eq!(device.selection().auth_token.as_deref(), Some(token.as_str()));
+    assert!(parse_invite("https://example.com/", "").is_err());
+}

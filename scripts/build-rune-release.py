@@ -13,7 +13,7 @@ bundle: the four executables by name, `web/index.html`, `web/agent-gui/index.htm
 scripts read the default one).
 
 `--test-app-only` runs the complete release-mode app suite without services or packaging.
-`--chat-first` makes the chat-first UI the default in a local macOS candidate bundle.
+`--chat-first` makes the chat-first UI the default in the packaged desktop app.
 """
 import hashlib
 import json
@@ -156,8 +156,6 @@ def main():
     reuse_services = '--reuse-services' in sys.argv[1:]
     test_app_only = '--test-app-only' in sys.argv[1:]
     chat_first = '--chat-first' in sys.argv[1:]
-    if chat_first and (SYSTEM != 'macos' or os.environ.get('GITHUB_ACTIONS')):
-        sys.exit('--chat-first is currently restricted to local macOS candidate builds')
     ghostty = build_ghostty()
     if not reuse_services and not test_app_only:
         # Shell argument forwarding and process ownership on the actual host, before the long builds.

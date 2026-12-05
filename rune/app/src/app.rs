@@ -88,7 +88,9 @@ pub struct App {
     pub(crate) editor_vi: bool,
     pub(crate) mobile_composer_menu: bool,
     pub(crate) mobile_pairing: crate::mobile::Pairing,
-    pub(crate) device_invite: Option<crate::device_pair::Reply<crate::ui::phone_share::InviteReply>>,
+    pub(crate) device_invite: Option<crate::ui::phone_share::PendingInvite>,
+    pub(crate) pairing_copy: Option<rune::SecretCopy>,
+    pub(crate) pairing_copied_until: Option<std::time::Instant>,
     pub(crate) device_qr: Option<String>,
     pub(crate) mobile_backgrounds: crate::settings::mobile_backgrounds::State,
     #[cfg(target_os = "ios")]
@@ -402,6 +404,8 @@ impl App {
             mobile_composer_menu: false,
             mobile_pairing: Default::default(),
             device_invite: None,
+            pairing_copy: None,
+            pairing_copied_until: None,
             device_qr: None,
             mobile_backgrounds: Default::default(),
             #[cfg(target_os = "ios")]

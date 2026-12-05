@@ -148,17 +148,13 @@ impl App {
 
     pub fn close_project_menu(&mut self) { self.project_menu = None; }
 
-    /// Choose a project root, or add an independent workspace from the desktop chat shell.
+    /// Choose a project root, or browse for a folder without switching workspace tabs.
     pub fn activate_project(&mut self, value: &str) {
         self.project_menu = None;
         if value == ALL_PROJECTS {
             // The filter only: the workspace stays in its own directory.
             self.conv_all = true;
         } else if value == ADD_WORKSPACE {
-            if self.mobile && !cfg!(target_os = "ios") {
-                self.new_workspace();
-                return;
-            }
             self.open_file_browser(crate::browser::Mode::ChooseDirectory);
         } else if let Some(path) = value.strip_prefix("project:") {
             if self.paired_chat_device() {
@@ -219,8 +215,7 @@ pub fn view(app: &App) -> El {
     let add_new = app.mobile && !app.paired_chat_device();
     let h = 2.0 + INPUT_H * s + SEPARATOR * s + 2.0 * pad + row_h * (visible as f32 + if add_new { 1.0 } else { 0.0 });
     let x = anchor[0].clamp(margin, (app.window[0] - margin - w).max(margin));
-    let y = if menu.anchor == "mobile-composer-folder" { anchor[1] - h - 6.0 * s } else { anchor[1] + anchor[3] + 6.0 * s };
-    let y = y.clamp(margin, (app.window[1] - margin - h).max(margin));
+    let y = (anchor[1] + anchor[3] + 6.0 * s).clamp(margin, (app.window[1] - margin - h).max(margin));
     let body_w = w - 2.0 - 2.0 * pad;
     // The window's own background, set off by its border and shadow.
     let panel = rgb(p.bg);

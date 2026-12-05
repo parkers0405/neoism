@@ -1,12 +1,14 @@
 # Neoism Mobile
 
+To pair another desktop, open the computer dropdown in Chats and click the copy icon beside **This computer**. On the other desktop, choose **Pair another device** and paste the link into **Pairing link**. Both devices need to be on the same Tailscale network. The single-use link grants access to chats on the host, not just the open project or the full Workspace interface.
+
 ## Mac nightly candidate (local only)
 
 Run `python3.13 scripts/build-rune-release.py --chat-first` from the repo root to package the chat-first desktop as `Neoism.app` without publishing. Use a modern Python rather than the system Python 3.9 on macOS. The candidate uses the existing Neoism icon, executable, bundle identity, and updater layout. `NEOISM_WORKSPACE_UI=1` opens the full Workspace UI from the same binary; direct CLI file opens also keep the Workspace path for now. No separate Workspace installer is required.
 
 ### Nightly promotion checklist
 
-1. Once the last UI fix is approved, pin one candidate commit on top of `main` and assign a new version newer than the published nightly. Build all platform bundles from that commit. The chat-first default is currently opt-in and Mac-only; keep the existing UI on Windows and Linux until those platforms are ready. Do not add a separate Workspace installer for this release.
+1. Pin one candidate commit on top of `main` and assign a new version newer than the published nightly. Dispatch `release-neoism.yml` with `chat_first=true`, `platform=all`, and `source_ref` set to that commit. The workflow builds the chat-first default on macOS, Windows and Linux; ordinary releases keep their existing default. No separate Workspace installer is required.
 2. Verify the packaged Mac app's icon, bundle identity, signing and notarization. Launch it from Finder into a clean profile and check bundled daemon startup, direct file and folder opens, and saved chats and preferences. Verify the runtime and updater helper from the extracted archive; a loose debug executable does not contain the helper.
 3. Rehearse an upgrade from the last shipped nightly and a rollback on a disposable installation. Retain the previous complete bundles, their checksums and source commit, and a pre-upgrade copy of the profile and databases. Verify the restored app can open saved chats.
 4. Publish only after explicit approval and after all platform artifacts and checksums are staged together. A `nightly.*` release is visible to ordinary nightly clients, and the updater does not fall back if the newest nightly lacks their platform asset. Keep stable unchanged. Verify `neoism update --nightly` on a disposable install after publication.

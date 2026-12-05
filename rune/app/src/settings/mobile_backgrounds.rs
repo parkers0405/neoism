@@ -144,7 +144,7 @@ fn import_into(source: Source, dir: &Path) -> Result<PathBuf, Box<dyn std::error
         #[cfg(target_os = "ios")]
         Source::Bytes(bytes, name) => {
             let stem = Path::new(&name).file_stem().and_then(|stem| stem.to_str()).unwrap_or("Picture");
-            (bytes, stem.chars().take(80).collect())
+            (bytes, stem.chars().take(80).collect::<String>())
         }
     };
     if bytes.len() > MAX_BYTES { return Err("the file exceeds 32 MB".into()); }

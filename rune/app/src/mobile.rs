@@ -58,7 +58,7 @@ pub(crate) struct Pairing {
     local_name: Option<String>,
     gate: bool,
     adding: bool,
-    devices: bool,
+    pub(crate) devices: bool,
     pub(crate) forgetting: Option<String>,
     invite: rune::TextEdit,
     password: rune::TextEdit,
@@ -941,6 +941,7 @@ fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(app.prompt.is_some(), || crate::ui::context::prompt_view(app))
         .child_if(app.server.progress().is_some(), || crate::servers::flow::progress_view(app))
         .child_if(!cfg!(target_os = "ios"), || app.heartbeat.view())
+        .children(crate::ui::phone_share::copy_toast(app))
 }
 
 fn sidebar(app: &App) -> El {
@@ -1058,13 +1059,21 @@ fn device_picker(app: &App, top: f32, bottom: f32) -> El {
     let mut devices = col().w_full().max_h(list_h).shrink().scroll(rune::ScrollSpec { stick_bottom: false });
     if let Some(name) = app.mobile_pairing.local_name.as_ref() {
         let selected = app.server.link.current.is_none();
-        devices = devices.child(row().key("device-local").w_full().h(44.0).px(10.0).gap(9.0).center_y()
+        let local = row().key("device-local").grow(1.0).shrink().min_w(0.0).h(44.0).px(10.0).gap(9.0).center_y()
             .radius(7.0).fill(if selected { rgb(p.fg).alpha(0.07) } else { rune::Color::TRANSPARENT }).hover(rgb(p.hover))
             .child(crate::ui::feather::view(app, Icon::Server, 15.0, if selected { p.blue } else { p.dim }))
             .child(text(name.clone()).font(app.ty.sans(13.0, 550.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
-            .child(text("This computer").font(app.ty.sans(11.0, 500.0)).color(rgb(p.dim)))
             .child_if(selected, || text(crate::ui::theme::glyph::CHECK).font(app.ty.icon_sized(12.0)).color(rgb(p.blue)))
-            .on_press(select_local_device));
+            .on_press(select_local_device);
+        devices = devices.child(row().w_full().h(44.0).gap(4.0).center_y().hover_group_focus().child(local)
+            .child_if(!cfg!(target_os = "ios") && selected, || {
+                let copying = app.device_invite.as_ref().is_some_and(crate::ui::phone_share::PendingInvite::copies_link) || app.pairing_copy.is_some();
+                el().key("device-copy-local").label(if copying { "Generating pairing link" } else { "Copy pairing link" })
+                    .help("Copy a one-time link to this computer's chats").w(36.0).h(36.0).radius(7.0).center().hover(rgb(p.hover))
+                    .group_opacity(0.0, 1.0).press_scale(0.88).cursor(rune::Cursor::Pointer)
+                    .child(crate::ui::feather::view(app, Icon::Copy, 16.0, if copying { p.dim } else { p.accent }))
+                    .on_press(crate::ui::phone_share::copy_link)
+            }));
     } else if app.mobile_pairing.saved.is_empty() {
         devices = devices.child(el().px(10.0).py(10.0).child(text("No paired devices").font(app.ty.sans(13.0, 450.0)).color(rgb(p.muted))));
     }

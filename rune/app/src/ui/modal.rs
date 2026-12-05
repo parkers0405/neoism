@@ -27,8 +27,8 @@ pub enum Action {
     /// Remove the server or system awaiting confirmation.
     ConfirmRemove,
     ForgetDevice,
-    LegacyDeviceQr,
     CopyServerInvite,
+    CopyDeviceInvite,
     Workflow(crate::workflows::Operation),
 }
 
@@ -84,10 +84,11 @@ impl Modal {
 
 impl App {
     fn activate_modal_action(&mut self, action: Action, tx: &mut Tx) {
-        if action == Action::CopyServerInvite {
-            if let Some(invite) = self.server.ready_invite.clone() {
-                tx.copy(invite.clone());
-                self.clipboard = Some(invite);
+        if matches!(action, Action::CopyServerInvite | Action::CopyDeviceInvite) {
+            let invite = if action == Action::CopyDeviceInvite { self.device_qr.clone() } else { self.server.ready_invite.clone() };
+            if let Some(invite) = invite {
+                if action == Action::CopyServerInvite { self.clipboard = Some(invite.clone()); }
+                tx.copy(invite);
                 if let Some(modal) = &mut self.modal {
                     if let Some(button) = modal.buttons.iter_mut().find(|b| b.action == action) { button.label = "Invite copied".into(); }
                 }
@@ -96,10 +97,6 @@ impl App {
     }
 
     pub fn run_modal_action(&mut self, action: Action) {
-        if action == Action::LegacyDeviceQr {
-            super::phone_share::use_legacy_qr(self);
-            return;
-        }
         self.modal = None;
         self.device_qr = None;
         self.device_invite = None;
@@ -111,8 +108,7 @@ impl App {
             Action::CancelConnect => self.cancel_connect(),
             Action::ConfirmRemove => self.confirm_remove(),
             Action::ForgetDevice => crate::mobile::forget_device(self),
-            Action::LegacyDeviceQr => {},
-            Action::CopyServerInvite => {},
+            Action::CopyServerInvite | Action::CopyDeviceInvite => {},
             Action::Workflow(operation) => self.confirm_workflow_operation(operation),
         }
     }
@@ -177,7 +173,9 @@ pub fn view(app: &App) -> El {
     for (index, button) in modal.buttons.iter().enumerate() {
         let selected = index == modal.selected;
         let action = button.action;
-        actions = actions.child(row().w_full().h(ACTION_H * s).px(10.0 * s).center_y().justify_between().radius(6.0 * s)
+        let row = row().w_full().h(ACTION_H * s).px(10.0 * s).center_y().justify_between().radius(6.0 * s);
+        let row = if action == Action::CopyDeviceInvite { row.key("copy-device-invite").label(button.label.clone()) } else { row };
+        actions = actions.child(row
             .fill(if selected { rgb(p.hover) } else { Color::TRANSPARENT })
             .child(text(button.label.clone()).font(app.ty.sized(ACTION)).color(rgb(p.fg)))
             .child(text(button.key.clone()).font(app.ty.sized(BODY)).color(rgb(p.muted)))

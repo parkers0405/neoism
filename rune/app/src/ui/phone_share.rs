@@ -1,8 +1,9 @@
 //! Desktop device pairing and native QR artwork.
 
-use super::{feather, modal::{Action, Button, Modal}, theme::rgb};
+use super::{feather, modal::Modal, theme::rgb};
 use crate::{app::App, servers};
-use rune::{El, Pixels, el, row};
+use rune::{El, Pixels, Tx, el, row, text};
+use std::time::{Duration, Instant};
 
 pub fn button(app: &App, height: f32) -> El {
     let p = app.pal;
@@ -12,8 +13,34 @@ pub fn button(app: &App, height: f32) -> El {
         .on_press(open)
 }
 
-fn open(app: &mut App) {
+pub(crate) fn open(app: &mut App) {
     open_with(app, crate::daemon::quick_invite_target);
+}
+
+pub(crate) struct PendingInvite {
+    reply: crate::device_pair::Reply<InviteReply>,
+    copy: bool,
+}
+
+impl PendingInvite {
+    pub(crate) fn copies_link(&self) -> bool { self.copy }
+}
+
+fn request_invite(app: &mut App, endpoint: url::Url, token: String, copy: bool) {
+    let reply = crate::device_pair::request(endpoint, serde_json::json!({}), Some(token), None, app.waker.clone());
+    app.device_invite = Some(PendingInvite { reply, copy });
+}
+
+pub(crate) fn copy_link(app: &mut App) {
+    if cfg!(target_os = "ios") || app.device_invite.is_some() || app.pairing_copy.is_some()
+        || app.server.link.current.is_some() || app.server.connecting().is_some() { return; }
+    match crate::daemon::quick_invite_target() {
+        Ok((endpoint, token)) => request_invite(app, endpoint, token, true),
+        Err(error) => {
+            app.mobile_pairing.devices = false;
+            app.modal = Some(Modal::notice("Pairing unavailable", &error));
+        }
+    }
 }
 
 fn open_with(app: &mut App, local: impl FnOnce() -> Result<(url::Url, String), String>) {
@@ -41,7 +68,7 @@ fn open_with(app: &mut App, local: impl FnOnce() -> Result<(url::Url, String), S
 
     app.modal = Some(match local() {
         Ok((endpoint, token)) => {
-            app.device_invite = Some(crate::device_pair::request(endpoint, serde_json::json!({}), Some(token), None, app.waker.clone()));
+            request_invite(app, endpoint, token, false);
             Modal::notice("Pair a phone", "Generating a one-time code…")
         }
         Err(error) => Modal::notice("Pairing unavailable", &error),
@@ -52,37 +79,71 @@ fn open_with(app: &mut App, local: impl FnOnce() -> Result<(url::Url, String), S
 pub(crate) struct InviteReply { invite: String }
 
 pub(super) const QR_TITLE: &str = "Pair this computer";
-const SCAN: &str = "Connect your phone to Tailscale and scan in Neoism. Anyone with this code can pair until it expires or is used.";
+const SCAN: &str = "On the same Tailscale network, scan this code on a phone or paste the pairing link into Neoism on another computer. The link gives access to this computer's chats, not just one project. Share it only with someone you trust. It expires or becomes invalid after one use.";
 
-pub(crate) fn ready(app: &mut App, invite: String) -> Modal {
+fn invite_with_profile(app: &App, invite: String) -> String {
     let profile = crate::device_pair::ChatProfile { author: app.local_name.clone(), gold: app.orbs.uses_gold(&app.local_name) };
     let profiled = crate::device_pair::with_profile(&invite, &profile)
         .filter(|qr| qrcode::QrCode::new(qr.as_bytes()).is_ok());
+    profiled.unwrap_or(invite)
+}
+
+pub(crate) fn ready(app: &mut App, invite: String) -> Modal {
+    app.device_qr = Some(invite_with_profile(app, invite));
     let mut modal = Modal::notice(QR_TITLE, SCAN);
-    if profiled.is_some() {
-        modal.buttons.push(Button { label: "Use code for older phones".into(), key: String::new(), action: Action::LegacyDeviceQr });
-    }
-    app.device_qr = Some(profiled.unwrap_or(invite));
+    modal.buttons.insert(0, super::modal::Button { label: "Copy pairing link".into(), key: "Enter".into(), action: super::modal::Action::CopyDeviceInvite });
     modal
 }
 
-pub(super) fn use_legacy_qr(app: &mut App) {
-    if let Some((invite, _)) = app.device_qr.as_deref().and_then(|qr| qr.rsplit_once(crate::device_pair::PROFILE_SUFFIX)) {
-        app.device_qr = Some(invite.to_owned());
-        app.modal = Some(Modal::notice(QR_TITLE, SCAN));
+pub(crate) fn poll(app: &mut App, tx: &mut Tx) -> bool {
+    let result = app.device_invite.as_ref().and_then(|pending| pending.reply.lock().unwrap().take().map(|result| (pending.copy, result)));
+    let mut changed = result.is_some();
+    if let Some((copy, result)) = result {
+        app.device_invite = None;
+        if copy || app.modal.as_ref().is_some_and(|m| m.title == "Pair a phone") {
+            match result {
+                Ok(reply) if crate::device_pair::parse(&reply.invite).is_ok_and(|i| i.scan_only) => {
+                    if copy {
+                        app.pairing_copy = Some(tx.copy_secret(invite_with_profile(app, reply.invite), Duration::from_secs(60)));
+                    } else { app.modal = Some(ready(app, reply.invite)); }
+                }
+                result => {
+                    app.mobile_pairing.devices = false;
+                    let error = result.err().unwrap_or_else(|| "The local daemon returned an invalid device invite.".into());
+                    app.modal = Some(Modal::notice("Pairing unavailable", &error));
+                }
+            }
+        }
     }
+    if let Some(state) = app.pairing_copy.as_ref().map(rune::SecretCopy::state) {
+        match state {
+            rune::SecretState::Pending => tx.wake_after(Duration::from_millis(30)),
+            state => {
+                app.pairing_copy = None;
+                changed = true;
+                if state == rune::SecretState::Holding {
+                    app.pairing_copied_until = Some(Instant::now() + Duration::from_secs(2));
+                } else if let rune::SecretState::Failed(error) = state {
+                    app.mobile_pairing.devices = false;
+                    app.modal = Some(Modal::notice("Could not copy pairing link", &error));
+                }
+            }
+        }
+    }
+    if let Some(until) = app.pairing_copied_until {
+        if let Some(left) = until.checked_duration_since(Instant::now()) { tx.wake_after(left); }
+        else { app.pairing_copied_until = None; changed = true; }
+    }
+    changed
 }
 
-pub(crate) fn poll(app: &mut App) -> bool {
-    let Some(result) = app.device_invite.as_ref().and_then(|reply| reply.lock().unwrap().take()) else { return false };
-    app.device_invite = None;
-    if !app.modal.as_ref().is_some_and(|m| m.title == "Pair a phone") { return false; }
-    app.modal = Some(match result {
-        Ok(reply) if crate::device_pair::parse(&reply.invite).is_ok_and(|i| i.scan_only) => ready(app, reply.invite),
-        Ok(_) => Modal::notice("Pairing unavailable", "The local daemon returned an invalid device invite."),
-        Err(error) => Modal::notice("Pairing unavailable", &error),
-    });
-    true
+pub(crate) fn copy_toast(app: &App) -> Option<El> {
+    app.pairing_copied_until?;
+    let p = app.pal;
+    Some(el().key("pairing-copy-toast").pin(Some(0.0), None, Some(0.0), Some(22.0)).center()
+        .child(row().px(13.0).h(34.0).center_y().radius(9.0).fill(rgb(p.bg)).border(1.0, rgb(p.border))
+            .shadow(3.0, 12.0, rune::Color::BLACK.alpha(0.16))
+            .child(text("Pairing link copied").font(app.ty.sans(13.0, 550.0)).color(rgb(p.fg)))))
 }
 
 const QUIET: usize = 4;
@@ -134,6 +195,29 @@ pub fn qr_view(app: &App, invite: &str) -> El {
 mod tests {
     use super::*;
 
+    #[test]
+    fn desktop_copy_puts_a_claimable_link_on_the_clipboard_and_shows_toast() {
+        let mut app = App::new_surface(String::new(), true);
+        app.device_invite = Some(PendingInvite {
+            reply: std::sync::Arc::new(std::sync::Mutex::new(Some(Ok(InviteReply {
+                invite: "neoism://device?origin=https://desk.invalid&v=2&code=fixture".into(),
+            })))),
+            copy: true,
+        });
+        let clipboard = rune::clipboard::memory();
+        let mut rt = rune::Runtime::new(app, |a, _| copy_toast(a).unwrap_or_else(el), (400.0, 300.0), rune::Env::default());
+        rt.use_clipboard(&clipboard);
+        rt.update(|a, tx| { poll(a, tx); });
+        rt.frame(0.0);
+        rt.update(|a, tx| { poll(a, tx); });
+        rt.frame(0.016);
+        let copied = clipboard.text().unwrap();
+        let invite = crate::device_pair::parse(copied.as_str()).unwrap();
+        assert_eq!(invite.code, "fixture");
+        assert!(invite.scan_only);
+        assert!(rt.elements().iter().any(|el| el.key.as_deref() == Some("pairing-copy-toast")));
+    }
+
     #[tokio::test]
     async fn quick_reply_displays_scan_only_qr_without_password_form() {
         use axum::{Json, Router, http::HeaderMap, routing::post};
@@ -153,7 +237,7 @@ mod tests {
         app.waker = Some(std::sync::Arc::new(move || { let _ = send.send(()); }));
         open_with(&mut app, || Ok((url, "local-test".into())));
         tokio::time::timeout(std::time::Duration::from_secs(5), receive.recv()).await.unwrap().unwrap();
-        assert!(poll(&mut app));
+        assert!(poll(&mut app, &mut Tx::default()));
         assert!(app.server.connecting().is_none());
         assert!(app.server.ready_invite.is_none());
         assert!(app.form.is_none());
@@ -161,10 +245,11 @@ mod tests {
         let parsed = crate::device_pair::parse(qr).unwrap();
         assert!(parsed.scan_only);
         assert_eq!(parsed.profile.unwrap(), crate::device_pair::ChatProfile { author: app.local_name.clone(), gold: true });
-        assert!(app.modal.as_ref().unwrap().buttons.iter().any(|button| button.action == Action::LegacyDeviceQr));
-        app.run_modal_action(Action::LegacyDeviceQr);
-        assert_eq!(app.device_qr.as_deref(), Some(INVITE));
-        assert_eq!(app.modal.as_ref().unwrap().title, QR_TITLE);
+        let modal = app.modal.as_ref().unwrap();
+        assert_eq!(modal.title, QR_TITLE);
+        assert_eq!(modal.buttons.len(), 2);
+        assert_eq!(modal.buttons[0].action, super::super::modal::Action::CopyDeviceInvite);
+        assert_eq!(modal.buttons[1].action, super::super::modal::Action::Close);
         server.abort();
     }
 

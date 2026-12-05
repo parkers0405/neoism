@@ -168,7 +168,7 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let fonts_changed = app.sync_font_families(tx);
     let changed = changed | inbound_changed | fonts_changed | app.take_decoded_previews() | app.poll_server() | app.sync_terminals(tx);
     let changed = changed | (app.mobile && (crate::mobile::poll_pairing(app) | app.poll_background_import()));
-    let changed = changed | crate::ui::phone_share::poll(app);
+    let changed = changed | crate::ui::phone_share::poll(app, tx);
     #[cfg(target_os = "ios")]
     let changed = changed | crate::mobile_dictation::poll(app);
     #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -1201,7 +1201,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let launch = match cli::dispatch(&args) { Ok(launch) => launch, Err(code) => std::process::exit(code) };
     startup::apply(&launch);
-    let chat_first_default = cfg!(target_os = "macos") && option_env!("NEOISM_CHAT_FIRST_DEFAULT") == Some("1");
+    let chat_first_default = option_env!("NEOISM_CHAT_FIRST_DEFAULT") == Some("1");
     if std::env::var_os("NEOISM_MOBILE").is_some()
         || (chat_first_default && std::env::var_os("NEOISM_WORKSPACE_UI").is_none() && launch.files.is_empty())
     {

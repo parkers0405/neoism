@@ -19,6 +19,10 @@ on:
         type: choice
         default: all
         options: [all, linux, macos, windows]
+      chat_first:
+        description: Publish a chat-first nightly only after all platforms pass
+        type: boolean
+        default: false
 permissions:
   contents: write
 jobs:
@@ -46,6 +50,7 @@ jobs:
     outputs:
       tag: ${{ steps.release.outputs.tag }}
       matrix: ${{ steps.release.outputs.matrix }}
+      commit: ${{ steps.release.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -63,10 +68,15 @@ jobs:
           REQUESTED_TAG: ${{ inputs.release_tag }}
           REQUESTED_PLATFORM: ${{ inputs.platform || 'all' }}
           VALIDATE_ONLY: ${{ inputs.validate_only || false }}
+          CHAT_FIRST: ${{ inputs.chat_first || false }}
         run: |
           tag="${REQUESTED_TAG:-$GITHUB_REF_NAME}"
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           [[ "$tag" == "v$version" ]] || { echo 'Release tag must match the checkout version'; exit 1; }
+          commit=$(git rev-parse HEAD)
+          if [[ "$CHAT_FIRST" == true ]]; then
+            [[ "$tag" == *-nightly.* && "$REQUESTED_PLATFORM" == all ]] || exit 1
+          fi
           # Stable artifacts must all come from their tag. A nightly platform
           # retry may build a fix from this branch; each asset records its SHA.
           # Validation may check an untagged candidate, but cannot publish assets.
@@ -77,9 +87,18 @@ jobs:
           if [[ "$VALIDATE_ONLY" != true ]]; then
             flags=()
             if [[ "$tag" == *-* ]]; then flags+=(--prerelease --latest=false); else flags+=(--prerelease=false --latest); fi
-            gh release view "$tag" || gh release create "$tag" --verify-tag --draft --generate-notes "${flags[@]}"
+             if [[ "$CHAT_FIRST" == true ]]; then
+               if existing=$(gh release view "$tag" --json isDraft,targetCommitish 2>/dev/null); then
+                 jq -e --arg commit "$commit" '.isDraft and .targetCommitish == $commit' <<< "$existing"
+               else
+                 gh release create "$tag" --target "$commit" --draft --title "Neoism $tag" --notes-file "docs/releases/$version.md" "${flags[@]}"
+               fi
+             else
+               gh release view "$tag" || gh release create "$tag" --verify-tag --draft --generate-notes "${flags[@]}"
+             fi
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
           entries = [
@@ -118,7 +137,7 @@ jobs:
           git config --global core.longpaths true
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || github.sha }}
+          ref: ${{ needs.prepare.outputs.commit }}
           submodules: recursive
       - uses: actions/setup-node@v4
         with:
@@ -192,7 +211,13 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          CHAT_FIRST: ${{ inputs.chat_first || false }}
         run: |
+          if [[ "$CHAT_FIRST" == true ]]; then
+            for value in "$CERTIFICATE" "$CERTIFICATE_PASSWORD" "$APPLE_ID" "$APPLE_TEAM_ID" "$APPLE_APP_PASSWORD"; do
+              [[ -n "$value" ]] || { echo 'Chat-first macOS nightly requires signing and notarization'; exit 1; }
+            done
+          fi
           if [ -z "$CERTIFICATE" ]; then
             echo 'No Developer ID certificate configured: this build is ad-hoc signed.' | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -217,7 +242,7 @@ jobs:
           fi
       - name: Build, test, and package the app and services
         id: bundle
-        run: python scripts/build-rune-release.py ${{ inputs.validate_only && '--test-app-only' || '' }}
+        run: python scripts/build-rune-release.py ${{ inputs.validate_only && '--test-app-only' || '' }} ${{ inputs.chat_first && '--chat-first' || '' }}
       - name: Build and validate Windows MSI and updater transactions
         if: runner.os == 'Windows' && !inputs.validate_only
         shell: pwsh
@@ -243,9 +268,7 @@ jobs:
             release/Neoism-x86_64.msi
             release/Neoism-x86_64.msi.sha256
           if-no-files-found: error
-      # Each job publishes immediately. There is deliberately no all-platform
-      # success barrier, and GitHub's rerun-failed-jobs retains successful legs.
-      - name: Publish this platform as soon as it is ready
+      - name: Upload this platform to the release
         if: ${{ !inputs.validate_only }}
         shell: bash
         env:
@@ -253,10 +276,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           ASSET: ${{ matrix.asset }}
+          CHAT_FIRST: ${{ inputs.chat_first || false }}
         run: |
           assets=(release/neoism-"$ASSET".*)
           if [[ "$ASSET" == windows-* ]]; then assets+=(release/Neoism-x86_64.msi release/Neoism-x86_64.msi.sha256); fi
           gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+          if [[ "$CHAT_FIRST" == true ]]; then exit 0; fi
           flags=()
           if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease --latest=false); else flags+=(--prerelease=false --latest); fi
           gh release edit "$RELEASE_TAG" --draft=false "${flags[@]}"
@@ -285,3 +310,20 @@ jobs:
             neoism-frontend/gpuix/artifacts/zig-*.tar.xz
             neoism-frontend/gpuix/artifacts/zig-*.zip
           key: ${{ steps.zig-cache.outputs.cache-primary-key }}
+  publish-chat-first:
+    if: inputs.chat_first && !inputs.validate_only
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Publish the complete nightly
+        run: |
+          assets=$(gh release view "$RELEASE_TAG" --json assets,isDraft --jq 'select(.isDraft) | .assets[].name')
+          for file in neoism-linux-x86_64.tar.gz neoism-darwin-aarch64.tar.gz neoism-darwin-aarch64.dmg neoism-windows-x86_64.zip Neoism-x86_64.msi; do
+            grep -Fxq "$file" <<< "$assets"
+            grep -Fxq "$file.sha256" <<< "$assets"
+          done
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false

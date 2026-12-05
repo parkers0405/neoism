@@ -25,6 +25,9 @@ pub enum Category {
     Themes,
     /// The window wallpaper: gallery, opacity and fit.
     Backgrounds,
+    Layout,
+    /// The chat-first desktop's dedicated Vi page.
+    Vi,
     Keybinds,
     Editor,
     /// Markdown and notes settings, kept apart from the code editor's.
@@ -52,6 +55,8 @@ impl Category {
             Category::Appearance => "Appearance",
             Category::Themes => "Themes",
             Category::Backgrounds => "Backgrounds",
+            Category::Layout => "Layout",
+            Category::Vi => "Vim & Cursor",
             Category::Keybinds => "Keybindings",
             Category::Editor => "Editor",
             Category::Markdown => "Markdown",
@@ -67,8 +72,8 @@ impl Category {
     /// The sidebar heading a page sits under; the first four have none.
     pub fn group(self) -> Option<&'static str> {
         match self {
-            Category::General | Category::Appearance | Category::Themes | Category::Backgrounds | Category::Keybinds => None,
-            Category::Editor | Category::Markdown | Category::Terminal => Some("Code"),
+            Category::General | Category::Appearance | Category::Themes | Category::Backgrounds | Category::Layout | Category::Keybinds => None,
+            Category::Vi | Category::Editor | Category::Markdown | Category::Terminal => Some("Code"),
             Category::Agent | Category::Presence => Some("Agents"),
             Category::Ui | Category::Platform | Category::Developer => Some("System"),
         }
@@ -80,6 +85,8 @@ impl Category {
             Category::Appearance => "\u{f0e0c}",
             Category::Themes => "\u{f00e3}",
             Category::Backgrounds => "\u{f0976}",
+            Category::Layout => "\u{f05af}",
+            Category::Vi => "\u{f0169}",
             Category::Keybinds => "\u{f097b}",
             Category::Editor => "\u{f0169}",
             Category::Markdown => "\u{f0354}",
@@ -235,13 +242,16 @@ impl App {
 
 /// Installed daemons may predate the liquid-glass cursor.
 fn with_liquid_glass_cursor_fallback(mut descriptors: Vec<ConfigDescriptor>) -> Vec<ConfigDescriptor> {
-    if !descriptors.iter().any(|d| d.path == "appearance.effects.liquid-glass-cursor") {
+    let default = json!(crate::config::DEFAULT_LIQUID_GLASS_CURSOR);
+    if let Some(d) = descriptors.iter_mut().find(|d| d.path == "appearance.effects.liquid-glass-cursor") {
+        d.default = default;
+    } else {
         descriptors.push(ConfigDescriptor {
             path: "appearance.effects.liquid-glass-cursor".into(),
             label: "Liquid glass cursor".into(),
             description: "Use native Liquid Glass for the app-wide keyboard cursor on macOS 26+. Other platforms keep the normal cursor.".into(),
             value_kind: ConfigValueKind::Boolean,
-            default: json!(false),
+            default,
             static_suggestions: Vec::new(), runtime_suggestions: Vec::new(), options: Vec::new(),
             provider: None, constraints: ConfigConstraints::default(), accepted_kinds: Vec::new(),
             extensible: false, category: ConfigCategory::Appearance, control: ConfigControl::Toggle,
@@ -331,6 +341,7 @@ pub struct Settings {
     pub focused: usize,
     /// The row whose dropdown is open, and its highlighted option.
     pub dropdown: Option<(usize, usize)>,
+    pub(crate) chrome_dropdown: bool,
     /// The row being edited as text.
     pub editing: Option<(usize, TextEdit)>,
     pub loading: bool,
@@ -341,18 +352,21 @@ pub struct Settings {
     pub reveal: bool,
     /// The theme card under the pointer: the gallery's large preview shows it.
     pub theme_hover: Option<&'static str>,
+    pub theme_search: TextEdit,
     /// The Backgrounds gallery: the catalog (read when the page opens), the card under the
     /// pointer and the choice just made (shown before the daemon's config comes back).
     pub backgrounds: Vec<crate::palette::backgrounds::Background>,
     pub background_hover: Option<usize>,
     pub background_choice: Option<crate::palette::backgrounds::Choice>,
+    /// Keep daemon snapshots from replacing the image object during a slider drag.
+    background_dragging: bool,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
         let mut search = TextEdit::new("");
         search.focused = true;
-        Settings { rows: Vec::new(), values: Value::Null, category: Category::General, search, focused: 0, dropdown: None, editing: None, loading: true, rebinding: None, binding_error: None, scroll: Default::default(), reveal: false, theme_hover: None, backgrounds: Vec::new(), background_hover: None, background_choice: None }
+        Settings { rows: Vec::new(), values: Value::Null, category: Category::General, search, focused: 0, dropdown: None, chrome_dropdown: false, editing: None, loading: true, rebinding: None, binding_error: None, scroll: Default::default(), reveal: false, theme_hover: None, theme_search: TextEdit::new(""), backgrounds: Vec::new(), background_hover: None, background_choice: None, background_dragging: false }
     }
 }
 
@@ -392,6 +406,7 @@ impl Settings {
     /// The heading a row sits under inside its page: fonts together, then the setting's own
     /// family (`appearance.effects.*` is Effects, `ui.window.*` Window); none for the rest.
     pub fn section(row: &Row) -> String {
+        if row.path == "editor.vim-mode" { return "Vi".into(); }
         let segments: Vec<&str> = row.path.split('.').collect();
         let title = |segment: &str| {
             let words = segment.replace('-', " ");
@@ -440,9 +455,7 @@ impl Settings {
 
     pub fn string_at(&self, row: &Row) -> String {
         if row.path == "appearance.theme" {
-            let name = self.value(&row.path).and_then(Value::as_str).unwrap_or("neoism_dark");
-            let name = if name == "pastel_dark" { "neoism_dark" } else { name };
-            return crate::palette::theme_display_name(name);
+            return crate::palette::theme_display_name(crate::config::theme_id(&self.values));
         }
         self.value(&row.path).map(display).unwrap_or_else(|| if row.default.is_null() { String::new() } else { display(&row.default) })
     }
@@ -468,15 +481,7 @@ impl Settings {
 
     /// Mirror a write locally so the page shows it before the daemon confirms.
     pub fn set_local(&mut self, path: &str, value: Value) {
-        if !self.values.is_object() { self.values = json!({}); }
-        let segments: Vec<&str> = path.split('.').collect();
-        let Some((leaf, parents)) = segments.split_last() else { return };
-        let mut node = &mut self.values;
-        for seg in parents {
-            if !node.get(*seg).is_some_and(Value::is_object) { node[*seg] = json!({}); }
-            node = &mut node[*seg];
-        }
-        node[*leaf] = value;
+        set_value(&mut self.values, path, value);
     }
 
     /// The live combo for a keybind row: config override, else this platform's default.
@@ -493,10 +498,43 @@ impl Settings {
     }
 }
 
+fn set_value(root: &mut Value, path: &str, value: Value) {
+    if !root.is_object() { *root = json!({}); }
+    let mut segments = path.split('.').peekable();
+    let mut node = root;
+    while let Some(seg) = segments.next() {
+        if segments.peek().is_none() { node[seg] = value; return; }
+        if !node[seg].is_object() { node[seg] = json!({}); }
+        node = &mut node[seg];
+    }
+}
+
 impl App {
+    /// The mobile-shaped desktop preview is a second view of desktop preferences, not an iOS client.
+    pub(crate) fn uses_shared_desktop_settings(&self) -> bool { !self.mobile || !cfg!(target_os = "ios") }
+
+    /// Change the rendered theme without writing it (config replies must never write it back).
+    pub(crate) fn show_theme(&mut self, name: &str) -> bool {
+        let pal = crate::ui::theme::palette(name);
+        if self.pal.name == pal.name { return false; }
+        self.pal = pal;
+        let colors = self.terminal_colors();
+        for term in self.terminals.values_mut() { term.set_colors(&colors); }
+        if let Some(images) = &self.images { self.wordmark.load(images, crate::wordmark::tint_for(pal)); }
+        true
+    }
+
+    /// The active chat socket may belong to a different machine (or be chat-only).
+    fn desktop_config_available(&mut self) -> bool {
+        if !self.server.remote() && self.daemon.is_some() { return true; }
+        self.modal = Some(crate::ui::modal::Modal::notice("Local settings unavailable", "Connect to the local daemon to save shared desktop preferences."));
+        false
+    }
+
     /// Config has no push subscription. Fetch on the daemon thread at most once a second,
     /// including while Settings is closed; never read or parse the file on a frame.
     pub(crate) fn poll_config_reload(&mut self, tx: &mut rune::Tx) {
+        if self.daemon.is_none() || (self.mobile && self.uses_shared_desktop_settings() && self.server.remote()) { return; }
         let interval = std::time::Duration::from_secs(1);
         let now = std::time::Instant::now();
         let elapsed = self.config_poll_at.map(|at| now.duration_since(at));
@@ -516,11 +554,19 @@ impl App {
         self.menu = None;
         self.picker = None;
         let mut settings = Settings::default();
-        settings.backgrounds = crate::palette::backgrounds::catalog(&crate::config::dir(), crate::config::background_image().as_deref());
+        if self.uses_shared_desktop_settings() {
+            settings.values = crate::config::read();
+            let path = settings.values["ui"]["window"]["background-image"]["path"].as_str();
+            settings.backgrounds = crate::palette::backgrounds::catalog(&crate::config::dir(), path);
+            // The compact preview only uses the local galleries, which need no schema to render.
+            if self.mobile { settings.loading = false; }
+        }
         self.settings = Some(settings);
         if let Some(daemon) = &self.daemon {
-            daemon.send(Family::Config, json!("GetConfig"));
-            daemon.send(Family::Config, json!("GetConfigSchema"));
+            if !(self.mobile && self.uses_shared_desktop_settings() && self.server.remote()) {
+                daemon.send(Family::Config, json!("GetConfig"));
+                if !self.mobile { daemon.send(Family::Config, json!("GetConfigSchema")); }
+            }
         }
     }
 
@@ -535,18 +581,37 @@ impl App {
         self.apply_config_document_reply(request_id, message);
         if let Some(config) = message.get("Config") {
             let mut value = config["value"].clone();
-            if self.mobile && self.settings.is_some() {
-                value["ui"]["window"]["background-image"] = self.mobile_backgrounds.config["ui"]["window"]["background-image"].clone();
-                value["ui"]["window"]["background-image-disabled"] = self.mobile_backgrounds.config["ui"]["window"]["background-image-disabled"].clone();
+            if !value.is_object() { return false; }
+            let shared = self.uses_shared_desktop_settings();
+            let remote = self.server.remote();
+            if self.mobile && shared && remote { return false; }
+            let dragging = self.settings.as_ref().filter(|settings| settings.background_dragging);
+            if let Some(source) = dragging.map(|s| &s.values)
+                .or_else(|| (!shared && self.settings.is_some()).then_some(&self.mobile_backgrounds.config)) {
+                set_value(&mut value, "ui.window.background-image", source["ui"]["window"]["background-image"].clone());
+                set_value(&mut value, "ui.window.background-image-disabled", source["ui"]["window"]["background-image-disabled"].clone());
             }
             // The cursor renders on this machine, not the server hosting the workspace.
-            if self.server.remote() {
-                value["appearance"]["effects"]["liquid-glass-cursor"] = json!(self.cursor.liquid_glass);
+            if remote {
+                set_value(&mut value, "appearance.effects.liquid-glass-cursor", json!(self.cursor.liquid_glass));
+                if shared { set_value(&mut value, "appearance.theme", json!(self.pal.name)); }
             }
+            let mut changed = false;
+            if shared { changed |= self.set_editor_vi(crate::config::vim_mode(&value)); }
+            if shared && !remote {
+                changed |= self.show_theme(crate::config::theme_id(&value));
+                let (size, weight) = crate::config::font_metrics(&value);
+                changed |= (self.ty.size, self.ty.weight) != (size, weight);
+                (self.ty.size, self.ty.weight) = (size, weight);
+                let wallpaper = crate::ui::wallpaper::Wallpaper::from_config(&value);
+                changed |= self.wallpaper != wallpaper;
+                self.wallpaper = wallpaper;
+            }
+            changed |= self.turn_at_top != crate::config::turn_at_top(&value);
             self.turn_at_top = crate::config::turn_at_top(&value);
             let focused = crate::config::focused_view(&value);
-            if self.focused_view != focused { self.set_focused_view(focused); }
-            let changed = self.wordmark.fire_enabled != crate::config::wordmark_fire(&value)
+            if self.focused_view != focused { self.set_focused_view(focused); changed = true; }
+            changed |= self.wordmark.fire_enabled != crate::config::wordmark_fire(&value)
                 || self.cursor.liquid_glass != crate::config::liquid_glass_cursor(&value)
                 || self.liquid_glass_selection != crate::config::liquid_glass_selection(&value)
                 || self.markdown_spellcheck != crate::config::markdown_spellcheck(&value)
@@ -557,7 +622,9 @@ impl App {
             self.cursor.liquid_glass = crate::config::liquid_glass_cursor(&value);
             self.liquid_glass_selection = crate::config::liquid_glass_selection(&value);
             self.set_markdown_spellcheck(crate::config::markdown_spellcheck(&value));
-            self.set_font_families(crate::ui::fonts::configured(&value));
+            let fonts = crate::ui::fonts::configured(&value);
+            changed |= self.font_families != fonts;
+            self.set_font_families(fonts);
             if let Some(settings) = &mut self.settings { settings.values = value; }
             return changed;
         }
@@ -570,6 +637,17 @@ impl App {
 
     /// Write one setting, mirror it locally, and apply what the app shows live.
     pub fn write_setting(&mut self, path: &str, value: Value) {
+        let shared = self.uses_shared_desktop_settings();
+        if shared && self.mobile && !self.desktop_config_available() { return; }
+        if shared && path == "appearance.theme" {
+            let Some(name) = value.as_str() else { return };
+            if self.server.remote() && !self.desktop_config_available() { return; }
+            self.show_theme(name);
+            let value = json!(self.pal.name);
+            if let Some(settings) = &mut self.settings { settings.set_local(path, value.clone()); }
+            self.set_setting(path, value);
+            return;
+        }
         if path == "keybinds.keys" { self.keybindings = value.clone(); }
         if let Some(settings) = &mut self.settings { settings.set_local(path, value.clone()); }
         match path {
@@ -584,9 +662,12 @@ impl App {
                 }
             }
             "appearance.wordmark-fire" => self.wordmark.fire_enabled = value.as_bool().unwrap_or(true),
-            "appearance.effects.liquid-glass-cursor" => self.cursor.liquid_glass = value.as_bool().unwrap_or(false),
+            "appearance.agent-turn-at-top" => self.turn_at_top = value.as_bool().unwrap_or(false),
+            "appearance.agent-focused-view" => self.set_focused_view(value.as_bool().unwrap_or(true)),
+            "appearance.effects.liquid-glass-cursor" => self.cursor.liquid_glass = value.as_bool().unwrap_or(crate::config::DEFAULT_LIQUID_GLASS_CURSOR),
             "appearance.effects.liquid-glass-selection" => self.liquid_glass_selection = value.as_bool().unwrap_or(false),
             "editor.markdown.spellcheck" => self.set_markdown_spellcheck(value.as_bool().unwrap_or(false)),
+            "editor.vim-mode" if shared => { self.set_editor_vi(value.as_bool().unwrap_or(true)); }
             "ui.window.background-image" | "ui.window.background-image-disabled" => {}
             _ => {}
         }
@@ -621,21 +702,23 @@ impl App {
 
     /// The Backgrounds gallery: pick a picture, the pack's, or none.
     pub fn choose_background(&mut self, choice: crate::palette::backgrounds::Choice) {
-        if self.mobile { self.choose_mobile_background(choice); return; }
+        if !self.uses_shared_desktop_settings() { self.choose_mobile_background(choice); return; }
+        if self.mobile && !self.desktop_config_available() { return; }
         let image = self.apply_background(&choice);
         if let Some(settings) = &mut self.settings {
             settings.set_local("ui.window.background-image", image);
             settings.set_local("ui.window.background-image-disabled", json!(choice == crate::palette::backgrounds::Choice::None));
-            settings.background_choice = Some(choice);
         }
     }
 
     /// Change one field of the configured picture. The window shows it at
     /// once; `commit` writes it (a slider commits when it is let go).
     pub fn set_background_field(&mut self, field: &str, value: Value, commit: bool) {
-        if self.mobile { self.set_mobile_background_field(field, value, commit); return; }
+        if !self.uses_shared_desktop_settings() { self.set_mobile_background_field(field, value, commit); return; }
+        if self.mobile && !self.desktop_config_available() { return; }
         let Some(settings) = &mut self.settings else { return };
         let mut image = settings.values["ui"]["window"]["background-image"].clone();
+        settings.background_dragging = !commit;
         if !image.is_object() || !image["path"].is_string() { return; }
         image[field] = value;
         settings.set_local("ui.window.background-image", image.clone());
@@ -750,16 +833,19 @@ mod tests {
     }
 
     #[test]
-    fn liquid_glass_cursor_fallback_is_default_off_and_does_not_duplicate_schema() {
+    fn liquid_glass_cursor_fallback_uses_renderer_platform_and_does_not_duplicate_schema() {
         let fallback = with_liquid_glass_cursor_fallback(Vec::new());
         assert_eq!(fallback.len(), 1);
         let d = &fallback[0];
         assert_eq!(d.path, "appearance.effects.liquid-glass-cursor");
-        assert_eq!(d.default, json!(false));
+        assert_eq!(d.default, json!(cfg!(target_os = "macos")));
         assert_eq!(d.value_kind, ConfigValueKind::Boolean);
         assert_eq!(d.control, ConfigControl::Toggle);
         assert!(d.settings_visible);
         assert_eq!(with_liquid_glass_cursor_fallback(fallback.clone()), fallback);
+        let mut old_schema = fallback.clone();
+        old_schema[0].default = json!(!cfg!(target_os = "macos"));
+        assert_eq!(with_liquid_glass_cursor_fallback(old_schema), fallback);
     }
 
     #[test]
@@ -770,6 +856,7 @@ mod tests {
         app.apply_config_reply(0, &json!({"ConfigSchema": {"descriptors": []}}));
         let index = app.settings.as_ref().unwrap().rows.iter().position(|row| row.path == "appearance.effects.liquid-glass-cursor").unwrap();
         app.cursor.liquid_glass = false;
+        app.settings.as_mut().unwrap().set_local("appearance.effects.liquid-glass-cursor", json!(false));
         app.toggle_setting(index);
         assert!(app.cursor.liquid_glass);
         assert_eq!(app.settings.as_ref().unwrap().value("appearance.effects.liquid-glass-cursor"), Some(&json!(true)));
@@ -781,7 +868,50 @@ mod tests {
             assert_eq!(app.cursor.liquid_glass, enabled);
         }
         app.apply_config_reply(0, &json!({"Config": {"value": {}}}));
-        assert!(!app.cursor.liquid_glass, "removing the override restores default off");
+        assert_eq!(app.cursor.liquid_glass, cfg!(target_os = "macos"), "removing the override restores the platform default");
+    }
+
+    #[test]
+    fn desktop_presentation_reloads_without_an_open_settings_page() {
+        for mobile in [false, true] {
+            if mobile && cfg!(target_os = "ios") { continue; }
+            let mut app = App::new();
+            app.mobile = mobile;
+            app.pal = crate::ui::theme::palette("neoism_dark");
+            let configured = json!({"Config": {"value": {
+                "appearance": {"theme": "neoism_light", "fonts": {"size": 18, "weight": 550}},
+                "ui": {"window": {"background-image": {"path": "/tmp/example.png", "opacity": 0.5}}}
+            }}});
+            assert!(app.apply_config_reply(0, &configured));
+            assert_eq!(app.pal.name, "neoism_light");
+            assert_eq!((app.ty.size, app.ty.weight), (18.0, 550.0));
+            assert!(app.wallpaper.active());
+            assert!(!app.apply_config_reply(0, &configured));
+            assert!(app.apply_config_reply(0, &json!({"Config": {"value": {}}})));
+            assert_eq!(app.pal.name, "neoism_dark");
+            assert_eq!(app.ty.size, crate::config::DEFAULT_FONT_SIZE);
+            assert!(!app.wallpaper.active());
+        }
+    }
+
+    #[test]
+    fn vim_mode_row_is_grouped_under_general_vi() {
+        let mut settings = Settings::default();
+        settings.set_descriptors(vec![descriptor("editor.vim-mode", ConfigCategory::Editor, ConfigControl::Toggle, ConfigValueKind::Boolean)]);
+        assert_eq!(settings.rows[0].category, Category::General);
+        assert_eq!(Settings::section(&settings.rows[0]), "Vi");
+    }
+
+    #[test]
+    fn vi_setting_applies_immediately_and_follows_config_reload() {
+        let mut app = App::new();
+        app.daemon = None;
+        app.write_setting("editor.vim-mode", json!(false));
+        assert!(!app.set_editor_vi(false), "the write has already turned Vi off");
+        assert!(app.apply_config_reply(0, &json!({"Config": {"value": {}}})));
+        assert!(!app.set_editor_vi(true), "removing the override has already restored Vi");
+        app.apply_config_reply(0, &json!({"Config": {"value": {"editor": {"vim-mode": false}}}}));
+        assert!(!app.set_editor_vi(false), "reload preserved explicit false");
     }
 
     #[test]

@@ -63,10 +63,10 @@ impl App {
     /// The row under a window point, and whether the point is inside the tree panel at all.
     fn tree_row_at(&self, tree: &Tree, point: [f32; 2]) -> (Option<Row>, bool) {
         let Some([x, y, w, h]) = self.rects.get(super::view::SCROLL_KEY).copied() else { return (None, false) };
-        let header = super::view::HEADER_H * self.ty.scale();
+        let header = if self.mobile && self.sidebar == Some(Sidebar::Files) { 87.0 } else { super::view::HEADER_H * self.ty.scale() };
         let inside = point[0] >= x && point[0] < x + w && point[1] >= y - header && point[1] < y + h;
         if !inside || point[1] < y { return (None, inside); }
-        let row_h = super::view::ROW_H * self.ty.scale();
+        let row_h = super::view::row_height(self);
         let index = ((point[1] - y + self.tree_follow.scroll.get().0) / row_h).floor().max(0.0) as usize;
         (tree.rows().get(index).cloned(), true)
     }
@@ -138,7 +138,7 @@ pub fn ghost(app: &App) -> El {
     let s = app.ty.scale();
     let name = &drag.source.entry.name;
     let (glyph, color) = if drag.source.entry.is_dir { (crate::ui::icons::FOLDER_CLOSED, p.folder) } else { crate::ui::icons::for_file(name) };
-    let row_h = super::view::ROW_H * s;
+    let row_h = super::view::row_height(app);
     let width = (60.0 + name.chars().count() as f32 * 8.0).min(280.0) * s;
     row().key("tree-drag-preview").w(width).h(row_h).px(10.0 * s).gap(8.0 * s).center_y().radius(6.0 * s)
         .fill(rgb(p.surface)).border(s.max(1.0), rgb(p.border))

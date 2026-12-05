@@ -40,6 +40,7 @@ pub struct Tree {
     pub open: HashSet<String>,
     requested: HashMap<String, u64>,
     pub selected: usize,
+    pub(crate) query: rune::TextEdit,
     /// The note or folder being created (its folder, name, and whether it is a folder), until
     /// the daemon says it exists.
     creating: Option<(String, String, bool)>,
@@ -59,11 +60,12 @@ impl Tree {
     /// Visible rows in display order: each open folder's children under it.
     pub fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
-        self.push_rows("", 0, &mut rows);
+        let query = self.query.text.trim().to_lowercase();
+        self.push_rows("", 0, &mut rows, &query);
         rows
     }
 
-    fn push_rows(&self, dir: &str, depth: usize, rows: &mut Vec<Row>) {
+    fn push_rows(&self, dir: &str, depth: usize, rows: &mut Vec<Row>, query: &str) {
         let entries = self.listings.get(dir).map(Vec::as_slice).unwrap_or_default();
         let mut merged;
         let entries = if let Some(deleted) = self.git_deleted.get(dir) {
@@ -76,8 +78,10 @@ impl Tree {
         for entry in entries {
             let path = join(dir, &entry.name);
             let open = entry.is_dir && self.open.contains(&path);
-            rows.push(Row { path: path.clone(), depth, entry: entry.clone() });
-            if open { self.push_rows(&path, depth + 1, rows); }
+            if query.is_empty() || path.to_lowercase().contains(query) {
+                rows.push(Row { path: path.clone(), depth: if query.is_empty() { depth } else { 0 }, entry: entry.clone() });
+            }
+            if open || (!query.is_empty() && entry.is_dir) { self.push_rows(&path, depth + 1, rows, query); }
         }
     }
 
@@ -470,7 +474,7 @@ impl App {
 
     /// Whole rows visible in the tree's scroll view (a page for PageUp/PageDown).
     pub fn tree_page_rows(&self) -> isize {
-        let row_h = 26.0 * self.ty.scale();
+        let row_h = view::row_height(self);
         ((self.tree_follow.scroll.get().2 / row_h).floor() as isize - 1).max(1)
     }
 

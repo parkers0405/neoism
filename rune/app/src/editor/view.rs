@@ -409,7 +409,7 @@ fn code(app: &App, buffer: &Buffer) -> El {
     // (for a large file, the whole open cost twice): the first frame mounts no rows.
     let row_count = if buffer.view_rect.is_some() { layout(buffer, Metrics::of(app, buffer).cols).rows.len() + 4 } else { 0 };
     let path = buffer.path.clone();
-    let rows = col().key("code-rows").w_full().growth(rune::GrowthSpec::default())
+    let rows = col().key("code-rows").w_full().instant_changes().growth(rune::GrowthSpec::default())
         .virtual_rows(row_count, line_h,
             |_: &App, i| format!("visual:{i}").into(),
             move |a: &App, i| a.buffers.get(&path).map_or_else(el, |b| cached_row(a, b, i)))
@@ -429,7 +429,7 @@ fn code(app: &App, buffer: &Buffer) -> El {
     let mirror = buffer.scroll.clone();
     let layout_path = buffer.path.clone();
     let wheel_path = buffer.path.clone();
-    col().key(key).w_full().grow(1.0).shrink()
+    col().key(key).w_full().h(0.0).min_h(0.0).grow(1.0).shrink()
         .scroll(ScrollSpec { stick_bottom: false })
         .on_scroll_offset(move |pos| mirror.set((pos.offset[1], pos.max[1], pos.viewport[1])))
         .on_layout(move |a: &mut App, r: [f32; 4]| {

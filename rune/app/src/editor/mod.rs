@@ -177,6 +177,7 @@ impl App {
         if crate::image_viewer::is_path(&relative) { self.open_image_file(relative); return; }
         if let Some(index) = self.tabs.iter().position(|t| t.kind == TabKind::Editor { path: relative.clone() }) {
             self.select_tab(self.tabs[index].id);
+            self.focus = crate::app::Focus::Content;
             if let Some(buffer) = self.buffers.get_mut(&relative) {
                 buffer.initial_anchor = None;
             }
@@ -193,7 +194,9 @@ impl App {
         }
         // Notes live outside the workspace: their requests are scoped to the vault.
         let scope = self.notes.root.clone().filter(|root| relative.starts_with(root.as_str())).unwrap_or_else(|| self.cwd.clone());
-        self.buffers.insert(relative.clone(), Buffer::new(relative.clone(), scope.clone(), line));
+        let mut buffer = Buffer::new(relative.clone(), scope.clone(), line);
+        if !self.editor_vi { buffer.doc.mode = Mode::Insert; }
+        self.buffers.insert(relative.clone(), buffer);
         self.open_tab(TabKind::Editor { path: relative.clone() });
         self.focus = crate::app::Focus::Content;
         self.read_file(&relative, &scope);
@@ -258,6 +261,7 @@ impl App {
         buffer.code_cache.clear();
         buffer.markdown_cache.clear();
         buffer.doc = Document::from_text(&text);
+        if !self.editor_vi { buffer.doc.mode = Mode::Insert; }
         if let Some(recovered) = buffer.recovered.take() {
             // The disk text stays the saved baseline, so the recovered edits read as unsaved.
             let edited = Document::from_text(&recovered).lines;
@@ -382,7 +386,8 @@ impl App {
 
     /// A key in the focused editor. Returns whether the editor took it.
     pub fn editor_key(&mut self, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
-        if self.editor_leader_key(event) { return true; }
+        let vi = self.editor_vi;
+        if vi && self.editor_leader_key(event) { return true; }
         let Some(key) = editor_key(event) else { return false };
         let rows = self.active_buffer().and_then(|b| b.view_rect).map_or(30, |r| (r[3] / view::line_height(self)).floor().max(1.0) as usize);
         let wrap_cols = self.active_buffer().map_or(0, |b| view::wrap_cols(self, b));
@@ -434,6 +439,7 @@ impl App {
             return true;
         }
         if key != Key::Esc && self.lsp_key_before(&key) { return true; }
+        if !vi && key == Key::Esc { return true; }
         let Some(buffer) = self.active_buffer_mut() else { return false };
         let before = (buffer.doc.cursor(), buffer.doc.revision);
         let was_inserting = buffer.doc.mode == Mode::Insert;
@@ -455,6 +461,20 @@ impl App {
             Outcome::Yanked(text) => { tx.copy(text.clone()); self.clipboard = Some(text); true }
             Outcome::Command(command) => { self.editor_command(&command); true }
         }
+    }
+
+    pub(crate) fn set_editor_vi(&mut self, enabled: bool) -> bool {
+        if self.editor_vi == enabled { return false; }
+        self.editor_vi = enabled;
+        for buffer in self.buffers.values_mut() {
+            buffer.doc.end_insert_group();
+            buffer.doc.mode = if enabled { Mode::Normal } else { Mode::Insert };
+            buffer.doc.set_cursor(buffer.doc.cursor());
+            buffer.doc.visual_anchor = None;
+            buffer.doc.vim.clear_pending();
+            buffer.prompt = None;
+        }
+        true
     }
 
     /// Ex commands: `:w`, `:q`, `:wq` / `:x`, `:q!`, `:N` (go to line).
@@ -643,6 +663,7 @@ impl App {
             buffer.code_cache.clear();
             buffer.markdown_cache.clear();
         buffer.doc = Document::from_text(document["content"].as_str().unwrap_or_default());
+        if !self.editor_vi { buffer.doc.mode = Mode::Insert; }
             buffer.loaded = true;
         }
         if saved {
@@ -688,6 +709,7 @@ impl App {
         let (row_y, content_h) = view::cursor_row_y(self, buffer);
         let offset = buffer.scroll.get().0;
         let base = buffer.wheel_target.filter(|t| (t - offset).abs() > 0.5).unwrap_or(offset);
+        let inserting = buffer.doc.mode == Mode::Insert;
         self.editor_follow = false;
         let line_h = view::line_height(self);
         let viewport = view[3];
@@ -696,7 +718,10 @@ impl App {
         let max_top = (max_offset / line_h).ceil() as i64;
         let current_top = (base / line_h).round() as i64;
         let row = (row_y / line_h).round() as i64;
-        let top = reveal_top(row, rows_fit, max_top, current_top, Reveal::Center { edge: 4 });
+        // Editing only reveals the caret at the viewport edge. Navigation still uses the
+        // center-follow spring; typing should not keep trying to recenter the document.
+        let policy = if inserting { Reveal::Margin(0) } else { Reveal::Center { edge: 4 } };
+        let top = reveal_top(row, rows_fit, max_top, current_top, policy);
         if top == current_top { return; }
         let target = (top as f32 * line_h).clamp(0.0, max_offset);
         let Some(b) = self.active_buffer_mut() else { return };

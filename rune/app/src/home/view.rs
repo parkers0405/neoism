@@ -103,6 +103,15 @@ fn history(app: &App, term: &Terminal, composer_h: f32) -> El {
     let mut content = col().w_full().min_h(viewport_h).justify_end().selection_group(true);
     if app.active_tab().kind == crate::tabs::TabKind::Home {
         content = content.child(splash(app).h(viewport_h).w_full());
+    } else if app.terminal_wordmark(tab_id) {
+        let width = (term.area[0] - 48.0).min(560.0).min(viewport_h * 3.0);
+        if width > 0.0 {
+            content = content.child(col().w_full().h(viewport_h).center()
+                .child(wordmark::view(app, &wordmark::host_key("splash", tab_id), width)
+                    .on_visible(move |a: &mut App, visible: bool, _: &mut Tx| {
+                        if visible { a.splash.hidden.remove(&tab_id); } else { a.splash.hidden.insert(tab_id); }
+                    })));
+        }
     }
     for block in term.shell.blocks.iter().chain(term.shell.live.iter()) {
         content = content

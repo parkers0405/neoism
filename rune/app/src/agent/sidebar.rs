@@ -320,9 +320,9 @@ impl App {
 /// A square header button: one line icon, the hover surface behind it.
 /// `size` is the glyph's own: the three marks fill their em differently, so each is set to
 /// look the same size as its neighbours.
-fn header_button(app: &App, header: ConvHeader, icon: &'static str, size: f32, active: bool) -> El {
+pub(crate) fn header_button(app: &App, header: ConvHeader, icon: &'static str, size: f32, active: bool) -> El {
     let (p, s) = (app.pal, app.ty.scale());
-    let keyboard = app.focus == crate::app::Focus::Sidebar && app.conv_header == Some(header) && !app.conv_query.focused;
+    let keyboard = app.sidebar == Some(crate::app::Sidebar::Conversations) && app.focus == crate::app::Focus::Sidebar && app.conv_header == Some(header) && !app.conv_query.focused;
     el().w(26.0 * s).h(26.0 * s).ml(7.0 * s).radius(7.0 * s).center()
         .fill(if active || keyboard { rgb(p.hover) } else { Color::TRANSPARENT }).hover(rgb(p.hover))
         .on_layout(move |a: &mut App, r: [f32; 4]| { a.rects.insert(header_rect_key(header).into(), r); })
@@ -482,7 +482,13 @@ pub fn conversations(app: &App) -> El {
         .placeholder("Search", rgb(p.muted)).color(rgb(p.fg)).grow(1.0).shrink()
         .on_edit(|a: &mut App| &mut a.conv_query)
         .on_input_change(|a: &mut App, _: &mut rune::Tx| { a.conv_selected = 0; })
-        .on_input_key(|a: &mut App, e: &rune::KeyEvent, tx: &mut rune::Tx| crate::keys::shortcut(a, e, tx) || a.conversation_search_key(e));
+        .on_input_key(|a: &mut App, e: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if crate::keys::shortcut(a, e, tx) { return true; }
+            if a.mobile && !cfg!(target_os = "ios") && matches!(e.key, rune::Key::Down | rune::Key::Tab) {
+                a.focus = crate::app::Focus::Sidebar;
+            }
+            a.conversation_search_key(e)
+        });
     let header = row().key("sidebar-heading").w_full().h(if app.mobile { 48.0 } else { 46.0 * s }).pl(16.0 * s).pr(10.0 * s).center_y().gap(2.0 * s)
         .child(text(glyph::SEARCH_LINE).font(app.ty.icon_sized(13.0)).color(rgb(p.muted)).mr(8.0 * s))
         .child(search);

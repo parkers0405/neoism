@@ -7,6 +7,7 @@ mod actions;
 mod view;
 
 pub use view::{GAP, TAB_ROW_H, view};
+pub(crate) use view::tab_row;
 
 /// `Horizontal` places children side by side (Split Right); `Vertical` stacks them (Split Down).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

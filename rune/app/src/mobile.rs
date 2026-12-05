@@ -16,6 +16,43 @@ pub(crate) const DEFAULT_FONT_SIZE: f32 = if cfg!(target_os = "ios") { 17.0 } el
 #[cfg(target_os = "ios")]
 mod native_header;
 
+#[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub(crate) struct DesktopChrome {
+    pub content_tabs: bool,
+    pub workspace_tabs: bool,
+    pub header: HeaderStyle,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum HeaderStyle { #[default] Theme, Black, Wallpaper }
+
+pub(crate) fn header_palette(app: &App) -> &'static crate::ui::theme::Palette {
+    if app.mobile && app.chat_chrome.header == HeaderStyle::Black { crate::ui::theme::palette("pastel_dark") } else { app.pal }
+}
+
+impl DesktopChrome {
+    fn path() -> std::path::PathBuf { crate::config::dir().join("chat-chrome.json") }
+
+    fn load() -> Self {
+        std::fs::read(Self::path()).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
+    }
+
+    pub(crate) fn save(self) {
+        let path = Self::path();
+        let result = (|| -> std::io::Result<()> {
+            let parent = path.parent().expect("config directory");
+            std::fs::create_dir_all(parent)?;
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
+            serde_json::to_writer(file.as_file_mut(), &self)?;
+            file.persist(path)?;
+            Ok(())
+        })();
+        if let Err(error) = result { eprintln!("could not save desktop layout preferences: {error}"); }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Pairing {
     local_name: Option<String>,
@@ -286,7 +323,10 @@ pub(crate) fn poll_pairing(app: &mut App) -> bool {
 }
 
 pub fn run() {
-    rune::set_app_id("ai.neoism.mobile");
+    if cfg!(target_os = "ios") { rune::set_app_id("ai.neoism.mobile"); } else {
+        let app_id = std::env::var("NEOISM_RUNE_APP_ID").unwrap_or_else(|_| "ai.neoism.rune".into());
+        rune::set_app_id(Box::leak(app_id.into_boxed_str()));
+    }
     let spec = AppSpec {
         min_size: Some((300.0, 360.0)),
         fonts: crate::FONTS,
@@ -310,6 +350,73 @@ pub fn run() {
             ("backgrounds", |app| { fixture(app); open_history(app); open_settings(app); app.settings.as_mut().unwrap().category = crate::settings::Category::Backgrounds; }),
             ("composer-menu", |app| { fixture(app); app.mobile_composer_menu = true; }),
             ("chat", fixture),
+            ("chat-tabs", |app| {
+                fixture(app);
+                open_history(app);
+                app.chat_chrome.workspace_tabs = true;
+                app.chat_chrome.content_tabs = true;
+            }),
+            ("chat-tab-navigation", |app| {
+                fixture(app);
+                open_history(app);
+                app.chat_chrome.content_tabs = false;
+                app.chat_chrome.workspace_tabs = false;
+            }),
+            ("chat-tab-reorder", |app| {
+                fixture(app);
+                app.open_workspace(crate::workspace::Opening { id: "preview-second".into(), title: "Second project".into(), cwd: "/projects/second".into(), target: None, link: Default::default() });
+                app.select_workspace(0);
+                open_history(app);
+                app.chat_chrome.workspace_tabs = true;
+                app.chat_chrome.content_tabs = true;
+            }),
+            ("themed-chrome", |app| {
+                fixture(app);
+                app.pal = crate::ui::theme::palette("tokyo_night");
+                app.chat_chrome.workspace_tabs = true;
+                app.chat_chrome.content_tabs = true;
+            }),
+            ("workspace-picker", |app| {
+                fixture(app);
+                app.cwd = env!("CARGO_MANIFEST_DIR").into();
+                app.chat_chrome.workspace_tabs = true;
+                new_chat(app);
+            }),
+            ("vi-settings", |app| {
+                fixture(app);
+                open_settings(app);
+                app.settings.as_mut().unwrap().category = crate::settings::Category::Vi;
+            }),
+            ("top-chrome-settings", |app| {
+                fixture(app);
+                open_settings(app);
+            }),
+            ("chat-wallpaper", |app| {
+                fixture(app);
+                app.pal = crate::ui::theme::palette("neoism_light");
+                app.chat_chrome.content_tabs = true;
+                open_history(app);
+                let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../neoism-frontend/shared/assets/illuminated/public-domain/reusable-art/A.jpeg");
+                app.reload_wallpaper_from(Some(serde_json::json!({"ui": {"window": {"background-image": {"path": path, "opacity": 0.6}}}})));
+            }),
+            ("editor-scroll", |app| {
+                if cfg!(target_os = "ios") { return; }
+                fixture(app);
+                app.set_editor_vi(true);
+                app.chat_chrome.content_tabs = true;
+                app.chat_chrome.workspace_tabs = true;
+                app.apply_dir_listing("", &serde_json::json!([
+                    {"name": "src", "is_dir": true}, {"name": "Cargo.toml", "is_dir": false}, {"name": "README.md", "is_dir": false}
+                ]));
+                app.open_link("src/scroll.rs:20");
+                let source: String = (1..=120).map(|n| format!("let row_{n:03} = {n};\n")).collect();
+                app.apply_opened_file("src/scroll.rs", source.as_bytes());
+            }),
+            ("editor-markdown", |app| {
+                fixture(app);
+                app.open_file("example.md", None);
+                app.apply_opened_file("example.md", b"# Markdown heading\n\n- [x] Use the shared renderer\n\nA **bold** word and a [link](https://example.com).\n");
+            }),
             ("queued", |app| {
                 fixture(app);
                 app.apply_agent(neoism_protocol::agent::AgentServerMessage::CatalogActivity { session_id: "mobile-preview".into(), activity: "running".into() });
@@ -338,6 +445,7 @@ pub fn run() {
         use rune::MenuItem;
         // AppKit handles Command key equivalents before sending keys to the focused view.
         app.titlebar(rune::Titlebar::new(44.0))
+            .on_window(crate::glass_cursor::attach)
             .menu_item(MenuItem::new("Zoom In", |a: &mut App, tx| a.run_action(Action::IncreaseFontSize, tx))
                 .menu("View").key_equivalent("cmd+=".parse().unwrap()))
             .menu_item(MenuItem::new("Zoom In (+)", |a: &mut App, tx| a.run_action(Action::IncreaseFontSize, tx))
@@ -355,23 +463,25 @@ pub fn run() {
 }
 
 fn init() -> App {
-    let directory = std::env::var("NEOISM_WORKSPACE_ROOT").unwrap_or_else(|_|
-        std::env::current_dir().map(|path| path.display().to_string()).unwrap_or_default());
+    let directory = std::env::current_dir().map(|path| path.display().to_string()).unwrap_or_default();
     let mut app = App::new_surface(directory, true);
     if !cfg!(target_os = "ios") {
         let name = crate::startup::hostname();
         app.mobile_pairing.local_name = Some(if name.is_empty() { "This computer".into() } else { name });
+        app.chat_chrome = DesktopChrome::load();
     }
-    app.load_mobile_background();
-    if let Ok(theme) = std::fs::read_to_string(theme_path()) {
-        if let Some(theme) = crate::ui::theme::PALETTES.iter().find(|p| p.name == theme.trim()) { app.pal = theme; }
+    if !app.uses_shared_desktop_settings() {
+        app.load_mobile_background();
+        if let Ok(theme) = std::fs::read_to_string(theme_path()) {
+            if let Some(theme) = crate::ui::theme::PALETTES.iter().find(|p| p.name == theme.trim()) { app.pal = theme; }
+        }
+        app.ty.size = std::fs::read_to_string(zoom_path()).ok()
+            .and_then(|text| text.trim().parse::<f32>().ok())
+            .filter(|size| (8.0..=40.0).contains(size))
+            .unwrap_or(DEFAULT_FONT_SIZE);
+        app.ty.weight = 450.0;
     }
     app.window = [WIDTH, HEIGHT];
-    app.ty.size = std::fs::read_to_string(zoom_path()).ok()
-        .and_then(|text| text.trim().parse::<f32>().ok())
-        .filter(|size| (8.0..=40.0).contains(size))
-        .unwrap_or(DEFAULT_FONT_SIZE);
-    app.ty.weight = 450.0;
     app.focused_view = true;
     app.conv_all = true;
     app.tabs[0].draft.focused = false;
@@ -421,15 +531,27 @@ fn fixture(app: &mut App) {
 }
 
 pub(crate) fn open_history(app: &mut App) {
+    app.tree.query.focused = false;
     app.mobile_composer_menu = false;
     app.close_prompt_picker();
-    app.tabs[app.active].draft.focused = false;
-    app.focus = Focus::Sidebar;
+    if cfg!(target_os = "ios") {
+        app.tabs[app.active].draft.focused = false;
+        app.focus = Focus::Sidebar;
+    } else {
+        if compact_width(app.window[0]) && matches!(app.active_tab().kind, TabKind::Agent { .. }) {
+            app.tabs[app.active].draft.focused = false;
+        }
+        app.focus = Focus::Content;
+    }
     app.sidebar = Some(Sidebar::Conversations);
     app.refresh_threads();
 }
 
 pub(crate) fn close_history(app: &mut App) {
+    if let Some(sidebar @ (Sidebar::Files | Sidebar::Conversations)) = app.sidebar {
+        app.chat_sidebar_last = sidebar;
+    }
+    app.tree.query.focused = false;
     app.sidebar = None;
     app.mobile_pairing.devices = false;
     app.close_project_menu();
@@ -439,6 +561,120 @@ pub(crate) fn close_history(app: &mut App) {
 
 fn toggle_history(app: &mut App) {
     if app.sidebar == Some(Sidebar::Conversations) { close_history(app); } else { open_history(app); }
+}
+
+fn toggle_sidebar(app: &mut App) {
+    if app.sidebar.is_some() { close_history(app); }
+    else if app.chat_sidebar_last == Sidebar::Files { app.click_tree(Sidebar::Files); }
+    else { open_history(app); }
+}
+
+fn switch_sidebar(app: &mut App) {
+    if app.sidebar == Some(Sidebar::Files) {
+        open_history(app);
+    } else {
+        app.conv_query.focused = false;
+        app.mobile_pairing.devices = false;
+        app.close_project_menu();
+        app.click_tree(Sidebar::Files);
+    }
+}
+
+fn new_terminal_tab(app: &mut App) {
+    app.close_prompt_picker();
+    app.tree.query.focused = false;
+    app.conv_query.focused = false;
+    app.tabs[app.active].draft.focused = false;
+    app.open_tab(TabKind::Terminal);
+    app.focus = Focus::Content;
+}
+
+pub(crate) fn desktop_shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if cfg!(target_os = "ios") || app.settings.is_some() || app.modal.is_some() || app.browser.is_some()
+        || app.mobile_pairing.gate || app.mobile_pairing.adding { return false; }
+    let m = event.mods;
+    let alt_move = m.alt && m.shift && !m.cmd && !m.logo;
+    let ctrl_move = m.ctrl && m.alt && !m.shift && !m.cmd && !m.logo;
+    let mac_move = cfg!(target_os = "macos") && m.ctrl && m.shift && m.logo && !m.alt;
+    let switch_tab = m.ctrl && m.shift && !m.alt && !m.cmd && !m.logo;
+    if (alt_move || ctrl_move || mac_move || switch_tab) && matches!(event.key, Key::Left | Key::Right) {
+        if app.picker.is_some() || app.project_menu.is_some() || app.project_add.is_some() { return false; }
+        let forward = event.key == Key::Right;
+        if switch_tab {
+            app.step_tab(forward);
+            app.focus = Focus::Content;
+        } else {
+            app.move_chrome_tab(forward, (alt_move && m.ctrl) || matches!(app.focus, Focus::Workspaces(_)), tx);
+        }
+        tx.animated();
+        return true;
+    }
+    if event.key == Key::Escape && matches!(app.focus, Focus::Buffers(_) | Focus::Workspaces(_)) {
+        crate::keys::focus_down(app);
+        return true;
+    }
+    let alt_only = m.alt && !m.ctrl && !m.cmd && !m.logo && !m.shift;
+    if alt_only || (cfg!(target_os = "macos") && m.logo && m.ctrl && !m.alt && !m.shift) {
+        let before = app.focus;
+        match event.key {
+            Key::Up => crate::keys::focus_up(app),
+            Key::Down => crate::keys::focus_down(app),
+            Key::Left => crate::keys::focus_step(app, true),
+            Key::Right => crate::keys::focus_step(app, false),
+            _ => {}
+        }
+        if matches!(event.key, Key::Up | Key::Down | Key::Left | Key::Right) {
+            if app.focus == before && before == Focus::Content { return false; }
+            if app.focus != Focus::Content {
+                app.close_prompt_picker();
+                app.tabs[app.active].draft.focused = false;
+                app.tree.query.focused = false;
+                app.conv_query.focused = false;
+            }
+            return true;
+        }
+    }
+    if alt_only {
+        let digit = tx.key_base().or_else(|| match &event.key {
+            Key::Command(c) => Some(*c),
+            Key::Text(s) if s.len() == 1 => s.chars().next(),
+            _ => None,
+        });
+        if let Some(digit @ '1'..='9') = digit {
+            app.select_workspace(digit as usize - '1' as usize);
+            return true;
+        }
+    }
+    let Some(action) = crate::settings::rebind::chat_binding(&app.keybindings, event, tx) else { return false; };
+    if app.picker.is_some() && action != "opencommandpalette" { return false; }
+    match action {
+        "selectnexttab" | "selectprevtab" => {
+            app.step_tab(action == "selectnexttab");
+            app.focus = Focus::Content;
+        }
+        "togglefiletree" => {
+            app.tree.query.focused = false;
+            app.close_prompt_picker();
+            app.mobile_pairing.devices = false;
+            app.tabs[app.active].draft.focused = false;
+            app.toggle_file_tree();
+        }
+        "toggleconversations" => toggle_history(app),
+        "createworkspaceterminaltab" => new_terminal_tab(app),
+        "openagent" => new_chat_tab(app),
+        "opencommandpalette" => {
+            if app.picker.as_ref().is_some_and(|picker| picker.mode == crate::palette::Mode::Commands) {
+                app.picker = None;
+            } else {
+                app.close_prompt_picker();
+                app.close_project_menu();
+                app.mobile_composer_menu = false;
+                app.open_picker(crate::palette::Mode::Commands);
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn compact_width(width: f32) -> bool { width < 640.0 }
@@ -458,12 +694,26 @@ pub(crate) fn pairing_wordmark(app: &App) -> Option<String> {
 }
 
 pub(crate) fn new_chat(app: &mut App) {
-    close_history(app);
+    open_chat_draft(app, true);
+}
+
+pub(crate) fn new_chat_tab(app: &mut App) {
+    open_chat_draft(app, false);
+}
+
+fn open_chat_draft(app: &mut App, reuse: bool) {
+    if cfg!(target_os = "ios") { close_history(app); } else {
+        app.mobile_pairing.devices = false;
+        app.close_project_menu();
+        app.conv_query.focused = false;
+        app.tree.query.focused = false;
+    }
     app.close_prompt_picker();
-    let draft = app.tabs.iter().find(|tab| matches!(tab.kind, TabKind::Agent { session: None })).map(|tab| tab.id);
+    let draft = app.tabs.iter().find(|tab| reuse && matches!(tab.kind, TabKind::Agent { session: None })).map(|tab| tab.id);
     if let Some(id) = draft { app.select_tab(id); }
     else { app.open_tab(TabKind::Agent { session: None }); }
     app.tabs[app.active].draft.focused = false;
+    app.focus = Focus::Content;
 }
 
 fn open_systems(app: &mut App) {
@@ -479,6 +729,7 @@ fn open_settings(app: &mut App) {
     app.mobile_composer_menu = false;
     app.close_prompt_picker();
     app.tabs[app.active].draft.focused = false;
+    if app.uses_shared_desktop_settings() { app.open_settings(); return; }
     let mut settings = crate::settings::Settings::default();
     settings.category = crate::settings::Category::General;
     settings.loading = false;
@@ -489,8 +740,10 @@ fn open_settings(app: &mut App) {
 
 fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if app.image_preview_key(event) { return true; }
+    if app.capture_binding(event, tx) { return true; }
     if app.modal.is_none() && crate::keys::zoom_shortcut(app, event, tx) { return true; }
     if event.key == Key::Escape && app.modal.is_none() {
+        if let Some(s) = app.settings.as_mut() && std::mem::take(&mut s.chrome_dropdown) { return true; }
         if app.settings.is_some() { crate::settings::mobile_back(app); return true; }
         if app.mobile_pairing.adding { app.mobile_pairing.adding = false; return true; }
         if app.mobile_pairing.devices { app.mobile_pairing.devices = false; return true; }
@@ -499,13 +752,15 @@ fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         app.mobile_composer_menu = false;
         return true;
     }
-    if app.sidebar.is_some() && event.key == Key::Escape && app.picker.is_none()
+    if app.sidebar.is_some() && !app.active_tree().is_some_and(|tree| tree.query.focused)
+        && (app.focus == Focus::Sidebar || (compact_width(app.window[0]) && matches!(app.active_tab().kind, TabKind::Agent { .. })))
+        && event.key == Key::Escape && app.picker.is_none()
         && app.project_menu.is_none() && app.project_add.is_none() && app.browser.is_none()
         && app.form.is_none() && app.modal.is_none() && app.context.is_none() && app.prompt.is_none() {
         close_history(app);
         return true;
     }
-    if matches!(app.focus, Focus::Content | Focus::Sidebar) {
+    if !cfg!(target_os = "ios") || matches!(app.focus, Focus::Content | Focus::Sidebar) {
         return crate::keys::on_key(app, event, tx);
     }
     false
@@ -528,6 +783,7 @@ fn root(app: &App, cx: &mut Cx<App>) -> El {
     let chrome = cx.chrome_insets();
     let native_titlebar = chrome.height > 0.0 && (chrome.leading > 0.0 || chrome.trailing > 0.0);
     let history = app.sidebar == Some(Sidebar::Conversations);
+    let files = !cfg!(target_os = "ios") && app.sidebar == Some(Sidebar::Files);
     #[cfg(target_os = "ios")]
     let glass = native_header::update(app, history);
     #[cfg(not(target_os = "ios"))]
@@ -539,9 +795,12 @@ fn root(app: &App, cx: &mut Cx<App>) -> El {
             .on_layout(|a: &mut App, [_, _, w, h]: [f32; 4]| a.window = [w, h])
             .child_if(native_titlebar, || el().key("settings-titlebar").w_full().h(chrome.height).window_drag())
             .child(crate::settings::mobile_view(app, left + right).grow(1.0).shrink())
+            .children(crate::settings::view::chrome_dropdown(app))
             .child_if(app.modal.is_some(), || crate::ui::modal::view(app));
     }
     let pairing = app.mobile_pairing.gate || app.mobile_pairing.adding;
+    let tool = !cfg!(target_os = "ios") && !matches!(app.active_tab().kind, TabKind::Agent { .. });
+    let show_wallpaper = !pairing && (!tool || matches!(app.active_tab().kind, TabKind::Editor { .. } | TabKind::Terminal)) && app.wallpaper.active();
     let session = match &app.active_tab().kind {
         TabKind::Agent { session } => session.as_deref(),
         _ => None,
@@ -552,68 +811,168 @@ fn root(app: &App, cx: &mut Cx<App>) -> El {
         Connection::Reconnecting { .. } => "Reconnecting",
         Connection::Disconnected(_) => "Retrying",
     }};
-    if native_titlebar { cx.caption_color(rgb(p.fg)); }
+    let desktop_chrome = !cfg!(target_os = "ios") && !pairing;
+    let header_colors = if desktop_chrome { header_palette(app) } else { p };
+    let header_fill = rgb(header_colors.bg).alpha(if desktop_chrome && show_wallpaper && app.chat_chrome.header == HeaderStyle::Wallpaper { 0.72 } else { 1.0 });
+    if native_titlebar { cx.caption_color(rgb(header_colors.fg)); }
     let available = (app.window[0] - left - right).max(0.0);
     let compact = compact_width(app.window[0]);
-    let sidebar_width = if compact { (available - 48.0).clamp(0.0, 380.0) } else { 350.0 };
-    let docked = history && !compact;
+    let side_open = history || files;
+    let docked = side_open && (!compact || tool);
+    const SIDEBAR_KEY: &str = "chat-shell";
+    let default_sidebar_width = if side_open && tool && compact { available * 0.42 }
+        else if compact { (available - 48.0).clamp(0.0, 380.0) } else { 350.0 };
+    let min_sidebar_width = if compact { 180.0 } else { 220.0 };
+    let max_sidebar_width = if docked { available - if compact { 200.0 } else { 280.0 } } else { available - 48.0 };
+    let max_sidebar_width = max_sidebar_width.min(600.0);
+    let resizable = desktop_chrome && side_open;
+    let sidebar_width = if resizable {
+        crate::ui::sidebar::width(app, SIDEBAR_KEY, default_sidebar_width, min_sidebar_width, max_sidebar_width)
+    } else { default_sidebar_width };
     let chat_width = if docked && !pairing { (available - sidebar_width).max(0.0) } else { available };
-    let nav = row().key("mobile-controls").w_full().h(HEADER_HEIGHT).px(HEADER_INSET).center_y()
+    let workspace_tabs = desktop_chrome && app.chat_chrome.workspace_tabs;
+    let content_tabs = desktop_chrome && app.chat_chrome.content_tabs;
+    let tabs_visible = workspace_tabs || content_tabs;
+    let nav_height = if workspace_tabs && content_tabs { 84.0 } else { HEADER_HEIGHT };
+    let header_bottom = top + nav_height + if native_titlebar { chrome.height } else { 0.0 };
+    let has_title = session.is_some() && (!history || docked);
+    let show_link = app.server.link.current.is_some() && link != "Connected";
+    let title_below_tabs = tabs_visible && (has_title || show_link);
+    let title_height = 40.0;
+    let with_sidebar_divider = |panel: El| if title_below_tabs {
+        panel.child(el().key("sidebar-divider").pin(None, Some(title_height), Some(0.0), Some(0.0))
+            .w(1.0).fill(rgb(p.border)))
+    } else { panel.border_sides([0.0, 1.0, 0.0, 0.0], rgb(p.border)) };
+    let sidebar_frame = |panel: El| {
+        let panel = with_sidebar_divider(panel);
+        if resizable {
+            crate::ui::sidebar::view(app, SIDEBAR_KEY, panel, default_sidebar_width, min_sidebar_width, max_sidebar_width, false)
+        } else { panel.w(sidebar_width) }
+    };
+    let heading = || col().min_w(0.0).px(12.0).items_center().gap(2.0)
+        .child_if(has_title, || text(app.tab_title(app.active_tab())).key("mobile-chat-title")
+            .max_w(f32::INFINITY).font(app.ty.sans(15.0, 600.0)).color(rgb(header_colors.fg)).truncate())
+        .child_if(show_link, || text(link).font(app.ty.sans(11.0, 550.0)).color(rgb(header_colors.dim)));
+    let sidebar_switch = desktop_chrome && side_open;
+    let switch_gap = 6.0;
+    let switch_width = if sidebar_switch { HEADER_BUTTON + switch_gap } else { 0.0 };
+    let nav = row().key("mobile-controls").w_full().h(nav_height).px(HEADER_INSET).center_y()
         .child(if glass { el().w(HEADER_BUTTON) } else {
-            button(app, "mobile-history", if history { "Close chats" } else { "Open chats" }, Icon::Menu)
-                .on_press(toggle_history)
+            if desktop_chrome { button(app, "mobile-history", if side_open { "Close sidebar" } else { "Open sidebar" }, Icon::Menu, true).on_press(toggle_sidebar) }
+            else { button(app, "mobile-history", if history { "Close chats" } else { "Open chats" }, Icon::Menu, desktop_chrome).on_press(toggle_history) }
         })
-        .child_if(docked, || el().w(sidebar_width))
-        .child(col().grow(1.0).shrink().min_w(0.0).px(12.0).items_center().gap(2.0)
-            .child_if(session.is_some() && (!history || docked), || text(app.tab_title(app.active_tab())).key("mobile-chat-title")
-                .max_w(f32::INFINITY).font(app.ty.sans(15.0, 600.0)).color(rgb(p.fg)).truncate())
-            .child_if(app.server.link.current.is_some() && link != "Connected", || text(link).font(app.ty.sans(11.0, 550.0)).color(rgb(p.dim))))
-        .child(if history || glass { el().w(HEADER_BUTTON) } else { button(app, "mobile-new-chat", "New chat", Icon::Edit).on_press(new_chat) });
+        .child_if(sidebar_switch, || button(app, "mobile-sidebar-switch", if files { "Show Chats" } else { "Show Files" },
+            if files { Icon::Sparkles } else { Icon::Folder }, desktop_chrome).ml(switch_gap).on_press(switch_sidebar))
+        .child_if(docked, || el().w(if desktop_chrome {
+            (sidebar_width - HEADER_INSET - HEADER_BUTTON - switch_width).max(0.0)
+        } else { (sidebar_width - switch_width).max(0.0) }))
+        .child_if(desktop_chrome && !content_tabs, || tab_arrows(app, header_colors).ml(12.0))
+        .child(if tabs_visible {
+            col().key("desktop-header-tabs").grow(1.0).shrink().min_w(0.0)
+                .child_if(workspace_tabs, || crate::ui::chrome::workspace_tabs(app, false))
+                .child_if(content_tabs, || row().w_full().center_y()
+                    .child(tab_arrows(app, header_colors).ml(12.0))
+                    .child(crate::panes::tab_row(app, app.layout.focused(), false).w(0.0).grow(1.0).min_w(0.0)))
+        } else { heading().grow(1.0).shrink() })
+        .child_if(desktop_chrome, || button(app, "mobile-new-terminal", "New terminal tab", Icon::Terminal, true)
+            .mr(6.0).on_press(new_terminal_tab))
+        .child(if (history && !desktop_chrome) || glass { el().w(HEADER_BUTTON) }
+            else { button(app, "mobile-new-chat", "New chat", Icon::Edit, desktop_chrome).on_press(new_chat) });
     let chat = row().key("mobile-chat-body").w_full().grow(1.0).shrink().clip_rounded(0.0)
-        .child_if(history && !pairing, || sidebar(app).w(sidebar_width))
+        .child_if(history && !pairing, || sidebar_frame(sidebar(app)))
+        .child_if(files && !pairing, || sidebar_frame(col().h_full().fill(rgb(p.bg))
+            .child(crate::tree::view(app).h(0.0).grow(1.0).shrink())
+            .child(sidebar_settings(app))))
         .child(col().key("mobile-chat-content").h_full().w(chat_width).clip_rounded(0.0)
             // On a phone, push the full-width chat offscreen rather than crushing its layout.
             .min_w(chat_width)
-            .child_if(!pairing && app.wallpaper.active(), || crate::ui::wallpaper::view(app))
+            .child_if(cfg!(target_os = "ios") && show_wallpaper, || crate::ui::wallpaper::view(app))
+            .child_if(title_below_tabs, || row().key("desktop-content-header").w_full().h(title_height)
+                .fill(header_fill).center().child(heading().w_full().shrink()))
             .child(if pairing {
                 let height = app.window[1] - top - bottom - if native_titlebar { chrome.height } else { 0.0 };
                 pairing_view(app, chat_width, height)
-            } else { crate::agent::timeline::mobile_pane(app, session, chat_width) }.w_full().grow(1.0).shrink())
-            .child_if(history && compact && !pairing, || el().key("mobile-close-chats-edge").label("Close chats")
+            } else { match &app.active_tab().kind {
+                TabKind::Editor { .. } => crate::editor::view(app),
+                TabKind::Image { path } => crate::image_viewer::view(app, path),
+                TabKind::Terminal => crate::home::view(app),
+                _ => crate::agent::timeline::mobile_pane(app, session, chat_width),
+            } }.w_full().grow(1.0).shrink())
+            .child_if(side_open && !docked && !pairing, || el().key("mobile-close-chats-edge").label("Close sidebar")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(close_history)));
+    if !cfg!(target_os = "ios") { crate::ui::chrome::track_caret(app, cx); }
     col().key("app-shell").w_full().h_full().fill(rgb(p.bg))
         .pt(top).pr(right).pb(bottom).pl(left)
         .on_layout(|a: &mut App, [_, _, w, h]: [f32; 4]| a.window = [w, h])
+        .child_if(!cfg!(target_os = "ios") && show_wallpaper, || crate::ui::wallpaper::view(app))
+        .child_if(desktop_chrome, || el().key("mobile-chrome-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), None)
+            .h(header_bottom).fill(header_fill)
+            .corners(if !side_open && !title_below_tabs { [0.0, 0.0, 16.0, 16.0] } else { [0.0; 4] }))
         .child_if(native_titlebar, || el().key("mobile-titlebar").w_full().h(chrome.height).window_drag())
         .child_if(!pairing, || nav)
         .child(chat)
-        .child_if(history && app.mobile_pairing.devices && !pairing, || device_picker(app, top + HEADER_HEIGHT + if native_titlebar { chrome.height } else { 0.0 }, bottom))
+        .child_if(desktop_chrome && app.tab_drag.is_some(), || crate::ui::tab_drag::overlay(app))
+        .child_if(desktop_chrome && app.picker.is_none() && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::chrome::cursor_quad(app))
+        .child_if(tool && !pairing, || crate::editor::lsp_view::overlay(app))
+        .child_if(tool && !pairing, || crate::home::block_menu_overlay(app))
+        .child_if(tool && !pairing && app.diag_popup.is_some(), || crate::editor::diag_popup::view(app))
+        .child_if(!cfg!(target_os = "ios") && app.context.is_some(), || crate::ui::context::menu_view(app))
+        .child_if(!cfg!(target_os = "ios") && app.prompt.is_some(), || crate::ui::context::prompt_view(app))
+        .child_if(files && !pairing && app.tree_dnd.is_some(), || crate::tree::drag::ghost(app))
+        .child_if(history && app.mobile_pairing.devices && !pairing, || device_picker(app, header_bottom, bottom))
         .child_if((!history || !compact) && !pairing, || crate::agent::overlay(app, [top, right, bottom, left]))
         .child_if(app.mobile_composer_menu && (!history || !compact) && !pairing, || crate::agent::mobile_menu(app))
         .child_if(app.project_menu.is_some(), || crate::agent::project_menu(app))
         .child_if(app.project_add.is_some(), || crate::agent::project_add(app))
         .child_if(app.picker.is_some(), || crate::palette::view(app))
+        .child_if(desktop_chrome && app.picker.is_some() && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::chrome::cursor_quad(app))
         .child_if(app.browser.is_some(), || crate::browser::view::view(app))
         .child_if(app.form.is_some(), || crate::servers::form::view(app))
         .child_if(app.modal.is_some(), || crate::ui::modal::view(app))
         .child_if(app.context.is_some(), || crate::ui::context::menu_view(app))
         .child_if(app.prompt.is_some(), || crate::ui::context::prompt_view(app))
         .child_if(app.server.progress().is_some(), || crate::servers::flow::progress_view(app))
+        .child_if(!cfg!(target_os = "ios"), || app.heartbeat.view())
 }
 
 fn sidebar(app: &App) -> El {
     let p = app.pal;
     col().key("mobile-chat-sidebar").h_full().fill(rgb(p.bg))
-        .border_sides([0.0, 1.0, 0.0, 0.0], rgb(p.border))
         .child(row().w_full().h(39.0).px(16.0).center_y()
             .child(text("Chats").font(app.ty.sans(20.0, 650.0)).color(rgb(p.fg)).grow(1.0)))
         .child(crate::agent::sidebar::conversations(app).w_full().grow(1.0).shrink())
-        .child(row().key("mobile-settings").label("Settings").w_full().h(54.0).px(18.0).gap(10.0).center_y()
-            .border_sides([1.0, 0.0, 0.0, 0.0], rgb(p.border)).hover(rgb(p.hover))
-            .child(crate::ui::feather::view(app, Icon::Settings, 17.0, p.fg))
-            .child(text("Settings").font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)).grow(1.0))
-            .child(crate::ui::feather::view(app, Icon::Right, 14.0, p.dim))
-            .on_press(open_settings))
+        .child(sidebar_settings(app))
+}
+
+fn tab_arrows(app: &App, p: &crate::ui::theme::Palette) -> El {
+    let pane = app.layout.focused();
+    let back = pane.active.checked_sub(1).and_then(|i| pane.tabs.get(i)).copied();
+    let forward = pane.tabs.get(pane.active + 1).copied();
+    row().key("desktop-tab-arrows").h(32.0).px(2.0).gap(1.0).center_y()
+        .children([
+            ("desktop-prev-tab", "Previous tab", Icon::ArrowLeft, back),
+            ("desktop-next-tab", "Next tab", Icon::ArrowRight, forward),
+        ].into_iter().map(|(key, label, icon, target)| {
+            let arrow = el().key(key).label(label).w(30.0).h(28.0).radius(7.0).center()
+                .child(crate::ui::feather::view(app, icon, 16.0, p.fg).opacity(if target.is_some() { 0.9 } else { 0.32 }));
+            if let Some(id) = target {
+                arrow.hover(rgb(p.hover)).cursor(rune::Cursor::Pointer).on_press(move |a: &mut App| {
+                    a.close_prompt_picker();
+                    a.select_tab(id);
+                    a.focus = Focus::Content;
+                })
+            } else { arrow }
+        }))
+}
+
+fn sidebar_settings(app: &App) -> El {
+    let p = app.pal;
+    row().key("mobile-settings").label("Settings").w_full().h(54.0).px(18.0).gap(10.0).center_y()
+        .fill(rgb(p.bg)).border_sides([1.0, 0.0, 0.0, 0.0], rgb(p.border)).hover(rgb(p.hover))
+        .child(crate::ui::feather::view(app, Icon::Settings, 17.0, p.fg))
+        .child(text("Settings").font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)).grow(1.0))
+        .child(crate::ui::feather::view(app, Icon::Right, 14.0, p.dim))
+        .on_press(open_settings)
 }
 
 fn pairing_view(app: &App, width: f32, height: f32) -> El {
@@ -654,7 +1013,7 @@ fn pairing_view(app: &App, width: f32, height: f32) -> El {
         .child(col().w_full().grow(1.0).shrink().min_h(0.0).items_center().scroll(rune::ScrollSpec { stick_bottom: false })
             .child(col().key("pair-content").w_full().min_h(height.max(0.0)).py(if state.adding { 56.0 } else { 20.0 })
                 .justify_center().items_center().gap(22.0).child(wordmark).child(form)))
-        .child_if(state.adding, || button(app, "pair-back", "Back to chats", Icon::Close).absolute(12.0, 6.0)
+        .child_if(state.adding, || button(app, "pair-back", "Back to chats", Icon::Close, false).absolute(12.0, 6.0)
             .on_press(|a: &mut App| a.mobile_pairing.adding = false))
 }
 
@@ -739,17 +1098,31 @@ pub(crate) fn welcome(app: &App) -> El {
 
 fn splash_width(available: f32) -> f32 { (available - 72.0).clamp(100.0, 460.0) }
 
-fn button(app: &App, key: &'static str, label: &'static str, icon: Icon) -> El {
-    let p = app.pal;
+fn button(app: &App, key: &'static str, label: &'static str, icon: Icon, desktop_chrome: bool) -> El {
+    let p = if desktop_chrome { header_palette(app) } else { app.pal };
+    let (bg, fg, hover) = (p.bg, p.fg, p.hover);
     el().key(key).label(label).w(HEADER_BUTTON).h(HEADER_BUTTON).radius(HEADER_BUTTON / 2.0).center()
-        .backdrop_blur(8.0).fill(rgb(p.bg).mix(rgb(p.fg), 0.07).alpha(0.78))
-        .border(1.0, rgb(p.fg).alpha(0.16)).shadow(2.0, 8.0, rune::Color::BLACK.alpha(0.12)).hover(rgb(p.hover))
-        .child(crate::ui::feather::view(app, icon, 18.0, p.fg))
+        .backdrop_blur(8.0).fill(rgb(bg).mix(rgb(fg), 0.07).alpha(0.78))
+        .border(1.0, rgb(fg).alpha(0.16)).shadow(2.0, 8.0, rune::Color::BLACK.alpha(0.12)).hover(rgb(hover))
+        .child(crate::ui::feather::view(app, icon, 18.0, fg))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_chat_tab_keeps_existing_unsent_drafts() {
+        let mut app = App::new_surface(String::new(), true);
+        new_chat_tab(&mut app);
+        let first = app.active;
+        app.tabs[first].draft.replace_text("Unsent draft");
+        new_chat_tab(&mut app);
+        assert_ne!(app.active, first);
+        assert_eq!(app.tabs[first].draft.text, "Unsent draft");
+        assert!(app.active_tab().draft.text.is_empty());
+        assert!(matches!(app.active_tab().kind, TabKind::Agent { session: None }));
+    }
 
     #[test]
     fn history_highlights_only_the_open_chat_on_mobile() {

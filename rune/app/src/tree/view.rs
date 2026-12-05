@@ -16,6 +16,9 @@ const FONT: f32 = 13.0;
 const ICON_GAP: f32 = 8.0;
 pub(crate) const HEADER_H: f32 = 36.0;
 pub(crate) const SCROLL_KEY: &str = "file-tree-rows";
+pub(crate) fn row_height(app: &App) -> f32 {
+    (if app.mobile && app.sidebar == Some(crate::app::Sidebar::Files) { 34.0 } else { ROW_H }) * app.ty.scale()
+}
 /// The Notes header's buttons (Material Design: file-plus, folder-plus).
 const NEW_NOTE: &str = "\u{f0752}";
 const NEW_FOLDER: &str = "\u{f0257}";
@@ -27,7 +30,7 @@ impl App {
     pub fn tree_follow_selection(&mut self, tx: &mut rune::Tx) {
         let Some(tree) = self.active_tree() else { return };
         let (selected, count) = (tree.selected, tree.rows().len());
-        let row_h = ROW_H * self.ty.scale();
+        let row_h = row_height(self);
         self.tree_follow.apply(SCROLL_KEY, selected, row_h, count as f32 * row_h, Reveal::Margin(SCROLLOFF), tx);
     }
 }
@@ -39,6 +42,8 @@ pub fn view(app: &App) -> El {
     let rows = tree.rows();
     let focused = app.focus == Focus::Sidebar;
     let notes = app.sidebar == Some(crate::app::Sidebar::Notes);
+    let chat_shell = app.mobile && !notes;
+    let searching = !tree.query.text.trim().is_empty();
     let mut list = col().w_full().px(6.0 * s);
     for (index, item) in rows.iter().enumerate() {
         // While something is dragged: the lifted row dims, the folder it would land in is
@@ -57,14 +62,16 @@ pub fn view(app: &App) -> El {
         let chevron = item.entry.is_dir.then(|| if open { "\u{f078}" } else { "\u{f054}" });
         let icon_font = TextStyle::new(FONT * s, 400.0).family(NERD);
         let chevron_font = TextStyle::new((INDENT - 6.0) * s, 400.0).family(NERD);
-        let mut line = row().key(format!("tree:{}", item.path)).w_full().h(ROW_H * s)
+        let mut line = row().key(format!("tree:{}", item.path)).w_full().h(row_height(app))
             .pl(PAD_X * s + item.depth as f32 * INDENT * s).pr(PAD_X * s).center_y().radius(6.0 * s)
             .fill(if landing.is_some() { rgb(p.accent).alpha(0.22) } else if selected && focused { rgb(p.hover) } else { Color::TRANSPARENT })
             .hover(rgb(p.hover).alpha(0.5))
             .opacity(if lifted { 0.35 } else { 1.0 })
             .child(el().w(INDENT * s).center().child_opt(chevron.map(|c| text(c).font(chevron_font).color(rgb(p.muted)))))
             .child(el().w(FONT * s).center().child(text(glyph).font(icon_font).color(rgb(icon_color))))
-            .child(text(item.entry.name.clone()).font(app.ty.chat_sized(FONT)).color(rgb(label_color)).ml(ICON_GAP * s).truncate().grow(1.0).shrink())
+            .child(text(if searching { item.path.clone() } else { item.entry.name.clone() })
+                .font(if chat_shell { TextStyle::new(14.0 * s, 600.0) } else { app.ty.chat_sized(FONT) })
+                .color(rgb(label_color)).ml(ICON_GAP * s).truncate().grow(1.0).shrink())
             // The people with their cursor in this file, at the row's right end.
             .child_opt((!item.entry.is_dir).then(|| {
                 let path = tree.open_path(&item.path);
@@ -76,26 +83,32 @@ pub fn view(app: &App) -> El {
             .on_press(move |a: &mut App| {
                 // The release that ends a drag is not a click on the row it started on.
                 if std::mem::take(&mut a.tree_press_suppressed) { return; }
-                a.focus = Focus::Sidebar;
+                a.tree.query.focused = false;
+                if !a.mobile { a.focus = Focus::Sidebar; }
+                else { a.focus = Focus::Content; }
                 a.tree_activate(Some(index));
             })
             .touch_drag_after_hold()
             .on_drag(move |a: &mut App, d: &mut rune::Drag, tx: &mut rune::Tx| a.tree_drag(index, d, tx))
             .on_secondary_press(move |a: &mut App, at: rune::PointerPress, _: &mut rune::Tx| a.open_tree_context(Some(index), [at.x, at.y]));
         if let Some(shiver) = landing { line = line.live_offset(shiver); }
-        if selected {
+        if selected && !tree.query.focused {
             line = line.on_layout(|a: &mut App, r: [f32; 4]| { a.rects.insert("tree-row".into(), r); });
         }
         list = list.child(line);
     }
+    if searching && rows.is_empty() {
+        list = list.child(text("No matching files").font(app.ty.chat_sized(13.0)).color(rgb(p.muted)).ml(12.0 * s).mt(14.0 * s));
+    }
     let mirror = app.tree_follow.scroll.clone();
     let notch = 3.0 * crate::editor::view::line_height(app);
-    col().key("file-tree").w_full().h_full().fill(rgb(p.bg))
-        .border_sides([0.0, 1.0, 0.0, 0.0], rgb(p.border))
+    let panel = col().key("file-tree").w_full().h_full().fill(rgb(p.bg));
+    let panel = if chat_shell { panel } else { panel.border_sides([0.0, 1.0, 0.0, 0.0], rgb(p.border)) };
+    panel
         .child({
             let notes = app.sidebar == Some(crate::app::Sidebar::Notes);
-            let mut header = row().w_full().h(HEADER_H * s).pl(16.0 * s).pr(8.0 * s).center_y()
-                .child(text(if notes { "Notes" } else { "File Tree" }).font(app.ty.sans(13.0, 600.0)).color(rgb(p.fg)));
+            let mut header = row().w_full().h(if chat_shell { 39.0 } else { HEADER_H * s }).pl(if chat_shell { 16.0 } else { 16.0 * s }).pr(8.0 * s).center_y()
+                .child(text(if notes { "Notes" } else { "File Tree" }).font(if chat_shell { app.ty.sans(20.0, 650.0) } else { app.ty.sans(13.0, 600.0) }).color(rgb(p.fg)));
             // Notes are made here: a new note or a new folder beside the selection.
             if notes && app.notes.root.is_some() {
                 let button = |key: &'static str, glyph: &'static str, folder: bool| el().key(key).w(26.0 * s).h(26.0 * s).radius(6.0 * s).center()
@@ -108,6 +121,36 @@ pub fn view(app: &App) -> El {
             }
             header
         })
+        .child_opt(chat_shell.then(|| row().w_full().h(48.0).pl(16.0 * s).pr(10.0 * s).center_y().gap(2.0 * s)
+            .child(text(crate::ui::theme::glyph::SEARCH_LINE).font(app.ty.icon_sized(13.0)).color(rgb(p.muted)).mr(8.0 * s))
+            .child(rune::text_input(&tree.query, app.ty.chat_sized(14.0)).key("file-tree-search").label("Search files")
+                .caret(rgb(p.fg), crate::ui::cursor::selection(app)).placeholder("Search", rgb(p.muted)).color(rgb(p.fg)).grow(1.0).shrink()
+                .on_edit(|a: &mut App| &mut a.tree.query)
+                .on_input_change(|a: &mut App, tx: &mut rune::Tx| {
+                    a.tree.selected = 0;
+                    a.rects.remove("tree-row");
+                    a.scrollers.stop(SCROLL_KEY);
+                    tx.scroll_to_instant(SCROLL_KEY, 0.0, 0.0);
+                })
+                .on_input_key(|a: &mut App, e: &rune::KeyEvent, tx: &mut rune::Tx| {
+                    if crate::keys::shortcut(a, e, tx) { return true; }
+                    if e.key == rune::Key::Down || e.key == rune::Key::Escape {
+                        a.tree.query.focused = false;
+                        a.focus = Focus::Sidebar;
+                        return true;
+                    }
+                    false
+        }))
+            .child(crate::agent::sidebar::header_button(app, crate::agent::ConvHeader::Projects, crate::ui::theme::glyph::FILTER, 15.0, app.project_menu.is_some())
+                .key("file-tree-projects").label("Filter projects")
+                .on_press(|a: &mut App| {
+                    a.tree.query.focused = false;
+                    if a.project_menu.is_some() { a.close_project_menu(); } else { a.open_project_menu(); }
+                }))
+            .child(crate::agent::sidebar::header_button(app, crate::agent::ConvHeader::AddProject, crate::ui::theme::glyph::FOLDER_PLUS_LINE, 14.5, app.project_add.is_some())
+                .key("file-tree-add-project").label("Add project").on_press(|a: &mut App| { a.tree.query.focused = false; a.open_project_add(); }))
+            .child(crate::agent::sidebar::header_button(app, crate::agent::ConvHeader::NewChat, crate::ui::theme::glyph::COMPOSE, 12.5, false)
+                .key("file-tree-new-chat").label("New chat").on_press(crate::mobile::new_chat))))
         .child(col().key(SCROLL_KEY).w_full().grow(1.0).shrink().scroll(ScrollSpec { stick_bottom: false })
             .on_scroll_offset(move |pos| mirror.set((pos.offset[1], pos.max[1], pos.viewport[1])))
             .on_layout(|a: &mut App, r: [f32; 4]| { a.rects.insert(SCROLL_KEY.into(), r); })

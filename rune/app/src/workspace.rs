@@ -544,7 +544,7 @@ impl App {
             return;
         }
         let Opening { id, title, cwd, target, link } = opening;
-        if self.mobile && target.is_none() { return; }
+        if self.mobile && cfg!(target_os = "ios") && target.is_none() { return; }
         let server = link.current.as_ref().map(|s| s.id.clone());
         let mut fresh = if self.mobile { App::new_surface(cwd.clone(), true) } else { App::new() };
         fresh.workspace_id = id;

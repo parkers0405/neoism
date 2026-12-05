@@ -117,6 +117,25 @@ fn same(a: (&str, &str), b: (&str, &str)) -> bool {
     };
     !a.1.is_empty() && a.1.eq_ignore_ascii_case(b.1) && mods(a.0) == mods(b.0)
 }
+
+pub(crate) fn chat_label(action: &str) -> Option<&'static str> {
+    Some(match action {
+        "openagent" => "New agent chat tab",
+        "createworkspaceterminaltab" => "New terminal tab",
+        "opencommandpalette" => "Command palette",
+        "togglefiletree" => "Toggle Files sidebar",
+        "toggleconversations" => "Toggle Chats sidebar",
+        "selectnexttab" => "Next tab",
+        "selectprevtab" => "Previous tab",
+        _ => return None,
+    })
+}
+
+pub(crate) fn chat_binding(values: &Value, event: &KeyEvent, tx: &Tx) -> Option<&'static str> {
+    if !(event.mods.ctrl || event.mods.alt || event.mods.shift || event.mods.logo) { return None; }
+    let (mods, key) = chord(event, tx.key_base())?;
+    KEYBINDS.iter().find(|d| chat_label(d.action).is_some() && same(binding(values, d), (&mods, &key))).map(|d| d.action)
+}
 impl App {
     /// Resolve hints through the same configured binding as dispatch and Settings.
     pub fn binding_hint(&self, name: &str) -> String {
@@ -169,8 +188,19 @@ impl App {
                 && (supported(other.action) || (other.action.is_empty() && other.literal.is_empty()))
                 && same(binding(&self.keybindings, other), (&mods, &key))
         });
+        let reserved = self.mobile && (
+            (same((&mods, &key), ("alt", &key)) && matches!(key.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "left" | "right" | "up" | "down"))
+            || (matches!(key.as_str(), "left" | "right")
+                && ["control | shift", "control | alt", "alt | shift", "control | alt | shift"].into_iter().any(|m| same((&mods, &key), (m, &key))))
+            || (cfg!(target_os = "macos") && (
+                (matches!(key.as_str(), "left" | "right" | "up" | "down") && same((&mods, &key), ("control | super", &key)))
+                || (matches!(key.as_str(), "left" | "right") && same((&mods, &key), ("control | shift | super", &key)))
+            ))
+        );
         let error = if mods.is_empty() {
             Some("Use at least one modifier to preserve text and Vim input".to_owned())
+        } else if reserved {
+            Some("Reserved for tab or workspace navigation".into())
         } else {
             conflict.map(|other| format!("Already used by {}", other.label))
         };
@@ -247,6 +277,17 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_controls_dispatch_only_supported_actions_and_honor_overrides() {
+        let values = json!([{"action":"openagent","with":"control | shift","key":"a"}]);
+        let event = |key, ctrl, shift, alt| KeyEvent { key: Key::Text(key), mods: rune::Mods { ctrl, shift, alt, ..Default::default() } };
+        let tx = Tx::default();
+        assert_eq!(chat_binding(&values, &event("a".into(), true, true, false), &tx), Some("openagent"));
+        assert_eq!(chat_binding(&values, &event("a".into(), false, false, true), &tx), None);
+        assert_eq!(chat_binding(&values, &event("p".into(), false, false, true), &tx), Some("opencommandpalette"));
+        assert_eq!(chat_binding(&values, &event("g".into(), false, false, true), &tx), None);
+    }
     #[cfg(target_os = "macos")]
     use crate::app::Sidebar;
 

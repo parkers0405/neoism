@@ -1193,7 +1193,7 @@ fn window_app(init: impl FnOnce() -> App + 'static) -> rune::App<App> {
 
 fn main() {
     startup::record_crashes();
-    if cfg!(target_os = "ios") || std::env::var_os("NEOISM_MOBILE").is_some() {
+    if cfg!(target_os = "ios") {
         mobile::run();
         return;
     }
@@ -1201,9 +1201,28 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let launch = match cli::dispatch(&args) { Ok(launch) => launch, Err(code) => std::process::exit(code) };
     startup::apply(&launch);
+    let chat_first_default = cfg!(target_os = "macos") && option_env!("NEOISM_CHAT_FIRST_DEFAULT") == Some("1");
+    if std::env::var_os("NEOISM_MOBILE").is_some()
+        || (chat_first_default && std::env::var_os("NEOISM_WORKSPACE_UI").is_none() && launch.files.is_empty())
+    {
+        install_app_icon();
+        mobile::run();
+        return;
+    }
     // A distinct id per instance lets several builds run side by side (and be found by class).
     let app_id = std::env::var("NEOISM_RUNE_APP_ID").unwrap_or_else(|_| "ai.neoism.rune".into());
     rune::set_app_id(Box::leak(app_id.into_boxed_str()));
+    install_app_icon();
+    #[cfg(target_os = "macos")]
+    rune::set_open_documents_handler(open_documents::receive);
+    #[cfg(target_os = "macos")]
+    window_app(open_documents::initial_state).run();
+    #[cfg(not(target_os = "macos"))]
+    window_app(App::new).run();
+    workspace::finish_window_cleanup();
+}
+
+fn install_app_icon() {
     #[cfg(target_os = "macos")]
     let app_icon = include_bytes!("../../../misc/macos/neoism.icns").as_slice();
     #[cfg(target_os = "windows")]
@@ -1214,11 +1233,4 @@ fn main() {
     if let Err(err) = rune::set_app_icon(app_icon) {
         eprintln!("Could not set the Neoism app icon: {err}");
     }
-    #[cfg(target_os = "macos")]
-    rune::set_open_documents_handler(open_documents::receive);
-    #[cfg(target_os = "macos")]
-    window_app(open_documents::initial_state).run();
-    #[cfg(not(target_os = "macos"))]
-    window_app(App::new).run();
-    workspace::finish_window_cleanup();
 }

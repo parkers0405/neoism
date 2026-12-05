@@ -74,7 +74,8 @@ impl App {
     }
 
     pub(crate) fn open_tab_with_terminal_command(&mut self, kind: TabKind, command: Option<(&'static str, &'static [&'static str])>) -> usize {
-        if self.mobile && !matches!(kind, TabKind::Agent { .. }) { return self.active; }
+        if self.mobile && !(matches!(kind, TabKind::Agent { .. }) || (!cfg!(target_os = "ios")
+            && matches!(kind, TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Terminal))) { return self.active; }
         let id = self.next_tab;
         self.next_tab += 1;
         let terminal = matches!(kind, TabKind::Home | TabKind::Terminal);
@@ -171,7 +172,7 @@ impl App {
     pub fn submit(&mut self) {
         let index = self.active;
         let text = self.expanded_composer_text(index).trim().to_owned();
-        if self.mobile {
+        if self.mobile && matches!(self.tabs[index].kind, TabKind::Agent { .. }) {
             if text.is_empty() || self.tabs[index].pending_prompt.is_some() { return; }
             if !matches!(self.connection, crate::app::Connection::Connected) || !self.workspace_ready {
                 self.modal = Some(crate::ui::modal::Modal::notice("Not connected", "Your message is still in the composer. Connect to a Neoism host before sending."));
@@ -238,6 +239,7 @@ impl App {
             let tab = self.tabs.iter().find(|tab| tab.id == id)?;
             match &tab.kind {
                 TabKind::Home if !self.splash.hidden.contains(&id) && self.terminals.get(&id).is_none_or(|t| !t.raw()) => Some(crate::wordmark::host_key("splash", id)),
+                TabKind::Terminal if self.terminal_wordmark(id) && !self.splash.hidden.contains(&id) => Some(crate::wordmark::host_key("splash", id)),
                 TabKind::Agent { session: None } => Some(crate::wordmark::host_key("agent", id)),
                 _ => None,
             }

@@ -69,13 +69,13 @@ pub fn root(app: &App, cx: &mut Cx<App>) -> El {
 }
 
 /// Report the focused field's caret line (and its font) so `poll` can trail the block to it.
-fn track_caret(app: &App, cx: &mut Cx<App>) {
+pub(crate) fn track_caret(app: &App, cx: &mut Cx<App>) {
     let line = cx.caret("app-shell");
     let font = if app.picker.is_some() {
         app.ty.sized(14.0).size
     } else {
         match app.active_tab().kind {
-            TabKind::Agent { .. } => app.ty.composer().size,
+            TabKind::Agent { .. } => app.ty.chat_composer().size,
             TabKind::Home | TabKind::Terminal | TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Database { .. } | TabKind::GitDiff => app.ty.small().size,
         }
     };
@@ -176,7 +176,7 @@ fn glass_cursor_stays_enabled_for_composer_pickers() {
 }
 
 /// The trailing cursor in the accent colour.
-fn cursor_quad(app: &App) -> El {
+pub(crate) fn cursor_quad(app: &App) -> El {
     let quad = app.cursor.trail.quad();
     let (qx, qy) = quad.iter().fold((f32::MAX, f32::MAX), |(x, y), p| (x.min(p[0]), y.min(p[1])));
     let (x1, y1) = quad.iter().fold((f32::MIN, f32::MIN), |(x, y), p| (x.max(p[0]), y.max(p[1])));
@@ -347,13 +347,15 @@ pub fn strip_wheel(app: &mut App, key: &str, e: &rune::WheelEvent, tx: &mut rune
     true
 }
 
-fn workspace_tabs(app: &App, show_qr: bool) -> El {
-    let p = app.pal;
+pub(crate) fn workspace_tabs(app: &App, show_qr: bool) -> El {
+    let p = crate::mobile::header_palette(app);
     let mirror = app.chrome_scroll.clone();
-    let mut strip = row().key("workspace-tabs").grow(1.0).min_w(0.0).shrink().h(TAB_ROW_H).scroll_x()
+    let bar_h = if app.mobile { 40.0 } else { TAB_ROW_H };
+    let mut strip = row().key("workspace-tabs").grow(1.0).min_w(0.0).shrink().h(bar_h).scroll_x()
         .on_scroll_offset(move |pos| { mirror.borrow_mut().insert("workspace-tabs".into(), [pos.offset[0],pos.max[0]]); })
         .on_layout(|a: &mut App, r: [f32; 4]| { a.rects.insert("workspace-tabs".into(), r); }).fill(rgb(p.surface)).items_end()
         .on_wheel(|a: &mut App, e: rune::WheelEvent, tx: &mut rune::Tx| strip_wheel(a, "workspace-tabs", &e, tx));
+    if app.mobile { strip = strip.px(12.0).gap(6.0).center_y().fill(rune::Color::TRANSPARENT); }
     for (index, entry) in app.workspaces.iter().enumerate() {
         let active = index == app.workspace_active;
         let title = if active { app.workspace_name.clone() } else { entry.title.clone() };
@@ -367,13 +369,13 @@ fn workspace_tabs(app: &App, show_qr: bool) -> El {
         let remote = entry.server.is_some();
         let title_key = format!("workspace-tab:{identity}");
         let (title_w, hover_key) = (super::marquee::natural(&title, app.ty.tab()), title_key.clone());
-        let tab = row().key(format!("workspace-tab:{identity}")).h(TAB_ROW_H).px(14.0).gap(9.0).center_y()
+        let tab = row().key(format!("workspace-tab:{identity}")).h(if app.mobile { 30.0 } else { TAB_ROW_H }).px(if app.mobile { 10.0 } else { 14.0 }).gap(8.0).center_y()
             .fill(rgb(if active { p.bg } else { p.surface })).corners([6.0, 6.0, 0.0, 0.0])
             .child(icon(app, if remote { glyph::CLOUD } else { glyph::FOLDER }, 1.25, rgb(p.folder)))
             .child(app.title(&title_key, title, app.ty.tab(), rgb(if active { p.fg } else { p.dim }), Some(180.0)))
             // Touch has no prior hover: retain the hit target, only hide the glyph.
             .child(el().key(format!("workspace-close:{index}")).w(18.0).h(20.0).center()
-                .child_if(hovered, || icon(app, glyph::CLOSE, 0.6, rgb(p.red)))
+                .child_if(hovered, || icon(app, glyph::CLOSE, 0.6, rgb(if app.mobile { p.dim } else { p.red })))
                 .on_press(move |a: &mut App| {
                     if let Some(index) = a.workspaces.iter().position(|w| w.id == close_identity) { a.close_workspace(index); }
                 }))
@@ -381,19 +383,24 @@ fn workspace_tabs(app: &App, show_qr: bool) -> El {
                 if inside { a.workspace_hover = Some(hover_identity.clone()); } else if a.workspace_hover.as_deref() == Some(hover_identity.as_str()) { a.workspace_hover = None; }
                 a.title_hover(&hover_key, title_w, inside);
             })
-            .on_drag(move |a: &mut App, d: &mut rune::Drag, tx: &mut rune::Tx| a.drag_tab(super::tab_drag::Source::Workspace(drag_identity.clone()), d, tx))
             .on_press(move |a: &mut App| { if !std::mem::take(&mut a.suppress_tab_press) { if let Some(index) = a.workspaces.iter().position(|w| w.id == press_identity) { a.select_workspace(index); } } })
             .on_layout(move |a: &mut App, r: [f32; 4]| {
                 a.rects.insert(super::tab_drag::Source::Workspace(identity.clone()).rect_key(), r);
             });
+        let tab = if app.mobile { tab.corners([12.0; 4]).cursor(rune::Cursor::Pointer)
+            .fill(rgb(if active { p.surface } else { p.bg })).hover(rgb(p.hover)).border(1.0, rgb(p.fg).alpha(if active { 0.18 } else { 0.10 })) } else { tab };
+        let tab = if !app.mobile || !cfg!(target_os = "ios") {
+            tab.on_drag(move |a: &mut App, d: &mut rune::Drag, tx: &mut rune::Tx| a.drag_tab(super::tab_drag::Source::Workspace(drag_identity.clone()), d, tx))
+        } else { tab };
         strip = strip.child(app.tab_slide(super::tab_drag::Source::Workspace(entry.id.clone()), tab));
     }
-    let strip = strip.child(el().key("workspace-new").w(32.0).h(TAB_ROW_H).center()
-        .child(icon(app, glyph::PLUS, 0.8, rgb(p.muted)))
-        .on_press(|a: &mut App| a.new_workspace())
+    let add = el().key("workspace-new").w(32.0).h(if app.mobile { 30.0 } else { TAB_ROW_H }).center();
+    let add = if app.mobile { add.label("New workspace tab").radius(10.0).hover(rgb(p.hover)).cursor(rune::Cursor::Pointer) } else { add };
+    let strip = strip.child(add.child(icon(app, glyph::PLUS, 0.8, rgb(if app.mobile { p.dim } else { p.muted })))
+        .on_press(App::new_workspace)
         .on_layout(|a: &mut App, r: [f32; 4]| { a.rects.insert("workspace-new".into(), r); }));
     // The action stays visible even when the workspace tabs overflow horizontally.
-    row().w_full().h(TAB_ROW_H).fill(rgb(p.surface))
+    row().w_full().h(bar_h).fill(if app.mobile { rune::Color::TRANSPARENT } else { rgb(p.surface) })
         .child_if(show_qr && cfg!(windows), || super::phone_share::button(app, TAB_ROW_H))
         .child(strip)
         .child_if(show_qr && !cfg!(windows), || super::phone_share::button(app, TAB_ROW_H))
@@ -423,7 +430,7 @@ impl Heartbeat {
     const BEAT: std::time::Duration = std::time::Duration::from_millis(120);
     const SPRING: rune::Spring = rune::Spring::new(0.35, 0.0);
 
-    fn view(&self) -> El {
+    pub(crate) fn view(&self) -> El {
         el().key("vsync-heartbeat").w(1.0).h(1.0).absolute(0.0, 0.0)
             .fill(rune::Color::TRANSPARENT).live_opacity(self.beat.smooth(Self::SPRING)).transition(rune::Transition::none())
     }

@@ -83,6 +83,9 @@ pub enum Focus {
 
 pub struct App {
     pub(crate) mobile: bool,
+    pub(crate) chat_chrome: crate::mobile::DesktopChrome,
+    pub(crate) chat_sidebar_last: Sidebar,
+    pub(crate) editor_vi: bool,
     pub(crate) mobile_composer_menu: bool,
     pub(crate) mobile_pairing: crate::mobile::Pairing,
     pub(crate) device_invite: Option<crate::device_pair::Reply<crate::ui::phone_share::InviteReply>>,
@@ -393,6 +396,9 @@ impl App {
         let local_name = crate::ui::orb::local_display_name(config.display_name.as_deref());
         let mut app = App {
             mobile,
+            chat_chrome: Default::default(),
+            chat_sidebar_last: Sidebar::Conversations,
+            editor_vi: config.editor_vi,
             mobile_composer_menu: false,
             mobile_pairing: Default::default(),
             device_invite: None,

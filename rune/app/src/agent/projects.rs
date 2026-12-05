@@ -37,6 +37,7 @@ pub struct ProjectRow {
 
 pub struct ProjectMenu {
     rows: Vec<ProjectRow>,
+    anchor: &'static str,
     pub query: TextEdit,
     pub selected: usize,
     pub top: usize,
@@ -101,7 +102,7 @@ impl App {
             footer: if home.is_empty() { "Unavailable".into() } else { String::new() },
             current: self.conv_all || (!home.is_empty() && current == home), disabled: false,
         }];
-        if self.paired_chat_device() && self.sidebar.is_none() {
+        if cfg!(target_os = "ios") && self.paired_chat_device() && self.sidebar.is_none() {
             rows[0] = ProjectRow { value: "project:~".into(), title: "Home".into(), description: "Host's default folder".into(),
                 footer: String::new(), current: self.new_chat_directory().is_none(), disabled: false };
         }
@@ -123,36 +124,53 @@ impl App {
             let title = super::sidebar::project_name(&path);
             rows.push(ProjectRow { value: format!("project:{path}"), title, description: path.clone(), footer: String::new(), current: !self.conv_all && path == current, disabled: false });
         }
-        if self.conversations_dashboard() && !self.paired_chat_device() {
+        if !self.mobile && self.conversations_dashboard() && !self.paired_chat_device() {
             rows.push(ProjectRow { value: ADD_WORKSPACE.into(), title: "Add workspace…".into(), description: "Choose a project folder".into(), footer: String::new(), current: false, disabled: false });
         }
         rows
     }
 
     pub fn open_project_menu(&mut self) {
+        self.open_project_menu_at("conv-header:projects");
+    }
+
+    pub(crate) fn open_composer_project_menu(&mut self) {
+        self.open_project_menu_at("mobile-composer-folder");
+    }
+
+    fn open_project_menu_at(&mut self, anchor: &'static str) {
         let mut query = TextEdit::new("");
         query.focused = !cfg!(target_os = "ios");
-        let mut menu = ProjectMenu { rows: self.project_rows(), query, selected: 0, top: 0 };
+        let mut menu = ProjectMenu { rows: self.project_rows(), anchor, query, selected: 0, top: 0 };
         menu.reset_selection();
         self.project_menu = Some(menu);
     }
 
     pub fn close_project_menu(&mut self) { self.project_menu = None; }
 
-    /// Choose a row (`activateProject`): `~` re-roots at home, a project at its path; "Add
-    /// workspace…" opens the directory picker (Rune has no native folder dialog yet).
+    /// Choose a project root, or add an independent workspace from the desktop chat shell.
     pub fn activate_project(&mut self, value: &str) {
         self.project_menu = None;
         if value == ALL_PROJECTS {
             // The filter only: the workspace stays in its own directory.
             self.conv_all = true;
         } else if value == ADD_WORKSPACE {
+            if self.mobile && !cfg!(target_os = "ios") {
+                self.new_workspace();
+                return;
+            }
             self.open_file_browser(crate::browser::Mode::ChooseDirectory);
         } else if let Some(path) = value.strip_prefix("project:") {
             if self.paired_chat_device() {
                 self.conv_all = false;
+                let root_changed = self.cwd != path;
                 self.resolve_root(path);
                 self.workspace_name = if path == "~" { "Home".into() } else { super::sidebar::project_name(path) };
+                if root_changed && !cfg!(target_os = "ios") {
+                    self.tree = Default::default();
+                    self.rects.remove("tree-row");
+                    self.scrollers.stop(crate::tree::view::SCROLL_KEY);
+                }
                 self.slash_connected();
                 self.refresh_threads();
             } else { self.change_directory(path); }
@@ -189,8 +207,7 @@ impl App {
 /// field over an accent rule, then the projects, the current one badged with a check.
 pub fn view(app: &App) -> El {
     let Some(menu) = &app.project_menu else { return el() };
-    let anchor_key = if app.paired_chat_device() && app.sidebar.is_none() { "mobile-composer-folder" } else { "conv-header:projects" };
-    let Some(anchor) = app.rects.get(anchor_key).copied() else { return el() };
+    let Some(anchor) = app.rects.get(menu.anchor).copied() else { return el() };
     let p = app.pal;
     let s = app.ty.scale();
     let pad = PADDING * s;
@@ -199,9 +216,11 @@ pub fn view(app: &App) -> El {
     let margin = 8.0 * s;
     let w = (WIDTH * s).min((app.window[0] - 2.0 * margin).max(0.0));
     let row_h = ROW_H * s;
-    let h = 2.0 + INPUT_H * s + SEPARATOR * s + 2.0 * pad + row_h * visible as f32;
+    let add_new = app.mobile && !app.paired_chat_device();
+    let h = 2.0 + INPUT_H * s + SEPARATOR * s + 2.0 * pad + row_h * (visible as f32 + if add_new { 1.0 } else { 0.0 });
     let x = anchor[0].clamp(margin, (app.window[0] - margin - w).max(margin));
-    let y = (anchor[1] + anchor[3] + 6.0 * s).clamp(margin, (app.window[1] - margin - h).max(margin));
+    let y = if menu.anchor == "mobile-composer-folder" { anchor[1] - h - 6.0 * s } else { anchor[1] + anchor[3] + 6.0 * s };
+    let y = y.clamp(margin, (app.window[1] - margin - h).max(margin));
     let body_w = w - 2.0 - 2.0 * pad;
     // The window's own background, set off by its border and shadow.
     let panel = rgb(p.bg);
@@ -291,7 +310,13 @@ pub fn view(app: &App) -> El {
             .child(text(glyph::SEARCH_LINE).font(app.ty.icon_sized(14.0)).color(rgb(p.muted)))
             .child(input))
         .child(el().h(SEPARATOR * s).mx(pad + 4.0 * s).fill(rgb(p.blue).alpha(0.75)))
-        .child(el().w_full().padding(pad).child(list));
+        .child(el().w_full().padding(pad).child(list))
+        .children(add_new.then(|| row().key("project-add-new").label("Add New").w_full().h(row_h).px(16.0 * s)
+            .gap(10.0 * s).center_y().hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
+            .border_sides([1.0, 0.0, 0.0, 0.0], rgb(p.border))
+            .child(text(glyph::PLUS).font(app.ty.icon_sized(14.0)).color(rgb(p.blue)))
+            .child(text("Add New").font(app.ty.sans(ROW_FONT, 550.0)).color(rgb(p.fg)))
+            .on_press(|a: &mut App| a.activate_project(ADD_WORKSPACE))));
     el().key("project-menu-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .on_press(|a: &mut App| a.close_project_menu())
         .child(card)
@@ -307,6 +332,7 @@ mod tests {
         app.window = [390.0, 844.0];
         app.rects.insert("conv-header:projects".into(), [134.0, 110.0, 40.0, 40.0]);
         app.project_menu = Some(ProjectMenu {
+            anchor: "conv-header:projects",
             rows: std::iter::once(row(ALL_PROJECTS, false, false))
                 .chain((1..16).map(|i| row(&format!("project-{i}"), false, false))).collect(),
             query: TextEdit::new(""), selected: 0, top: 0,
@@ -344,7 +370,7 @@ mod tests {
 
     #[test]
     fn opens_on_the_current_row_and_skips_disabled_ones() {
-        let mut menu = ProjectMenu { rows: vec![row("~", false, true), row("a", false, false), row("b", true, false)], query: TextEdit::new(""), selected: 0, top: 0 };
+        let mut menu = ProjectMenu { rows: vec![row("~", false, true), row("a", false, false), row("b", true, false)], anchor: "conv-header:projects", query: TextEdit::new(""), selected: 0, top: 0 };
         menu.reset_selection();
         assert_eq!(menu.selected, 2);
         menu.step(true);

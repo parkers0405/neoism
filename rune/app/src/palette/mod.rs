@@ -399,6 +399,7 @@ impl App {
         let count = self.tabs.len();
         match action {
             Action::NewWorkspace => self.new_workspace(),
+            Action::NewTab if self.mobile && !cfg!(target_os = "ios") => crate::mobile::new_chat_tab(self),
             Action::NewTab => { self.open_tab(TabKind::Home); }
             Action::CloseTab => self.close_tab(self.active),
             Action::CloseWorkspace => self.close_workspace(self.workspace_active),
@@ -447,8 +448,8 @@ impl App {
         }
         self.ty.size = size.clamp(8.0, 40.0);
         // Mobile presentation changes must not change the paired desktop's settings.
-        if self.mobile { crate::mobile::save_zoom(self.ty.size); }
-        else { self.set_setting("appearance.fonts.size", json!(self.ty.size)); }
+        if !self.uses_shared_desktop_settings() { crate::mobile::save_zoom(self.ty.size); }
+        else if !self.mobile || !self.server.remote() { self.set_setting("appearance.fonts.size", json!(self.ty.size)); }
     }
 
     /// Persist a background choice (`ui.window.background-image[-disabled]`).
@@ -516,21 +517,18 @@ impl App {
     }
 
     pub fn apply_theme(&mut self, name: &str) {
-        self.pal = palette(name);
-        if self.mobile {
-            if let Some(images) = &self.images { self.wordmark.load(images, crate::wordmark::tint_for(self.pal)); }
-            let path = crate::mobile::theme_path();
-            if let Some(dir) = path.parent() {
-                if let Err(error) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, self.pal.name)) {
-                    self.modal = Some(crate::ui::modal::Modal::notice("Could not save theme", &error.to_string()));
-                }
-            }
+        if self.uses_shared_desktop_settings() {
+            self.write_setting("appearance.theme", json!(name));
             return;
         }
-        let colors = self.terminal_colors();
-        for term in self.terminals.values_mut() { term.set_colors(&colors); }
+        self.pal = palette(name);
         if let Some(images) = &self.images { self.wordmark.load(images, crate::wordmark::tint_for(self.pal)); }
-        self.set_setting("appearance.theme", json!(self.pal.name));
+        let path = crate::mobile::theme_path();
+        if let Some(dir) = path.parent() {
+            if let Err(error) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, self.pal.name)) {
+                self.modal = Some(crate::ui::modal::Modal::notice("Could not save theme", &error.to_string()));
+            }
+        }
     }
 }
 

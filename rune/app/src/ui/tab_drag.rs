@@ -25,6 +25,8 @@ pub struct TabDrag {
     slots: Vec<(Source, f32)>,
     strip_key: String,
     viewport: [f32; 4],
+    inset: f32,
+    gap: f32,
     dirty: bool,
     drop: Option<Drop>,
     /// The pane a buffer tab was pressed in and whether panes were framed (more than one).
@@ -139,7 +141,7 @@ impl App {
     }
 
     fn drag_origin(&self, drag: &TabDrag) -> f32 {
-        drag.viewport[0] - self.chrome_scroll.borrow().get(&drag.strip_key).map_or(0.0, |pos| pos[0])
+        drag.viewport[0] + drag.inset - self.chrome_scroll.borrow().get(&drag.strip_key).map_or(0.0, |pos| pos[0])
     }
 
     /// GPUiX checks the dragged center against its own logical slot edges, never
@@ -152,9 +154,11 @@ impl App {
         let center = drag.point[0] - self.drag_origin(drag) - drag.grab[0] + drag.size[0] * 0.5;
         for _ in 0..drag.slots.len() {
             let Some(index) = drag.slots.iter().position(|(id,_)| *id == drag.source) else { return true };
-            let start: f32 = drag.slots[..index].iter().map(|(_,width)| width).sum();
-            let next = if center > start + drag.size[0] { index.checked_add(1) }
-                else if center < start { index.checked_sub(1) } else { None };
+            let start: f32 = drag.slots[..index].iter().map(|(_, width)| width + drag.gap).sum();
+            // Cross the adjacent slot's midpoint, so unequal widths cannot swap back at the same pointer position.
+            let next = if drag.slots.get(index + 1).is_some_and(|(_, width)| center > start + drag.size[0] + drag.gap + width / 2.0) {
+                Some(index + 1)
+            } else { index.checked_sub(1).filter(|i| center < start - drag.gap - drag.slots[*i].1 / 2.0) };
             let Some(next) = next.filter(|i| *i < drag.slots.len()) else { break };
             let after = next > index;
             let changed = match (&drag.source, &drag.slots[next].0) {
@@ -175,7 +179,7 @@ impl App {
         let Some(drag) = self.tab_drag.as_ref().filter(|d| d.moving && d.source == source) else { return item };
         // In a previewed drop the tab already sits in the strip it will land in, hidden under the ghost.
         if drag.drop.is_some() { return item.motion(Spring::NONE).offset_motion(Anim::INSTANT).opacity(0.0); }
-        let start: f32 = drag.slots.iter().take_while(|(id,_)| *id != source).map(|(_,w)| w).sum();
+        let start: f32 = drag.slots.iter().take_while(|(id,_)| *id != source).map(|(_,w)| w + drag.gap).sum();
         item.motion(Spring::NONE).offset_motion(Anim::INSTANT).opacity(0.0)
             .offset(drag.point[0] - drag.grab[0] - self.drag_origin(drag) - start, 0.0)
     }
@@ -213,7 +217,8 @@ impl App {
             let point = d.window_point();
             let pressed = source.clone();
             let home = match &source { Source::Buffer(id) => self.layout.pane_of(*id).unwrap_or(self.layout.focus), _ => self.layout.focus };
-            self.tab_drag = Some(TabDrag { source, point, grab: [(point[0]-x).clamp(0.0,w),point[1]-y], size: [w,h], label, icon, moving: false, slots, strip_key, viewport, dirty, drop: None, home: (home, self.layout.pane_count() > 1) });
+            let (inset, gap) = if self.mobile { (12.0, 6.0) } else { (0.0, 0.0) };
+            self.tab_drag = Some(TabDrag { source, point, grab: [(point[0]-x).clamp(0.0,w),point[1]-y], size: [w,h], label, icon, moving: false, slots, strip_key, viewport, inset, gap, dirty, drop: None, home: (home, self.layout.pane_count() > 1) });
             // The reference activates on press, so the content under a dragged tab
             // remains that tab throughout the gesture, including an outside drop.
             match pressed {
@@ -228,7 +233,7 @@ impl App {
         drag.moving |= d.dx * d.dx + d.dy * d.dy >= threshold * threshold;
         if drag.moving && !d.cancelled() {
             let on_strip = self.reorder_drag(&mut drag);
-            self.preview_drop(&mut drag, on_strip);
+            if !self.mobile { self.preview_drop(&mut drag, on_strip); }
             tx.animated();
         }
         if d.phase == Phase::Up {
@@ -277,6 +282,7 @@ pub fn overlay(app: &App) -> El {
     let Some(drag) = app.tab_drag.as_ref().filter(|d| d.moving) else { return el() };
     let workspace = matches!(drag.source, Source::Workspace(_));
     let s = app.ty.scale();
+    let p = crate::mobile::header_palette(app);
     let agent = match &drag.source {
         Source::Buffer(id) => app.tabs.iter().find(|t| t.id == *id && matches!(t.kind, TabKind::Agent { .. })),
         Source::Workspace(_) => None,
@@ -293,12 +299,14 @@ pub fn overlay(app: &App) -> El {
     };
     el().key("tab-drag-layer").w_full().h_full().absolute(0.0, 0.0).motion(Spring::NONE)
         .child(row().key("tab-drag-preview").w(drag.size[0]).h(drag.size[1])
-            .px(if workspace { 14.0 } else { 16.0 }).gap(if workspace { 9.0 } else { 10.0 }).center_y()
-            .fill(rgb(app.pal.bg)).corners([3.0*s,3.0*s,0.0,0.0]).clip_rounded(0.0)
+            .px(if app.mobile { if workspace { 10.0 } else { 11.0 } } else if workspace { 14.0 } else { 16.0 })
+            .gap(if app.mobile { 8.0 } else if workspace { 9.0 } else { 10.0 }).center_y()
+            .fill(rgb(if app.mobile { p.surface } else { p.bg }))
+            .corners(if app.mobile { [10.0; 4] } else { [3.0*s,3.0*s,0.0,0.0] }).clip_rounded(0.0)
             .child(icon)
-            .child(text(drag.label.clone()).font(app.ty.tab()).color(rgb(app.pal.fg)).truncate().shrink())
+            .child(text(drag.label.clone()).font(app.ty.tab()).color(rgb(p.fg)).truncate().shrink())
             .child(close)
-            .absolute(drag.point[0]-drag.grab[0],drag.point[1]-drag.size[1]*0.5))
+            .absolute(drag.point[0]-drag.grab[0],drag.point[1]-if app.mobile { drag.grab[1] } else { drag.size[1]*0.5 }))
 }
 
 #[cfg(test)]

@@ -10,10 +10,15 @@ pub fn chrome_max(app: &App) -> f32 {
     (available / count).min(600.0)
 }
 
+pub(crate) fn width(app: &App, key: &'static str, default: f32, min: f32, max: f32) -> f32 {
+    let max = max.max(0.0);
+    app.sidebar_widths.get(key).copied().unwrap_or(default).clamp(min.min(max), max)
+}
+
 pub fn view(app: &App, key: &'static str, content: El, default: f32, min: f32, max: f32, right: bool) -> El {
     let max = max.max(0.0);
     let min = min.min(max);
-    let width = app.sidebar_widths.get(key).copied().unwrap_or(default).clamp(min, max);
+    let width = width(app, key, default, min, max);
     let handle = el().key(format!("sidebar-resize:{key}")).w(6.0).h_full()
         .pin(if right { Some(0.0) } else { None }, Some(0.0), if right { None } else { Some(0.0) }, Some(0.0))
         .cursor(Cursor::ResizeColumn).hover(rgb(app.pal.border))

@@ -194,7 +194,11 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         }))
         .child(pinned).child(rail).child(jump);
     if child { return pane; }
-    if app.mobile { return pane.child(col().w_full().px(MOBILE_COLUMN_PAD).pb(10.0).items_center().child(composer(app, MOBILE_COLUMN_MAX))); }
+    if app.mobile {
+        let bar = col().key("agent-composer-overlay").w_full().px(MOBILE_COLUMN_PAD).pb(10.0).items_center()
+            .child(composer(app, MOBILE_COLUMN_MAX));
+        return pane.child(if cfg!(target_os = "ios") { bar } else { bar.pin(Some(0.0), None, Some(0.0), Some(0.0)) });
+    }
     pane.child(col().w_full().px((pad - 16.0).max(12.0)).pb(6.0)
         .items_center().pin(Some(0.0), None, Some(0.0), Some(0.0)).child(composer(app, f32::INFINITY)))
 }
@@ -212,7 +216,7 @@ fn composer_top(app: &App, tab_id: u64) -> Option<f32> {
 /// that much of it.
 fn transcript_foot(app: &App, tab_id: u64) -> f32 {
     // The mobile composer is outside the scroll viewport, not overlaid on the rows.
-    if app.mobile { return 6.0; }
+    if app.mobile && cfg!(target_os = "ios") { return 6.0; }
     let Some(top) = composer_top(app, tab_id) else { return FOOT };
     // Measured from the transcript's own view and from the pane the input bar is pinned to the
     // bottom of, whichever says more: one of the two can be a frame behind the other while the
@@ -993,7 +997,7 @@ impl App {
             }
             return;
         }
-        if self.mobile { return; }
+        if self.mobile && cfg!(target_os = "ios") { return; }
         let Some((path, line, anchor)) = file_link(url) else { return };
         let path = crate::editor::markdown::links::normalize(&std::path::Path::new(&self.cwd).join(path));
         if let Some(anchor) = anchor {

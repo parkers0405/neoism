@@ -75,7 +75,9 @@ pub fn view(app: &App) -> El {
         .key("picker-query")
         .autofocus()
         // Commands keep the window cursor at Rune's real insertion point, not on a result.
-        .caret(if app.mobile { rgb(p.fg) } else { rune::Color::TRANSPARENT }, crate::ui::cursor::selection(app))
+        .caret(if app.mobile && (cfg!(target_os = "ios") || !matches!(picker.mode, Mode::Commands | Mode::Systems | Mode::Servers)) {
+            rgb(p.fg)
+        } else { rune::Color::TRANSPARENT }, crate::ui::cursor::selection(app))
         .placeholder(match picker.mode {
             Mode::Themes => "Search themes...", Mode::Backgrounds => "Search backgrounds...",
             Mode::Systems => "Search systems...", Mode::Servers if app.mobile => "Search systems...", Mode::Servers => "Search servers...", Mode::SystemSettings => "",

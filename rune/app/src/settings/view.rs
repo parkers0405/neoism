@@ -6,6 +6,7 @@
 use super::keybinds::{KEYBINDS, KeyGroup};
 use super::{Category, Control, Settings};
 use crate::app::App;
+use crate::ui::feather::{self, Icon};
 use crate::ui::theme::{glyph, NERD, panel_bg, rgb};
 use rune::tok::TextStyle;
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
@@ -54,10 +55,18 @@ pub fn view(app: &App) -> El {
     scrim
 }
 
+fn is_mobile_subpage(category: Category) -> bool {
+    matches!(category, Category::Themes | Category::Backgrounds | Category::Layout | Category::Vi | Category::Keybinds)
+}
+
 pub(crate) fn mobile_back(app: &mut App) {
-    if let Some(settings) = app.settings.as_mut().filter(|s| matches!(s.category, Category::Themes | Category::Backgrounds)) {
+    if let Some(settings) = app.settings.as_mut().filter(|s| is_mobile_subpage(s.category)) {
         settings.category = Category::General;
+        settings.chrome_dropdown = false;
+        settings.rebinding = None;
+        settings.binding_error = None;
         settings.theme_hover = None;
+        settings.theme_search = rune::TextEdit::new("");
         settings.background_hover = None;
     } else { app.settings = None; }
 }
@@ -68,18 +77,69 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
     let Some(settings) = &app.settings else { return el() };
     let p = app.pal;
     let s = app.ty.scale().clamp(0.75, 2.0);
-    let subpage = matches!(settings.category, Category::Themes | Category::Backgrounds);
-    let body = if subpage { content_with_inset(app, settings, s, horizontal_inset).w_full().h(0.0).grow(1.0) } else {
-        let item = |key, category: Category| row().key(key).label(category.label()).w_full().h(58.0).px(14.0).center_y().gap(12.0)
+    let subpage = is_mobile_subpage(settings.category);
+    let body = if settings.category == Category::Layout {
+        layout_preferences(app, settings, s)
+    } else if settings.category == Category::Keybinds {
+        col().key("chat-controls").w_full().h(0.0).grow(1.0).min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(col().w_full().padding(20.0)
+                .child(text("Click a shortcut to change it, or use Reset to restore its default.")
+                    .font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap())
+                .child(keybind_rows(app, settings, s))
+                .child(text("Built-in navigation").font(app.ty.sans(12.0, 600.0)).color(rgb(p.dim)).mt(22.0 * s).mb(8.0 * s))
+                .child(card(app, [
+                    ("Switch to previous or next tab", "control | shift", "\u{2190} / \u{2192}"),
+                    ("Reorder tab left or right", "control | alt", "\u{2190} / \u{2192}"),
+                    ("Reorder tab (Workspace shortcut)", "alt | shift", "\u{2190} / \u{2192}"),
+                    ("Reorder workspace tab", "control | alt | shift", "\u{2190} / \u{2192}"),
+                    ("Move focus between content and tabs", "alt", "\u{2191} / \u{2193}"),
+                    ("Move focus left or right", "alt", "\u{2190} / \u{2192}"),
+                    ("Switch workspace", "alt", "1–9"),
+                ].into_iter().chain(cfg!(target_os = "macos").then_some(("Reorder tab (Mac shortcut)", "control | shift | super", "\u{2190} / \u{2192}")))
+                    .map(|(label, mods, key)| row().w_full().px(16.0 * s).py(12.0 * s).gap(10.0 * s).center_y()
+                    .child(text(label).font(app.ty.sans(13.5, 500.0)).color(rgb(p.fg)).grow(1.0).shrink().wrap())
+                    .child(text(super::keybinds::format_combo(mods, key)).font(app.ty.sized(12.0)).color(rgb(p.dim))))
+                    .collect(), s)))
+    } else if settings.category == Category::Vi {
+        col().w_full().padding(20.0).gap(10.0)
+            .child(text("Editor").font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
+            .child({
+                let vi = app.editor_vi;
+                mobile_toggle(app, s, "mobile-editor-vi", "Vim mode", vi)
+                    .on_press(move |a: &mut App| a.write_setting("editor.vim-mode", serde_json::json!(!vi)))
+            })
+            .child(text("Applies to code and Markdown. Chat typing is unchanged.").px(2.0).font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap())
+            .child_if(cfg!(target_os = "macos"), || {
+                let glass = app.cursor.liquid_glass;
+                col().w_full().mt(8.0).gap(10.0)
+                    .child(text("Cursor appearance").font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
+                    .child(mobile_toggle(app, s, "mobile-glass-cursor", "Liquid Glass cursor", glass)
+                        .on_press(move |a: &mut App| a.write_setting("appearance.effects.liquid-glass-cursor", serde_json::json!(!glass))))
+                    .child(text("Works independently of Vim mode.").px(2.0).font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap())
+            })
+    } else if subpage { content_with_inset(app, settings, s, horizontal_inset).w_full().h(0.0).grow(1.0) } else {
+        let item = |key, category: Category| {
+            let label = if category == Category::Keybinds { "Controls" } else { category.label() };
+            row().key(key).label(label).w_full().h(58.0).px(14.0).center_y().gap(12.0)
             .radius(10.0).fill(rgb(p.surface)).border(1.0, rgb(p.border)).hover(rgb(p.hover))
             .child(icon(category.icon(), 17.0, p.fg))
-            .child(text(category.label()).font(app.ty.sans(15.0, 550.0)).color(rgb(p.fg)).grow(1.0))
+            .child(text(label).font(app.ty.sans(15.0, 550.0)).color(rgb(p.fg)).grow(1.0))
             .child(crate::ui::feather::view(app, crate::ui::feather::Icon::Right, 15.0, p.dim))
-            .on_press(move |a: &mut App| if let Some(s) = a.settings.as_mut() { s.category = category; });
-        col().w_full().padding(20.0).gap(10.0)
+            .on_press(move |a: &mut App| if let Some(s) = a.settings.as_mut() { s.category = category; })
+        };
+        let root = col().w_full().padding(20.0).gap(10.0)
             .child(text("Appearance").font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
             .child(item("mobile-settings-themes", Category::Themes))
             .child(item("mobile-settings-backgrounds", Category::Backgrounds))
+            .child_if(!cfg!(target_os = "ios"), || item("mobile-settings-top-chrome", Category::Layout))
+            .child_if(!cfg!(target_os = "ios"), || text("Editing").mt(8.0).font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
+            .child_if(!cfg!(target_os = "ios"), || item("mobile-settings-vi", Category::Vi))
+            .child_if(!cfg!(target_os = "ios"), || item("mobile-settings-controls", Category::Keybinds));
+        if cfg!(target_os = "ios") { root } else {
+            col().key("mobile-settings-root-scroll").w_full().h(0.0).grow(1.0).min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false }).child(root)
+        }
     };
     col().key("mobile-settings-page").w_full().min_h(0.0)
         .child(row().key("settings-header").w_full().h(54.0).px(10.0).gap(6.0).center_y()
@@ -88,10 +148,74 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
                 .child(text(if subpage { "Settings" } else { "Chats" }).font(app.ty.sans(14.0, 500.0)).color(rgb(p.fg)))
                 .on_press(mobile_back))
             .child(text("/").font(app.ty.sans(14.0, 400.0)).color(rgb(p.muted)))
-            .child(text(if subpage { settings.category.label() } else { "Settings" }).font(app.ty.sans(14.0, 650.0)).color(rgb(p.fg))))
+            .child(text(if settings.category == Category::Keybinds { "Controls" } else if subpage { settings.category.label() } else { "Settings" }).font(app.ty.sans(14.0, 650.0)).color(rgb(p.fg))))
         .child(el().w_full().h(1.0).fill(rgb(p.border)))
         .child(col().w_full().min_h(0.0).grow(1.0).items_center()
             .child(body.max_w(MOBILE_SETTINGS_MAX_W)))
+}
+
+fn mobile_toggle(app: &App, s: f32, key: &'static str, label: &'static str, enabled: bool) -> El {
+    let p = app.pal;
+    row().key(key).label(label).w_full().h(54.0).px(14.0).gap(8.0).center_y()
+        .radius(10.0).fill(rgb(p.surface)).border(1.0, rgb(p.border)).hover(rgb(p.hover))
+        .child(text(label).font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)).grow(1.0))
+        .child(switch(app, enabled, s))
+}
+
+fn desktop_preferences(app: &App, s: f32) -> El {
+    col().w_full().mt(8.0).gap(10.0)
+        .child(text("Tabs").font(app.ty.sans(12.0, 550.0)).color(rgb(app.pal.dim)))
+        .child(mobile_toggle(app, s, "mobile-layout-content-tabs", "Show content tabs", app.chat_chrome.content_tabs)
+            .on_press(|a: &mut App| { a.chat_chrome.content_tabs = !a.chat_chrome.content_tabs; a.chat_chrome.save(); }))
+        .child(mobile_toggle(app, s, "mobile-layout-workspace-tabs", "Show workspace tabs", app.chat_chrome.workspace_tabs)
+            .on_press(|a: &mut App| { a.chat_chrome.workspace_tabs = !a.chat_chrome.workspace_tabs; a.chat_chrome.save(); }))
+}
+
+fn layout_preferences(app: &App, settings: &Settings, s: f32) -> El {
+    let p = app.pal;
+    let value = CHROME_OPTIONS.iter().find(|(_, _, style)| *style == app.chat_chrome.header).map_or("Match theme", |(_, label, _)| *label);
+    let body = col().w_full().padding(20.0).gap(10.0)
+        .child(text("Header").font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
+        .child(row().w_full().h(54.0).px(14.0).gap(10.0).center_y()
+            .radius(10.0).fill(rgb(p.surface)).border(1.0, rgb(p.border))
+            .child(text("Header style").font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)).grow(1.0))
+            .child(row().key("top-chrome-style").label(format!("Header style: {value}")).w(166.0).shrink().h(34.0).px(10.0).gap(8.0).center_y()
+                .radius(7.0).fill(rgb(p.bg)).border(1.0, rgb(if settings.chrome_dropdown { p.accent } else { p.border }))
+                .hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
+                .child(text(value).font(app.ty.sans(14.0, 500.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
+                .child(feather::view(app, Icon::Down, 14.0, p.dim))
+                .on_layout(|a: &mut App, rect| { a.rects.insert("top-chrome-style".into(), rect); })
+                .on_press(|a: &mut App| if let Some(s) = a.settings.as_mut() { s.chrome_dropdown = !s.chrome_dropdown; })))
+        .child(desktop_preferences(app, s));
+    col().key("top-chrome-settings-scroll").w_full().h(0.0).grow(1.0).min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false }).child(body)
+}
+
+use crate::mobile::HeaderStyle;
+const CHROME_OPTIONS: [(&str, &str, HeaderStyle); 3] = [("top-chrome-theme", "Match theme", HeaderStyle::Theme),
+    ("top-chrome-black", "Black", HeaderStyle::Black), ("top-chrome-wallpaper", "Wallpaper", HeaderStyle::Wallpaper)];
+
+pub(crate) fn chrome_dropdown(app: &App) -> Option<El> {
+    if !app.settings.as_ref().is_some_and(|s| s.category == Category::Layout && s.chrome_dropdown) { return None; }
+    let [x, y, width, height] = *app.rects.get("top-chrome-style")?;
+    let p = app.pal;
+    let below = y + height + 4.0;
+    let y = if below + 112.0 <= app.window[1] - 8.0 { below } else { (y - 116.0).max(8.0) };
+    let menu = col().key("top-chrome-dropdown").absolute(x, y).w(width).padding(4.0).radius(8.0)
+        .fill(rgb(panel_bg(p))).border(1.0, rgb(p.border)).shadow(4.0, 16.0, rune::Color::BLACK.alpha(0.2))
+        .on_press(|_: &mut App| {})
+        .children(CHROME_OPTIONS.into_iter().map(|(key, label, style)| {
+            row().key(key).label(label).w_full().h(34.0).px(8.0).gap(6.0).center_y().radius(5.0).hover(rgb(p.hover))
+                .child(text(label).font(app.ty.sans(14.0, 500.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
+                .child_if(app.chat_chrome.header == style, || icon(glyph::CHECK, 12.0, p.accent))
+                .on_press(move |a: &mut App| {
+                    if a.chat_chrome.header != style { a.chat_chrome.header = style; a.chat_chrome.save(); }
+                    if let Some(s) = a.settings.as_mut() { s.chrome_dropdown = false; }
+                })
+        }));
+    Some(el().key("top-chrome-dropdown-dismiss").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .on_press(|a: &mut App| if let Some(s) = a.settings.as_mut() { s.chrome_dropdown = false; })
+        .child(menu))
 }
 
 trait ChildIf {
@@ -212,6 +336,8 @@ fn summary(category: Category) -> &'static str {
         Category::Ui => "Panels, tabs and the window itself.",
         Category::Platform => "Settings specific to this operating system.",
         Category::Developer => "Diagnostics and renderer switches.",
+        Category::Vi => "Vim keybindings and cursor settings.",
+        Category::Layout => "Choose the header style and which tab bars to show.",
     }
 }
 
@@ -226,7 +352,7 @@ fn content_with_inset(app: &App, settings: &Settings, s: f32, horizontal_inset: 
     if settings.searching() {
         page = page.child(page_title(app, "Search", &format!("{} matching settings", visible.len()), s));
     } else {
-        let note = match (app.mobile, settings.category) {
+        let note = match (!app.uses_shared_desktop_settings(), settings.category) {
             (true, Category::Themes) => "Choose a theme for Neoism on this device.",
             (true, Category::Backgrounds) => "Choose a picture for your chats on this device.",
             _ => summary(settings.category),
@@ -286,7 +412,7 @@ fn content_with_inset(app: &App, settings: &Settings, s: f32, horizontal_inset: 
 }
 
 /// The theme gallery: the hovered (else current) theme's syntax sample large on top, then
-/// every theme as a card of its own colours. A click applies and saves it.
+/// the matching themes as cards of their own colours. A click applies and saves one.
 fn themes(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) -> El {
     let p = app.pal;
     let shown = settings.theme_hover.map(crate::ui::theme::palette).unwrap_or(p);
@@ -320,14 +446,28 @@ fn themes(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) -> El {
             })
             .on_press(move |a: &mut App| a.write_setting("appearance.theme", serde_json::json!(name)))
     };
+    let query = settings.theme_search.text.trim().to_lowercase();
+    let matches: Vec<_> = crate::ui::theme::PALETTES.iter().filter(|t| !app.mobile || query.is_empty()
+        || t.name.contains(&query) || crate::palette::theme_display_name(t.name).to_lowercase().contains(&query)).collect();
     let mut grid = col().w_full().gap(gap);
-    for line in crate::ui::theme::PALETTES.chunks(columns) {
+    for line in matches.chunks(columns) {
         let mut cards = row().w_full().gap(gap);
         for t in line { cards = cards.child(tile(t)); }
         grid = grid.child(cards);
     }
     col().w_full().gap(18.0 * s)
         .child(if app.mobile && app.window[0] < 640.0 { mock_phone(app, shown, s) } else { mock_window(app, shown, None, s) })
+        .child_if(app.mobile, || row().w_full().h(44.0).px(12.0).gap(9.0).center_y().radius(10.0)
+            .fill(rgb(p.surface)).border(1.0, rgb(p.border))
+            .child(feather::view(app, Icon::Search, 16.0, p.muted))
+            .child(rune::text_input(&settings.theme_search, app.ty.chat_sized(13.5))
+                .key("mobile-theme-search").label("Search themes").placeholder("Search themes...", rgb(p.muted))
+                .color(rgb(p.fg)).grow(1.0).shrink()
+                .on_edit(|a: &mut App| &mut a.settings.as_mut().expect("settings open").theme_search)
+                .on_input_change(|a: &mut App, _: &mut Tx| {
+                    if let Some(settings) = &mut a.settings { settings.theme_hover = None; }
+                })))
+        .child_if(matches.is_empty(), || text("No matching themes").font(app.ty.chat_sized(13.0)).color(rgb(p.muted)))
         .child(grid)
 }
 
@@ -416,6 +556,7 @@ fn backgrounds(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) ->
     use crate::palette::backgrounds::{Choice, Effects, MAX_DITHER, MAX_PIXEL_SIZE};
     let p = app.pal;
     let current = settings.background();
+    let device_local = !app.uses_shared_desktop_settings();
     let image = &settings.values["ui"]["window"]["background-image"];
     let opacity = image["opacity"].as_f64().map_or(if app.wallpaper.active() { app.wallpaper.opacity } else if app.mobile { 0.35 } else { 1.0 }, |o| o as f32).clamp(0.0, 1.0);
     let cover = image["fit"].as_str() != Some("contain");
@@ -423,7 +564,7 @@ fn backgrounds(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) ->
     let blur = f32::from(effects.blur);
     let pixel_size = f32::from(effects.pixel_size);
     let dither = f32::from(effects.dither);
-    let has_image = if app.mobile { image["path"].is_string() } else { matches!(current, Choice::Image(_)) };
+    let has_image = if device_local { image["path"].is_string() } else { matches!(current, Choice::Image(_)) };
     // The preview shows the hovered picture, else the chosen one.
     let shown = settings.background_hover.and_then(|i| settings.backgrounds.get(i)).map(|b| b.choice.clone()).unwrap_or_else(|| current.clone());
     let picture = match &shown { Choice::Image(path) => app.background_image(path, effects).or_else(|| app.background_preview(path)), _ => None };
@@ -481,13 +622,24 @@ fn backgrounds(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) ->
 
     let gap = 12.0 * s;
     let (columns, card_w) = if app.mobile {
-        let columns = ((width + gap) / (146.0 * s)).floor().clamp(1.0, 4.0);
+        let columns = ((width + gap) / (146.0 * s)).floor().clamp(2.0, 4.0);
         (columns as usize, ((width - gap * (columns - 1.0)) / columns).floor())
     } else { gallery(app, s, gap) };
+    let thumb = || el().w_full().h(card_w * 0.56).fill(rgb(p.fg).alpha(0.04));
+    let frame = |key: String, preview: El, label: String, chosen: bool| {
+        col().key(key).w(card_w).radius(12.0 * s).clip_rounded(12.0 * s)
+            .fill(rgb(p.fg).alpha(0.025)).hover(rgb(p.fg).alpha(0.06)).cursor(rune::Cursor::Pointer)
+            .child(preview)
+            .child(row().w_full().h(38.0 * s).px(14.0 * s).gap(8.0 * s).center_y()
+                .child(text(label).font(app.ty.sans(13.0, 500.0)).color(rgb(p.fg)).truncate().shrink().grow(1.0))
+                .child_if(chosen, || icon(glyph::CHECK, 12.0 * s, p.blue)))
+            .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(12.0 * s)
+                .border(if chosen { 1.5 * s } else { 1.0 }, if chosen { rgb(p.blue) } else { rgb(p.fg).alpha(0.08) }))
+    };
     let tile = |index: usize, b: &crate::palette::backgrounds::Background| {
         let chosen = b.choice == current;
         let choice = b.choice.clone();
-        let thumb = el().w_full().h(card_w * 0.56).fill(rgb(p.fg).alpha(0.04));
+        let thumb = thumb();
         let thumb = match &b.choice {
             Choice::Image(path) => match app.background_preview(path) {
                 Some(image) => thumb.pixels_fit(image.pixels(), rune::SurfaceFit::Fill),
@@ -496,14 +648,7 @@ fn backgrounds(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) ->
             Choice::Inherit => thumb,
             Choice::None => thumb.center().child(icon("\u{f0156}", 22.0 * s, p.muted)),
         };
-        col().key(format!("background-card:{index}")).w(card_w).radius(12.0 * s).clip_rounded(12.0 * s)
-            .fill(rgb(p.fg).alpha(0.025)).hover(rgb(p.fg).alpha(0.06)).cursor(rune::Cursor::Pointer)
-            .child(thumb)
-            .child(row().w_full().h(38.0 * s).px(14.0 * s).gap(8.0 * s).center_y()
-                .child(text(b.name.clone()).font(app.ty.sans(13.0, 500.0)).color(rgb(p.fg)).truncate().shrink().grow(1.0))
-                .child_if(chosen, || icon(glyph::CHECK, 12.0 * s, p.blue)))
-            .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(12.0 * s)
-                .border(if chosen { 1.5 * s } else { 1.0 }, if chosen { rgb(p.blue) } else { rgb(p.fg).alpha(0.08) }))
+        frame(format!("background-card:{index}"), thumb, b.name.clone(), chosen)
             .on_hover_change(move |a: &mut App, inside: bool, _: &mut Tx| if let Some(settings) = &mut a.settings {
                 if inside { settings.background_hover = Some(index); } else if settings.background_hover == Some(index) { settings.background_hover = None; }
             })
@@ -511,39 +656,35 @@ fn backgrounds(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) ->
     };
     let mut grid = col().w_full().gap(gap);
     // Mash Up Packs are not shipped, so "use the pack's" is left out of the gallery.
-    let tiles: Vec<(usize, &crate::palette::backgrounds::Background)> = settings.backgrounds.iter().enumerate().filter(|(_, b)| b.choice != Choice::Inherit).collect();
-    for chunk in tiles.chunks(columns) {
-        let mut cards = row().w_full().gap(gap);
-        for (index, b) in chunk { cards = cards.child(tile(*index, b)); }
-        grid = grid.child(cards);
+    let mut tiles: Vec<_> = settings.backgrounds.iter().enumerate().filter(|(_, b)| b.choice != Choice::Inherit)
+        .map(|(index, b)| tile(index, b)).collect();
+    let busy = app.mobile_backgrounds.busy;
+    if device_local {
+        tiles.insert(1.min(tiles.len()), frame("background-upload".into(),
+            thumb().center().child(feather::view(app, Icon::Upload, 22.0 * s, p.muted)), "Upload".into(), false)
+            .label("Upload background picture").opacity(if busy { 0.5 } else { 1.0 })
+            .on_press_tx(move |a: &mut App, tx| if !busy { super::mobile_backgrounds::choose_picture(a, tx); }));
+    }
+    let mut tiles = tiles.into_iter().peekable();
+    while tiles.peek().is_some() {
+        grid = grid.child(row().w_full().gap(gap).children(tiles.by_ref().take(columns)));
     }
     col().w_full().child(preview)
-        .child_if(app.mobile, || mobile_picture_controls(app, matches!(current, Choice::Image(_)), has_image, s))
+        .child_if(device_local, || mobile_picture_controls(app, matches!(current, Choice::Image(_)), has_image, s))
         .child(section_heading(app, "Picture", false, s))
         .child(options)
         .child(section_heading(app, "Gallery", false, s))
         .child(grid)
-        .child_if(!app.mobile, || text("Add pictures to the bg folder in Neoism's config directory to see them here.").font(app.ty.chat_sized(12.0)).color(rgb(p.muted)).mt(14.0 * s))
+        .child_if(device_local && busy, || text("Importing picture...").mt(10.0).font(app.ty.chat_sized(12.0)).color(rgb(p.dim)))
+        .child_if(device_local && app.mobile_backgrounds.error.is_some(), || text(app.mobile_backgrounds.error.as_deref().unwrap().to_owned())
+            .mt(10.0).font(app.ty.chat_sized(12.0)).color(rgb(p.red)).wrap())
+        .child_if(!device_local, || text("Add pictures to the bg folder in Neoism's config directory to see them here.").font(app.ty.chat_sized(12.0)).color(rgb(p.muted)).mt(14.0 * s))
 }
 
 fn mobile_picture_controls(app: &App, enabled: bool, has_image: bool, s: f32) -> El {
     let p = app.pal;
-    let busy = app.mobile_backgrounds.busy;
-    let action = |key: &'static str, label: &'static str| row().key(key).label(label).h(44.0).px(12.0).radius(10.0).center()
-        .fill(rgb(p.surface)).border(1.0, rgb(p.border)).hover(rgb(p.hover))
-        .child(text(label).font(app.ty.sans(13.0, 550.0)).color(rgb(p.fg)).truncate());
-    let actions = row().w_full().gap(8.0).opacity(if busy { 0.5 } else { 1.0 });
-    let choose_label = if cfg!(target_os = "ios") { "Choose from Photos" } else { "Choose picture…" };
-    let actions = actions.child(action("background-choose", choose_label).grow(1.0).shrink()
-        .on_press_tx(move |a: &mut App, tx| if !busy { super::mobile_backgrounds::choose_picture(a, tx); }));
-    let actions = actions.child(action("background-paste", "Paste picture").grow(1.0).shrink()
-        .on_press_tx(move |a: &mut App, tx| if !busy { super::mobile_backgrounds::paste_picture(a, tx); }));
-    col().w_full().mt(12.0).gap(10.0)
-        .child(actions)
-        .child_if(busy, || text("Importing picture…").font(app.ty.chat_sized(12.0)).color(rgb(p.dim)))
-        .child_if(app.mobile_backgrounds.error.is_some(), || text(app.mobile_backgrounds.error.as_deref().unwrap().to_owned())
-            .font(app.ty.chat_sized(12.0)).color(rgb(p.red)).wrap())
-        .child_if(has_image, || row().key("background-enabled").label(if enabled { "Turn chat background off" } else { "Turn chat background on" })
+    col().w_full()
+        .child_if(has_image, || row().key("background-enabled").label(if enabled { "Turn chat background off" } else { "Turn chat background on" }).mt(12.0)
             .w_full().h(54.0).px(14.0).gap(8.0).center_y().radius(10.0).fill(rgb(p.surface)).border(1.0, rgb(p.border)).hover(rgb(p.hover))
             .child(text("Show in chats").font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)).grow(1.0))
             .child(switch(app, enabled, s)).on_press(App::toggle_mobile_background))
@@ -674,24 +815,30 @@ fn keybind_rows(app: &App, settings: &Settings, s: f32) -> El {
     let mut group: Option<KeyGroup> = None;
     let mut rows: Vec<El> = Vec::new();
     for (index, def) in KEYBINDS.iter().enumerate() {
+        let label = if app.mobile {
+            let Some(label) = super::rebind::chat_label(def.action) else { continue; };
+            label
+        } else { def.label };
         if group != Some(def.group) {
             if !rows.is_empty() { list = list.child(card(app, std::mem::take(&mut rows), s)); }
             group = Some(def.group);
             list = list.child(text(def.group.title()).font(app.ty.sans(12.0, 600.0)).color(rgb(p.dim)).mt(22.0 * s).mb(8.0 * s).ml(2.0 * s));
         }
-        let combo = if settings.rebinding == Some(index) { "Press shortcut · Esc cancels".into() } else { settings.keybind(def) };
+        let combo = if settings.rebinding == Some(index) { "Press shortcut · Esc cancels".into() }
+            else if app.mobile { let hint = app.binding_hint(def.action); if hint.is_empty() { "Not bound".into() } else { hint } }
+            else { settings.keybind(def) };
         let mut words = col().grow(1.0).shrink().min_w(0.0).gap(3.0 * s)
-            .child(text(def.label).font(app.ty.sans(13.5, 500.0).lh(19.0 * s)).color(rgb(p.fg)));
-        if !def.action.is_empty() {
+            .child(text(label).font(app.ty.sans(13.5, 500.0).lh(19.0 * s)).color(rgb(p.fg)).wrap());
+        if !app.mobile && !def.action.is_empty() {
             words = words.child(text(def.action).font(app.ty.sized(11.5).lh(16.0 * s)).color(rgb(p.muted)));
         }
         if settings.rebinding == Some(index) && let Some(error) = &settings.binding_error {
             words = words.child(text(error.clone()).font(app.ty.chat_sized(12.0)).color(rgb(p.red)));
         }
         let combo_w = combo.chars().count() as f32 * 12.0 * s * 0.6;
-        let mut pill = row().key(format!("keybind:{}", def.action)).w((combo_w + 24.0 * s).max(64.0 * s)).h(PILL_H * s).radius(7.0 * s).center()
+        let mut pill = row().key(format!("keybind:{}", def.action)).w((combo_w + 24.0 * s).max(64.0 * s)).shrink().h(PILL_H * s).radius(7.0 * s).center()
             .fill(rgb(p.fg).alpha(0.07)).border(1.0, rgb(p.fg).alpha(0.08))
-            .child(text(combo).font(app.ty.sized(12.0)).color(rgb(p.fg)));
+            .child(text(combo).font(app.ty.sized(12.0)).color(rgb(p.fg)).truncate().shrink());
         let mut item = row().w_full().px(16.0 * s).py(11.0 * s).gap(14.0 * s).center_y().child(words);
         if super::rebind::supported(def.action) {
             pill = pill.hover(rgb(p.fg).alpha(0.13)).on_press(move |a: &mut App| a.start_rebind(index));

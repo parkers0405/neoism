@@ -2,7 +2,9 @@
 use crate::{app::App, palette::backgrounds::{self, Choice}, ui::wallpaper::Wallpaper};
 use rune::Tx;
 use serde_json::{Value, json};
-use std::{io::Read, path::{Path, PathBuf}, sync::{Arc, Mutex}};
+#[cfg(not(target_os = "ios"))]
+use std::io::Read;
+use std::{path::{Path, PathBuf}, sync::{Arc, Mutex}};
 
 const WINDOW: &str = "ui.window.";
 const IMAGE: &str = "background-image";
@@ -85,6 +87,15 @@ impl App {
         self.mobile_backgrounds.busy = false;
         match result {
             Ok(path) => {
+                if self.uses_shared_desktop_settings() {
+                    let image = Choice::Image(path);
+                    self.choose_background(image);
+                    if let Some(settings) = self.settings.as_mut() {
+                        settings.backgrounds = backgrounds::catalog(&crate::config::dir(), self.wallpaper.path.as_deref().and_then(Path::to_str));
+                        settings.background_hover = None;
+                    }
+                    return true;
+                }
                 if let Some(settings) = self.settings.as_mut() {
                     settings.backgrounds = catalog();
                     settings.background_hover = None;
@@ -102,8 +113,9 @@ impl App {
         self.mobile_backgrounds.error = None;
         let result = self.mobile_backgrounds.result.clone();
         let wake = self.waker.clone();
+        let destination = if self.uses_shared_desktop_settings() { crate::config::dir() } else { directory() }.join("bg");
         std::thread::spawn(move || {
-            *result.lock().unwrap() = Some(import_into(source, &directory().join("bg")).map_err(|e| format!("Couldn't import picture: {e}")));
+            *result.lock().unwrap() = Some(import_into(source, &destination).map_err(|e| format!("Couldn't import picture: {e}")));
             if let Some(wake) = wake { wake(); }
         });
     }
@@ -114,15 +126,22 @@ impl App {
     }
 }
 
-enum Source { Path(PathBuf), Bytes(Vec<u8>, String) }
+enum Source {
+    #[cfg(not(target_os = "ios"))]
+    Path(PathBuf),
+    #[cfg(target_os = "ios")]
+    Bytes(Vec<u8>, String),
+}
 
 fn import_into(source: Source, dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let (bytes, name) = match source {
+        #[cfg(not(target_os = "ios"))]
         Source::Path(path) => {
             let mut bytes = Vec::new();
             std::fs::File::open(&path)?.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
             (bytes, path.file_stem().unwrap_or_default().to_string_lossy().chars().take(80).collect::<String>())
         }
+        #[cfg(target_os = "ios")]
         Source::Bytes(bytes, name) => {
             let stem = Path::new(&name).file_stem().and_then(|stem| stem.to_str()).unwrap_or("Picture");
             (bytes, stem.chars().take(80).collect())
@@ -157,48 +176,4 @@ pub(super) fn choose_picture(_: &mut App, tx: &mut Tx) {
 #[cfg(target_os = "ios")]
 pub(super) fn choose_picture(app: &mut App, _: &mut Tx) {
     crate::mobile_photo::choose_background(app);
-}
-
-pub(super) fn paste_picture(app: &mut App, tx: &mut Tx) {
-    #[cfg(target_os = "ios")]
-    {
-        let _ = tx;
-        if let Some(bytes) = ios_picture() { app.import_background(Source::Bytes(bytes, "Pasted picture".into())); }
-        else { app.mobile_backgrounds.error = Some("Copy a picture in Photos, then paste it here (32 MB maximum).".into()); }
-    }
-    #[cfg(not(target_os = "ios"))]
-    {
-        let _ = app;
-        tx.read_clipboard(|app: &mut App, content, _| {
-            if let Some(image) = content.image() { app.import_background(Source::Bytes(image.png().to_vec(), "Pasted picture".into())); }
-            else if let Some(path) = content.files().first() { app.import_background(Source::Path(path.clone())); }
-            else { app.mobile_backgrounds.error = Some("No picture found on the clipboard.".into()); }
-        });
-    }
-}
-
-#[cfg(target_os = "ios")]
-fn ios_picture() -> Option<Vec<u8>> {
-    use std::ffi::{c_char, c_void};
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn objc_getClass(name: *const c_char) -> *mut c_void;
-        fn sel_registerName(name: *const c_char) -> *const c_void;
-        fn objc_msgSend();
-    }
-    #[link(name = "UIKit", kind = "framework")]
-    unsafe extern "C" { fn UIImagePNGRepresentation(image: *mut c_void) -> *mut c_void; }
-    // Called from the UI thread after an explicit Paste; copy the autoreleased NSData now.
-    unsafe {
-        let send: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
-        let length: unsafe extern "C" fn(*mut c_void, *const c_void) -> usize = std::mem::transmute(objc_msgSend as *const ());
-        let board = send(objc_getClass(c"UIPasteboard".as_ptr()), sel_registerName(c"generalPasteboard".as_ptr()));
-        let image = send(board, sel_registerName(c"image".as_ptr()));
-        if image.is_null() { return None; }
-        let data = UIImagePNGRepresentation(image);
-        let size = length(data, sel_registerName(c"length".as_ptr()));
-        if !(1..=MAX_BYTES).contains(&size) { return None; }
-        let bytes = send(data, sel_registerName(c"bytes".as_ptr()));
-        (!bytes.is_null()).then(|| std::slice::from_raw_parts(bytes.cast::<u8>(), size).to_vec())
-    }
 }

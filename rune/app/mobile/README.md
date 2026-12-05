@@ -1,6 +1,19 @@
 # Neoism Mobile
 
+## Mac nightly candidate (local only)
+
+Run `python3.13 scripts/build-rune-release.py --chat-first` from the repo root to package the chat-first desktop as `Neoism.app` without publishing. Use a modern Python rather than the system Python 3.9 on macOS. The candidate uses the existing Neoism icon, executable, bundle identity, and updater layout. `NEOISM_WORKSPACE_UI=1` opens the full Workspace UI from the same binary; direct CLI file opens also keep the Workspace path for now. No separate Workspace installer is required.
+
+### Nightly promotion checklist
+
+1. Once the last UI fix is approved, pin one candidate commit on top of `main` and assign a new version newer than the published nightly. Build all platform bundles from that commit. The chat-first default is currently opt-in and Mac-only; keep the existing UI on Windows and Linux until those platforms are ready. Do not add a separate Workspace installer for this release.
+2. Verify the packaged Mac app's icon, bundle identity, signing and notarization. Launch it from Finder into a clean profile and check bundled daemon startup, direct file and folder opens, and saved chats and preferences. Verify the runtime and updater helper from the extracted archive; a loose debug executable does not contain the helper.
+3. Rehearse an upgrade from the last shipped nightly and a rollback on a disposable installation. Retain the previous complete bundles, their checksums and source commit, and a pre-upgrade copy of the profile and databases. Verify the restored app can open saved chats.
+4. Publish only after explicit approval and after all platform artifacts and checksums are staged together. A `nightly.*` release is visible to ordinary nightly clients, and the updater does not fall back if the newest nightly lacks their platform asset. Keep stable unchanged. Verify `neoism update --nightly` on a disposable install after publication.
+
 The phone surface reuses Rune's agent transcript, activity indicator, composer controls, and workspace daemon connection. The Chats button toggles a sidebar with desktop's search and project grouping. Choose a device from the dropdown just below search; there is no separate workspace-selection step. Use **+ > Photo** in an existing chat to open the native picture picker. The app has no terminal, editor, or general-purpose file browser. It does not start a daemon on the phone.
+
+On the desktop preview, `Alt+E` shows the searchable Workspace file tree, `Alt+C` switches that sidebar back to Chats, and `Alt+T` opens a Workspace block terminal. File links open in the Workspace editor, including its animated cursor and smooth arrow-key scrolling. Choose a header style and enable content and workspace tabs independently in **Settings > Layout**. The tabs sit between the header controls, with the chat title below them. `Ctrl+Tab` cycles open content, and `Alt+1` through `Alt+9` switch workspaces, even with the tab bars hidden. **Settings > Vim & Cursor** controls Vim editing and the Mac Liquid Glass cursor without changing chat typing.
 
 On first launch, connect the desktop (macOS, Windows, or Linux) and phone to the same tailnet. From a local workspace in desktop Neoism, click the QR icon at the top left on Windows or the top right on macOS and Linux. Select **Scan QR Code** in Neoism Mobile; scanning the one-time code pairs immediately. In the Mac preview, select an image of the desktop QR code; in the iOS Simulator, paste the invite into **Pairing link** and select **Pair device**. Older device invites and password-protected Fast Servers still ask for their password. The phone remembers verified devices and retries the last connection on launch or after an interruption. **Choose device** is below search in Chats.
 
@@ -19,7 +32,7 @@ Open [http://127.0.0.1:4173](http://127.0.0.1:4173). The viewer renders the real
 
 In **Welcome**, click the wordmark or **Replay splash** to see the desktop wordmark effect rendered by Rune. **Settings** previews the phone's theme gallery. In the app, open **Chats > Settings** to apply any desktop palette; the choice is saved on the device, not on the host.
 
-In **Chats > Settings > Backgrounds**, choose a picture file on the Mac preview or paste a picture copied from Photos on iOS. The page previews the picture behind sample chat text. **Show in chats** turns it off without forgetting the picture. Opacity, blur, pixelation, dithering, and fit are saved on this device.
+In **Chats > Settings > Backgrounds**, select **Upload** next to **None** in the gallery to choose a picture file on the Mac preview or pick one from Photos on iOS. The page previews the picture behind sample chat text. **Show in chats** turns it off without forgetting the picture. Opacity, blur, pixelation, dithering, and fit are saved on this device.
 
 To render a standalone screenshot:
 

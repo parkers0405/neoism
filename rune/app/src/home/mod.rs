@@ -55,6 +55,12 @@ impl App {
     pub fn splash_on_screen(&self) -> bool {
         !self.splash.hidden.contains(&self.active_tab().id) && self.active_terminal().is_none_or(|t| !t.raw())
     }
+
+    pub(crate) fn terminal_wordmark(&self, id: u64) -> bool {
+        self.mobile && !cfg!(target_os = "ios") && self.terminals.get(&id).is_some_and(|term| {
+            !term.raw() && !term.direct()
+        })
+    }
 }
 
 /// Terminal cell metrics for the configured font: Geist Mono advances 0.6 em; rows are 1.3 em.

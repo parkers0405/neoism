@@ -7,6 +7,7 @@ fn main() {
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory")).join("../../Cargo.toml");
     println!("cargo:rerun-if-changed=../../Cargo.toml");
     println!("cargo:rerun-if-env-changed=NEOISM_VERSION");
+    println!("cargo:rerun-if-env-changed=NEOISM_CHAT_FIRST_DEFAULT");
     let from_workspace = std::fs::read_to_string(&manifest).ok().and_then(|text| {
         let mut in_package = false;
         text.lines().find_map(|line| {

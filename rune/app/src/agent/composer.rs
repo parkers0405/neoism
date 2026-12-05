@@ -197,10 +197,13 @@ pub fn composer(app: &App, max_w: f32) -> El {
         // it Rune lands every change in the commit at once, cutting the slides mid-list.
         .animate_edit_layout()
         .key(format!("composer:{}", tab.id))
-        .caret(if app.mobile { rgb(p.fg) } else { Color::TRANSPARENT }, crate::ui::cursor::selection(app))
+        .caret(if app.mobile && cfg!(target_os = "ios") { rgb(p.fg) } else { Color::TRANSPARENT }, crate::ui::cursor::selection(app))
         .placeholder("Ask anything", rgb(p.dim))
         .color(rgb(p.fg)).w_full().min_h(26.0)
         .pill_colors(rgb(p.blue).alpha(0.2), Some(rgb(p.blue)))
+        .on_layout(move |s: &mut App, rect| {
+            if s.mobile && !cfg!(target_os = "ios") { s.rects.insert(format!("composer:{tab_id}"), rect); }
+        })
         .on_edit(move |s: &mut App| { s.select_tab(tab_id); s.composer_edit() })
         .on_input_change(move |s: &mut App, tx: &mut Tx| {
             s.select_tab(tab_id);
@@ -288,7 +291,7 @@ pub fn composer(app: &App, max_w: f32) -> El {
     };
     let bar = if compact {
         row().key("composer-pill").min_h(56.0).w_full().px(5.0).py(6.0).gap(6.0).center_y().radius(28.0)
-            .backdrop_blur(10.0).fill(rgb(p.bg).mix(rgb(p.surface), 0.42).alpha(0.97))
+            .backdrop_blur(10.0).fill(rgb(p.bg).mix(rgb(p.surface), 0.42).alpha(if cfg!(target_os = "ios") { 0.97 } else { 0.78 }))
             .border(1.0, rgb(p.fg).alpha(0.13)).shadow(3.0, 14.0, Color::BLACK.alpha(0.14))
             .child(plus())
             .child(rune::auto_grow(input, 1, 6).w(0.0).grow(1.0).min_w(0.0))
@@ -353,8 +356,7 @@ pub fn composer(app: &App, max_w: f32) -> El {
                     a.close_prompt_picker();
                     a.mobile_composer_menu = false;
                     a.tabs[a.active].draft.focused = false;
-                    if a.paired_chat_device() { a.open_project_menu(); }
-                    else { a.open_file_browser(crate::browser::Mode::ChooseDirectory); }
+                    a.open_composer_project_menu();
                 }))
             .child(el().label("Agent commands").h_full().px(4.0).center().hover(rgb(p.hover))
                 .child(text("/ commands").font(app.ty.small()).color(rgb(p.dim)))

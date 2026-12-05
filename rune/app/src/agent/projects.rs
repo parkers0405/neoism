@@ -169,7 +169,7 @@ impl App {
                 }
                 self.slash_connected();
                 self.refresh_threads();
-            } else { self.change_directory(path); }
+            } else { self.change_project_directory(path); }
             self.conv_selected = 0;
             self.conv_header = None;
             return;

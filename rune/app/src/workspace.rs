@@ -13,7 +13,7 @@ use crate::tabs::TabKind;
 use neoism_protocol::pty::ClientMessage as PtyClient;
 
 pub(crate) enum DirectoryChange {
-    Starting { path: String },
+    Starting { path: String, use_terminal: bool },
     Shell { request_id: String, session_id: String },
     Workspace { request_id: u64 },
 }
@@ -115,6 +115,14 @@ impl App {
 
     /// `cd` the workspace to `path` (absolute).
     pub fn change_directory(&mut self, path: &str) {
+        self.change_directory_with_terminal(path, true);
+    }
+
+    pub(crate) fn change_project_directory(&mut self, path: &str) {
+        self.change_directory_with_terminal(path, !self.mobile);
+    }
+
+    fn change_directory_with_terminal(&mut self, path: &str, use_terminal: bool) {
         if !crate::startup::absolute(path) || path.chars().any(char::is_control) {
             return self.directory_error("Choose an absolute directory without control characters.");
         }
@@ -123,7 +131,11 @@ impl App {
         }
         if self.daemon.is_some() && !self.workspace_ready {
             // A fast pick on the splash can arrive before the host has registered this workspace.
-            self.pending_cd = Some(DirectoryChange::Starting { path: path.to_owned() });
+            self.pending_cd = Some(DirectoryChange::Starting { path: path.to_owned(), use_terminal });
+            return;
+        }
+        if !use_terminal {
+            self.request_workspace_root(path);
             return;
         }
         let session = self.main_terminal_tab()
@@ -638,8 +650,8 @@ impl App {
             && !self.workspace_ready
         {
             self.workspace_ready = true;
-            if let Some(DirectoryChange::Starting { path }) = self.pending_cd.take_if(|pending| matches!(pending, DirectoryChange::Starting { .. })) {
-                self.change_directory(&path);
+            if let Some(DirectoryChange::Starting { path, use_terminal }) = self.pending_cd.take_if(|pending| matches!(pending, DirectoryChange::Starting { .. })) {
+                self.change_directory_with_terminal(&path, use_terminal);
             }
             self.agent_connected();
             if std::mem::take(&mut self.agent_resync_due) { self.agent_resync(true); }
@@ -1125,6 +1137,28 @@ mod tests {
         app.terminals.get_mut(&home).unwrap().shell.cwd = "/C:/Users/me/proj".into();
         assert!(app.follow_main_terminal());
         assert_eq!(app.cwd, "C:\\Users\\me\\proj", "a real cd moves to a path the daemon can open");
+    }
+
+    #[test]
+    fn desktop_project_filter_refreshes_the_open_tree_without_waiting_for_a_terminal() {
+        let mut app = App::new_surface("/old".into(), true);
+        app.sidebar = Some(crate::app::Sidebar::Files);
+        app.apply_dir_listing("", &json!([{"name":"old.rs","is_dir":false}]));
+        let terminal = app.open_tab(TabKind::Terminal);
+        let terminal = app.tabs[terminal].id;
+        app.terminals.get_mut(&terminal).unwrap().shell.session = Some("shell".into());
+        let (daemon, _inbox) = Daemon::start_to(Some(crate::daemon::Target { url: "ws://127.0.0.1:9/session".into(), ..Default::default() }), || {});
+        app.daemon = Some(daemon);
+        app.workspace_ready = true;
+        app.conv_all = true;
+        app.activate_project("project:/new");
+        let Some(DirectoryChange::Workspace { request_id }) = app.pending_cd else { panic!("project selection should ask the workspace directly") };
+        app.workspace_reply(request_id, &json!({"HostWorkspaceUpserted":{"workspace":{"id":app.workspace_id,"root_dir":"/new"}}}));
+        assert_eq!(app.cwd, "/new");
+        assert!(!app.conv_all);
+        assert_eq!(app.sidebar, Some(crate::app::Sidebar::Files));
+        assert!(!app.tree.loaded());
+        assert!(app.tree.rows().is_empty());
     }
 
     #[test]

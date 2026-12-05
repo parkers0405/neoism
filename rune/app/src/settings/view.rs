@@ -169,6 +169,8 @@ fn desktop_preferences(app: &App, s: f32) -> El {
             .on_press(|a: &mut App| { a.chat_chrome.content_tabs = !a.chat_chrome.content_tabs; a.chat_chrome.save(); }))
         .child(mobile_toggle(app, s, "mobile-layout-workspace-tabs", "Show workspace tabs", app.chat_chrome.workspace_tabs)
             .on_press(|a: &mut App| { a.chat_chrome.workspace_tabs = !a.chat_chrome.workspace_tabs; a.chat_chrome.save(); }))
+        .child(mobile_toggle(app, s, "mobile-layout-status-bar", "Show status bar", app.chat_chrome.status_bar)
+            .on_press(|a: &mut App| { a.chat_chrome.status_bar = !a.chat_chrome.status_bar; a.chat_chrome.save(); }))
 }
 
 fn layout_preferences(app: &App, settings: &Settings, s: f32) -> El {
@@ -186,6 +188,8 @@ fn layout_preferences(app: &App, settings: &Settings, s: f32) -> El {
                 .child(feather::view(app, Icon::Down, 14.0, p.dim))
                 .on_layout(|a: &mut App, rect| { a.rects.insert("top-chrome-style".into(), rect); })
                 .on_press(|a: &mut App| if let Some(s) = a.settings.as_mut() { s.chrome_dropdown = !s.chrome_dropdown; })))
+        .child(mobile_toggle(app, s, "mobile-layout-chat-title", "Show chat title", !app.chat_chrome.hide_chat_title)
+            .on_press(|a: &mut App| { a.chat_chrome.hide_chat_title = !a.chat_chrome.hide_chat_title; a.chat_chrome.save(); }))
         .child(desktop_preferences(app, s));
     col().key("top-chrome-settings-scroll").w_full().h(0.0).grow(1.0).min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false }).child(body)

@@ -79,7 +79,6 @@ fn open_with(app: &mut App, local: impl FnOnce() -> Result<(url::Url, String), S
 pub(crate) struct InviteReply { invite: String }
 
 pub(super) const QR_TITLE: &str = "Pair this computer";
-const SCAN: &str = "On the same Tailscale network, scan this code on a phone or paste the pairing link into Neoism on another computer. The link gives access to this computer's chats, not just one project. Share it only with someone you trust. It expires or becomes invalid after one use.";
 
 fn invite_with_profile(app: &App, invite: String) -> String {
     let profile = crate::device_pair::ChatProfile { author: app.local_name.clone(), gold: app.orbs.uses_gold(&app.local_name) };
@@ -90,7 +89,7 @@ fn invite_with_profile(app: &App, invite: String) -> String {
 
 pub(crate) fn ready(app: &mut App, invite: String) -> Modal {
     app.device_qr = Some(invite_with_profile(app, invite));
-    let mut modal = Modal::notice(QR_TITLE, SCAN);
+    let mut modal = Modal::notice(QR_TITLE, "");
     modal.buttons.insert(0, super::modal::Button { label: "Copy pairing link".into(), key: "Enter".into(), action: super::modal::Action::CopyDeviceInvite });
     modal
 }

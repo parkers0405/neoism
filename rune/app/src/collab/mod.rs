@@ -146,7 +146,7 @@ impl App {
     /// Presence runs on a server other than this machine's own daemon, in a workspace the
     /// daemon marks shared or team, or when asked for (`collaborativeWorkspace`).
     fn collaborative(&self) -> bool {
-        self.server.remote() || self.collab.shared || std::env::var_os("NEOISM_RUNE_COLLABORATIVE").is_some()
+        !self.paired_chat_device() && (self.server.remote() || self.collab.shared || std::env::var_os("NEOISM_RUNE_COLLABORATIVE").is_some())
     }
 
     /// The colour this user's cursor shows in for others: the theme accent (`PresenceController.color`).

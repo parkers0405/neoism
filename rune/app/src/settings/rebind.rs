@@ -125,6 +125,7 @@ pub(crate) fn chat_label(action: &str) -> Option<&'static str> {
         "opencommandpalette" => "Command palette",
         "togglefiletree" => "Toggle Files sidebar",
         "toggleconversations" => "Toggle Chats sidebar",
+        "togglegitdiffpanel" => "Toggle Git panel",
         "selectnexttab" => "Next tab",
         "selectprevtab" => "Previous tab",
         _ => return None,
@@ -286,7 +287,7 @@ mod tests {
         assert_eq!(chat_binding(&values, &event("a".into(), true, true, false), &tx), Some("openagent"));
         assert_eq!(chat_binding(&values, &event("a".into(), false, false, true), &tx), None);
         assert_eq!(chat_binding(&values, &event("p".into(), false, false, true), &tx), Some("opencommandpalette"));
-        assert_eq!(chat_binding(&values, &event("g".into(), false, false, true), &tx), None);
+        assert_eq!(chat_binding(&values, &event("g".into(), false, false, true), &tx), Some("togglegitdiffpanel"));
     }
     #[cfg(target_os = "macos")]
     use crate::app::Sidebar;

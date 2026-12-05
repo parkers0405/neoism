@@ -316,19 +316,20 @@ mod tests {
     fn ignore_invalidates_other_states_and_pending_work() {
         let first = State::default();
         let second = State::default();
-        let text = "an independant spelling example";
+        let typo = if cfg!(target_os = "macos") { "spelingg" } else { "independant" };
+        let text = format!("This is a {typo} mistake in an English sentence.");
         assert!(
-            wait(&second, text)
+            wait(&second, &text)
                 .iter()
-                .any(|word| word.text == "independant")
+                .any(|word| word.text == typo)
         );
         let epoch = second.epoch();
-        first.ignore("independant");
+        first.ignore(typo);
         assert!(second.epoch() > epoch);
         assert!(
-            !wait(&second, text)
+            !wait(&second, &text)
                 .iter()
-                .any(|word| word.text == "independant")
+                .any(|word| word.text == typo)
         );
     }
 

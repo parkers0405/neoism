@@ -610,7 +610,7 @@ impl App {
                     return;
                 }
                 self.register_workspace();
-                if !self.mobile {
+                if !cfg!(target_os = "ios") {
                     self.collab_reconnect();
                     self.tree_reconnected();
                     self.git_connected();

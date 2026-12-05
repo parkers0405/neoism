@@ -75,7 +75,7 @@ impl App {
 
     pub(crate) fn open_tab_with_terminal_command(&mut self, kind: TabKind, command: Option<(&'static str, &'static [&'static str])>) -> usize {
         if self.mobile && !(matches!(kind, TabKind::Agent { .. }) || (!cfg!(target_os = "ios")
-            && matches!(kind, TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Terminal))) { return self.active; }
+            && matches!(kind, TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Terminal | TabKind::GitDiff))) { return self.active; }
         let id = self.next_tab;
         self.next_tab += 1;
         let terminal = matches!(kind, TabKind::Home | TabKind::Terminal);

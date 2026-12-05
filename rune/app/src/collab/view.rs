@@ -76,6 +76,24 @@ pub fn rail(app: &App) -> Vec<El> {
     slots
 }
 
+pub(crate) fn titlebar_peers(app: &App) -> Option<El> {
+    let peers = app.collab.rail_peers(app.presence_color());
+    if peers.is_empty() { return None; }
+    let size = 19.0;
+    let mut group = row().key("titlebar-presence").center_y().gap(3.0);
+    for peer in peers.iter().take(RAIL_CAP) {
+        let name = tooltip_text(peer);
+        group = group.child(ringed(app, &peer.display_name, size)
+            .key(format!("titlebar-presence:{}", peer.peer_id)).label(name.clone()).help(name));
+    }
+    if peers.len() > RAIL_CAP {
+        let names = peers.iter().skip(RAIL_CAP).map(tooltip_text).collect::<Vec<_>>().join(", ");
+        group = group.child(row().px(3.0).center_y().label(names.clone()).help(names)
+            .child(text(format!("+{}", peers.len() - RAIL_CAP)).font(app.ty.sans(11.0, 550.0)).color(rgb(crate::mobile::header_palette(app).fg))));
+    }
+    Some(group)
+}
+
 /// The people with their cursor in the file at `host_path`, for the right end of its tree
 /// row: overlapping orbs, the first on top, and "+N" past three.
 pub fn tree_row(app: &App, host_path: &str) -> Option<El> {

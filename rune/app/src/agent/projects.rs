@@ -151,8 +151,13 @@ impl App {
     /// Choose a project root, or browse for a folder without switching workspace tabs.
     pub fn activate_project(&mut self, value: &str) {
         self.project_menu = None;
+        self.conv_selected = 0;
+        self.conv_header = None;
         if value == ALL_PROJECTS {
-            // The filter only: the workspace stays in its own directory.
+            if self.mobile && !cfg!(target_os = "ios") && !self.server.remote() && !self.paired_chat_device() {
+                self.reset_project_directory();
+                return;
+            }
             self.conv_all = true;
         } else if value == ADD_WORKSPACE {
             self.open_file_browser(crate::browser::Mode::ChooseDirectory);
@@ -170,12 +175,8 @@ impl App {
                 self.slash_connected();
                 self.refresh_threads();
             } else { self.change_project_directory(path); }
-            self.conv_selected = 0;
-            self.conv_header = None;
             return;
         }
-        self.conv_selected = 0;
-        self.conv_header = None;
         self.refresh_threads();
     }
 

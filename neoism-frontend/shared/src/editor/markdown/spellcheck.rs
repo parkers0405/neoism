@@ -98,13 +98,17 @@ pub fn spellcheck_words(text: &str) -> Vec<SpellcheckWord<'_>> {
 }
 
 pub fn is_misspelled_word(word: &str) -> bool {
+    is_misspelled_with_dictionary(word, spellcheck_dictionary)
+}
+
+fn is_misspelled_with_dictionary<'a>(word: &str, dictionary: impl FnOnce() -> Option<&'a HashSet<String>>) -> bool {
     let Some(normalized) = normalized_spellcheck_word(word) else {
         return false;
     };
     if spellcheck_override_contains(&normalized) {
         return false;
     }
-    let dictionary = spellcheck_dictionary();
+    let dictionary = dictionary();
     if dictionary.is_some_and(|dictionary| dictionary.contains(&normalized)) {
         return false;
     }
@@ -394,9 +398,9 @@ mod tests {
             "wrapping",
             "doesn\u{2019}t",
         ] {
-            assert!(!is_misspelled_word(word), "{word}");
+            assert!(!is_misspelled_with_dictionary(word, || None), "{word}");
         }
-        assert!(is_misspelled_word("recieve"));
+        assert!(is_misspelled_with_dictionary("recieve", || None));
         assert!(spelling_suggestions("Recieve").contains(&"Receive".to_string()));
         assert!(!SPELLCHECK_DICT_PATHS
             .iter()

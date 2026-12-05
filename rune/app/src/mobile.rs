@@ -21,6 +21,8 @@ mod native_header;
 pub(crate) struct DesktopChrome {
     pub content_tabs: bool,
     pub workspace_tabs: bool,
+    pub status_bar: bool,
+    pub hide_chat_title: bool,
     pub header: HeaderStyle,
 }
 
@@ -350,6 +352,32 @@ pub fn run() {
             ("backgrounds", |app| { fixture(app); open_history(app); open_settings(app); app.settings.as_mut().unwrap().category = crate::settings::Category::Backgrounds; }),
             ("composer-menu", |app| { fixture(app); app.mobile_composer_menu = true; }),
             ("chat", fixture),
+            ("chat-title-hidden", |app| {
+                fixture(app);
+                app.chat_chrome.content_tabs = true;
+                app.chat_chrome.hide_chat_title = true;
+            }),
+            ("desktop-git-review", |app| {
+                fixture(app);
+                open_history(app);
+                app.chat_chrome.status_bar = true;
+                crate::git::fixture(app, true);
+            }),
+            ("desktop-presence", |app| {
+                use neoism_protocol::crdt::{CrdtCursorPosition, CrdtPeerPresence, CrdtPresenceColor};
+                fixture(app);
+                app.sidebar = Some(Sidebar::Files);
+                app.apply_dir_listing("", &serde_json::json!([{"name":"shared.rs","is_dir":false}]));
+                app.open_file("shared.rs", None);
+                app.apply_opened_file("shared.rs", b"fn main() {\n    let shared = true;\n}\n");
+                app.collab.stage(vec![CrdtPeerPresence {
+                    buffer_id: App::buffer_id(&format!("{}/shared.rs", app.cwd.trim_end_matches('/'))),
+                    peer_id: "ada@scene".into(), display_name: "Ada".into(), client_os: None,
+                    color: CrdtPresenceColor { r: 97, g: 175, b: 239 },
+                    cursor: CrdtCursorPosition { line: 1, column: 8, offset: None }, selection: None,
+                    insert: true, rainbow: false, updated_at_ms: 0,
+                }]);
+            }),
             ("workspace-phone-share", |app| {
                 fixture(app);
                 let invite = include_str!("../fixtures/device-v2-qr.txt").trim();
@@ -472,7 +500,8 @@ fn init() -> App {
     let mut app = App::new_surface(directory, true);
     if !cfg!(target_os = "ios") {
         let name = crate::startup::hostname();
-        app.mobile_pairing.local_name = Some(if name.is_empty() { "This computer".into() } else { name });
+        let short_name = name.split('.').next().filter(|name| !name.is_empty());
+        app.mobile_pairing.local_name = Some(short_name.unwrap_or("This computer").to_owned());
         app.chat_chrome = DesktopChrome::load();
     }
     if !app.uses_shared_desktop_settings() {
@@ -665,6 +694,7 @@ pub(crate) fn desktop_shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> 
             app.toggle_file_tree();
         }
         "toggleconversations" => toggle_history(app),
+        "togglegitdiffpanel" => app.toggle_git_panel(),
         "createworkspaceterminaltab" => new_terminal_tab(app),
         "openagent" => new_chat_tab(app),
         "opencommandpalette" => {
@@ -834,14 +864,18 @@ fn root(app: &App, cx: &mut Cx<App>) -> El {
     let sidebar_width = if resizable {
         crate::ui::sidebar::width(app, SIDEBAR_KEY, default_sidebar_width, min_sidebar_width, max_sidebar_width)
     } else { default_sidebar_width };
-    let chat_width = if docked && !pairing { (available - sidebar_width).max(0.0) } else { available };
+    let show_git = desktop_chrome && app.git_panel.open;
+    let git_max = crate::ui::sidebar::chrome_max(app).min((available - if docked { sidebar_width } else { 0.0 } - 220.0).max(0.0));
+    let git_default = crate::git::WIDTH * app.ty.scale();
+    let git_width = if show_git { crate::ui::sidebar::width(app, "git", git_default, 180.0, git_max) } else { 0.0 };
+    let chat_width = (available - git_width - if docked && !pairing { sidebar_width } else { 0.0 }).max(0.0);
     let workspace_tabs = desktop_chrome && app.chat_chrome.workspace_tabs;
     let content_tabs = desktop_chrome && app.chat_chrome.content_tabs;
     let tabs_visible = workspace_tabs || content_tabs;
     let nav_height = if workspace_tabs && content_tabs { 84.0 } else { HEADER_HEIGHT };
     let titlebar_height = if native_titlebar { chrome.height } else if desktop_chrome { 30.0 } else { 0.0 };
     let header_bottom = top + nav_height + titlebar_height;
-    let has_title = session.is_some() && (!history || docked);
+    let has_title = session.is_some() && (!history || docked) && !(desktop_chrome && app.chat_chrome.hide_chat_title);
     let show_link = app.server.link.current.is_some() && link != "Connected";
     let title_below_tabs = tabs_visible && (has_title || show_link);
     let title_height = 40.0;
@@ -902,10 +936,12 @@ fn root(app: &App, cx: &mut Cx<App>) -> El {
                 TabKind::Editor { .. } => crate::editor::view(app),
                 TabKind::Image { path } => crate::image_viewer::view(app, path),
                 TabKind::Terminal => crate::home::view(app),
+                TabKind::GitDiff => crate::git::review(app),
                 _ => crate::agent::timeline::mobile_pane(app, session, chat_width),
             } }.w_full().grow(1.0).shrink())
             .child_if(side_open && !docked && !pairing, || el().key("mobile-close-chats-edge").label("Close sidebar")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(close_history)));
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(close_history)))
+        .child_if(show_git, || crate::ui::sidebar::view(app, "git", crate::git::view(app).fill(rgb(p.bg)), git_default, 180.0, git_max, true));
     if !cfg!(target_os = "ios") { crate::ui::chrome::track_caret(app, cx); }
     col().key("app-shell").w_full().h_full().fill(rgb(p.bg))
         .pt(top).pr(right).pb(bottom).pl(left)
@@ -915,10 +951,13 @@ fn root(app: &App, cx: &mut Cx<App>) -> El {
             .h(header_bottom).fill(header_fill)
             .corners(if !side_open && !title_below_tabs { [0.0, 0.0, 16.0, 16.0] } else { [0.0; 4] }))
         .child_if(titlebar_height > 0.0, || el().key("mobile-titlebar").w_full().h(titlebar_height).window_drag()
-            .child_if(desktop_chrome, || crate::ui::phone_share::button(app, titlebar_height)
-                .pin(None, Some(0.0), Some(chrome.trailing + 8.0), None)))
+            .child_if(desktop_chrome, || row().h(titlebar_height).gap(5.0).center_y()
+                .pin(None, Some(0.0), Some(chrome.trailing + 8.0), None)
+                .child(crate::ui::phone_share::button(app, titlebar_height))
+                .children(crate::collab::view::titlebar_peers(app))))
         .child_if(!pairing, || nav)
         .child(chat)
+        .child_if(desktop_chrome && app.chat_chrome.status_bar, || crate::ui::status::view(app))
         .child_if(desktop_chrome && app.tab_drag.is_some(), || crate::ui::tab_drag::overlay(app))
         .child_if(desktop_chrome && app.picker.is_none() && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::chrome::cursor_quad(app))
         .child_if(tool && !pairing, || crate::editor::lsp_view::overlay(app))
@@ -1001,7 +1040,9 @@ fn pairing_view(app: &App, width: f32, height: f32) -> El {
     let wordmark = crate::wordmark::view(app, &pairing_wordmark(app).expect("pairing view is visible"), splash_width(width));
     let form = col().w_full().max_w(450.0).px(26.0).gap(14.0).items_center()
             .child(text("Pair a device").font(app.ty.sans(28.0, 650.0)).color(rgb(p.fg)))
-            .child(text("Connect to Tailscale, then scan the QR code from desktop Neoism or paste an invite link. Older invites may ask for a password.")
+            .child(text(if cfg!(target_os = "ios") {
+                "Connect to Tailscale, then scan the QR code from desktop Neoism or paste an invite link. Older invites may ask for a password."
+            } else { "Paste a Fast Server invite to join a shared workspace, or a device pairing link to access chats over Tailscale." })
                 .font(app.ty.sans(14.0, 450.0).lh(21.0)).color(rgb(p.dim)).w_full().wrap())
             .child_if(state.adding, || text("To sync or refresh your chat profile, scan a fresh pairing code from the same desktop. You don’t need to forget it first.")
                 .font(app.ty.sans(14.0, 450.0).lh(21.0)).color(rgb(p.dim)).w_full().wrap())
@@ -1148,6 +1189,7 @@ mod tests {
             fixture(&mut app);
             open_history(&mut app);
             app.mobile = mobile;
+            if !mobile { app.focus = Focus::Sidebar; }
             let active_fill = rgb(app.pal.surface).alpha(0.45);
             let first_fill = if mobile { rune::Color::TRANSPARENT } else { rgb(app.pal.hover) };
             let mut rt = rune::Runtime::new(app, |a, _| crate::agent::sidebar::conversations(a), (340.0, 844.0), rune::Env::default());

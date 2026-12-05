@@ -13,9 +13,9 @@ use crate::tabs::TabKind;
 use neoism_protocol::pty::ClientMessage as PtyClient;
 
 pub(crate) enum DirectoryChange {
-    Starting { path: String, use_terminal: bool },
+    Starting { path: String, project_filter: Option<bool> },
     Shell { request_id: String, session_id: String },
-    Workspace { request_id: u64 },
+    Workspace { request_id: u64, project_filter: Option<bool> },
 }
 
 /// Keep an SSH tunnel alive until its close request has reached the server.
@@ -115,14 +115,18 @@ impl App {
 
     /// `cd` the workspace to `path` (absolute).
     pub fn change_directory(&mut self, path: &str) {
-        self.change_directory_with_terminal(path, true);
+        self.change_directory_inner(path, None);
     }
 
     pub(crate) fn change_project_directory(&mut self, path: &str) {
-        self.change_directory_with_terminal(path, !self.mobile);
+        self.change_directory_inner(path, self.mobile.then_some(false));
     }
 
-    fn change_directory_with_terminal(&mut self, path: &str, use_terminal: bool) {
+    pub(crate) fn reset_project_directory(&mut self) {
+        self.change_directory_inner(&crate::startup::home(), Some(true));
+    }
+
+    fn change_directory_inner(&mut self, path: &str, project_filter: Option<bool>) {
         if !crate::startup::absolute(path) || path.chars().any(char::is_control) {
             return self.directory_error("Choose an absolute directory without control characters.");
         }
@@ -131,18 +135,18 @@ impl App {
         }
         if self.daemon.is_some() && !self.workspace_ready {
             // A fast pick on the splash can arrive before the host has registered this workspace.
-            self.pending_cd = Some(DirectoryChange::Starting { path: path.to_owned(), use_terminal });
+            self.pending_cd = Some(DirectoryChange::Starting { path: path.to_owned(), project_filter });
             return;
         }
-        if !use_terminal {
-            self.request_workspace_root(path);
+        if project_filter.is_some() {
+            self.request_workspace_root(path, project_filter);
             return;
         }
         let session = self.main_terminal_tab()
             .and_then(|id| self.terminals.get(&id))
             .and_then(|term| term.shell.session.clone());
         let (Some(session_id), Some(daemon)) = (session, &self.daemon) else {
-            self.request_workspace_root(path);
+            self.request_workspace_root(path, None);
             return;
         };
         let request_id = format!("rune-cd-{}", uuid::Uuid::new_v4());
@@ -164,6 +168,19 @@ impl App {
         request_id: &str,
         result: Result<&str, &str>,
     ) {
+        if request_id.starts_with("rune-project-cd-") {
+            match result {
+                Ok(directory) => {
+                    if let Some(term) = self.terminals.values_mut().find(|term| term.shell.session.as_deref() == Some(session)) {
+                        term.shell.cwd = directory.to_owned();
+                        // This is a consequence of project selection, not an independent shell cd.
+                        term.cwd_before_workspace_change = Some(shell_directory(directory, &self.cwd));
+                    }
+                }
+                Err(message) => self.directory_error(message),
+            }
+            return;
+        }
         let Some(DirectoryChange::Shell { .. }) = self.pending_cd.take_if(|pending| matches!(pending,
             DirectoryChange::Shell { request_id: id, session_id, .. } if id == request_id && session_id == session)) else { return };
         match result {
@@ -171,7 +188,7 @@ impl App {
                 if let Some(term) = self.terminals.values_mut().find(|term| term.shell.session.as_deref() == Some(session)) {
                     term.shell.cwd = directory.to_owned();
                 }
-                self.request_workspace_root(directory);
+                self.request_workspace_root(directory, None);
             }
             Err(message) => self.directory_error(message),
         }
@@ -194,16 +211,16 @@ impl App {
         tracing::warn!("Directory change failed: {message}");
     }
 
-    fn request_workspace_root(&mut self, root: &str) {
+    fn request_workspace_root(&mut self, root: &str, project_filter: Option<bool>) {
         if let Some(daemon) = &self.daemon {
             let request_id = daemon.request(Family::Workspace, json!({"SetWorkspaceRoot":{"workspace_id":self.workspace_id,"root_dir":root}}), None);
-            self.pending_cd = Some(DirectoryChange::Workspace { request_id });
+            self.pending_cd = Some(DirectoryChange::Workspace { request_id, project_filter });
         } else {
-            self.apply_explicit_root(root);
+            self.apply_explicit_root(root, project_filter);
         }
     }
 
-    fn apply_explicit_root(&mut self, root: &str) {
+    fn apply_explicit_root(&mut self, root: &str, project_filter: Option<bool>) {
         self.root_probe = None;
         self.root_refused = None;
         for (id, term) in &mut self.terminals {
@@ -214,9 +231,19 @@ impl App {
                 // A terminal already at its prompt (or still starting) must report a new
                 // directory before it can pull the workspace away from the explicit choice.
                 term.cwd_before_workspace_change = Some(shell_directory(&term.shell.cwd, root));
+                if project_filter.is_some() && !term.shell.busy() && !term.raw()
+                    && !same_directory(&term.shell.cwd, root)
+                    && let (Some(session), Some(daemon)) = (&term.shell.session, &self.daemon)
+                {
+                    let message = PtyClient::ChangeTerminalDirectory {
+                        session_id: session.clone(), directory: root.to_owned(),
+                        request_id: format!("rune-project-cd-{}", uuid::Uuid::new_v4()),
+                    };
+                    if let Ok(value) = serde_json::to_value(message) { daemon.send(Family::Pty, value); }
+                }
             }
         }
-        let filter_changed = std::mem::take(&mut self.conv_all);
+        let filter_changed = std::mem::replace(&mut self.conv_all, project_filter.unwrap_or(false)) != self.conv_all;
         let normalized = normalize_root(root);
         if !same_directory(&normalized, &self.cwd) {
             self.view_workspace_root(&normalized);
@@ -623,13 +650,13 @@ impl App {
         request_id: u64,
         message: &serde_json::Value,
     ) {
-        if self.pending_cd.take_if(|pending| matches!(pending,
-            DirectoryChange::Workspace { request_id: id } if *id == request_id)).is_some() {
+        if let Some(DirectoryChange::Workspace { project_filter, .. }) = self.pending_cd.take_if(|pending| matches!(pending,
+            DirectoryChange::Workspace { request_id: id, .. } if *id == request_id)) {
             let workspace = &message["HostWorkspaceUpserted"]["workspace"];
             if workspace["id"].as_str() == Some(&self.workspace_id)
                 && let Some(root) = workspace["root_dir"].as_str().filter(|root| crate::startup::absolute(root))
             {
-                self.apply_explicit_root(root);
+                self.apply_explicit_root(root, project_filter);
             } else {
                 self.directory_error(message["Error"]["message"].as_str().unwrap_or("The host did not confirm the selected directory."));
             }
@@ -650,12 +677,12 @@ impl App {
             && !self.workspace_ready
         {
             self.workspace_ready = true;
-            if let Some(DirectoryChange::Starting { path, use_terminal }) = self.pending_cd.take_if(|pending| matches!(pending, DirectoryChange::Starting { .. })) {
-                self.change_directory_with_terminal(&path, use_terminal);
+            if let Some(DirectoryChange::Starting { path, project_filter }) = self.pending_cd.take_if(|pending| matches!(pending, DirectoryChange::Starting { .. })) {
+                self.change_directory_inner(&path, project_filter);
             }
             self.agent_connected();
             if std::mem::take(&mut self.agent_resync_due) { self.agent_resync(true); }
-            if !self.mobile {
+            if !cfg!(target_os = "ios") && !self.paired_chat_device() {
                 self.terminals_connected();
                 self.watch_git();
                 self.lsp_reconnect();
@@ -1152,13 +1179,29 @@ mod tests {
         app.workspace_ready = true;
         app.conv_all = true;
         app.activate_project("project:/new");
-        let Some(DirectoryChange::Workspace { request_id }) = app.pending_cd else { panic!("project selection should ask the workspace directly") };
+        let Some(DirectoryChange::Workspace { request_id, .. }) = app.pending_cd else { panic!("project selection should ask the workspace directly") };
         app.workspace_reply(request_id, &json!({"HostWorkspaceUpserted":{"workspace":{"id":app.workspace_id,"root_dir":"/new"}}}));
         assert_eq!(app.cwd, "/new");
         assert!(!app.conv_all);
         assert_eq!(app.sidebar, Some(crate::app::Sidebar::Files));
         assert!(!app.tree.loaded());
         assert!(app.tree.rows().is_empty());
+
+        app.directory_changed("shell", "rune-project-cd-test", Ok("/new"));
+        assert_eq!(app.terminals[&terminal].shell.cwd, "/new");
+        assert!(app.pending_cd.is_none());
+        app.apply_dir_listing("", &json!([{"name":"new.rs","is_dir":false}]));
+        let home = crate::startup::home();
+        app.activate_project("all-projects");
+        let Some(DirectoryChange::Workspace { request_id, .. }) = app.pending_cd else { panic!("All projects should ask the workspace for home") };
+        app.workspace_reply(request_id, &json!({"HostWorkspaceUpserted":{"workspace":{"id":app.workspace_id,"root_dir":home}}}));
+        assert_eq!(app.cwd, home);
+        assert!(app.conv_all);
+        assert_eq!(app.sidebar, Some(crate::app::Sidebar::Files));
+        assert!(app.tree.rows().is_empty());
+        app.directory_changed("shell", "rune-project-cd-test-home", Ok(&home));
+        assert_eq!(app.terminals[&terminal].shell.cwd, home);
+        assert!(app.pending_cd.is_none());
     }
 
     #[test]

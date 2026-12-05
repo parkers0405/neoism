@@ -175,7 +175,7 @@ def main():
         run(*app_tests, cwd=RUNE, env=rune_env)
         return
     run('cargo', 'build', '--locked', '--release', cwd=RUNE, env=rune_env)
-    if SYSTEM == 'linux' and not reuse_services:
+    if (SYSTEM == 'linux' or chat_first) and not reuse_services:
         run(*app_tests, cwd=RUNE, env=rune_env)
     stage(ghostty)
     run(DIST / f'neoism{SUFFIX}', '--version')

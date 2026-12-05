@@ -1053,7 +1053,7 @@ mod native {
         })
     }
 
-    fn process_path(pid: u32) -> Result<Option<PathBuf>, Error> {
+    fn process_path(pid: u32) -> Option<PathBuf> {
         // proc_pidpath identifies the mapped executable, not argv or a truncated
         // process name. This never signals unrelated Neoism installations.
         #[link(name = "proc")]
@@ -1069,12 +1069,9 @@ mod native {
             proc_pidpath(pid as i32, bytes.as_mut_ptr().cast(), bytes.len() as u32)
         };
         if len <= 0 {
-            if !crate::process_is_alive(pid) {
-                return Ok(None);
-            }
-            return Err(
-                format!("cannot identify running update companion pid {pid}").into(),
-            );
+            // Exited, zombie, or protected processes have no readable executable.
+            // A PID without a verified executable is never a signal target.
+            return None;
         }
         use std::os::unix::ffi::OsStringExt;
         bytes.truncate(
@@ -1083,11 +1080,11 @@ mod native {
                 .position(|byte| *byte == 0)
                 .unwrap_or(len as usize),
         );
-        Ok(Some(PathBuf::from(std::ffi::OsString::from_vec(bytes))))
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
     }
 
     fn companions(plan: &Plan) -> Result<Vec<u32>, Error> {
-        let binaries = if plan.loose {
+        let mut binaries = if plan.loose {
             loose_components(&plan.target)?
                 .into_iter()
                 .take(BINS.len())
@@ -1098,48 +1095,67 @@ mod native {
                 .map(|bin| plan.target.join("Contents/MacOS").join(bin))
                 .collect()
         };
-        let mut names = BINS.iter().map(|name| name.to_string()).collect::<Vec<_>>();
-        if let Some(name) = plan.target_executable().file_name() {
-            names.push(name.to_string_lossy().into_owned());
-        }
-        names.sort();
-        names.dedup();
-        let mut pids = Vec::new();
-        for name in names {
-            // Full command matching avoids truncated daemon names. Escape the
-            // potentially renamed GUI filename; proc_pidpath is the authority.
-            let pattern = name.chars().fold(String::new(), |mut text, ch| {
-                if "\\[]().*+?{}^$|".contains(ch) {
-                    text.push('\\');
-                }
-                text.push(ch);
-                text
-            });
-            let output = bounded_output(
-                Command::new("/usr/bin/pgrep").args(["-f", &pattern]),
-                Duration::from_secs(5),
-            )?;
-            if !output.status.success() && output.status.code() != Some(1) {
-                return Err(format!(
-                    "cannot enumerate {name}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                )
-                .into());
-            }
-            for pid in String::from_utf8(output.stdout)?
-                .lines()
-                .filter_map(|line| line.parse::<u32>().ok())
-            {
-                if pid != std::process::id()
-                    && process_path(pid)?.is_some_and(|path| binaries.contains(&path))
-                {
-                    pids.push(pid);
-                }
+        if !plan.loose {
+            let helper = plan.target.join("Contents/Helpers/Neoism Computer Use.app/Contents/MacOS/neoism-workspace-daemon");
+            if helper.is_file() {
+                binaries.push(helper);
             }
         }
-        pids.sort_unstable();
-        pids.dedup();
-        Ok(pids)
+        companion_pids(&binaries)
+    }
+
+    fn companion_pids(binaries: &[PathBuf]) -> Result<Vec<u32>, Error> {
+        #[link(name = "proc")]
+        unsafe extern "C" {
+            fn proc_listallpids(buffer: *mut libc::c_void, buffersize: libc::c_int) -> libc::c_int;
+        }
+        // Inspect mapped executables, regardless of relative launch paths,
+        // argv[0] aliases, or unrelated command lines mentioning Neoism.
+        let estimate = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+        if estimate <= 0 {
+            return Err("cannot enumerate update companion processes".into());
+        }
+        let mut pids = vec![0i32; estimate as usize + 64];
+        loop {
+            let bytes = i32::try_from(std::mem::size_of_val(pids.as_slice()))?;
+            let count = unsafe { proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+            if count <= 0 {
+                return Err("cannot enumerate update companion processes".into());
+            }
+            if (count as usize) < pids.len() {
+                pids.truncate(count as usize);
+                break;
+            }
+            pids.resize(pids.len() * 2, 0);
+        }
+        Ok(pids.into_iter().filter(|pid| *pid > 0).map(|pid| pid as u32)
+            .filter(|&pid| pid != std::process::id() && process_path(pid).is_some_and(|path| binaries.contains(&path)))
+            .collect())
+    }
+
+    #[test]
+    fn companion_scan_finds_installed_binary_but_not_an_argument_naming_it() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().canonicalize().unwrap().join("Neoism test [companion]");
+        fs::copy("/bin/sleep", &binary).unwrap();
+        let mut companion = Command::new(&binary)
+            .arg0(Path::new(".").join(binary.file_name().unwrap()))
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut unrelated = Command::new("/bin/sh")
+            .args(["-c", "read line", "sh"])
+            .arg(&binary)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mapped = process_path(companion.id());
+        let found = companion_pids(std::slice::from_ref(&binary));
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+        let _ = companion.kill();
+        let _ = companion.wait();
+        assert_eq!(found.unwrap(), [companion.id()], "mapped {mapped:?}, expected {binary:?}");
     }
 
     fn finish(plan: &Plan) -> Result<(), Error> {
@@ -1250,8 +1266,6 @@ mod native {
                 if let Ok(pids) = companions(plan) {
                     observed_gui_pid = pids.into_iter().find(|pid| {
                         process_path(*pid)
-                            .ok()
-                            .flatten()
                             .is_some_and(|path| path == plan.target_executable())
                     });
                     if observed_gui_pid.is_some() {

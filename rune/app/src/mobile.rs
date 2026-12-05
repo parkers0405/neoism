@@ -350,6 +350,11 @@ pub fn run() {
             ("backgrounds", |app| { fixture(app); open_history(app); open_settings(app); app.settings.as_mut().unwrap().category = crate::settings::Category::Backgrounds; }),
             ("composer-menu", |app| { fixture(app); app.mobile_composer_menu = true; }),
             ("chat", fixture),
+            ("workspace-phone-share", |app| {
+                fixture(app);
+                let invite = include_str!("../fixtures/device-v2-qr.txt").trim();
+                app.modal = Some(crate::ui::phone_share::ready(app, invite.into()));
+            }),
             ("chat-tabs", |app| {
                 fixture(app);
                 open_history(app);
@@ -834,7 +839,8 @@ fn root(app: &App, cx: &mut Cx<App>) -> El {
     let content_tabs = desktop_chrome && app.chat_chrome.content_tabs;
     let tabs_visible = workspace_tabs || content_tabs;
     let nav_height = if workspace_tabs && content_tabs { 84.0 } else { HEADER_HEIGHT };
-    let header_bottom = top + nav_height + if native_titlebar { chrome.height } else { 0.0 };
+    let titlebar_height = if native_titlebar { chrome.height } else if desktop_chrome { 30.0 } else { 0.0 };
+    let header_bottom = top + nav_height + titlebar_height;
     let has_title = session.is_some() && (!history || docked);
     let show_link = app.server.link.current.is_some() && link != "Connected";
     let title_below_tabs = tabs_visible && (has_title || show_link);
@@ -890,7 +896,7 @@ fn root(app: &App, cx: &mut Cx<App>) -> El {
             .child_if(title_below_tabs, || row().key("desktop-content-header").w_full().h(title_height)
                 .fill(header_fill).center().child(heading().w_full().shrink()))
             .child(if pairing {
-                let height = app.window[1] - top - bottom - if native_titlebar { chrome.height } else { 0.0 };
+                let height = app.window[1] - top - bottom - titlebar_height;
                 pairing_view(app, chat_width, height)
             } else { match &app.active_tab().kind {
                 TabKind::Editor { .. } => crate::editor::view(app),
@@ -908,7 +914,9 @@ fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(desktop_chrome, || el().key("mobile-chrome-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), None)
             .h(header_bottom).fill(header_fill)
             .corners(if !side_open && !title_below_tabs { [0.0, 0.0, 16.0, 16.0] } else { [0.0; 4] }))
-        .child_if(native_titlebar, || el().key("mobile-titlebar").w_full().h(chrome.height).window_drag())
+        .child_if(titlebar_height > 0.0, || el().key("mobile-titlebar").w_full().h(titlebar_height).window_drag()
+            .child_if(desktop_chrome, || crate::ui::phone_share::button(app, titlebar_height)
+                .pin(None, Some(0.0), Some(chrome.trailing + 8.0), None)))
         .child_if(!pairing, || nav)
         .child(chat)
         .child_if(desktop_chrome && app.tab_drag.is_some(), || crate::ui::tab_drag::overlay(app))

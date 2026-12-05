@@ -17,7 +17,7 @@ fn open(app: &mut App) {
 }
 
 fn open_with(app: &mut App, local: impl FnOnce() -> Result<(url::Url, String), String>) {
-    if app.mobile { return; }
+    if cfg!(target_os = "ios") { return; }
     if app.server.connecting().is_some() {
         app.modal = Some(Modal::notice("Open on phone", "Wait for the current server connection to finish, then try again."));
         return;
@@ -146,7 +146,7 @@ mod tests {
             Json(serde_json::json!({"invite": INVITE}))
         }));
         let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
-        let mut app = App::new();
+        let mut app = App::new_surface(String::new(), true);
         app.local_name = "Párker + %".into();
         app.orbs = super::super::orb::Orbs::new(Some(app.local_name.clone()));
         let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();

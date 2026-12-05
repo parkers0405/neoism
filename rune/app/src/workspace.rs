@@ -1240,9 +1240,11 @@ mod tests {
         let mut app = App::new();
         let home = app.active_tab().id;
         app.terminals.get_mut(&home).unwrap().shell.session = Some("shell".into());
-        app.terminals.get_mut(&home).unwrap().shell.cwd = "/".into();
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        app.cwd = std::path::Path::new(root).join("child").to_string_lossy().into_owned();
+        app.terminals.get_mut(&home).unwrap().shell.cwd = root.into();
         assert!(app.follow_main_terminal());
-        assert_eq!(app.cwd, "/");
+        assert_eq!(app.cwd, root);
     }
 
     #[test]

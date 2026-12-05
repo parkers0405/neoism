@@ -20,7 +20,7 @@ on:
         default: all
         options: [all, linux, macos, windows]
       chat_first:
-        description: Publish a chat-first nightly only after all platforms pass
+        description: Build the chat-first app and publish passing nightly bundles
         type: boolean
         default: false
 permissions:
@@ -75,7 +75,7 @@ jobs:
           [[ "$tag" == "v$version" ]] || { echo 'Release tag must match the checkout version'; exit 1; }
           commit=$(git rev-parse HEAD)
           if [[ "$CHAT_FIRST" == true ]]; then
-            [[ "$tag" == *-nightly.* && "$REQUESTED_PLATFORM" == all ]] || exit 1
+            [[ "$tag" == *-nightly.* ]] || exit 1
           fi
           # Stable artifacts must all come from their tag. A nightly platform
           # retry may build a fix from this branch; each asset records its SHA.
@@ -88,9 +88,14 @@ jobs:
             flags=()
             if [[ "$tag" == *-* ]]; then flags+=(--prerelease --latest=false); else flags+=(--prerelease=false --latest); fi
              if [[ "$CHAT_FIRST" == true ]]; then
-               if existing=$(gh release view "$tag" --json isDraft,targetCommitish 2>/dev/null); then
-                 jq -e --arg commit "$commit" '.isDraft and .targetCommitish == $commit' <<< "$existing"
+               if existing=$(gh release view "$tag" --json isDraft,isPrerelease,targetCommitish 2>/dev/null); then
+                 if [[ "$REQUESTED_PLATFORM" == all ]]; then
+                   jq -e --arg commit "$commit" '.isDraft and .targetCommitish == $commit' <<< "$existing"
+                 else
+                   jq -e '.isDraft == false and .isPrerelease' <<< "$existing"
+                 fi
                else
+                 [[ "$REQUESTED_PLATFORM" == all ]] || exit 1
                  gh release create "$tag" --target "$commit" --draft --title "Neoism $tag" --notes-file "docs/releases/$version.md" "${flags[@]}"
                fi
              else
@@ -311,7 +316,7 @@ jobs:
             neoism-frontend/gpuix/artifacts/zig-*.zip
           key: ${{ steps.zig-cache.outputs.cache-primary-key }}
   publish-chat-first:
-    if: inputs.chat_first && !inputs.validate_only
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && inputs.chat_first && !inputs.validate_only && inputs.platform == 'all' }}
     needs: [prepare, build]
     runs-on: ubuntu-24.04
     env:
@@ -319,11 +324,19 @@ jobs:
       GH_REPO: ${{ github.repository }}
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
     steps:
-      - name: Publish the complete nightly
+      - name: Publish verified nightly bundles
         run: |
           assets=$(gh release view "$RELEASE_TAG" --json assets,isDraft --jq 'select(.isDraft) | .assets[].name')
-          for file in neoism-linux-x86_64.tar.gz neoism-darwin-aarch64.tar.gz neoism-darwin-aarch64.dmg neoism-windows-x86_64.zip Neoism-x86_64.msi; do
-            grep -Fxq "$file" <<< "$assets"
-            grep -Fxq "$file.sha256" <<< "$assets"
-          done
-          gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
+          complete() {
+            local file
+            for file in "$@"; do
+              grep -Fxq "$file" <<< "$assets" && grep -Fxq "$file.sha256" <<< "$assets" || return 1
+            done
+          }
+          if complete neoism-linux-x86_64.tar.gz ||
+             complete neoism-darwin-aarch64.tar.gz neoism-darwin-aarch64.dmg ||
+             complete neoism-windows-x86_64.zip Neoism-x86_64.msi; then
+            gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
+          else
+            echo 'No complete platform bundle; leaving the nightly in draft.'
+          fi

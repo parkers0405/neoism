@@ -137,15 +137,28 @@ pub(crate) fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-fn destination(source: &str, scope: &str, target: &str, wiki: bool) -> (String, Option<String>) {
+/// Buffer keys and file replies match by string. Reuse an existing key even if
+/// Windows path separators differ, and use the tree's `/` form for new workspace keys.
+pub(crate) fn editor_link_path(app: &App, path: &Path) -> String {
+    let cwd = normalize(Path::new(&app.cwd));
+    let key = match path.strip_prefix(&cwd) {
+        Ok(relative) => relative.components().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"),
+        Err(_) => path.to_string_lossy().into_owned(),
+    };
+    if app.buffers.contains_key(&key) { return key; }
+    app.buffers.values().find(|buffer| normalize(&Path::new(&buffer.scope).join(&buffer.path)) == path)
+        .map_or(key, |buffer| buffer.path.clone())
+}
+
+fn destination(source: &str, scope: &str, target: &str, wiki: bool) -> (PathBuf, Option<String>) {
     let (file, anchor) = target.split_once('#').map_or((target, None), |(f, a)| (f, Some(decode(a))));
-    let source = if Path::new(source).is_absolute() { PathBuf::from(source) } else { Path::new(scope).join(source) };
+    let source = Path::new(scope).join(source);
     let file = decode(file.strip_prefix("file://").unwrap_or(file));
-    if file.is_empty() { return (normalize(&source).to_string_lossy().into_owned(), anchor); }
+    if file.is_empty() { return (normalize(&source), anchor); }
     let mut file = PathBuf::from(file);
     if wiki && file.extension().is_none() { file.set_extension("md"); }
-    let path = if file.is_absolute() { file } else { source.parent().unwrap_or(Path::new(scope)).join(file) };
-    (normalize(&path).to_string_lossy().into_owned(), anchor)
+    let path = source.parent().unwrap_or(Path::new(scope)).join(file);
+    (normalize(&path), anchor)
 }
 
 fn slug(text: &str) -> String {
@@ -216,7 +229,7 @@ fn follow_at(app: &mut App, line: usize, col: usize) -> bool {
         return true;
     }
     let (path, anchor) = destination(&buffer.path, &buffer.scope, &link.target, link.wiki);
-    app.open_file_anchor(&path, anchor.as_deref());
+    app.open_file_anchor(&editor_link_path(app, &path), anchor.as_deref());
     true
 }
 
@@ -224,10 +237,12 @@ fn follow_at(app: &mut App, line: usize, col: usize) -> bool {
 mod tests {
     use super::*;
 
+    const SOURCE: &str = "notes/click-links.md";
+
     fn runtime(text: &str) -> rune::Runtime<App> {
         let mut app = App::new();
-        app.open_file("/notes/click-links.md", None);
-        app.apply_opened_file("/notes/click-links.md", text.as_bytes());
+        app.open_file(SOURCE, None);
+        app.apply_opened_file(SOURCE, text.as_bytes());
         let mut rt = rune::Runtime::new(app, crate::ui::chrome::root, (900.0, 600.0), rune::Env::new(true, 1.0));
         rt.on_key = Some(crate::on_key);
         for _ in 0..4 { rt.frame(1.0 / 60.0); }
@@ -276,12 +291,14 @@ mod tests {
 
     #[test]
     fn native_click_opens_relative_files_and_wiki_links_without_changing_source() {
+        let native_target = Path::new("notes").join("sub").join("target.md");
+        let target_key = native_target.to_str().unwrap();
         for text in ["[label](sub/target.md)\n", "[[sub/target|label]]\n"] {
             let mut rt = runtime(text);
             rt.update(|app, _| {
-                app.open_file("/notes/sub/target.md", None);
-                app.apply_opened_file("/notes/sub/target.md", b"# Target\n");
-                app.open_file("/notes/click-links.md", None);
+                app.open_file(target_key, None);
+                app.apply_opened_file(target_key, b"# Target\n");
+                app.open_file(SOURCE, None);
             });
             for _ in 0..4 { rt.frame(1.0 / 60.0); }
             let point = glyph_point(&rt.state, 0, "label");
@@ -289,8 +306,10 @@ mod tests {
             rt.frame(1.0 / 60.0);
             rt.pointer_up(point[0], point[1]);
             rt.frame(1.0 / 60.0);
-            assert_eq!(rt.state.active_buffer().unwrap().path, "/notes/sub/target.md");
-            let source = &rt.state.buffers["/notes/click-links.md"];
+            let target = rt.state.active_buffer().unwrap();
+            assert_eq!(target.path, target_key);
+            assert_eq!(target.doc.text_for_disk(), "# Target\n");
+            let source = &rt.state.buffers[SOURCE];
             assert_eq!(source.doc.text_for_disk(), text);
             assert!(!source.dirty());
         }
@@ -358,10 +377,17 @@ mod tests {
 
     #[test]
     fn destinations_are_relative_to_source_parent() {
-        assert_eq!(destination("notes/sub/source.md", "/workspace", "../other%20note.md#hé", false), ("/workspace/notes/other note.md".into(), Some("hé".into())));
-        assert_eq!(destination("/vault/sub/source.md", "/workspace", "Page#Heading", true), ("/vault/sub/Page.md".into(), Some("Heading".into())));
-        assert_eq!(destination("/vault/source.md", "/workspace", "#local", true), ("/vault/source.md".into(), Some("local".into())));
-        assert_eq!(destination("/vault/source.md", "/workspace", "/other/file.rs", true).0, "/other/file.rs");
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let scope = workspace.to_str().unwrap();
+        let vault = root.path().join("vault").join("sub");
+        let source = vault.join("source.md");
+        let source_path = source.to_str().unwrap();
+        let other = root.path().join("other").join("file.rs");
+        assert_eq!(destination("notes/sub/source.md", scope, "../other%20note.md#hé", false), (workspace.join("notes").join("other note.md"), Some("hé".into())));
+        assert_eq!(destination(source_path, scope, "Page#Heading", true), (vault.join("Page.md"), Some("Heading".into())));
+        assert_eq!(destination(source_path, scope, "#local", true), (source.clone(), Some("local".into())));
+        assert_eq!(destination(source_path, scope, other.to_str().unwrap(), true).0, other);
     }
 
     #[test]
@@ -381,23 +407,23 @@ mod tests {
         rt.pointer_down(at[0], at[1]); rt.pointer_up(at[0], at[1]);
         for _ in 0..4 { rt.frame(1.0 / 60.0); }
         let buffer = rt.state.active_buffer().unwrap();
-        assert_eq!(buffer.path, "/notes/other.md");
+        assert_eq!(buffer.path, "notes/other.md");
         assert!(!buffer.loaded);
         let raw = "# Repeat\n\nfirst\n\n# Repeat\n\nsecond\n";
-        rt.state.apply_opened_file("/notes/other.md", raw.as_bytes());
+        rt.state.apply_opened_file("notes/other.md", raw.as_bytes());
         assert_eq!(rt.state.active_buffer().unwrap().doc.cursor_line, 4);
         assert_eq!(rt.state.active_buffer().unwrap().doc.text_for_disk(), raw);
         assert!(!rt.state.active_buffer().unwrap().dirty());
 
-        rt.state.open_file_anchor("/notes/pending.md", Some("repeat-1"));
-        rt.state.open_file("/notes/pending.md", Some(3));
-        rt.state.apply_opened_file("/notes/pending.md", raw.as_bytes());
+        rt.state.open_file_anchor("notes/pending.md", Some("repeat-1"));
+        rt.state.open_file("notes/pending.md", Some(3));
+        rt.state.apply_opened_file("notes/pending.md", raw.as_bytes());
         assert_eq!(rt.state.active_buffer().unwrap().doc.cursor_line, 2, "later line navigation cancels the pending section");
 
-        rt.state.open_file_anchor("/notes/background.md", Some("repeat-1"));
-        rt.state.open_file("/notes/other.md", None);
-        rt.state.apply_opened_file("/notes/background.md", raw.as_bytes());
-        assert_eq!(rt.state.active_buffer().unwrap().path, "/notes/other.md");
-        assert_eq!(rt.state.buffers["/notes/background.md"].doc.cursor_line, 4);
+        rt.state.open_file_anchor("notes/background.md", Some("repeat-1"));
+        rt.state.open_file("notes/other.md", None);
+        rt.state.apply_opened_file("notes/background.md", raw.as_bytes());
+        assert_eq!(rt.state.active_buffer().unwrap().path, "notes/other.md");
+        assert_eq!(rt.state.buffers["notes/background.md"].doc.cursor_line, 4);
     }
 }

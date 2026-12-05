@@ -999,11 +999,12 @@ impl App {
         }
         if self.mobile && cfg!(target_os = "ios") { return; }
         let Some((path, line, anchor)) = file_link(url) else { return };
-        let path = crate::editor::markdown::links::normalize(&std::path::Path::new(&self.cwd).join(path));
+        use crate::editor::markdown::links::{editor_link_path, normalize};
+        let path = editor_link_path(self, &normalize(&std::path::Path::new(&self.cwd).join(path)));
         if let Some(anchor) = anchor {
-            self.open_file_anchor(&path.to_string_lossy(), Some(&anchor));
+            self.open_file_anchor(&path, Some(&anchor));
         } else {
-            self.open_file(&path.to_string_lossy(), line);
+            self.open_file(&path, line);
         }
     }
 }
@@ -1216,9 +1217,9 @@ mod link_tests {
 
     #[test]
     fn native_agent_links_open_sections_in_prose_and_tables_without_losing_edits() {
+        let workspace = tempfile::tempdir().unwrap();
         for (table, loaded) in [(false, false), (true, true)] {
-            let mut app = App::new();
-            app.cwd = "/workspace".into();
+            let mut app = App::new_at(workspace.path().to_string_lossy().into_owned());
             let raw = format!("# Start\n\n{}\n## **Hé 世界**\n\n## Repeat\n\n## Repeat\n", "paragraph\n\n".repeat(45));
             if loaded {
                 app.open_file("notes/a#b.md", None);

@@ -170,8 +170,6 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(tool && !pairing, || crate::editor::lsp_view::overlay(app))
         .child_if(tool && !pairing, || crate::home::block_menu_overlay(app))
         .child_if(tool && !pairing && app.diag_popup.is_some(), || crate::editor::diag_popup::view(app))
-        .child_if(!cfg!(target_os = "ios") && app.context.is_some(), || crate::ui::context::menu_view(app))
-        .child_if(!cfg!(target_os = "ios") && app.prompt.is_some(), || crate::ui::context::prompt_view(app))
         .child_if(files && !pairing && app.tree_dnd.is_some(), || crate::tree::drag::ghost(app))
         .child_if(history && app.mobile_pairing.devices && !pairing, || device_picker(app, header_bottom, bottom))
         .child_if((!history || !compact) && !pairing, || crate::agent::overlay(app, [top, right, bottom, left]))

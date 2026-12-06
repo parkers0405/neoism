@@ -198,3 +198,59 @@ fn desktop_composer_cursor_clip_keeps_its_glass_room_after_switching_workspaces(
     settle(&mut rt);
     check(&rt, "in a new chat");
 }
+
+#[test]
+fn sidebar_popovers_open_after_switching_workspaces_without_moving_controls() {
+    let mut app = App::new_surface("/test".into(), true);
+    fixture(&mut app);
+    open_history(&mut app);
+    let mut rt = rune::Runtime::new(app, root, (1400.0, 900.0), rune::Env::default());
+    let settle = |rt: &mut rune::Runtime<App>| for _ in 0..60 { rt.frame(1.0 / 120.0); };
+    settle(&mut rt);
+    rt.update(|a, _| { a.new_workspace(); open_history(a); });
+    settle(&mut rt);
+    for index in [0, 1, 0] {
+        rt.update(|a, _| a.select_workspace(index));
+        settle(&mut rt);
+        for (trigger, panel) in [("project-directory", "project-menu"), ("mobile-systems", "mobile-devices")] {
+            let [x, y, w, h] = rt.elements().iter().find(|e| e.key.as_deref() == Some(trigger)).unwrap().rect;
+            rt.touch(1, rune::TouchPhase::Started, x + w / 2.0, y + h / 2.0, 0.0);
+            rt.touch(1, rune::TouchPhase::Ended, x + w / 2.0, y + h / 2.0, 0.05);
+            settle(&mut rt);
+            assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some(panel)), "{panel} missing after switching to workspace {index}");
+            rt.update(|a, _| { a.close_project_menu(); a.mobile_pairing.devices = false; });
+            settle(&mut rt);
+        }
+    }
+}
+
+#[test]
+fn rename_chat_keeps_keyboard_focus_while_typing() {
+    let mut app = App::new_surface("/test".into(), true);
+    fixture(&mut app);
+    open_history(&mut app);
+    app.focus = Focus::Content;
+    let mut rt = rune::Runtime::new(app, root, (1400.0, 900.0), rune::Env::default());
+    rt.poll = Some(|a, _, _| a.sync_field_focus());
+    rt.on_key = Some(super::navigation::on_key);
+    let settle = |rt: &mut rune::Runtime<App>| for _ in 0..30 { rt.frame(1.0 / 60.0); };
+    settle(&mut rt);
+    rt.update(|a, _| a.open_chat_context("preview-history-3", [100.0, 280.0]));
+    settle(&mut rt);
+    let [x, y, w, h] = rt.elements().iter().find(|e| e.key.as_deref() == Some("context-row:1")).unwrap().rect;
+    rt.touch(1, rune::TouchPhase::Started, x + w / 2.0, y + h / 2.0, 0.0);
+    rt.touch(1, rune::TouchPhase::Ended, x + w / 2.0, y + h / 2.0, 0.05);
+    settle(&mut rt);
+    assert_eq!(rt.elements().iter().filter(|e| e.key.as_deref() == Some("context-prompt-field")).count(), 1);
+    for c in "New title".chars() {
+        rt.key(rune::KeyEvent { key: rune::Key::Text(c.to_string()), mods: Default::default() });
+        settle(&mut rt);
+        assert!(!rt.state.active_tab().draft.focused);
+    }
+    assert!(rt.state.active_tab().draft.text.is_empty());
+    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+    settle(&mut rt);
+    assert!(rt.state.prompt.is_none());
+    assert_eq!(rt.state.threads.iter().find(|t| t.session_id == "preview-history-3").unwrap().title, "New title");
+    assert!(rt.state.agent_sent.borrow().iter().any(|m| m.contains("SetTitle") && m.contains("New title")));
+}

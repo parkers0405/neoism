@@ -557,9 +557,7 @@ impl App {
         self.editor_hidden();
         self.conversations_hidden();
         self.swap_workspace(index);
-        // This strip is window-scoped and may not relayout when selection changes.
-        // Keep its measured bounds, including an in-flight workspace drag.
-        self.rects.retain(|key, _| key.starts_with("workspace-") || key.starts_with("reorder:workspace:"));
+        self.retain_window_rects();
         self.tab_hover = None;
         self.field_tab = None;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
@@ -782,9 +780,16 @@ impl App {
         if next > closing {
             self.workspace_active -= 1;
         }
-        self.rects.clear();
+        self.retain_window_rects();
         self.tab_hover = None;
         self.workspace_hover = None;
+    }
+
+    fn retain_window_rects(&mut self) {
+        // Stable chrome may not move across workspaces, so Rune will not send another
+        // on_layout. Keep its menu anchors or clicks open state with no visible popup.
+        self.rects.retain(|key, _| key.starts_with("workspace-") || key.starts_with("reorder:workspace:")
+            || key.starts_with("conv-header:") || key == "mobile-systems");
     }
 
     /// Reserve the rest of the frame for input, animation and rendering. One event may

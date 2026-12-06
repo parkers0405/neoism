@@ -1,6 +1,6 @@
-//! Raster-only reads rooted in the session recorded by the Agent, never a phone-supplied root.
+//! Raster images explicitly shared by the assistant in server history, on this host.
 use super::{AgentInner, AgentServerMessage, http::http_get_json};
-use std::{io::Read, path::Path, sync::Arc};
+use std::{io::Read, path::{Path, PathBuf}, sync::Arc};
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -9,25 +9,94 @@ pub(super) async fn handle(inner: Arc<AgentInner>, session_id: String, source: S
         if session_id.is_empty() || session_id.len() > 128 || !session_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) || source.len() > 4096 { return None; }
         let session = http_get_json(&inner, &format!("/v2/sessions/{session_id}")).await.ok()?;
         let directory = session.get("directory")?.as_str()?.to_owned();
-        let source = source.clone();
-        tokio::task::spawn_blocking(move || read_image(Path::new(&directory), &source)).await.ok()?
+        let root = PathBuf::from(directory);
+        let requested = source.clone();
+        let (root, path) = tokio::task::spawn_blocking(move || {
+            if !root.is_absolute() { return None; }
+            let root = root.canonicalize().ok()?;
+            let path = image_path(&root, &requested)?;
+            Some((root, path))
+        }).await.ok()??;
+        {
+            // Paired mobile clients already have session-history access through this
+            // Agent endpoint. Only its persisted assistant media authorizes a file;
+            // user text, tool output and client-supplied session/path pairs cannot.
+            let mut cursor: Option<String> = None;
+            let mut authorized = false;
+            for _ in 0..100 {
+                let query = {
+                    let mut query = url::form_urlencoded::Serializer::new(String::new());
+                    query.append_pair("order", "desc").append_pair("limit", "200").append_pair("slim", "true");
+                    if let Some(cursor) = &cursor { query.append_pair("cursor", cursor); }
+                    query.finish()
+                };
+                let page = http_get_json(&inner, &format!("/v2/sessions/{session_id}/messages?{query}")).await.ok()?;
+                let items = page.as_array().or_else(|| page.get("items")?.as_array())?;
+                let next = if items.len() == 200 { items.last()?.pointer("/info/id").and_then(serde_json::Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned) } else { None };
+                let references = assistant_images(items);
+                let base = root.clone();
+                let target = path.clone();
+                authorized = tokio::task::spawn_blocking(move || references.iter().any(|source| image_path(&base, source).as_ref() == Some(&target))).await.ok()?;
+                if authorized || next.is_none() || next == cursor { break; }
+                cursor = next;
+            }
+            if !authorized { return None; }
+        }
+        tokio::task::spawn_blocking(move || read_raster(&path)).await.ok()?
     }.await.unwrap_or_default();
     let _ = inner.tx.send(AgentServerMessage::ChatImage { session_id, source, bytes });
 }
 
-fn read_image(root: &Path, source: &str) -> Option<Vec<u8>> {
-    if !root.is_absolute() { return None; }
-    let root = root.canonicalize().ok()?;
-    let base = url::Url::from_directory_path(&root).ok()?;
+fn assistant_images(messages: &[serde_json::Value]) -> Vec<String> {
+    let mut sources = Vec::new();
+    for message in messages {
+        // Check the authoritative parent role before any UI normalization: an
+        // unknown/malformed parent must never turn user parts into assistant media.
+        if message.pointer("/info/role").and_then(serde_json::Value::as_str) != Some("assistant") { continue; }
+        let Some(parts) = message.get("parts").and_then(serde_json::Value::as_array) else { continue; };
+        for part in parts {
+            match part.get("type").and_then(serde_json::Value::as_str) {
+                Some("text") => {
+                    let Some(text) = part.get("text").and_then(serde_json::Value::as_str) else { continue; };
+                    // Same Markdown image parser as Rune, excluding code and ordinary links.
+                    for event in pulldown_cmark::Parser::new(text) {
+                        if let pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { dest_url, .. }) = event {
+                            sources.push(dest_url.into_string());
+                        }
+                    }
+                }
+                Some("file") if part.get("mime").and_then(serde_json::Value::as_str).is_some_and(|mime| mime.starts_with("image/")) => {
+                    if let Some(source) = part.get("url").and_then(serde_json::Value::as_str) { sources.push(source.to_owned()); }
+                }
+                _ => (),
+            }
+        }
+    }
+    sources.retain(|source| source.len() <= 4096);
+    sources
+}
+
+fn image_path(root: &Path, source: &str) -> Option<PathBuf> {
+    let base = url::Url::from_directory_path(root).ok()?;
     let url = base.join(source).ok()?;
-    // No HTTP fetches, file authorities, or alternate schemes. Canonicalization
-    // also rejects symlink escapes, including absolute links outside the workspace.
+    // This runs on the serving host, including remote Linux hosts. No network
+    // fetches or foreign file authorities. Compare canonical targets, not prefixes.
     if url.scheme() != "file" || url.host_str().is_some_and(|host| host != "localhost") { return None; }
-    let path = url.to_file_path().ok()?.canonicalize().ok()?;
-    if !path.starts_with(&root) { return None; }
-    let meta = std::fs::metadata(&path).ok()?;
+    url.to_file_path().ok()?.canonicalize().ok()
+}
+
+#[cfg(test)]
+fn read_image(root: &Path, source: &str) -> Option<Vec<u8>> {
+    let root = root.canonicalize().ok()?;
+    let path = image_path(&root, source)?;
+    if !path.starts_with(root) { return None; }
+    read_raster(&path)
+}
+
+fn read_raster(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_BYTES { return None; }
-    let file = std::fs::File::open(path).ok()?;
+    let file = open_canonical(path)?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_BYTES { return None; }
     let mut bytes = Vec::new();
@@ -40,13 +109,57 @@ fn read_image(root: &Path, source: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+// Resolve symlinks once during authorization, then refuse new symlinks in ANY
+// component while opening. This prevents a parent-directory swap from turning an
+// authorized canonical path into a read of an unrelated host file.
+#[cfg(unix)]
+fn open_canonical(path: &Path) -> Option<std::fs::File> {
+    use std::os::{fd::{AsRawFd, FromRawFd}, unix::ffi::OsStrExt};
+    if !path.is_absolute() { return None; }
+    let mut file = std::fs::File::open("/").ok()?;
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        if component == std::path::Component::RootDir { continue; }
+        let std::path::Component::Normal(name) = component else { return None; };
+        let name = std::ffi::CString::new(name.as_bytes()).ok()?;
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK
+            | if components.peek().is_some() { libc::O_DIRECTORY } else { 0 };
+        let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 { return None; }
+        file = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    Some(file)
+}
+
+#[cfg(not(unix))]
+fn open_canonical(path: &Path) -> Option<std::fs::File> {
+    std::fs::File::open(path).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use image_rs::ImageEncoder;
 
     #[test]
-    fn workspace_images_only() {
+    fn only_assistant_media_references_authorize_external_files() {
+        use serde_json::json;
+        let items = vec![
+            json!({"info":{"id":"a","role":"assistant"},"parts":[
+                {"id":"a_text","type":"text","text":"![yes](/tmp/shared.png)\n`![code](/tmp/code.png)`\n[link](/tmp/link.png)"},
+                {"id":"a_file","type":"file","mime":"image/png","filename":"attached.png","url":"file:///tmp/attached.png"}
+            ]}),
+            json!({"info":{"id":"u","role":"user"},"parts":[
+                {"id":"u_text","type":"text","text":"![no](/tmp/user.png)"},
+                {"id":"u_file","type":"file","mime":"image/png","filename":"user.png","url":"file:///tmp/user.png"}
+            ]}),
+        ];
+        let references = assistant_images(&items);
+        assert_eq!(references, vec!["/tmp/shared.png", "file:///tmp/attached.png"]);
+    }
+
+    #[test]
+    fn workspace_paths_and_raster_limits() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("workspace");
         std::fs::create_dir_all(root.join("evidence/latest-walkthrough")).unwrap();
@@ -67,6 +180,9 @@ mod tests {
         #[cfg(unix)] {
             std::os::unix::fs::symlink(temp.path().join("private.png"), root.join("escape.png")).unwrap();
             assert!(read_image(&root, "escape.png").is_none());
+            assert!(open_canonical(&root.canonicalize().unwrap().join("escape.png")).is_none());
+            std::os::unix::fs::symlink(temp.path(), root.join("parent-link")).unwrap();
+            assert!(open_canonical(&root.canonicalize().unwrap().join("parent-link/private.png")).is_none());
         }
     }
 }

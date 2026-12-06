@@ -927,9 +927,34 @@ mod tests {
         image_rs::codecs::png::PngEncoder::new(&mut png).write_image(&[1, 2, 3, 255], 1, 1, image_rs::ExtendedColorType::Rgba8).unwrap();
         fs::write(&path, &png).unwrap();
         fs::write(dir.path().join("outside.png"), &png).unwrap();
+        let shared = dir.path().join("assistant temp.png");
+        let attached = dir.path().join("attachment.png");
+        fs::write(&shared, &png).unwrap();
+        fs::write(&attached, &png).unwrap();
+        fs::write(dir.path().join("unrelated.png"), &png).unwrap();
+        fs::write(root.join("unrelated.png"), &png).unwrap();
+        #[cfg(unix)] {
+            std::os::unix::fs::symlink(&shared, root.join("shared-link.png")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("unrelated.png"), root.join("unrelated-link.png")).unwrap();
+        }
+        let shared_url = url::Url::from_file_path(&shared).unwrap().to_string();
+        let attached_url = url::Url::from_file_path(&attached).unwrap().to_string();
+        let history = json!([
+            {"info":{"id":"msg_assistant","role":"assistant"},"parts":[
+                {"id":"part_text","type":"text","text":format!("![shared]({shared_url})\n![workspace](evidence/latest-walkthrough/town%20view.png)")},
+                {"id":"part_file","type":"file","mime":"image/png","filename":"attachment.png","url":attached_url}
+            ]},
+            {"info":{"id":"msg_user","role":"user"},"parts":[
+                {"id":"part_user","type":"text","text":"![not shared](../outside.png)"}
+            ]}
+        ]);
         let directory = root.to_string_lossy().into_owned();
+        let other_directory = directory.clone();
         let (upstream, upstream_task) = serve(Router::new()
             .route("/v2/health", get(|| async { Json(json!({"healthy":true,"version":"test","providerCredentialStore":"test"})) }))
+            .route("/v2/sessions/test-session/messages", get(move || { let history = history.clone(); async move { Json(history) } }))
+            .route("/v2/sessions/other-session", get(move || { let directory = other_directory.clone(); async move { Json(json!({"id":"other-session","directory":directory})) } }))
+            .route("/v2/sessions/other-session/messages", get(|| async { Json(json!([])) }))
             .route("/v2/sessions/test-session", get(move || { let directory = directory.clone(); async move { Json(json!({"id":"test-session","directory":directory})) } }))).await;
         let mut state = state();
         state.agent_endpoint = format!("http://{upstream}");
@@ -947,6 +972,15 @@ mod tests {
         for (source, allowed) in [
             ("evidence/latest-walkthrough/town%20view.png".to_owned(), true),
             (path.to_string_lossy().into_owned(), true),
+            (shared.to_string_lossy().into_owned(), true),
+            (shared_url, true),
+            (attached.to_string_lossy().into_owned(), true),
+            ("../unrelated.png".to_owned(), false),
+            ("unrelated.png".to_owned(), false),
+            #[cfg(unix)]
+            ("shared-link.png".to_owned(), true),
+            #[cfg(unix)]
+            ("unrelated-link.png".to_owned(), false),
             ("../outside.png".to_owned(), false),
             ("https://example.com/image.png".to_owned(), false),
         ] {
@@ -955,8 +989,12 @@ mod tests {
             let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
             let image = &reply["AgentReply"]["message"]["ChatImage"];
             assert_eq!(image["source"], source);
-            assert_eq!(image["bytes"], json!(if allowed { png.clone() } else { Vec::new() }));
+            assert_eq!(image["bytes"], json!(if allowed { png.clone() } else { Vec::new() }), "{source}");
         }
+        socket.send(Frame::Text(json!({"Agent":{"request_id":2,"message":{"GetChatImage":{"session_id":"other-session","source":shared}}}}).to_string().into())).await.unwrap();
+        let reply = timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
+        let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        assert_eq!(reply["AgentReply"]["message"]["ChatImage"]["bytes"], json!([]));
         socket.send(Frame::Text(json!({"Files":{"request_id":3,"message":{"ReadFile":{"path":path}}}}).to_string().into())).await.unwrap();
         let denied = socket.next().await.unwrap().unwrap();
         assert!(denied.to_text().unwrap().contains("Not allowed on mobile chat"));

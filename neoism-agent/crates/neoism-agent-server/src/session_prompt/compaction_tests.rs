@@ -531,6 +531,19 @@ async fn cached_compaction_base_needs_a_known_window_with_room_to_spare() {
     assert!(compaction_cache_base(&state, "ses_test", &request, usable, Some(&limit))
         .await
         .is_none());
+    let mut grown_request = request.clone();
+    grown_request.messages.push(ProviderMessage::tool_result(
+        "call",
+        "test",
+        "r".repeat(1_100_000),
+        false,
+    ));
+    assert!(
+        compaction_cache_base(&state, "ses_test", &grown_request, usable / 2, Some(&limit))
+            .await
+            .is_none(),
+        "a fresh tool result can make replay too large despite low prior usage"
+    );
     assert!(compaction_cache_base(&state, "ses_test", &request, 1_000, None)
         .await
         .is_none());

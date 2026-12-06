@@ -160,6 +160,7 @@ pub fn run() {
             ("history", |app| { fixture(app); open_history(app); }),
             ("history-menu", |app| { fixture(app); open_history(app); app.open_chat_context("preview-history-3", [100.0, 280.0]); }),
             ("links", |app| { fixture(app); app.load_fixture("mobile-links", "Website links", r#"[{"id":"links","kind":"Assistant","role":"Assistant","text":"Open [Example](https://example.com) in the in-app browser."}]"#); }),
+            ("timeline-pdf", |app| { fixture(app); crate::agent::pdf::scene(app); }),
             ("models", |app| app.open_selection(crate::agent::slash::Kind::Model)),
             ("systems", |app| { fixture(app); open_history(app); preview_system(app); }),
             ("crafting", |app| {

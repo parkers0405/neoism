@@ -1,12 +1,13 @@
 //! Server authority bridge. The interpreter has no ambient filesystem/process/network.
 use crate::{
-    state::AppState, tool::ToolExecutionResult, workspace_runtime::PluginGenerationLease,
+    state::{composition_wait as wait, AppState}, tool::ToolExecutionResult,
+    workspace_runtime::PluginGenerationLease,
 };
 use futures::future::BoxFuture;
-use neoism_agent_composition::{ResultAlias, ToolDescriptor, ToolHost};
+use neoism_agent_composition::{PauseBlocker, PauseHandle, ResultAlias, ToolDescriptor, ToolHost};
 use neoism_agent_core::{
     event_type, EventPayload, Id, IdKind, MessageInfo, MessageWithParts, Part,
-    PermissionRule, ToolListItem,
+    PermissionRule, SessionInfo, ToolListItem,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -24,8 +25,20 @@ pub(crate) mod unattended;
 mod mcp_admission;
 #[path = "tool_composition_metadata.rs"]
 pub(crate) mod metadata;
+#[path = "tool_composition_background.rs"]
+pub(crate) mod background;
+#[path = "tool_composition_session_title.rs"]
+mod session_title;
+#[path = "tool_composition_remote_authority.rs"]
+#[allow(dead_code)] // No ordinary compose dispatch; local embedding is opt-in.
+mod remote_authority;
+pub(crate) use remote_authority::Prepared as PreparedRemote;
+#[cfg(feature = "reviewed-local")]
+pub use remote_authority::local::{local_reviewed_intent, LocalIntentCommand, LocalIntentOutcome};
+#[cfg(feature = "reviewed-store-smoke")]
+pub use remote_authority::smoke::run_reviewed_store_smoke;
 
-pub(crate) const DESCRIPTION: &str = "Compose multiple tools with bounded JavaScript. Prefer small Promise.all batches for independent known native/MCP tool calls, not serial awaits: return await Promise.all([tools.neoism.read({filePath: 'a.rs'}), tools.neoism.read({filePath: 'b.rs'})]); Discover unknown signatures synchronously with search({query: 'read', namespace: 'neoism', limit: 10, offset: 0}) (fields optional); skip discovery for known signatures. Then call tools.neoism.read({...}) for native tools or tools.github.list_issues({...}) for MCP. Await dependencies before follow-up calls; never parallelize conflicting mutations. Reuse results; avoid redundant reads or polling. Native file tools first still applies; do not replace them with shell/script file operations. Return only the selected value; console.log emits bounded logs. Supported bounded JavaScript subset: no template literals, destructuring, spread, new, or imports; throw a string rather than new Error(...). No ambient filesystem, process or network. Each call returns {title,output,metadata,isError}; output is formatted text, NOT JSON data. Only actual MCP metadata.mcp.result.structuredContent is also exposed as structuredContent/data. Tool errors are catchable; effects/media remain recorded even if the script fails. Excluded: compose, execute, task, task_result, stop_task, question, plan_enter, plan_exit, complete_goal, move_chat, background_task, background_task_result. These remain available as direct tools.";
+pub(crate) const DESCRIPTION: &str = "Run SillyScript to combine eligible Neoism native, plugin, custom and MCP tools in one bounded program. Call native tools such as tools.neoism.read({filePath: 'a.rs'}) and MCP tools in their own namespaces. Discover exact callable paths with search({query, namespace, limit, offset}) and keep bracket notation when shown. describe(path).inputSchemaJson gives the exact input schema without calling the tool; describe returns null for an unknown path. Await dependent calls and reuse their results in later calls without a model round trip. Use small Promise.all batches for independent calls, never conflicting mutations. Native file tools first still applies. For an explicit durable pause use durable: true and suspend(). Resume foreground checkpoints with resume and optional resumeValue. The separate backgroundWait: true mode allows only durable_wait_until and resumes only its own checkpoints, from a new interactive turn. Mixed background checkpoints are save-only. Await ordinary in-flight tool work before suspending. All calls use normal permissions; no ambient filesystem, process or network. Static import, import() and require() resolve only built-in url, util and buffer (also node: prefixed); no package or file loading. Console output is captured, not stdout. Each ordinary tool returns {title,output,metadata,isError}; output is formatted text, not JSON. Actual MCP structured content is also available as data/structuredContent. Return only the needed value. Tool errors are catchable and effects/media remain recorded. Recursive composition, direct MCP gateway calls, and agent/session orchestration tools such as task, question, background_task and workflow remain direct-only.";
 const EXCLUDED: &[&str] = &[
     "compose",
     "execute",
@@ -42,6 +55,118 @@ const EXCLUDED: &[&str] = &[
     "workflow",
 ];
 
+#[derive(Default)]
+pub(crate) struct ActivePauses(std::sync::Mutex<BTreeMap<String, ActivePause>>);
+
+struct ActivePause {
+    session: Id,
+    tenant: String,
+    directory: String,
+    handle: PauseHandle,
+    background_owner: Option<background::Owner>,
+}
+
+struct PauseRegistration<'a> {
+    registry: &'a ActivePauses,
+    id: String,
+    handle: PauseHandle,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PauseStatus {
+    active: bool,
+    requested: bool,
+    pending_tools: Vec<PauseBlocker>,
+}
+
+impl ActivePauses {
+    fn register(&self, session: &SessionInfo, directory: &str, background: Option<(&background::Owner, &str)>) -> PauseRegistration<'_> {
+        let id = background.map_or_else(|| Id::ascending(IdKind::Tool).into_string(), |(_, id)| id.to_owned());
+        let handle = PauseHandle::default();
+        self.0.lock().unwrap().insert(
+            id.clone(),
+            ActivePause {
+                session: session.id.clone(),
+                tenant: crate::caller::session_tenant(session).into(),
+                directory: directory.into(),
+                handle: handle.clone(),
+                background_owner: background.map(|(owner, _)| owner.clone()),
+            },
+        );
+        PauseRegistration {
+            registry: self,
+            id,
+            handle,
+        }
+    }
+
+    fn scoped_handle(
+        &self,
+        state: &AppState,
+        id: &str,
+        session: &SessionInfo,
+        claims: Option<&crate::caller::CallerClaims>,
+    ) -> Option<PauseHandle> {
+        let (handle, directory, owner) = {
+            let active = self.0.lock().unwrap();
+            let run = active.get(id).filter(|run| {
+                run.session == session.id && run.tenant == crate::caller::session_tenant(session)
+            })?;
+            (run.handle.clone(), run.directory.clone(), run.background_owner.clone())
+        };
+        if claims.is_some_and(|claims| !crate::caller::allows_directory(claims, &directory))
+            || owner.is_some_and(|owner| !owner.admits(state, session, &directory))
+        {
+            return None;
+        }
+        Some(handle)
+    }
+
+    pub(crate) fn request(
+        &self,
+        state: &AppState,
+        id: &str,
+        session: &SessionInfo,
+        claims: Option<&crate::caller::CallerClaims>,
+    ) -> bool {
+        let Some(handle) = self.scoped_handle(state, id, session, claims) else {
+            return false;
+        };
+        // The run may finish while its execution directory is being checked.
+        let active = self.0.lock().unwrap();
+        if !active.contains_key(id) {
+            return false;
+        }
+        handle.request();
+        true
+    }
+
+    pub(crate) fn status(
+        &self,
+        state: &AppState,
+        id: &str,
+        session: &SessionInfo,
+        claims: Option<&crate::caller::CallerClaims>,
+    ) -> Option<PauseStatus> {
+        let handle = self.scoped_handle(state, id, session, claims)?;
+        // Do not hold the registry lock while reading interpreter state.
+        let pending_tools = handle.pending_tools();
+        let active = self.0.lock().unwrap();
+        active.contains_key(id).then(|| PauseStatus {
+            active: true,
+            requested: handle.is_requested(),
+            pending_tools,
+        })
+    }
+}
+
+impl Drop for PauseRegistration<'_> {
+    fn drop(&mut self) {
+        self.registry.0.lock().unwrap().remove(&self.id);
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct CallScope {
     pub cancel: Option<Arc<AtomicBool>>,
@@ -50,6 +175,9 @@ pub(crate) struct CallScope {
     pub child: bool,
     pub validation: Option<(Arc<jsonschema::Validator>, Option<String>)>,
     pub effects: Option<EffectSink>,
+    pub interactive_run: Option<String>,
+    pub interactive_model: Option<neoism_agent_core::UserModel>,
+    pub background_owner: Option<background::Owner>,
 }
 #[derive(Clone)]
 pub(crate) struct ProgressSink {
@@ -57,7 +185,20 @@ pub(crate) struct ProgressSink {
     pub part_id: String,
 }
 impl ProgressSink {
-    async fn publish(&self, state: &AppState, calls: &[Value], code: Option<&str>) {
+    pub(crate) async fn model_id(&self) -> String {
+        match &self.message.lock().await.info {
+            MessageInfo::Assistant(info) => info.model_id.clone(),
+            MessageInfo::User(info) => info.model.model_id.clone(),
+        }
+    }
+
+    async fn publish(
+        &self,
+        state: &AppState,
+        calls: &[Value],
+        code: Option<&str>,
+        run_id: Option<&str>,
+    ) {
         let part = {
             let mut message = self.message.lock().await;
             message.parts.iter_mut().find_map(|part| {
@@ -99,6 +240,9 @@ impl ProgressSink {
                 metadata["composition"]["toolCalls"] = json!(merged);
                 if let Some(code) = code {
                     metadata["composition"]["code"] = json!(code);
+                }
+                if let Some(run_id) = run_id {
+                    metadata["composition"]["runId"] = json!(run_id);
                 }
                 let session_id = tool.session_id.clone();
                 Some((session_id, part.clone()))
@@ -156,6 +300,7 @@ struct Entry {
     descriptor: ToolDescriptor,
     dispatch: String,
     mcp: bool,
+    input_schema: Value,
     validator: Arc<jsonschema::Validator>,
 }
 #[derive(Default)]
@@ -260,6 +405,11 @@ struct Host {
     progress: Option<ProgressSink>,
     budget: Arc<Semaphore>,
     supervisor: Weak<WorkerSupervisor>,
+    wait_catalog: bool,
+    wait_granted: bool,
+    background_owner: Option<background::Owner>,
+    wait_authority: Option<background::WaitAuthority>,
+    live_finishing: Option<Arc<AtomicBool>>,
 }
 const MCP_RESULT_ALIASES: &[ResultAlias] = &[
     ResultAlias {
@@ -273,6 +423,12 @@ const MCP_RESULT_ALIASES: &[ResultAlias] = &[
 ];
 
 impl ToolHost for Host {
+    fn execution_finishing(&self) {
+        if let Some(finishing) = &self.live_finishing {
+            finishing.store(true, Ordering::SeqCst);
+        }
+    }
+
     fn result_aliases(&self, path: &str) -> &'static [ResultAlias] {
         if self.entries.get(path).is_some_and(|entry| entry.mcp) {
             MCP_RESULT_ALIASES
@@ -282,10 +438,59 @@ impl ToolHost for Host {
     }
 
     fn catalog(&self) -> Vec<ToolDescriptor> {
+        if let Some(authority) = &self.wait_authority {
+            return authority.mode().descriptors();
+        }
         self.entries
             .values()
             .map(|entry| entry.descriptor.clone())
+            .chain(self.wait_catalog.then(wait::descriptor))
             .collect()
+    }
+    fn input_schema(&self, path: &str) -> Option<&Value> {
+        if self.wait_catalog && path == wait::PATH {
+            return Some(&wait::INPUT_SCHEMA);
+        }
+        if self.session_title_enabled() && path == session_title::PATH {
+            return Some(&session_title::INPUT_SCHEMA);
+        }
+        self.entries.get(path).map(|entry| &entry.input_schema)
+    }
+    fn start_durable_call(
+        &self, path: &str, input: &Value, cancel: Arc<AtomicBool>,
+    ) -> Option<BoxFuture<'static, Result<neoism_agent_composition::DurableHostCall, String>>> {
+        if !self.wait_catalog || path != wait::PATH {
+            return None;
+        }
+        let host = self.clone();
+        let input = input.clone();
+        Some(Box::pin(async move {
+            host.authorize_wait().await?;
+            wait::start(&host.state, &host.session, &host.tenant_id, &host.directory, input, &cancel).await
+        }))
+    }
+    fn reattach_durable_call(&self, path: &str, handle: &str) -> BoxFuture<'static, Result<Value, String>> {
+        if !self.wait_catalog || path != wait::PATH {
+            return Box::pin(async { Err("Host cannot reattach durable tool calls".into()) });
+        }
+        let host = self.clone();
+        let handle = handle.to_owned();
+        Box::pin(async move {
+            host.authorize_wait().await?;
+            wait::reattach(&host.state, &host.session, &host.tenant_id, &host.directory, &handle).await
+        })
+    }
+    fn cancel_durable_call(&self, path: &str, handle: &str) -> BoxFuture<'static, ()> {
+        if !self.wait_catalog || path != wait::PATH {
+            return Box::pin(async {});
+        }
+        let host = self.clone();
+        let handle = handle.to_owned();
+        Box::pin(async move {
+            if host.authorize_wait().await.is_ok() {
+                wait::cancel(&host.state, &host.session, &host.tenant_id, &host.directory, &handle).await;
+            }
+        })
     }
     fn call(
         &self,
@@ -293,6 +498,14 @@ impl ToolHost for Host {
         input: Value,
         cancel: Arc<AtomicBool>,
     ) -> BoxFuture<'static, Result<Value, String>> {
+        if self.wait_authority.is_some() && path != wait::PATH
+            && !(self.session_title_enabled() && path == session_title::PATH)
+        {
+            return Box::pin(async { Err("tool is not in this restartable background catalog".into()) });
+        }
+        if self.wait_catalog && path == wait::PATH {
+            return Box::pin(async { Err("durable wait requires durable compose".into()) });
+        }
         let host = self.clone();
         let Some(supervisor) = self.supervisor.upgrade() else {
             return Box::pin(async { Err("composition supervisor closed".into()) });
@@ -331,6 +544,49 @@ impl ToolHost for Host {
     }
 }
 impl Host {
+    fn session_title_enabled(&self) -> bool {
+        self.wait_authority.as_ref().is_some_and(|authority| authority.mode() == background::RestartMode::SessionV1)
+    }
+
+    async fn read_session_title(&self, input: &Value, cancel: &AtomicBool) -> Result<Value, String> {
+        session_title::validate_input(input)?;
+        let owner = self.background_owner.as_ref().ok_or("missing background session owner")?;
+        let authority = self.wait_authority.as_ref().filter(|authority| authority.mode() == background::RestartMode::SessionV1)
+            .ok_or("missing backgroundSession authority")?;
+        let session = authority.authorized_session(&self.state, owner, &self.snapshot).await?;
+        if cancel.load(Ordering::SeqCst) || self.state.is_retired() || self.snapshot.is_retiring() {
+            return Err("composition child aborted".into());
+        }
+        Ok(session_title::output(&session))
+    }
+
+    async fn authorize_wait(&self) -> Result<(), String> {
+        let denied = || "durable wait requires an explicit current durable_wait_until / local_deadline allow rule in an interactive local session".to_string();
+        wait::ensure_available(&self.state)?;
+        if !self.wait_granted {
+            return Err(denied());
+        }
+        let session = self.state.inner.store.get_session(self.session.as_str()).await
+            .map_err(|_| "could not verify durable wait authorization")?
+            .ok_or_else(denied)?;
+        let services = self.state.services();
+        if crate::caller::session_tenant(&session) != self.tenant_id
+            || session.extra.contains_key("workflowRunID")
+            || !crate::caller::native_execution_allowed(&crate::caller::session_execution_policy(services, &session))
+            || !crate::caller::services_allow_session_path(services, &session, std::path::Path::new(&self.directory))
+            || !wait::explicitly_allowed(session.permission.as_deref().unwrap_or_default())
+        {
+            return Err(denied());
+        }
+        if let Some(owner) = &self.background_owner {
+            let authority = self.wait_authority.as_ref().ok_or_else(denied)?;
+            authority.check_session(&self.state, owner, &session, &self.snapshot)?;
+        } else {
+            self.snapshot.ensure_active().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     async fn child(
         &self,
         id: String,
@@ -349,16 +605,27 @@ impl Host {
             (index, self.progress.as_ref().map(|_| audit.calls.clone()))
         };
         if let (Some(progress), Some(calls)) = (&self.progress, calls) {
-            progress.publish(&self.state, &calls, None).await;
+            progress.publish(&self.state, &calls, None, None).await;
         }
         let result = async {
-            let entry = self.entries.get(&path).ok_or_else(|| format!("tool is not in the captured eligible catalog: {path}"))?;
-            if let Err(error) = entry.validator.validate(&input) { return Err(format!("invalid input for {path}: {error}")); }
+            let entry = if self.wait_authority.is_none() {
+                let entry = self.entries.get(&path).ok_or_else(|| format!("tool is not in the captured eligible catalog: {path}"))?;
+                if let Err(error) = entry.validator.validate(&input) { return Err(format!("invalid input for {path}: {error}")); }
+                Some(entry)
+            } else {
+                None
+            };
             let _permit = tokio::select! {
                 permit = self.budget.acquire() => permit.map_err(|_| "composition scheduler closed".to_string())?,
                 _ = crate::session_loop::wait_for_cancellation(cancel.clone()) => return Err("composition child aborted".into()),
             };
             if cancel.load(Ordering::SeqCst) { return Err("composition child aborted".into()); }
+            let Some(entry) = entry else {
+                return match path.as_str() {
+                    session_title::PATH if self.session_title_enabled() => self.read_session_title(&input, &cancel).await,
+                    _ => Err("tool is not in this restartable background catalog".into()),
+                };
+            };
             let (name, arguments) = if entry.mcp {
                 ("execute", json!({"action":"call","tool":entry.dispatch,"arguments":input}))
             } else { (entry.dispatch.as_str(), input) };
@@ -367,7 +634,8 @@ impl Host {
                 self.permissions.clone(), &id, name, arguments, self.snapshot.clone(),
                 CallScope { cancel: Some(cancel), progress: None, child: true,
                     effects: Some(EffectSink {audit:self.audit.clone()}),
-                    validation: Some((entry.validator.clone(), entry.mcp.then(|| entry.dispatch.clone()))) }).await?;
+                    validation: Some((entry.validator.clone(), entry.mcp.then(|| entry.dispatch.clone()))),
+                    background_owner: self.background_owner.clone(), interactive_run: None, interactive_model: None }).await?;
             {
                 let mut audit = self.audit.lock().await;
                 if !audit.sealed {
@@ -415,7 +683,7 @@ impl Host {
             self.progress.as_ref().map(|_| audit.calls.clone())
         };
         if let (Some(progress), Some(calls)) = (&self.progress, calls) {
-            progress.publish(&self.state, &calls, None).await;
+            progress.publish(&self.state, &calls, None, None).await;
         }
         result
     }
@@ -776,7 +1044,9 @@ fn entry(item: ToolListItem) -> Result<(String, Entry, Option<String>), String> 
         Ok(signature) => (signature, None),
         Err(error) => ("unknown".into(), Some(format!("Bounded discovery signature for {path}: {error}; full input schema remains enforced."))),
     };
-    let signature = format!("{path}(input: {input_type}): Promise<ToolResult>");
+    let expression = neoism_agent_composition::tool_expression(&path);
+    let name = expression.strip_prefix("tools.").filter(|name| !name.contains('[')).unwrap_or(&expression);
+    let signature = format!("{name}(input: {input_type}): Promise<ToolResult>");
     let validator = jsonschema::validator_for(&item.parameters)
         .map_err(|error| format!("invalid schema for {path}: {error}"))?;
     Ok((
@@ -789,6 +1059,7 @@ fn entry(item: ToolListItem) -> Result<(String, Entry, Option<String>), String> 
             },
             dispatch,
             mcp,
+            input_schema: item.parameters,
             validator: Arc::new(validator),
         },
         warning,
@@ -878,30 +1149,46 @@ fn bounded_catalog(items: Vec<ToolListItem>) -> Result<BoundedCatalog, String> {
     Ok(BoundedCatalog { entries, warnings })
 }
 
+pub(crate) enum Program<'a> {
+    Immediate(&'a str, Option<&'a Value>),
+    Durable(&'a str, Option<&'a Value>),
+    Resume(&'a str, &'a Value),
+    ClaimedWait(&'a [u8], &'a Value),
+}
+
 pub(crate) async fn run(
     state: &AppState,
     session_id: &Id,
     message_id: &Id,
     directory: &str,
     permissions: &[PermissionRule],
-    code: &str,
+    wait_granted: bool,
+    program: Program<'_>,
     snapshot: PluginGenerationLease,
     cancel: Option<Arc<AtomicBool>>,
     progress: Option<ProgressSink>,
 ) -> Result<ToolExecutionResult, String> {
-    run_with_limits(
+    if let Program::Immediate(code, None) = program {
+        return run_with_limits(
+            state, session_id, message_id, directory, permissions, code, snapshot, cancel, progress,
+            Default::default(),
+        ).await;
+    }
+    run_program(
         state,
         session_id,
         message_id,
         directory,
         permissions,
-        code,
+        wait_granted,
+        program,
         snapshot,
         cancel,
         progress,
         Default::default(),
+        None,
     )
-    .await
+    .await.map(|outcome| outcome.result)
 }
 
 pub(crate) async fn run_with_limits(
@@ -914,17 +1201,66 @@ pub(crate) async fn run_with_limits(
     snapshot: PluginGenerationLease,
     cancel: Option<Arc<AtomicBool>>,
     progress: Option<ProgressSink>,
-    mut limits: neoism_agent_composition::Limits,
+    limits: neoism_agent_composition::Limits,
 ) -> Result<ToolExecutionResult, String> {
+    run_program(
+        state, session_id, message_id, directory, permissions, false, Program::Immediate(code, None), snapshot,
+        cancel, progress, limits, None,
+    ).await.map(|outcome| outcome.result)
+}
+
+struct ProgramResult {
+    result: ToolExecutionResult,
+    checkpoint_id: Option<String>,
+}
+
+struct BackgroundContext<'a> {
+    owner: &'a background::Owner,
+    model: &'a str,
+    wait_authority: Option<&'a background::WaitAuthority>,
+    job_id: &'a str,
+    origin_run: &'a str,
+    live_finishing: Option<Arc<AtomicBool>>,
+}
+
+async fn run_program(
+    state: &AppState,
+    session_id: &Id,
+    message_id: &Id,
+    directory: &str,
+    permissions: &[PermissionRule],
+    wait_granted: bool,
+    program: Program<'_>,
+    snapshot: PluginGenerationLease,
+    cancel: Option<Arc<AtomicBool>>,
+    progress: Option<ProgressSink>,
+    mut limits: neoism_agent_composition::Limits,
+    background: Option<BackgroundContext<'_>>,
+) -> Result<ProgramResult, String> {
+    use crate::state::composition_checkpoints as checkpoints;
+    use neoism_agent_composition::{DurableOutcome, ExecutionResult};
+
     snapshot
         .ensure_active()
         .map_err(|error| error.to_string())?;
     let started = std::time::Instant::now();
-    if code.len() > limits.max_source_bytes {
-        return Err("composition source exceeds the bounded source limit".into());
+    if !matches!(program, Program::Immediate(..)) {
+        checkpoints::ensure_available(state)?;
     }
-    if let Some(progress) = &progress {
-        progress.publish(state, &[], Some(code)).await;
+    let background = background.as_ref();
+    let wait_authority = background.and_then(|bg| bg.wait_authority);
+    if (background.is_some() && matches!(program, Program::Resume(..)))
+        || (matches!(program, Program::ClaimedWait(..)) && wait_authority.is_none())
+        || (wait_authority.is_some() && matches!(program, Program::Immediate(..)))
+    {
+        return Err("invalid background composition checkpoint mode".into());
+    }
+    let code = match program {
+        Program::Immediate(code, _) | Program::Durable(code, _) => Some(code),
+        Program::Resume(..) | Program::ClaimedWait(..) => None,
+    };
+    if code.is_some_and(|code| code.len() > limits.max_source_bytes) {
+        return Err("composition source exceeds the bounded source limit".into());
     }
     let local = Arc::new(AtomicBool::new(false));
     struct CancelOnDrop(Arc<AtomicBool>);
@@ -934,7 +1270,7 @@ pub(crate) async fn run_with_limits(
         }
     }
     let _cancel_on_drop = CancelOnDrop(local.clone());
-    let _bridge = CancellationBridge::new(Some(local.clone()), cancel);
+    let _bridge = CancellationBridge::new(Some(local.clone()), cancel.clone());
     let session = state
         .inner
         .store
@@ -942,56 +1278,60 @@ pub(crate) async fn run_with_limits(
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "composition session not found".to_string())?;
-    let model = if let Some(progress) = &progress {
-        let message = progress.message.lock().await;
-        match &message.info {
-            MessageInfo::Assistant(info) => info.model_id.clone(),
-            MessageInfo::User(info) => info.model.model_id.clone(),
+    if let Some(bg) = background {
+        bg.owner.ensure_dispatch(state, &session, directory, &snapshot)?;
+        if let Some(authority) = wait_authority {
+            authority.check_session(state, bg.owner, &session, &snapshot)?;
         }
+    }
+    let durable = !matches!(program, Program::Immediate(..));
+    let pause = (durable && (background.is_none() || wait_authority.is_some()))
+        .then(|| state.inner.composition_pauses.register(&session, directory, background.map(|bg| (bg.owner, bg.job_id))));
+    let script_pause = PauseHandle::default();
+    let pause_handle = pause.as_ref().map_or(&script_pause, |run| &run.handle);
+    if let Some(progress) = &progress {
+        let run_id = pause.as_ref().map(|run| run.id.as_str());
+        progress.publish(state, &[], code, run_id).await;
+    }
+    // Restartable modes never consult the workspace tool registry (including
+    // MCP auth, discovery or plugin/custom contributions). Their host catalog is fixed.
+    let BoundedCatalog { entries, warnings: catalog_warnings } = if wait_authority.is_some() {
+        BoundedCatalog { entries: BTreeMap::new(), warnings: Vec::new() }
     } else {
-        let message = state
-            .inner
-            .store
-            .get_message(session_id.as_str(), message_id.as_str())
-            .await
+        let model = if let Some(bg) = background {
+            bg.model.to_string()
+        } else if let Some(progress) = &progress {
+            progress.model_id().await
+        } else {
+            let message = state.inner.store.get_message(session_id.as_str(), message_id.as_str())
+                .await.map_err(|e| e.to_string())?;
+            match message.map(|m| m.info) {
+                Some(MessageInfo::Assistant(info)) => info.model_id,
+                Some(MessageInfo::User(info)) => info.model.model_id,
+                None => session.model.as_ref().map(|m| m.id.clone())
+                    .ok_or_else(|| "composition requires a resolved session model".to_string())?,
+            }
+        };
+        let execution = crate::caller::session_execution_policy(state.services(), &session);
+        let auth = crate::mcp_auth::McpAuthStore::for_session(state.services(), &session)
             .map_err(|e| e.to_string())?;
-        match message.map(|m| m.info) {
-            Some(MessageInfo::Assistant(info)) => info.model_id,
-            Some(MessageInfo::User(info)) => info.model.model_id,
-            None => session
-                .model
-                .as_ref()
-                .map(|m| m.id.clone())
-                .ok_or_else(|| {
-                    "composition requires a resolved session model".to_string()
-                })?,
-        }
+        let catalog = crate::agent_tool_registry::composition_tools_for_agent(
+            state, directory, &snapshot, permissions, &model, &execution, &auth,
+        );
+        let items = tokio::select! {
+            biased;
+            _ = crate::session_loop::wait_for_cancellation(local.clone()) => return Err("composition catalog discovery aborted".into()),
+            result = tokio::time::timeout(limits.wall_clock.saturating_sub(started.elapsed()), catalog) =>
+                result.map_err(|_| "composition catalog discovery timed out".to_string())?.map_err(|e| e.to_string())?,
+        };
+        bounded_catalog(items)?
     };
-    let execution = crate::caller::session_execution_policy(state.services(), &session);
-    let auth = crate::mcp_auth::McpAuthStore::for_session(state.services(), &session)
-        .map_err(|e| e.to_string())?;
-    let catalog = crate::agent_tool_registry::composition_tools_for_agent(
-        state,
-        directory,
-        &snapshot,
-        permissions,
-        &model,
-        &execution,
-        &auth,
-    );
-    let items = tokio::select! {
-        biased;
-        _ = crate::session_loop::wait_for_cancellation(local.clone()) => return Err("composition catalog discovery aborted".into()),
-        result = tokio::time::timeout(limits.wall_clock.saturating_sub(started.elapsed()), catalog) =>
-            result.map_err(|_| "composition catalog discovery timed out".to_string())?.map_err(|e| e.to_string())?,
-    };
-    let BoundedCatalog {
-        entries,
-        warnings: catalog_warnings,
-    } = bounded_catalog(items)?;
     limits.wall_clock = limits.wall_clock.saturating_sub(started.elapsed());
     let supervisor = Arc::new(WorkerSupervisor::default());
-    let host = Arc::new(Host {
+    // Mixed detached mode stays on its original catalog and cannot use waits.
+    let wait_catalog = wait_authority.is_some() || (durable && background.is_none()
+        && wait::ensure_available(state).is_ok() && !entries.contains_key(wait::PATH));
+    let mut host = Arc::new(Host {
         state: state.clone(),
         session: session_id.clone(),
         message: message_id.clone(),
@@ -1004,11 +1344,65 @@ pub(crate) async fn run_with_limits(
         progress,
         budget: Arc::new(Semaphore::new(4)),
         supervisor: Arc::downgrade(&supervisor),
+        wait_catalog,
+        wait_granted,
+        background_owner: background.map(|bg| bg.owner.clone()),
+        wait_authority: wait_authority.cloned(),
+        live_finishing: background.and_then(|bg| bg.live_finishing.clone()),
     });
     let cleanup_budget = limits.cleanup_timeout;
-    let mut result =
-        neoism_agent_composition::execute(code, host.clone(), limits, local.clone())
-            .await;
+    let outcome = match program {
+        Program::Immediate(code, input) => DurableOutcome::Finished(
+            neoism_agent_composition::execute_with_input(code, input, host.clone(), limits, local.clone()).await,
+        ),
+        Program::Durable(code, input) => {
+            neoism_agent_composition::start_durable_with_input(
+                code, input, host.clone(), limits, local.clone(), pause_handle,
+            ).await
+        }
+        Program::Resume(id, value) => {
+            if serde_json::to_vec(value).map_or(true, |bytes| bytes.len() > neoism_agent_composition::MAX_RESUME_VALUE_BYTES) {
+                return Err("SillyScript resumeValue exceeds 64 KiB".into());
+            }
+            let mut catalog = host.catalog();
+            let mut legacy_catalog = false;
+            let bytes = checkpoints::take(state, session_id, directory, id, |bytes| {
+                let validate = |catalog: &[ToolDescriptor]| {
+                    neoism_agent_composition::validate_checkpoint(bytes, catalog, &limits).map_err(str::to_owned)
+                };
+                let result = validate(&catalog);
+                if result.is_err() && wait_catalog {
+                    // Preserve checkpoints saved before the provider was added.
+                    catalog.pop();
+                    if validate(&catalog).is_ok() {
+                        legacy_catalog = true;
+                        return Ok(());
+                    }
+                }
+                result
+            }).await?;
+            if legacy_catalog {
+                Arc::make_mut(&mut host).wait_catalog = false;
+            }
+            neoism_agent_composition::resume_durable_with_pause(
+                &bytes, value, host.clone(), limits, local.clone(), pause_handle,
+            ).await
+        }
+        Program::ClaimedWait(bytes, value) => {
+            neoism_agent_composition::resume_durable_with_pause(
+                bytes, value, host.clone(), limits, local.clone(), pause_handle,
+            ).await
+        }
+    };
+    // Stop accepting requests before worker cleanup or checkpoint persistence.
+    drop(pause);
+    let (mut result, checkpoint) = match outcome {
+        DurableOutcome::Finished(result) => (result, None),
+        DurableOutcome::Suspended(bytes) => (ExecutionResult {
+            ok: true, value: Value::Null, error: None, logs: vec![], tool_calls: vec![],
+            truncated: false, warnings: vec![],
+        }, Some(bytes)),
+    };
     result.warnings.extend(catalog_warnings);
     local.store(true, Ordering::SeqCst);
     let interrupted = supervisor.cleanup(cleanup_budget).await;
@@ -1048,7 +1442,14 @@ pub(crate) async fn run_with_limits(
                 column: None,
             });
     }
-    let calls = audit.calls.clone();
+    let mut calls = audit.calls.clone();
+    if host.wait_catalog {
+        // The compose-only provider has no interactive child worker/audit row.
+        calls.extend(result.tool_calls.iter().filter(|call| call.path == wait::PATH).map(|call| {
+            json!({"id":call.id,"path":call.path,"input":bounded_input(&call.input),
+                "status":call.status,"error":call.error})
+        }));
+    }
     let mut effects = json!({});
     for (_, metadata) in &audit.effects {
         merge_effects(&mut effects, Some(metadata));
@@ -1056,23 +1457,61 @@ pub(crate) async fn run_with_limits(
     drop(audit);
     if let Some(progress) = &host.progress {
         let _ =
-            tokio::time::timeout(cleanup_budget, progress.publish(state, &calls, None))
+            tokio::time::timeout(cleanup_budget, progress.publish(state, &calls, None, None))
                 .await;
     }
-    let replay = json!({"ok":result.ok,"value":result.value,"error":result.error,
+    let mut replay = json!({"ok":result.ok,"value":result.value,"error":result.error,
         "logs":result.logs,"warnings":result.warnings,"truncated":result.truncated});
+    let mut checkpoint_id = None;
+    if let Some(bytes) = checkpoint.filter(|_| result.ok) {
+        let saved = if background.is_none() {
+            checkpoints::save(state, session_id, directory, checkpoints::Mode::Foreground, bytes).await
+        } else if cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) || host.snapshot.is_retiring() {
+            Err("background composition stopped before checkpoint persistence".into())
+        } else if let Some((bg, authority)) = background.zip(wait_authority) {
+            match authority.authorize(state, bg.owner, &host.snapshot).await {
+                Ok(()) if !cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) => {
+                    let metadata = authority.metadata(bg.owner);
+                    checkpoints::save(state, session_id, directory,
+                        checkpoints::Mode::Restartable { mode: authority.mode(), authority: &metadata, origin_run: bg.origin_run }, bytes).await
+                }
+                Ok(()) => Err("background composition stopped before checkpoint persistence".into()),
+                Err(error) => Err(error),
+            }
+        } else {
+            checkpoints::save(state, session_id, directory, checkpoints::Mode::Detached, bytes).await
+        };
+        match saved {
+            Ok(id) => {
+                replay["status"] = json!("suspended");
+                replay["checkpointId"] = json!(id);
+                checkpoint_id = Some(id);
+            }
+            Err(error) => {
+                result.ok = false;
+                replay["ok"] = json!(false);
+                replay["error"] = json!({"kind":"checkpoint","message":error,
+                    "line":null,"column":null});
+            }
+        }
+    }
     let mut metadata = effects;
     if !metadata.is_object() {
         metadata = json!({});
     }
     metadata["composition"] = replay.clone();
-    metadata["composition"]["code"] = json!(code);
+    if let Some(code) = code {
+        metadata["composition"]["code"] = json!(code);
+    }
     metadata["composition"]["toolCalls"] = json!(calls);
     metadata["isError"] = json!(!result.ok);
-    Ok(ToolExecutionResult {
-        title: "Tool composition".into(),
-        output: replay.to_string(),
-        metadata: Some(metadata),
+    Ok(ProgramResult {
+        result: ToolExecutionResult {
+            title: if checkpoint_id.is_some() { "Tool composition suspended" } else { "Tool composition" }.into(),
+            output: replay.to_string(),
+            metadata: Some(metadata),
+        },
+        checkpoint_id,
     })
 }
 

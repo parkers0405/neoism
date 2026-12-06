@@ -32,6 +32,10 @@ import {
   type PluginUseOptions,
 } from "./extensions.js";
 
+type ComposeCheckpointList = OperationResponse<"v2.sessions.compose.listCheckpoints">;
+type ComposeCheckpointDetails = Exclude<ComposeCheckpointList[number], string>;
+type ComposeCheckpointOptions = NonNullable<OperationInput<"v2.sessions.compose.listCheckpoints">["query"]>;
+
 export interface NeoismClient {
   readonly transport: NeoismTransport;
   /** Complete generated V2 surface, keyed by canonical operation ID. */
@@ -136,6 +140,18 @@ export interface NeoismClient {
     summarize(id: string): Promise<OperationResponse<"v2.sessions.summarize">>;
     pin(id: string, pinned: boolean): Promise<OperationResponse<"v2.sessions.pin">>;
     cancelJob(id: string, jobId: string): Promise<OperationResponse<"v2.sessions.jobs.cancel">>;
+    compose: {
+      /** List checkpoint IDs by default, or include each checkpoint's stored mode with details: true. */
+      listCheckpoints(id: string, options?: { details?: false }): Promise<string[]>;
+      listCheckpoints(id: string, options: { details: true }): Promise<ComposeCheckpointDetails[]>;
+      listCheckpoints(id: string, options?: ComposeCheckpointOptions): Promise<ComposeCheckpointList>;
+      discardCheckpoint(id: string, checkpointId: string): Promise<OperationResponse<"v2.sessions.compose.discardCheckpoint">>;
+      listJobs(id: string): Promise<OperationResponse<"v2.sessions.compose.listJobs">>;
+      job(id: string, jobId: string): Promise<OperationResponse<"v2.sessions.compose.job">>;
+      stopJob(id: string, jobId: string): Promise<OperationResponse<"v2.sessions.compose.stopJob">>;
+      pause(id: string, runId: string): Promise<OperationResponse<"v2.sessions.compose.pause">>;
+      pauseStatus(id: string, runId: string): Promise<OperationResponse<"v2.sessions.compose.pauseStatus">>;
+    };
     control(id: string): Promise<SessionControl | null>;
     claimControl(id: string, options?: { expectedRevision?: number; leaseSeconds?: number }): Promise<SessionControl>;
     releaseControl(id: string, expectedRevision?: number): Promise<boolean>;
@@ -175,6 +191,16 @@ export function createNeoismClient(transport: NeoismTransport): NeoismClient {
   const clean = <T extends object>(value: T) => Object.fromEntries(
     Object.entries(value).filter(([, item]) => item !== undefined),
   ) as { [Key in keyof T]?: Exclude<T[Key], undefined> };
+  function listComposeCheckpoints(id: string, options?: { details?: false }): Promise<string[]>;
+  function listComposeCheckpoints(id: string, options: { details: true }): Promise<ComposeCheckpointDetails[]>;
+  function listComposeCheckpoints(id: string, options?: ComposeCheckpointOptions): Promise<ComposeCheckpointList>;
+  function listComposeCheckpoints(id: string, options?: ComposeCheckpointOptions): Promise<ComposeCheckpointList> {
+    const details = options?.details;
+    return operations.request("v2.sessions.compose.listCheckpoints", {
+      path: { session_id: id },
+      ...(details === undefined ? {} : { query: { details } }),
+    });
+  }
   const managedCollection = <P extends ManagementPrefix>(prefix: P): ManagementCollection<P> => ({
     list: (options = {}) => operations.request(`${prefix}.list` as ManagementOperation<P, "list">, { query: clean(options) } as never),
     get: (id, options = {}) => operations.request(`${prefix}.get` as ManagementOperation<P, "get">, { path: { id }, query: clean(options) } as never),
@@ -380,6 +406,19 @@ export function createNeoismClient(transport: NeoismTransport): NeoismClient {
       summarize: (id) => operations.request("v2.sessions.summarize", { path: { session_id: id }, body: {} }),
       pin: (id, pinned) => operations.request("v2.sessions.pin", { path: { session_id: id }, body: { pinned } }),
       cancelJob: (id, jobId) => operations.request("v2.sessions.jobs.cancel", { path: { session_id: id, job_id: jobId } }),
+      compose: {
+        listCheckpoints: listComposeCheckpoints,
+        async discardCheckpoint(id, checkpointId) {
+          await operations.request("v2.sessions.compose.discardCheckpoint", { path: { session_id: id, checkpoint_id: checkpointId } });
+        },
+        listJobs: (id) => operations.request("v2.sessions.compose.listJobs", { path: { session_id: id } }),
+        job: (id, jobId) => operations.request("v2.sessions.compose.job", { path: { session_id: id, job_id: jobId } }),
+        stopJob: (id, jobId) => operations.request("v2.sessions.compose.stopJob", { path: { session_id: id, job_id: jobId } }),
+        async pause(id, runId) {
+          await operations.request("v2.sessions.compose.pause", { path: { session_id: id, run_id: runId } });
+        },
+        pauseStatus: (id, runId) => operations.request("v2.sessions.compose.pauseStatus", { path: { session_id: id, run_id: runId } }),
+      },
       control: (id) => operations.request("v2.sessions.control.get", { path: { session_id: id } }),
       claimControl: (id, body = {}) => operations.request("v2.sessions.control.claim", { path: { session_id: id }, body: clean(body) }),
       releaseControl: (id, expectedRevision) => operations.request("v2.sessions.control.release", { path: { session_id: id }, query: clean({ expectedRevision }) }),

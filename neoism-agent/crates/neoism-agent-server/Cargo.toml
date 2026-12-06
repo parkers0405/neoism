@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+reviewed-local = []
+reviewed-store-smoke = ["reviewed-local"]
+
+[[example]]
+name = "reviewed_store_smoke"
+required-features = ["reviewed-store-smoke"]
+
 [dependencies]
 anyhow.workspace = true
 async-stream.workspace = true
@@ -34,7 +42,7 @@ notify = "8.2.0"
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_yaml.workspace = true
 sha2.workspace = true
 sqlx.workspace = true

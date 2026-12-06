@@ -2782,8 +2782,7 @@ fn compaction_usage_tokens(
     }
 }
 
-/// Room the cached summary request needs beyond the run's own request: the
-/// summary prompt plus slack for tool results added since the last count.
+/// Room for the summary prompt and estimation error beyond the run's request.
 const CACHED_COMPACTION_HEADROOM_TOKENS: u64 = 8_000;
 
 /// The run's request exactly as the provider will receive it, for a summary
@@ -2799,7 +2798,10 @@ async fn compaction_cache_base(
     let usable = limit
         .filter(|limit| limit.context > 0)
         .map(usable_context_tokens)?;
-    if tokens.saturating_add(CACHED_COMPACTION_HEADROOM_TOKENS) > usable {
+    // Reported usage may predate the latest turn or tool results. Size the
+    // replay against the actual outgoing request as well as that usage.
+    let replay_tokens = tokens.max(estimated_request_tokens(request));
+    if replay_tokens.saturating_add(CACHED_COMPACTION_HEADROOM_TOKENS) > usable {
         return None;
     }
     let mut base = request.clone();

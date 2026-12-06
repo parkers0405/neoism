@@ -164,6 +164,24 @@ impl SessionCoordinator {
             .and_then(|entry| entry.run.clone())
     }
 
+    /// Linearize a synchronous ownership transfer against run replacement. The
+    /// caller must also hold execution admission to serialize with session abort.
+    pub(crate) async fn with_live_run<T>(
+        &self,
+        session_id: &str,
+        expected: &SessionRun,
+        transfer: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let entries = self.entries.lock().await;
+        let run = entries.get(session_id)?.run.as_ref()?;
+        if run.id != expected.id || !Arc::ptr_eq(&run.cancel, &expected.cancel)
+            || run.cancel.load(Ordering::SeqCst)
+        {
+            return None;
+        }
+        Some(transfer())
+    }
+
     /// Coalesce any number of wakes into the existing worker. The durable
     /// queue remains the source of work; this only controls ownership.
     pub(crate) async fn wake(&self, session_id: &str) -> bool {

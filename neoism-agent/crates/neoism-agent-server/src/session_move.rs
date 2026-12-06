@@ -45,6 +45,7 @@ pub(crate) async fn move_session(
         info.path = project_context.path;
         crate::context_epoch::reconcile(state, &mut info).await?;
         state.inner.store.update_session(&info).await?;
+        state.inner.composition_background.cancel_session(session_id);
         state.publish(EventPayload::new(
             event_type::SESSION_UPDATED,
             json!({ "sessionID": session_id, "info": info }),

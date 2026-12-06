@@ -52,6 +52,8 @@ pub(crate) struct InnerState {
     >,
     pub(crate) statuses: RwLock<HashMap<String, SessionStatus>>,
     pub(crate) session_coordinator: crate::session_coordinator::SessionCoordinator,
+    pub(crate) composition_pauses: crate::tool_composition::ActivePauses,
+    pub(crate) composition_background: crate::tool_composition::background::BackgroundRuns,
     pub(crate) pending_session_moves:
         Mutex<HashMap<String, crate::session_move::PendingSessionMove>>,
     /// Keyed completion-state mutation locks. The map lock is held only long
@@ -181,10 +183,18 @@ mod event_writer_lifecycle_tests;
 #[cfg(test)]
 mod run_handoff_tests;
 mod run_recovery;
+mod reviewed_intents;
+#[cfg(feature = "reviewed-store-smoke")]
+pub(crate) use reviewed_intents::FirstAssociation;
+#[path = "tool_composition_checkpoint.rs"]
+pub(crate) mod composition_checkpoints;
+#[path = "tool_composition_wait.rs"]
+pub(crate) mod composition_wait;
 
 #[derive(Clone)]
 pub(crate) struct SessionStore {
     db: Db,
+    persistent: bool,
     _search_worker: Option<Arc<conversation_search::SearchWorker>>,
     _event_compactor: Option<Arc<event_storage::Compactor>>,
     _event_retention: Option<Arc<event_retention::RetentionWorker>>,
@@ -1180,6 +1190,8 @@ impl AppState {
                 workspace_plugin_generations: Mutex::new(HashMap::new()),
                 statuses: RwLock::new(HashMap::new()),
                 session_coordinator: Default::default(),
+                composition_pauses: Default::default(),
+                composition_background: Default::default(),
                 pending_session_moves: Mutex::new(HashMap::new()),
                 subtask_completion_locks: Mutex::new(HashMap::new()),
                 subtask_parent_locks: Mutex::new(HashMap::new()),
@@ -1731,6 +1743,10 @@ impl AppState {
             sender.take();
         }
         self.inner.events.close();
+        if let Err(error) = self.inner.composition_background.shutdown().await {
+            *shutdown_failure = Some(error.clone());
+            return Err(neoism_agent_plugin_api::PluginRuntimeError::new(error));
+        }
         let commits = self.inner.event_commits.write().await;
         let claimed_runs = self.inner.store.claimed_run_ids().await.map_err(|error| {
             neoism_agent_plugin_api::PluginRuntimeError::new(error.to_string())
@@ -2230,6 +2246,7 @@ impl SessionStore {
         };
         let mut store = Self {
             db,
+            persistent: !path.is_empty() && path != ":memory:",
             _search_worker: None,
             _event_compactor: None,
             _event_retention: None,
@@ -2269,6 +2286,12 @@ impl SessionStore {
                 Vec::new(),
             )
             .await?;
+        self.db.execute(composition_checkpoints::CREATE_TABLE, Vec::new()).await?;
+        self.db.execute(composition_checkpoints::CREATE_DETACHED_TABLE, Vec::new()).await?;
+        self.db.execute(composition_checkpoints::CREATE_WAIT_CHECKPOINT_TABLE, Vec::new()).await?;
+        self.db.execute(composition_checkpoints::CREATE_SESSION_CHECKPOINT_TABLE, Vec::new()).await?;
+        self.db.execute(reviewed_intents::CREATE, Vec::new()).await?;
+        self.db.execute(composition_wait::CREATE_TABLE, Vec::new()).await?;
         // List metadata lives in a compact sidecar. Creating it is constant
         // time even for legacy databases whose session JSON is many gigabytes.
         self.db
@@ -5404,6 +5427,12 @@ impl SessionStore {
             "session_runs",
             "session_context_epochs",
             "message_embeddings",
+            "composition_checkpoints",
+            "composition_detached_checkpoints",
+            "composition_detached_wait_checkpoints",
+            "composition_detached_session_checkpoints",
+            "composition_reviewed_intents_v1",
+            "composition_waits",
         ] {
             statements.push((
                 format!("DELETE FROM {table} WHERE session_id = ?"),

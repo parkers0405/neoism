@@ -1028,6 +1028,8 @@ fn spawn_tool_call(
     let name = call.name.clone();
     let input = call.input.clone();
     let plugin_snapshot = ctx.plugin_snapshot.clone();
+    let interactive_run = (name == "compose").then(|| ctx.run_id.to_string());
+    let interactive_model = (name == "compose").then(|| ctx.model.clone());
     let progress = (name == "compose").then(|| crate::tool_composition::ProgressSink {
         message: ctx.live_message.clone(),
         part_id: call.part_id.to_string(),
@@ -1049,6 +1051,8 @@ fn spawn_tool_call(
             plugin_snapshot,
             crate::tool_composition::CallScope {
                 progress,
+                interactive_run,
+                interactive_model,
                 ..Default::default()
             },
         )

@@ -132,3 +132,69 @@ fn mobile_history_long_press_menu_pins_and_confirms_deletion() {
     assert!(!rt.state.threads.iter().any(|t| t.session_id == "preview-history-3"));
     assert!(rt.state.agent_sent.borrow().iter().any(|m| m.contains("DeleteThread") && m.contains("preview-history-3")));
 }
+
+#[test]
+fn desktop_composer_cursor_clip_keeps_its_glass_room_after_switching_workspaces() {
+    if cfg!(target_os = "ios") { return; }
+    let mut app = App::new_surface("/test".into(), true);
+    // A large desktop zoom: the glass block is as tall as the text line itself.
+    app.desktop_zoom = Some(32.0);
+    app.ty.size = 32.0;
+    let mut rt = rune::Runtime::new(app, root, (1400.0, 900.0), rune::Env::new(true, 2.0));
+    let settle = |rt: &mut rune::Runtime<App>| for _ in 0..60 { rt.frame(1.0 / 120.0); };
+    let focus = |rt: &mut rune::Runtime<App>| rt.update(|a, _| {
+        a.focus = Focus::Content;
+        let i = a.active;
+        a.tabs[i].draft.focused = true;
+    });
+    // The clip gives the block its padding above and below the text line, inside the card,
+    // and the card's recorded bounds are the card's own.
+    let check = |rt: &rune::Runtime<App>, when: &str| -> [f32; 4] {
+        let app = &rt.state;
+        let id = app.active_tab().id;
+        assert!(matches!(app.active_tab().kind, TabKind::Agent { session: None }), "{when}: blank composer");
+        let [_, y, _, h] = app.rects[&format!("composer:{id}")];
+        let card = *app.rects.get(&format!("composer-card:{id}"))
+            .unwrap_or_else(|| panic!("{when}: the composer card's bounds were lost"));
+        let drawn = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("agent-input-card")).unwrap().rect;
+        assert!(card.iter().zip(drawn).all(|(a, b)| (a - b).abs() < 0.5), "{when}: recorded {card:?}, card at {drawn:?}");
+        let clip = app.cursor_clip().unwrap_or_else(|| panic!("{when}: no composer clip"));
+        let pad = (app.ty.size * 0.25).max(6.0);
+        assert!(clip[1] <= y - pad + 0.5 && clip[1] >= card[1] - 0.5, "{when}: clip top {clip:?} vs input y {y} card {card:?}");
+        assert!(clip[1] + clip[3] >= y + h + pad - 0.5 && clip[1] + clip[3] <= card[1] + card[3] + 0.5,
+            "{when}: clip bottom {clip:?} vs input bottom {} card {card:?}", y + h);
+        clip
+    };
+    settle(&mut rt);
+    focus(&mut rt);
+    settle(&mut rt);
+    let before = check(&rt, "before switching");
+    rt.update(|a, _| a.new_workspace());
+    focus(&mut rt);
+    settle(&mut rt);
+    check(&rt, "in the new workspace");
+    for index in [0, 1, 0] {
+        rt.update(|a, _| a.select_workspace(index));
+        focus(&mut rt);
+        // No frame after the switch may draw the block with a tighter clip either.
+        for frame in 0..60 {
+            rt.frame(1.0 / 120.0);
+            let app = &rt.state;
+            let target = app.cursor_target();
+            let rect = app.rects.get(&format!("composer:{}", app.active_tab().id)).copied();
+            let (Some(target), Some(clip)) = (target, app.cursor_clip()) else { continue };
+            assert!(clip[1] <= target[1] + 0.5 && clip[1] + clip[3] >= target[1] + target[3] - 0.5, "frame {frame} on workspace {index}: {target:?} cut by {clip:?}");
+            if let Some([_, y, _, h]) = rect {
+                let pad = (app.ty.size * 0.25).max(6.0);
+                assert!(clip[1] <= y - pad + 0.5 && clip[1] + clip[3] >= y + h + pad - 0.5, "frame {frame} on workspace {index}: {clip:?}");
+            }
+        }
+        let after = check(&rt, &format!("after switching to workspace {index}"));
+        if index == 0 { assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() < 0.5), "{before:?} != {after:?}"); }
+    }
+    // A new blank chat lands its card exactly where the last one was: it still hears its bounds.
+    rt.update(|a, _| super::new_chat_tab(a));
+    focus(&mut rt);
+    settle(&mut rt);
+    check(&rt, "in a new chat");
+}

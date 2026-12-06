@@ -138,7 +138,6 @@ pub mod glyph {
     pub const NEOISM: &str = "\u{f0a1e}";
     pub const BRANCH: &str = "\u{e725}";
     pub const CHEVRON_DOWN: &str = "\u{f078}";
-    pub const PAPERCLIP: &str = "\u{f0c6}";
     pub const ARROW_UP: &str = "\u{f062}";
     pub const STOP: &str = "\u{f04d}";
     pub const EDIT: &str = "\u{f044}";

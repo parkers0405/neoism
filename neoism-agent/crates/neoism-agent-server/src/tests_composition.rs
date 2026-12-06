@@ -71,6 +71,62 @@ async fn compose(
     .await
     .unwrap()
 }
+
+#[tokio::test]
+async fn durable_composition_reopens_database_and_never_replays_an_edit() {
+    let (state, session, snapshot) = setup().await;
+    let root = std::path::Path::new(&session.directory);
+    let result = crate::tool_runtime::execute_tool_call_in_generation(
+        &state,
+        &session.id,
+        &Id::ascending(IdKind::Message),
+        &session.directory,
+        allow(),
+        "durable-start",
+        "compose",
+        json!({"durable":true,"code":"
+            await tools.neoism.edit({filePath:'target.txt',oldString:'before',newString:'before changed'});
+             if (true) {
+                 const read = await tools.neoism.read({filePath:'target.txt'});
+                 const answer = suspend();
+                 return answer.keep ? read.output : null;
+             }
+        "}),
+        snapshot,
+    ).await.unwrap();
+    let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(output["status"], "suspended", "{}", result.output);
+    let id = output["checkpointId"].as_str().unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("target.txt")).unwrap(), "before changed\n");
+
+    drop(state);
+    let state = AppState::open_database(root.join("agent.sqlite3")).await.unwrap();
+    let snapshot = state.workspace_runtime(&session.directory).await.unwrap().snapshot();
+    let resume = |snapshot| crate::tool_runtime::execute_tool_call_in_generation(
+        &state,
+        &session.id,
+        &session.id,
+        &session.directory,
+        allow(),
+        "durable-resume",
+        "compose",
+         json!({"resume":id,"resumeValue":{"keep":true}}),
+        snapshot,
+    );
+    let (first, second) = tokio::join!(resume(snapshot.clone()), resume(snapshot));
+    let result = match (first, second) {
+        (Ok(result), Err(error)) | (Err(error), Ok(result)) => {
+            assert!(error.contains("already consumed"), "{error}");
+            result
+        }
+        _ => panic!("exactly one concurrent resume must claim the checkpoint"),
+    };
+    assert_eq!(result.metadata.as_ref().unwrap()["composition"]["ok"], true, "{}", result.output);
+    assert!(result.output.contains("before changed"));
+    assert_eq!(result.metadata.as_ref().unwrap()["composition"]["toolCalls"], json!([]));
+    assert_eq!(std::fs::read_to_string(root.join("target.txt")).unwrap(), "before changed\n");
+}
+
 #[tokio::test]
 async fn composition_builtin_native_schema_and_partial_effects() {
     let (state, session, snapshot) = setup().await;
@@ -331,6 +387,476 @@ fn live_parent(
         part_id,
     )
 }
+
+#[tokio::test]
+async fn live_composition_moves_one_in_flight_call_and_keeps_base_authority() {
+    use crate::tool_composition::{CallScope, ProgressSink};
+    use crate::tool_runtime::execute_tool_call_scoped;
+    use std::sync::atomic::AtomicUsize;
+
+    struct GatedRead {
+        definition: neoism_agent_plugin_api::PluginToolDefinition,
+        calls: AtomicUsize,
+        entered: tokio::sync::Notify,
+    }
+    impl neoism_agent_plugin_api::RuntimeTool for GatedRead {
+        fn definition(&self) -> neoism_agent_plugin_api::PluginToolDefinition {
+            self.definition.clone()
+        }
+        fn execute<'a>(&'a self, call: neoism_agent_plugin_api::PluginToolInvocation)
+            -> neoism_agent_plugin_api::PluginFuture<'a, neoism_agent_plugin_api::PluginToolResult>
+        {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_one();
+                crate::session_loop::wait_for_cancellation(call.cancel.unwrap()).await;
+                Err(neoism_agent_plugin_api::PluginRuntimeError::new("fixture cancelled"))
+            })
+        }
+    }
+
+    let (state, session, snapshot) = setup().await;
+    let router = app(state.clone());
+    let (live, message_id, part_id) = live_parent(&session);
+    let turn = crate::session_run::start_session_run(&state, &session.id).await.unwrap_or_else(|_| panic!("fresh run"));
+    let prompt = serde_json::from_value(json!({"messageId": message_id, "parts": [{"type":"text", "text":"fixture"}]})).unwrap();
+    state.claim_prompt_run(session.id.as_str(), &turn.id, &prompt).await.unwrap();
+    let fixture = Arc::new(GatedRead { definition: snapshot.runtime_tools["read"].definition(),
+        calls: AtomicUsize::new(0), entered: Default::default() });
+    let snapshot = snapshot.test_with_runtime_tool("read", fixture.clone());
+    let scope = CallScope { interactive_run: Some(turn.id.clone()),
+        progress: Some(ProgressSink { message: live, part_id: part_id.to_string() }), ..Default::default() };
+    let invoke = |rules, input| execute_tool_call_scoped(&state, &session.id, &message_id, &session.directory,
+        rules, "live-compose", "compose", input, snapshot.clone(), scope.clone());
+    let mut base = allow();
+    let quick = json!({"handoffAfterMs": 2000, "code":"return 42;"});
+    assert!(invoke(base.clone(), quick.clone()).await.unwrap_err().contains("explicit"));
+    base.push(PermissionRule { permission: "compose_background".into(), pattern: "local_interactive".into(), action: PermissionAction::Allow });
+    assert!(invoke(base.clone(), json!({"handoffAfterMs": 2000, "durable":false, "code":"return 42;"}))
+        .await.unwrap_err().contains("other modes"));
+    let quick: Value = serde_json::from_str(&invoke(base.clone(), quick).await.unwrap().output).unwrap();
+    assert_eq!(quick["value"], 42);
+    let list_url = format!("/v2/sessions/{}/compose-jobs", session.id);
+    let jobs: Vec<Value> = response_json(router.clone().oneshot(request(Method::GET, &list_url, None)).await.unwrap()).await;
+    assert!(jobs.is_empty());
+
+    let mut ask = base.clone();
+    ask.push(PermissionRule { permission: "read".into(), pattern: "*".into(), action: PermissionAction::Ask });
+    state.inner.permission_approvals.write().await.insert(("local".into(), session.project_id.clone()),
+        vec![PermissionRule { permission: "read".into(), pattern: "*".into(), action: PermissionAction::Allow }]);
+    let script = json!({"handoffAfterMs": 2000, "code":"return await tools.neoism.read({filePath:'target.txt'});"});
+    let denied = invoke(ask, script.clone()).await.unwrap();
+    assert!(denied.is_error(), "{}", denied.output);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    assert!(state.inner.permissions.read().await.is_empty());
+
+    let run = invoke(base, script);
+    tokio::pin!(run);
+    tokio::select! {
+        _ = fixture.entered.notified() => {},
+        result = &mut run => panic!("foreground returned before entering the leaf: {result:?}"),
+    }
+    let jobs: Vec<Value> = response_json(router.clone().oneshot(request(Method::GET, &list_url, None)).await.unwrap()).await;
+    assert!(jobs.is_empty());
+    let ack = tokio::time::timeout(Duration::from_secs(8), &mut run).await.unwrap().unwrap();
+    let ack: Value = serde_json::from_str(&ack.output).unwrap();
+    assert_eq!(ack["status"], "accepted");
+    assert!(ack.get("pauseUrl").is_none());
+    let url = ack["url"].as_str().unwrap();
+    turn.cancel.store(true, Ordering::SeqCst);
+    let running: Value = response_json(router.clone().oneshot(request(Method::GET, url, None)).await.unwrap()).await;
+    assert_eq!(running["status"], "running");
+    let stopping: Value = response_json(router.clone().oneshot(request(Method::DELETE, url, None)).await.unwrap()).await;
+    assert_eq!(stopping["status"], "stopping");
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let status: Value = response_json(router.clone().oneshot(request(Method::GET, url, None)).await.unwrap()).await;
+            if status["status"] != "stopping" {
+                assert_eq!(status["status"], "cancelled", "{status}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1, "handoff must not replay an in-flight leaf");
+}
+
+#[tokio::test]
+async fn background_composition_handoff_status_and_stop_are_scoped() {
+    use crate::tool_composition::{CallScope, ProgressSink};
+    use crate::tool_runtime::execute_tool_call_scoped;
+
+    struct BlockedRead {
+        definition: neoism_agent_plugin_api::PluginToolDefinition,
+        entered: tokio::sync::Notify,
+    }
+    impl neoism_agent_plugin_api::RuntimeTool for BlockedRead {
+        fn definition(&self) -> neoism_agent_plugin_api::PluginToolDefinition {
+            self.definition.clone()
+        }
+        fn execute<'a>(
+            &'a self,
+            call: neoism_agent_plugin_api::PluginToolInvocation,
+        ) -> neoism_agent_plugin_api::PluginFuture<'a, neoism_agent_plugin_api::PluginToolResult> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                crate::session_loop::wait_for_cancellation(call.cancel.unwrap()).await;
+                Err(neoism_agent_plugin_api::PluginRuntimeError::new("stopped"))
+            })
+        }
+    }
+
+    let (state, session, snapshot) = setup().await;
+    let router = app(state.clone());
+    let other: SessionInfo = response_json(router.clone().oneshot(request(
+        Method::POST, &format!("/v2/sessions?directory={}", session.directory), Some(json!({})),
+    )).await.unwrap()).await;
+    let (live, message_id, part_id) = live_parent(&session);
+    let run = crate::session_run::start_session_run(&state, &session.id).await.unwrap_or_else(|_| panic!("fresh run"));
+    let prompt = serde_json::from_value(json!({"messageId": message_id, "parts": [{"type":"text", "text":"fixture"}]})).unwrap();
+    state.claim_prompt_run(session.id.as_str(), &run.id, &prompt).await.unwrap();
+    let fixture = Arc::new(BlockedRead { definition: snapshot.runtime_tools["read"].definition(), entered: Default::default() });
+    let snapshot = snapshot.test_with_runtime_tool("read", fixture.clone());
+    let scope = CallScope {
+        interactive_run: Some(run.id.clone()),
+        progress: Some(ProgressSink { message: live, part_id: part_id.to_string() }),
+        ..Default::default()
+    };
+    let invoke = |permissions, input| execute_tool_call_scoped(
+        &state, &session.id, &message_id, &session.directory, permissions, "parent-compose", "compose",
+        input, snapshot.clone(), scope.clone(),
+    );
+    let input = json!({"background": true, "code": "return await tools.neoism.read({filePath:'target.txt'});"});
+    assert!(invoke(allow(), input.clone()).await.unwrap_err().contains("explicit"));
+    let mut approved = allow();
+    approved.push(PermissionRule {
+        permission: "compose_background".into(), pattern: "local_interactive".into(), action: PermissionAction::Allow,
+    });
+    let mut events = state.subscribe();
+    let detached = json!({"background":true,"durable":true,"code":"suspend(); throw 'must not continue';"});
+    assert!(invoke(allow(), detached.clone()).await.unwrap_err().contains("explicit"));
+    let suspended = invoke(approved.clone(), detached).await.unwrap();
+    let suspended: Value = serde_json::from_str(&suspended.output).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.kind == event_type::SESSION_BACKGROUND_TASK_COMPLETED && event.properties["jobID"] == suspended["jobId"] {
+                break event;
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(event.properties["status"], "suspended");
+    assert!(event.properties.get("checkpointId").is_none());
+    let suspended_url = suspended["url"].as_str().unwrap();
+    let status: Value = response_json(router.clone().oneshot(request(Method::GET, suspended_url, None)).await.unwrap()).await;
+    let checkpoint = status["checkpointId"].as_str().unwrap();
+    assert_eq!(status["status"], "suspended");
+    assert_eq!(status["result"]["metadata"]["composition"]["checkpointId"], checkpoint);
+    let wrong_url = format!("/v2/sessions/{}/compose-jobs/{}", other.id, suspended["jobId"].as_str().unwrap());
+    let wrong = router.clone().oneshot(request(Method::GET, &wrong_url, None)).await.unwrap();
+    assert_eq!(wrong.status(), StatusCode::NOT_FOUND);
+
+    assert!(invoke(approved.clone(), json!({"resume":checkpoint}))
+        .await.unwrap_err().contains("checkpoint unavailable"));
+    assert!(invoke(approved.clone(), json!({"background":true,"resume":checkpoint}))
+        .await.unwrap_err().contains("cannot resume"));
+    let checkpoints_url = format!("/v2/sessions/{}/compose-checkpoints", session.id);
+    let ids: Vec<String> = response_json(router.clone().oneshot(request(Method::GET, &checkpoints_url, None)).await.unwrap()).await;
+    assert_eq!(ids, vec![checkpoint.to_string()]);
+    let details: Value = response_json(router.clone().oneshot(request(
+        Method::GET, &format!("{checkpoints_url}?details=true"), None,
+    )).await.unwrap()).await;
+    assert_eq!(details, json!([{"checkpointId": checkpoint, "mode": "saveOnly"}]));
+    let discard = router.clone().oneshot(request(Method::DELETE, &format!("{checkpoints_url}/{checkpoint}"), None)).await.unwrap();
+    assert_eq!(discard.status(), StatusCode::NO_CONTENT);
+
+    let simple = invoke(approved.clone(), json!({"background":true,"code":"return input.answer;","input":{"answer":42}})).await.unwrap();
+    let simple: Value = serde_json::from_str(&simple.output).unwrap();
+    let simple_url = simple["url"].as_str().unwrap();
+    let complete: Value = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status: Value = response_json(router.clone().oneshot(request(Method::GET, simple_url, None)).await.unwrap()).await;
+            if status["status"] != "running" {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(complete["status"], "completed", "{complete}");
+    let result: Value = serde_json::from_str(complete["result"]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(result["value"], 42);
+
+    let mut needs_approval = approved.clone();
+    needs_approval.push(PermissionRule {
+        permission: "edit".into(), pattern: "*".into(), action: PermissionAction::Ask,
+    });
+    let restricted = invoke(needs_approval, json!({"background":true,"durable":true,
+        "code":"return await tools.neoism.edit({filePath:'target.txt',oldString:'before',newString:'after'});"
+    })).await.unwrap();
+    let restricted: Value = serde_json::from_str(&restricted.output).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.kind == event_type::SESSION_BACKGROUND_TASK_COMPLETED && event.properties["jobID"] == restricted["jobId"] {
+                assert_eq!(event.properties["status"], "error");
+                break;
+            }
+        }
+    }).await.unwrap();
+    assert!(state.inner.permissions.read().await.is_empty());
+    assert_eq!(std::fs::read_to_string(std::path::Path::new(&session.directory).join("target.txt")).unwrap(), "before\n");
+
+    let ack = invoke(approved.clone(), input.clone()).await.unwrap();
+    let ack: Value = serde_json::from_str(&ack.output).unwrap();
+    let url = ack["url"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), fixture.entered.notified()).await.unwrap();
+    assert!(invoke(approved.clone(), input).await.unwrap_err().contains("concurrency"));
+
+    let other_url = format!("/v2/sessions/{}/compose-jobs/{}", other.id, ack["jobId"].as_str().unwrap());
+    let wrong = router.clone().oneshot(request(Method::DELETE, &other_url, None)).await.unwrap();
+    assert_eq!(wrong.status(), StatusCode::NOT_FOUND);
+    run.cancel.store(true, Ordering::SeqCst);
+    let running: Value = response_json(router.clone().oneshot(request(Method::GET, url, None)).await.unwrap()).await;
+    assert_eq!(running["status"], "running", "turn cancellation is not job cancellation");
+    let stopping: Value = response_json(router.clone().oneshot(request(Method::DELETE, url, None)).await.unwrap()).await;
+    assert_eq!(stopping["status"], "stopping");
+    let event = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.kind == event_type::SESSION_BACKGROUND_TASK_COMPLETED && event.properties["jobID"] == ack["jobId"] {
+                break event;
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(event.properties["status"], "cancelled");
+    let cancelled: Value = response_json(router.oneshot(request(Method::GET, url, None)).await.unwrap()).await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(state.inner.store.queued_prompt_count(session.id.as_str()).await.unwrap(), 0);
+    crate::session_run::finish_session_run(&state, session.id.as_str(), &run.id).await;
+    drop(snapshot);
+}
+async fn pause_live_durable_composition(resume: bool) {
+    use crate::tool_runtime::{execute_tool_call_in_generation, execute_tool_call_scoped};
+
+    let (state, session, snapshot) = setup().await;
+    let router = app(state.clone());
+    let other: SessionInfo = response_json(
+        router.clone().oneshot(request(
+            Method::POST,
+            &format!("/v2/sessions?directory={}", session.directory),
+            Some(json!({})),
+        )).await.unwrap(),
+    ).await;
+    let code = "await tools.neoism.edit({filePath:'target.txt',oldString:'before',newString:'after'}); return 'done';";
+    let input = if resume {
+        let result = execute_tool_call_in_generation(
+            &state, &session.id, &Id::ascending(IdKind::Message), &session.directory,
+            allow(), "initial", "compose", json!({"durable":true,"code":format!("suspend(); {code}")}),
+            snapshot.clone(),
+        ).await.unwrap();
+        let replay: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(replay["status"], "suspended", "{replay}");
+        json!({"resume":replay["checkpointId"]})
+    } else {
+        json!({"durable":true,"code":code})
+    };
+
+    let (live, message_id, part_id) = live_parent(&session);
+    let task_state = state.clone();
+    let task_session = session.clone();
+    let task_live = live.clone();
+    let task_snapshot = snapshot.clone();
+    let task = tokio::spawn(async move {
+        let mut permissions = allow();
+        permissions.push(PermissionRule {
+            permission: "edit".into(), pattern: "*".into(), action: PermissionAction::Ask,
+        });
+        execute_tool_call_scoped(
+            &task_state, &task_session.id, &message_id, &task_session.directory,
+            permissions, "parent-compose", "compose", input, task_snapshot,
+            crate::tool_composition::CallScope {
+                progress: Some(crate::tool_composition::ProgressSink {
+                    message: task_live, part_id: part_id.to_string(),
+                }),
+                ..Default::default()
+            },
+        ).await.unwrap()
+    });
+    let pending_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(id) = state.inner.permissions.read().await.keys().next().cloned() {
+                break id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let run_id = {
+        let message = live.lock().await;
+        let Part::Tool(tool) = &message.parts[0] else { panic!("expected compose tool") };
+        tool.metadata.as_ref().unwrap()["composition"]["runId"].as_str().unwrap().to_owned()
+    };
+    let pause_path = |id: &str| format!("/v2/sessions/{id}/compose/{run_id}/pause");
+    // A valid run ID must not cross session boundaries or evade the raw-path auth lookup.
+    let encoded_session = format!("%73{}", &session.id.as_str()[1..]);
+    for id in [other.id.as_str(), encoded_session.as_str()] {
+        for method in [Method::POST, Method::GET, Method::HEAD] {
+            let response = router.clone().oneshot(request(method, &pause_path(id), None)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+    let path = pause_path(session.id.as_str());
+    let mut invalid = request(Method::GET, &path, None);
+    invalid.headers_mut().insert("authorization", "Bearer neoism-wake-v1.invalid".parse().unwrap());
+    assert_eq!(router.clone().oneshot(invalid).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+    let status = |requested| json!({
+        "active": true,
+        "requested": requested,
+        "pendingTools": [{"id":"call_1", "path":"neoism.edit"}],
+    });
+    let before = router.clone().oneshot(request(Method::GET, &path, None)).await.unwrap();
+    assert_eq!(before.status(), StatusCode::OK);
+    assert_eq!(before.headers().get("cache-control").unwrap().to_str().unwrap(), "no-store");
+    assert_eq!(response_json::<Value>(before).await, status(false));
+    for _ in 0..2 {
+        let response = router.clone().oneshot(request(Method::POST, &path, None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+    let after = router.clone().oneshot(request(Method::GET, &path, None)).await.unwrap();
+    assert_eq!(after.status(), StatusCode::OK);
+    assert_eq!(response_json::<Value>(after).await, status(true));
+    let target = std::path::Path::new(&session.directory).join("target.txt");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "before\n");
+    assert!(!task.is_finished());
+    assert!(state.inner.permissions.read().await.contains_key(&pending_id));
+    crate::interaction::permission_reply(
+        State(state.clone()),
+        Path(pending_id),
+        Json(crate::interaction::PermissionReplyRequest {
+            reply: Some("once".into()), response: None, message: None,
+        }),
+    ).await.unwrap();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    let replay: Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(replay["status"], "suspended", "{replay}");
+    let checkpoint = replay["checkpointId"].as_str().unwrap();
+    assert_ne!(checkpoint, run_id.as_str());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "after\n");
+    for method in [Method::POST, Method::GET] {
+        let stale = router.clone().oneshot(request(method, &path, None)).await.unwrap();
+        assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+    }
+    let result = execute_tool_call_in_generation(
+        &state, &session.id, &Id::ascending(IdKind::Message), &session.directory,
+        vec![PermissionRule { permission: "edit".into(), pattern: "*".into(), action: PermissionAction::Deny }],
+        "continue", "compose", json!({"resume":checkpoint}), snapshot,
+    ).await.unwrap();
+    let replay: Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(replay["value"], "done", "{replay}");
+    assert_eq!(result.metadata.unwrap()["composition"]["toolCalls"], json!([]));
+}
+
+#[tokio::test]
+async fn durable_wait_reattaches_only_with_current_authorization() {
+    use crate::{state::composition_wait as wait, tool_runtime::execute_tool_call_scoped};
+
+    for revoke in [false, true] {
+        let (state, mut session, snapshot) = setup().await;
+        let (live, message_id, part_id) = live_parent(&session);
+        let deadline = crate::now_millis() + if revoke { 30_000 } else { 5_000 };
+        let code = "return await tools.neoism.durable_wait_until({deadlineMs:input});";
+        let start = json!({"durable":true,"code":code,"input":deadline});
+
+        let denied = crate::tool_runtime::execute_tool_call_in_generation(
+            &state, &session.id, &message_id, &session.directory, allow(), "denied", "compose",
+            start.clone(), snapshot.clone(),
+        ).await.unwrap();
+        let denied: Value = serde_json::from_str(&denied.output).unwrap();
+        assert!(denied["error"]["message"].as_str().unwrap().contains("explicit current"), "{denied}");
+        assert!(wait::first_id(&state, &session.id).await.is_none());
+
+        let grant = PermissionRule {
+            permission: wait::NAME.into(), pattern: "local_deadline".into(), action: PermissionAction::Allow,
+        };
+        session.permission = Some(vec![grant.clone()]);
+        state.inner.store.update_session(&session).await.unwrap();
+        let mut permissions = allow();
+        permissions.push(grant);
+        let (task_state, task_session, task_live, task_permissions) =
+            (state.clone(), session.clone(), live.clone(), permissions.clone());
+        let task = tokio::spawn(async move {
+            execute_tool_call_scoped(
+                &task_state, &task_session.id, &message_id, &task_session.directory,
+                task_permissions, "wait-start", "compose", start, snapshot,
+                crate::tool_composition::CallScope {
+                    progress: Some(crate::tool_composition::ProgressSink {
+                        message: task_live, part_id: part_id.to_string(),
+                    }),
+                    ..Default::default()
+                },
+            ).await.unwrap()
+        });
+        let accepted = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let Some(id) = wait::first_id(&state, &session.id).await {
+                    break id;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        let run_id = {
+            let message = live.lock().await;
+            let Part::Tool(tool) = &message.parts[0] else { panic!("expected compose tool") };
+            tool.metadata.as_ref().unwrap()["composition"]["runId"].as_str().unwrap().to_owned()
+        };
+        assert!(state.inner.composition_pauses.request(&state, &run_id, &session, None));
+        let paused = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        let output: Value = serde_json::from_str(&paused.output).unwrap();
+        assert_eq!(output["status"], "suspended", "{output}");
+        let checkpoint = output["checkpointId"].as_str().unwrap();
+        let tenant = crate::caller::session_tenant(&session).to_owned();
+        assert!(wait::reattach(&state, &session.id, &tenant, "/wrong-directory", &accepted)
+            .await.unwrap_err().contains("out of scope"));
+
+        drop(state);
+        let root = std::path::Path::new(&session.directory);
+        let state = AppState::open_database(root.join("agent.sqlite3")).await.unwrap();
+        let snapshot = state.workspace_runtime(&session.directory).await.unwrap().snapshot();
+        if revoke {
+            session.permission = None;
+            state.inner.store.update_session(&session).await.unwrap();
+            // Keep the original in-memory rules to verify that the provider
+            // independently checks the current persisted session grant.
+        }
+        let resumed = crate::tool_runtime::execute_tool_call_in_generation(
+            &state, &session.id, &Id::ascending(IdKind::Message), &session.directory, permissions,
+            "wait-resume", "compose", json!({"resume":checkpoint}), snapshot,
+        ).await.unwrap();
+        let result: Value = serde_json::from_str(&resumed.output).unwrap();
+        if revoke {
+            assert!(result["error"]["message"].as_str().unwrap().contains("explicit current"), "{result}");
+        } else {
+            assert_eq!(result["value"], json!({"operationId":accepted,"deadlineMs":deadline}), "{result}");
+            let metadata = resumed.metadata.unwrap();
+            let calls = &metadata["composition"]["toolCalls"];
+            assert_eq!(calls.as_array().unwrap().len(), 1);
+            assert_eq!(calls[0]["id"], "call_1");
+        }
+        wait::cancel(&state, &session.id, &tenant, "/wrong-directory", &accepted).await;
+        assert_eq!(wait::first_id(&state, &session.id).await.as_deref(), Some(accepted.as_str()));
+        wait::cancel(&state, &session.id, &tenant, &session.directory, &accepted).await;
+        assert!(wait::reattach(&state, &session.id, &tenant, &session.directory, &accepted)
+            .await.unwrap_err().contains("cancelled"));
+    }
+}
+
+#[tokio::test]
+async fn composition_live_pause_durable_start_and_resume() {
+    pause_live_durable_composition(false).await;
+    pause_live_durable_composition(true).await;
+}
+
 #[tokio::test]
 async fn composition_parent_live_progress_and_local_cancel_clean_permission() {
     let (state, session, snapshot) = setup().await;
@@ -705,7 +1231,7 @@ async fn composition_real_mcp_gateway_structured_data_and_error_media() {
         &session,
         pinned.clone(),
         allow(),
-        "const r = await tools.fixture.echo({fail:false}); r.data.count = 8; return {data:r.data, structured:r.structuredContent, canonical:r.metadata.mcp.result.structuredContent};",
+        "const native = await tools.neoism.read({filePath:'target.txt'}); const r = await tools.fixture.echo({fail:!native.output.includes('before')}); r.data.count = 8; return {data:r.data, structured:r.structuredContent, canonical:r.metadata.mcp.result.structuredContent};",
     )
     .await;
     let selected = &aliased.metadata.as_ref().unwrap()["composition"]["value"];
@@ -786,4 +1312,161 @@ async fn composition_real_mcp_gateway_structured_data_and_error_media() {
             .is_some()
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn compose_job_discovery_returns_only_owning_session_metadata() {
+    use crate::tool_composition::background::{Launch, Owner, Work};
+    use std::sync::atomic::AtomicBool;
+
+    let (state, session, snapshot) = setup().await;
+    let router = app(state.clone());
+    let collection = format!("/v2/sessions/{}/compose-jobs", session.id);
+    let other: SessionInfo = response_json(
+        router.clone().oneshot(request(
+            Method::POST,
+            &format!("/v2/sessions?directory={}", session.directory),
+            Some(json!({})),
+        )).await.unwrap(),
+    ).await;
+
+    let empty = router.clone().oneshot(request(Method::GET, &collection, None)).await.unwrap();
+    assert_eq!(empty.headers()[axum::http::header::CACHE_CONTROL], "no-store");
+    assert!(response_json::<Vec<Value>>(empty).await.is_empty());
+
+    let directory = crate::workspace_runtime::canonical_location(&session.directory);
+    let ack = Launch {
+        owner: Owner::new(&state, &session, directory.to_str().unwrap()).unwrap(),
+        message: Id::ascending(IdKind::Message),
+        model: "stub".into(),
+        permissions: allow(),
+        snapshot,
+        work: Work::Start { code: "return 'private result';".into(), input: None, durable: false, wait: None },
+    }.start(&state, "", &AtomicBool::new(false), |_| Ok(())).await.unwrap();
+    let ack: Value = serde_json::from_str(&ack.output).unwrap();
+    let job_url = ack["url"].as_str().unwrap();
+    let job: Value = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = router.clone().oneshot(request(Method::GET, job_url, None)).await.unwrap();
+            let job: Value = response_json(response).await;
+            if job.get("finishedAt").is_some() {
+                break job;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(job["status"], "completed", "{job}");
+    assert!(job["result"]["output"].as_str().unwrap().contains("private result"));
+
+    let response = router.clone().oneshot(request(Method::GET, &collection, None)).await.unwrap();
+    assert_eq!(response.headers()[axum::http::header::CACHE_CONTROL], "no-store");
+    assert_eq!(response_json::<Value>(response).await, json!([{
+        "jobId": ack["jobId"], "status": "completed",
+        "startedAt": job["startedAt"], "finishedAt": job["finishedAt"],
+    }]));
+
+    let other_collection = format!("/v2/sessions/{}/compose-jobs", other.id);
+    let response = router.oneshot(request(Method::GET, &other_collection, None)).await.unwrap();
+    assert!(response_json::<Vec<Value>>(response).await.is_empty());
+}
+
+#[tokio::test]
+async fn background_wait_checkpoint_resumes_the_original_wait_after_reopen() {
+    use crate::{state::composition_wait as wait, tool_composition::{CallScope, ProgressSink}};
+    use neoism_agent_core::UserModel;
+
+    async fn turn(state: &AppState, session: &SessionInfo) -> (Id, CallScope) {
+        let (message, id, part) = live_parent(session);
+        let run = crate::session_run::start_session_run(state, &session.id).await.unwrap_or_else(|_| panic!("fresh run"));
+        let prompt = serde_json::from_value(json!({"messageId": id, "parts": [{"type":"text", "text":"fixture"}]})).unwrap();
+        state.claim_prompt_run(session.id.as_str(), &run.id, &prompt).await.unwrap();
+        (id, CallScope {
+            interactive_run: Some(run.id.clone()),
+            interactive_model: Some(UserModel { provider_id: "neoism".into(), model_id: "stub".into(), connection_id: None, variant: None }),
+            progress: Some(ProgressSink { message, part_id: part.to_string() }),
+            ..Default::default()
+        })
+    }
+
+    async fn outcome(router: &axum::Router, ack: &Value) -> Value {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let status: Value = response_json(router.clone().oneshot(request(Method::GET, ack["url"].as_str().unwrap(), None)).await.unwrap()).await;
+                if status.get("finishedAt").is_some() { return status; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap()
+    }
+
+    let (state, mut session, snapshot) = setup().await;
+    let grants = vec![
+        PermissionRule { permission: "compose_background".into(), pattern: "local_interactive".into(), action: PermissionAction::Allow },
+        PermissionRule { permission: wait::NAME.into(), pattern: "local_deadline".into(), action: PermissionAction::Allow },
+    ];
+    session.permission = Some(grants.clone());
+    state.inner.store.update_session(&session).await.unwrap();
+    let mut rules = allow();
+    rules.extend(grants);
+    let (message, scope) = turn(&state, &session).await;
+    let start = |input: Value| crate::tool_runtime::execute_tool_call_scoped(
+        &state, &session.id, &message, &session.directory, rules.clone(), "wait-start", "compose", input, snapshot.clone(), scope.clone(),
+    );
+    let router = app(state.clone());
+    let rejected = start(json!({"backgroundWait":true, "code":"return await tools.neoism.read({filePath:'target.txt'});"})).await.unwrap();
+    let rejected = outcome(&router, &serde_json::from_str(&rejected.output).unwrap()).await;
+    assert_eq!(rejected["status"], "error", "{rejected}");
+    let legacy = start(json!({"background":true,"durable":true,"code":"suspend();"})).await.unwrap();
+    let legacy = outcome(&router, &serde_json::from_str(&legacy.output).unwrap()).await;
+    let legacy_id = legacy["checkpointId"].as_str().unwrap();
+
+    let deadline = crate::now_millis() + 12_000;
+    let started = start(json!({"backgroundWait":true,"input":deadline,
+        "code":"return await tools.neoism.durable_wait_until({deadlineMs:input});"})).await.unwrap();
+    let started: Value = serde_json::from_str(&started.output).unwrap();
+    let operation = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(id) = wait::first_id(&state, &session.id).await { break id; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    let pause = router.clone().oneshot(request(Method::POST, started["pauseUrl"].as_str().unwrap(), None)).await.unwrap();
+    assert_eq!(pause.status(), StatusCode::NO_CONTENT);
+    let suspended = outcome(&router, &started).await;
+    assert_eq!(suspended["status"], "suspended", "{suspended}");
+    let id = suspended["checkpointId"].as_str().unwrap();
+    assert!(start(json!({"backgroundWait":true,"resume":id})).await.unwrap_err().contains("from this turn"));
+    crate::session_run::finish_session_run(&state, session.id.as_str(), scope.interactive_run.as_deref().unwrap()).await;
+    drop(router);
+    drop(state);
+
+    let state = AppState::open_database(std::path::Path::new(&session.directory).join("agent.sqlite3")).await.unwrap();
+    let snapshot = state.workspace_runtime(&session.directory).await.unwrap().snapshot();
+    let (message, scope) = turn(&state, &session).await;
+    let resume = |input: Value, rules: Vec<PermissionRule>, scope: CallScope| crate::tool_runtime::execute_tool_call_scoped(
+        &state, &session.id, &message, &session.directory, rules, "wait-resume", "compose", input, snapshot.clone(), scope,
+    );
+    let narrow = json!({"backgroundWait":true,"resume":id});
+    assert!(resume(json!({"resume":id}), rules.clone(), scope.clone()).await.unwrap_err().contains("checkpoint unavailable"));
+    assert!(resume(json!({"backgroundWait":true,"resume":legacy_id}), rules.clone(), scope.clone()).await.unwrap_err().contains("unavailable"));
+    assert!(resume(narrow.clone(), rules.clone(), CallScope::default()).await.unwrap_err().contains("active interactive"));
+    let mut reordered = rules.clone();
+    reordered.swap(1, 2);
+    assert!(resume(narrow.clone(), reordered, scope.clone()).await.unwrap_err().contains("authority changed"));
+    let mut other_model = scope.clone();
+    other_model.interactive_model.as_mut().unwrap().connection_id = Some("different".into());
+    assert!(resume(narrow.clone(), rules.clone(), other_model).await.unwrap_err().contains("authority changed"));
+    let router = app(state.clone());
+    let checkpoints = format!("/v2/sessions/{}/compose-checkpoints", session.id);
+    let listed: Vec<String> = response_json(router.clone().oneshot(request(Method::GET, &checkpoints, None)).await.unwrap()).await;
+    assert!(listed.iter().any(|entry| entry == id));
+
+    let resumed = resume(narrow.clone(), rules.clone(), scope.clone()).await.unwrap();
+    let resumed = outcome(&router, &serde_json::from_str(&resumed.output).unwrap()).await;
+    assert_eq!(resumed["status"], "completed", "{resumed}");
+    let output: Value = serde_json::from_str(resumed["result"]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(output["value"]["operationId"], operation);
+    assert_eq!(output["value"]["deadlineMs"].as_f64(), Some(deadline as f64));
+    assert!(resume(narrow, rules, scope).await.unwrap_err().contains("already claimed"));
+    let listed: Vec<String> = response_json(router.oneshot(request(Method::GET, &checkpoints, None)).await.unwrap()).await;
+    assert_eq!(listed, vec![legacy_id.to_owned()]);
 }

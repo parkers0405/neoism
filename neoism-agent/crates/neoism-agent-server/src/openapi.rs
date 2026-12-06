@@ -2302,6 +2302,122 @@ fn apply_authoritative_contract(document: &mut Value) {
             ),
         ),
     );
+    add(
+        "/v2/sessions/{session_id}/compose-checkpoints/{checkpoint_id}",
+        "delete",
+        op(
+            "v2.sessions.compose.discardCheckpoint",
+            "sessions",
+            json!([session_id(), p("checkpoint_id", "path", true, json!({ "type": "string", "pattern": "^[0-9a-f]{32}$" }))]),
+            None,
+            empty("204", "Discarded a checkpoint in the current session workspace without resuming it. Returns 404 if the checkpoint is unavailable or already claimed."),
+        ),
+    );
+    add(
+        "/v2/sessions/{session_id}/compose-checkpoints",
+        "get",
+        op(
+            "v2.sessions.compose.listCheckpoints",
+            "sessions",
+            json!([session_id(), p("details", "query", false, json!({"type":"boolean","default":false}))]),
+            None,
+            success("200", "Saved checkpoint IDs in the current session workspace. With details=true, includes each checkpoint's stored mode. This does not authorize resume or read or claim snapshots.", json!({
+                "type": "array", "maxItems": 4, "items": {"oneOf": [
+                    {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                    {"type": "object", "additionalProperties": false, "required": ["checkpointId", "mode"], "properties": {
+                        "checkpointId": {"type":"string", "pattern":"^[0-9a-f]{32}$"},
+                         "mode": {"enum":["foreground", "backgroundWait", "backgroundSession", "saveOnly"]}
+                    }}
+                ]}
+            })),
+        ),
+    );
+    let mut compose_jobs = success(
+        "200",
+        "Jobs retained for the owning local interactive session, newest first, under the same control scope as job detail. Returns an empty array if no jobs are retained. Does not return results, errors, or checkpoint IDs.",
+        json!({
+            "type": "array", "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["jobId", "status", "startedAt"], "properties": {
+                    "jobId": {"type": "string"},
+                    "status": {"enum": ["running", "stopping", "completed", "cancelled", "error", "suspended"]},
+                    "startedAt": {"type": "integer", "description": "Unix milliseconds"},
+                    "finishedAt": {"type": "integer", "description": "Unix milliseconds; present for terminal jobs"}
+                }
+            }
+        }),
+    );
+    compose_jobs["200"]["headers"] = json!({
+        "Cache-Control": {"schema": {"type": "string", "const": "no-store"}}
+    });
+    add(
+        "/v2/sessions/{session_id}/compose-jobs",
+        "get",
+        op("v2.sessions.compose.listJobs", "sessions", json!([session_id()]), None, compose_jobs),
+    );
+    for (method, operation, description) in [
+        ("get", "v2.sessions.compose.job", "Read the status and bounded result of a local background composition. Returns 404 after expiration, eviction, restart, or loss of ownership."),
+        ("delete", "v2.sessions.compose.stopJob", "Request cooperative cancellation of a local background composition. Poll until terminal; already completed jobs are unchanged."),
+    ] {
+        add(
+            "/v2/sessions/{session_id}/compose-jobs/{job_id}",
+            method,
+            op(operation, "sessions", json!([session_id(), p("job_id", "path", true, json!({"type": "string"}))]), None,
+                success("200", description, json!({
+                    "type": "object", "required": ["jobId", "status", "startedAt"], "properties": {
+                        "jobId": {"type": "string"},
+                        "status": {"enum": ["running", "stopping", "completed", "cancelled", "error", "suspended"]},
+                        "startedAt": {"type": "integer"}, "finishedAt": {"type": "integer"},
+                         "checkpointId": {"type":"string", "pattern":"^[0-9a-f]{32}$", "description":"Present on suspended jobs even if the bounded result was omitted. Only checkpoints made in backgroundWait or backgroundSession mode support detached resume, using that same mode."},
+                        "result": {"type":["object", "null"], "required":["title","output"], "properties": {
+                            "title":{"type":"string"}, "output":{"type":"string"}, "metadata":{}
+                        }},
+                        "error": {"type":["string", "null"]}, "resultOmitted": {"type":"boolean"}
+                    }
+                }))),
+        );
+    }
+    let compose_pause_path = "/v2/sessions/{session_id}/compose/{run_id}/pause";
+    let compose_pause_params = || json!([session_id(), p("run_id", "path", true, json!({
+        "type": "string",
+        "description": "Foreground metadata.composition.runId, or the job ID in a restartable background acknowledgment's pauseUrl. Not a tool call ID or checkpoint ID."
+    }))]);
+    add(
+        compose_pause_path,
+        "post",
+        op(
+            "v2.sessions.compose.pause",
+            "sessions",
+            compose_pause_params(),
+            None,
+            empty("204", "Pause requested on a local agent server. This does not cancel or approve pending tools and does not guarantee suspension. On suspension the compose result contains a checkpointId."),
+        ),
+    );
+    add(
+        compose_pause_path,
+        "get",
+        op(
+            "v2.sessions.compose.pauseStatus",
+            "sessions",
+            compose_pause_params(),
+            None,
+            success("200", "Live pause status on a local agent server, under the same session and control scope as POST. Does not request a pause. Returns 404 once the run is no longer registered.", json!({
+                "type": "object", "additionalProperties": false, "required": ["active", "requested", "pendingTools"],
+                "properties": {
+                    "active": { "type": "boolean", "const": true },
+                    "requested": { "type": "boolean", "description": "Whether a pause request is currently armed." },
+                    "pendingTools": {
+                        "type": "array", "maxItems": 4,
+                        "description": "Running tool calls without a checkpoint representation, in call order. Empty does not imply the run can suspend immediately.",
+                        "items": {
+                            "type": "object", "additionalProperties": false, "required": ["id", "path"],
+                            "properties": { "id": { "type": "string" }, "path": { "type": "string" } }
+                        }
+                    }
+                }
+            })),
+        ),
+    );
     for (suffix, id, description) in [
         ("compact", "v2.sessions.compact", "Compaction queued"),
         ("wait", "v2.sessions.wait", "Session exists"),

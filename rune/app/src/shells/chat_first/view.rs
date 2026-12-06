@@ -186,6 +186,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(app.context.is_some(), || crate::ui::context::menu_view(app))
         .child_if(app.prompt.is_some(), || crate::ui::context::prompt_view(app))
         .child_if(app.server.progress().is_some(), || crate::servers::flow::progress_view(app))
+        .child(crate::agent::pdf::preview(app, [top, right, bottom, left]))
         .child_if(!cfg!(target_os = "ios"), || app.heartbeat.view())
         .children(crate::ui::phone_share::copy_toast(app))
 }

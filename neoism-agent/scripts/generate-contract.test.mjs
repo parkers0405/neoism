@@ -37,6 +37,7 @@ const document = {
       ],
     },
     SiblingUnion: { type: "object", properties: { id: { type: "string" } }, anyOf: [{ required: ["id"], type: "object", properties: { id: { type: "string" } } }] },
+    NullableObject: { type: ["object", "null"], required: ["title"], properties: { title: { type: "string" } } },
   } },
 };
 
@@ -50,6 +51,7 @@ assert.match(output, /path: \{ id: string; \}/);
 assert.match(output, /query\?: \{ limit\?: number; \}/);
 assert.match(output, /headers: \{ "X-Test": string; \}/);
 assert.match(output, /responses: \{ "200": string \| null; "206": Uint8Array; \}/);
+assert.match(output, /NullableObject = \{ title: string; \} \| null;/);
 assert.match(output, /"v2.events": \{"method":"GET","path":"\/v2\/events","transport":"sse"/);
 assert.match(output, /"v2.socket": \{"method":"GET","path":"\/v2\/socket","transport":"websocket"/);
 console.log("contract generator tests passed");

@@ -1,5 +1,28 @@
 use super::*;
 
+// Keep the preflight and checkpoint DELETE on the same predicate. `instr`
+// checks a literal, case-sensitive prefix (unlike LIKE, where `_` is special).
+pub(super) const FRESH_INTERACTIVE_CLAIM: &str = "SELECT 1 FROM session_run_claims
+    WHERE session_id = ? AND run_id = ? AND attempts = 0
+      AND EXISTS (SELECT 1 FROM session_runs r WHERE r.session_id = session_run_claims.session_id
+                  AND r.id = session_run_claims.run_id AND r.status = 'running')
+      AND json_type(request_json, '$.messageId') = 'text'
+      AND json_extract(request_json, '$.messageId') <> ''
+      AND instr(json_extract(request_json, '$.messageId'), ?) <> 1
+      AND COALESCE(json_type(request_json, '$.system'), 'null') IN ('null', 'text')
+      AND instr(COALESCE(json_extract(request_json, '$.system'), ''), ?) <> 1
+      AND instr(COALESCE(json_extract(request_json, '$.system'), ''), ?) <> 1";
+
+pub(super) fn fresh_interactive_claim_params(session_id: &str, run_id: &str) -> [SqlValue; 5] {
+    [
+        text(session_id),
+        text(run_id),
+        text("msg_workflow_"),
+        text(crate::session_actions::SUBTASK_COMPLETION_SYSTEM_MARKER),
+        text(crate::background_job::BACKGROUND_TASK_COMPLETION_SYSTEM_MARKER),
+    ]
+}
+
 impl AppState {
     pub(crate) async fn claim_prompt_run(
         &self,
@@ -13,6 +36,14 @@ impl AppState {
 }
 
 impl SessionStore {
+    /// Detached work may only be handed off by a fresh claimed interactive turn.
+    pub(crate) async fn fresh_interactive_prompt_claim(&self, session_id: &str, run_id: &str) -> anyhow::Result<bool> {
+        Ok(self.db.fetch_optional(
+            FRESH_INTERACTIVE_CLAIM,
+            fresh_interactive_claim_params(session_id, run_id).into(),
+        ).await?.is_some())
+    }
+
     /// Write-ahead intent for the existing prompt loop. The original request
     /// and retry budget survive replacement runs until terminal settlement.
     pub(crate) async fn claim_prompt_run(
@@ -112,9 +143,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fresh_claim_rejects_background_origins_even_with_a_matching_run_and_zero_attempts() {
+        let (store, session, request) = setup().await;
+        store.claim_prompt_run(&session, "run", &request).await.unwrap();
+        let message = request.message_id.as_ref().unwrap().as_str();
+        for (request, eligible) in [
+            (json!({"messageId": message}), true),
+            (json!({"messageId": "msg_workflow_example"}), false),
+            (json!({"messageId": "msgXworkflowYexample"}), true),
+            (json!({"messageId": message, "system": crate::session_actions::SUBTASK_COMPLETION_SYSTEM_MARKER}), false),
+            (json!({"messageId": message, "system": crate::background_job::BACKGROUND_TASK_COMPLETION_SYSTEM_MARKER}), false),
+            (json!({"messageId": ""}), false),
+            (json!({"messageId": 12}), false),
+            (json!({"messageId": message, "system": 12}), false),
+        ] {
+            store.db.execute(
+                "UPDATE session_run_claims SET request_json = ? WHERE session_id = ?",
+                vec![text(request.to_string()), text(&session)],
+            ).await.unwrap();
+            assert_eq!(store.fresh_interactive_prompt_claim(&session, "run").await.unwrap(), eligible);
+        }
+    }
+
+    #[tokio::test]
     async fn restart_claim_survives_handoff_and_shutdown_until_terminal_commit() {
         let (store, session, request) = setup().await;
         store.claim_prompt_run(&session, "old", &request).await.unwrap();
+        assert!(store.fresh_interactive_prompt_claim(&session, "old").await.unwrap());
         store.suspend_prompt_runs().await.unwrap();
         store.finish_run("old", "interrupted", None).await.unwrap();
         store.prepare_run_recovery().await.unwrap();
@@ -122,6 +177,7 @@ mod tests {
         assert!(already_saved);
         assert_eq!(saved.message_id, request.message_id);
         store.claim_prompt_run(&session, "resumed", &saved).await.unwrap();
+        assert!(!store.fresh_interactive_prompt_claim(&session, "resumed").await.unwrap());
         store.handoff_prompt_admission(&id, &session, "resumed").await.unwrap();
         // An old run's delayed cleanup cannot release its successor's claim.
         store.finish_run("old", "completed", None).await.unwrap();

@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "neoism-detached-admission-smoke"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.92"
+publish = false
+
+[[bin]]
+name = "neoism-detached-admission-smoke"
+path = "main.rs"
+test = false
+bench = false
+
+[dependencies]
+anyhow = "1"
+axum = "0.7"
+neoism-agent-core = { path = "../../../neoism-agent-core" }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "net", "rt", "time"] }
+tokio-stream = "0.1"

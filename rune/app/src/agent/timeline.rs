@@ -853,7 +853,9 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
             // The table the wheel is over shows its bar: this message's, if it is one of its own.
             let wheeled = app.table_active.as_ref().map(|(key, _)| key.as_str())
                 .filter(|key| key.starts_with(&format!("table-x:{}:{}:", app.active_tab().id, message.id))).map(str::to_owned);
-            let version = (revision, app.pal as *const _ as usize, app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits(), streaming, foot.to_bits(), wheeled, app.table_hover.clone(), diagrams);
+            let pdf_links = !streaming && super::pdf::may_have_link(&message.text);
+            let pdf_version = (pdf_links || message.attachments.iter().any(super::pdf::is_pdf)).then_some(app.attach.pdf.version);
+            let version = (revision, app.pal as *const _ as usize, app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits(), streaming, foot.to_bits(), wheeled, app.table_hover.clone(), diagrams, pdf_version);
             let tab_id = app.active_tab().id;
             let memo_key = format!("assistant:{tab_id}:{}", message.id);
             let session_id = match &app.active_tab().kind { crate::tabs::TabKind::Agent { session: Some(id) } => id.clone(), _ => String::new() };
@@ -920,6 +922,9 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
             // Images the reply carries (`render_image_strip` under the text), left-aligned.
             if let Some(strip) = super::attach::message_strip(app, &message.id, &message.attachments, timeline_width(app)) {
                 body = body.child(row().w_full().child(strip.justify_start()));
+            }
+            if pdf_links {
+                for card in super::pdf::link_cards(app, &message.id, &message.text, timeline_width(app)) { body = body.child(card); }
             }
             body.child_meta(app, message)
             }, &session_id, &format!("msg:{}", message.id), tab_id))
@@ -1013,6 +1018,7 @@ impl App {
         let url = url.trim();
         // Tests: report the link instead of opening it.
         if std::env::var_os("NEOISM_RUNE_TRACE_LINK").is_some() { eprintln!("open link (target redacted)"); return; }
+        if super::pdf::open_link(self, url) { return; }
         if crate::link_dispatch::is_external(url) {
             if let Err(error) = crate::cli::open_external(url) {
                 self.modal = Some(crate::ui::modal::Modal::notice("Could not open link", &error.to_string()));

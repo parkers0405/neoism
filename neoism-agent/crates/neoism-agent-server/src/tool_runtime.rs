@@ -13,6 +13,7 @@ use crate::error::ApiError;
 use crate::project_routes::project_info;
 use crate::session_actions::append_child_subtask_prompt;
 use crate::state::{AppState, QuestionPending};
+use crate::tool_composition::background::RestartMode;
 use crate::{
     execute_mcp_gateway, now_millis, parse_permission_required_error, permission, plugin,
     tool,
@@ -310,6 +311,7 @@ async fn execute_stateful_tool_call(
     _call_id: &str,
     directory: &str,
     permissions: &[PermissionRule],
+    base_permissions: &[PermissionRule],
     tool_name: &str,
     input: Value,
     env: BTreeMap<String, String>,
@@ -330,17 +332,31 @@ async fn execute_stateful_tool_call(
             .await
             .map(Some),
         "compose" => {
-            let code = string_arg(&input, "code")
-                .ok_or_else(|| "compose requires code".to_string())?;
+            if input.get("handoffAfterMs").is_some() {
+                return Err("compose handoffAfterMs requires the interactive provider dispatcher".into());
+            }
+            if background_restart_mode(&input)?.is_some() {
+                return Err("restartable background compose requires the interactive provider dispatcher".into());
+            }
             crate::ensure_tool_permission(permissions, "compose", "*")
                 .map_err(|error| error.to_string())?;
+            let program = match (input.get("code"), input.get("resume"), input.get("durable"), input.get("resumeValue"), input.get("input")) {
+                (Some(Value::String(code)), None, None | Some(Value::Bool(false)), None, data) =>
+                    crate::tool_composition::Program::Immediate(code, data),
+                (Some(Value::String(code)), None, Some(Value::Bool(true)), None, data) =>
+                    crate::tool_composition::Program::Durable(code, data),
+                (None, Some(Value::String(id)), None, value, None) =>
+                    crate::tool_composition::Program::Resume(id, value.unwrap_or(&Value::Null)),
+                _ => return Err("compose requires code (optionally durable) or a resume checkpoint ID".into()),
+            };
             return crate::tool_composition::run(
                 state,
                 session_id,
                 message_id,
                 directory,
                 permissions,
-                &code,
+                crate::state::composition_wait::explicitly_allowed(base_permissions),
+                program,
                 snapshot.clone(),
                 cancel,
                 progress,
@@ -1519,6 +1535,50 @@ pub(crate) async fn execute_tool_call_in_generation(
     .await
 }
 
+fn background_restart_mode(input: &Value) -> Result<Option<RestartMode>, String> {
+    let mut selected = None;
+    for mode in [RestartMode::WaitV1, RestartMode::SessionV1] {
+        if let Some(flag) = input.get(mode.argument()) {
+            if flag != &Value::Bool(true) {
+                return Err(format!("compose {} must be explicitly true", mode.argument()));
+            }
+            if selected.replace(mode).is_some() {
+                return Err("compose restart modes cannot be combined".into());
+            }
+        }
+    }
+    Ok(selected)
+}
+
+fn validate_background_restart_input(input: &Value, mode: RestartMode) -> Result<(), String> {
+    let valid = input.as_object().is_some_and(|obj| {
+        obj.keys().all(|key| key == mode.argument() || matches!(key.as_str(), "code" | "input" | "resume" | "resumeValue"))
+            && match (obj.get("code"), obj.get("resume")) {
+                (Some(Value::String(_)), None) => !obj.contains_key("resumeValue"),
+                (None, Some(Value::String(_))) => !obj.contains_key("input"),
+                _ => false,
+            }
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!("{} requires code with optional input, or resume with optional resumeValue; omit other modes", mode.argument()))
+    }
+}
+
+fn live_compose_cutoff(input: &Value) -> Result<Option<u64>, String> {
+    let Some(cutoff) = input.get("handoffAfterMs") else { return Ok(None) };
+    let cutoff = cutoff.as_u64().filter(|ms| (1..=60_000).contains(ms))
+        .ok_or("compose handoffAfterMs must be an integer from 1 to 60000")?;
+    if !input.as_object().is_some_and(|obj| {
+        obj.get("code").is_some_and(Value::is_string)
+            && obj.keys().all(|key| matches!(key.as_str(), "handoffAfterMs" | "code" | "input"))
+    }) {
+        return Err("compose handoffAfterMs requires code with optional input and cannot be combined with other modes".into());
+    }
+    Ok(Some(cutoff))
+}
+
 // Boxing this boundary makes compose -> child -> dispatcher recursion explicitly Send.
 pub(crate) fn execute_tool_call_scoped<'a>(
     state: &'a AppState,
@@ -1552,6 +1612,12 @@ pub(crate) fn execute_tool_call_scoped<'a>(
         let unattended = session
             .as_ref()
             .is_some_and(|session| session.extra.contains_key("workflowRunID"));
+        if let Some(owner) = &scope.background_owner {
+            if !scope.child {
+                return Err("background composition no longer owns this session/directory".into());
+            }
+            owner.ensure_dispatch(state, session.as_ref().ok_or("background composition session not found")?, directory, &snapshot)?;
+        }
         if tool_name == "workflow"
             && (unattended
                 || scope.child
@@ -1585,9 +1651,92 @@ pub(crate) fn execute_tool_call_scoped<'a>(
             message_id: Some(message_id.to_string()),
             call_id: Some(call_id.to_string()),
         };
+        let explicit_background = tool_name == "compose" && input["background"] == true;
+        let explicit_detached_durable = explicit_background && input["durable"] == true;
+        let restart_mode = if tool_name == "compose" { background_restart_mode(&input)? } else { None };
+        let restart_target = restart_mode.and_then(|_| input.get("resume").cloned());
+        let live_cutoff = if tool_name == "compose" { live_compose_cutoff(&input)? } else { None };
+        let live_context = if let Some(ms) = live_cutoff {
+            use crate::tool_composition::background;
+            if scope.child || !background::explicitly_allowed(&permissions) {
+                return Err("live compose requires an explicit compose_background / local_interactive allow rule".into());
+            }
+            // Unlike ordinary foreground compose, even the root cannot use an
+            // approval, auto-approval or a new permission prompt in this mode.
+            crate::ensure_tool_permission(&permissions, "compose", "*").map_err(|error| error.to_string())?;
+            let owner = background::Owner::new(state, session.as_ref().ok_or("composition session not found")?, directory)?;
+            let run = state.inner.session_coordinator.active_run(session_id.as_str()).await
+                .filter(|run| scope.interactive_run.as_deref() == Some(run.id.as_str()))
+                .ok_or("live compose requires an active interactive provider turn")?;
+            if run.cancel.load(std::sync::atomic::Ordering::SeqCst)
+                || scope.cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+                || !state.inner.store.fresh_interactive_prompt_claim(session_id.as_str(), &run.id).await.map_err(|err| err.to_string())?
+            {
+                return Err("live compose requires a fresh, uncancelled interactive turn".into());
+            }
+            snapshot.ensure_active().map_err(|err| err.to_string())?;
+            if snapshot.is_retiring() || state.is_retired() {
+                return Err("live composition runtime is retiring".into());
+            }
+            let model = scope.progress.as_ref().ok_or("live compose requires a live provider message")?.model_id().await;
+            Some((owner, run, model, std::time::Duration::from_millis(ms)))
+        } else {
+            None
+        };
+        if let Some(mode) = restart_mode {
+            validate_background_restart_input(&input, mode)?;
+        }
+        if explicit_background && (input.get("resume").is_some() || input.get("resumeValue").is_some()) {
+            return Err("background compose cannot resume a checkpoint".into());
+        }
         let mut hooked_input = input;
         plugin::tool_execute_before(&snapshot, &ctx, &mut hooked_input)
             .map_err(|error| error.to_string())?;
+        if tool_name == "compose" && live_compose_cutoff(&hooked_input)? != live_cutoff {
+            return Err("compose handoffAfterMs must be explicit and cannot be changed by a hook".into());
+        }
+        if let Some((owner, run, model, cutoff)) = live_context {
+            return crate::tool_composition::background::LiveLaunch {
+                owner, model, cutoff, message: message_id.clone(), permissions,
+                snapshot: snapshot.clone(),
+                code: hooked_input["code"].as_str().ok_or("live compose requires code")?.to_owned(),
+                input: hooked_input.get("input").cloned(),
+            }.run(state, &run, scope.cancel.as_deref(), |result| {
+                plugin::tool_execute_after(&snapshot, &ctx, result).map_err(|error| error.to_string())
+            }).await;
+        }
+        let background_code = if tool_name == "compose" {
+            if background_restart_mode(&hooked_input)? != restart_mode {
+                return Err("compose restart mode must be explicit and cannot be changed by a hook".into());
+            }
+            if let Some(mode) = restart_mode {
+                validate_background_restart_input(&hooked_input, mode)?;
+                if hooked_input.get("resume") != restart_target.as_ref() {
+                    return Err("a hook cannot change the restartable background resume target".into());
+                }
+                hooked_input.get("code").and_then(Value::as_str)
+            } else {
+                match hooked_input.get("background") {
+                    Some(Value::Bool(true)) if explicit_background => {
+                        if hooked_input.get("resume").is_some() || hooked_input.get("resumeValue").is_some() {
+                            return Err("background compose cannot resume a checkpoint".into());
+                        }
+                        if !matches!(hooked_input.get("durable"), None | Some(Value::Bool(_)))
+                            || (hooked_input["durable"] == true) != explicit_detached_durable
+                        {
+                            return Err("background compose durable mode must be explicit and cannot be changed by a hook".into());
+                        }
+                        Some(hooked_input.get("code").and_then(Value::as_str)
+                            .ok_or_else(|| "background compose requires code".to_string())?)
+                    }
+                    None if !explicit_background => None,
+                    Some(Value::Bool(false)) if !explicit_background && hooked_input.get("resume").is_none() => None,
+                    _ => return Err("compose background must be an explicit boolean and cannot be changed by a hook".into()),
+                }
+            }
+        } else {
+            None
+        };
         if let Some((validator, mcp_path)) = &scope.validation {
             let child_input = if let Some(path) = mcp_path {
                 if hooked_input["action"] != "call" || hooked_input["tool"] != *path {
@@ -1620,15 +1769,37 @@ pub(crate) fn execute_tool_call_scoped<'a>(
             )
             .map_err(|error| error.to_string())?;
         }
-        let session_cancel = state
-            .inner
-            .session_coordinator
-            .active_run(session_id.as_str())
-            .await
-            .map(|run| run.cancel);
+        // Detached leaves must not bind to either the originating turn or a
+        // newer turn in this session. Their interpreter owns cancellation.
+        let active_run = if scope.background_owner.is_none() {
+            state.inner.session_coordinator.active_run(session_id.as_str()).await
+        } else {
+            None
+        };
+        let background_context = if restart_mode.is_some() || background_code.is_some() {
+            use crate::tool_composition::background;
+            if scope.child || !background::explicitly_allowed(&permissions) {
+                return Err("background compose requires an explicit compose_background / local_interactive allow rule".into());
+            }
+            let run = active_run.as_ref().filter(|run| scope.interactive_run.as_deref() == Some(run.id.as_str()))
+                .ok_or_else(|| "background compose requires an active interactive provider turn".to_string())?;
+            let session = session.as_ref().ok_or_else(|| "composition session not found".to_string())?;
+            let owner = background::Owner::new(state, session, directory)?;
+            if !state.inner.store.fresh_interactive_prompt_claim(session_id.as_str(), &run.id).await.map_err(|err| err.to_string())? {
+                return Err("background compose cannot be started by a recovered or automated turn".into());
+            }
+            let progress = scope.progress.as_ref().ok_or_else(|| "background compose requires a live provider message".to_string())?;
+            let authority = if let Some(mode) = restart_mode {
+                let model = scope.interactive_model.as_ref().ok_or("restartable background compose requires a resolved interactive model")?;
+                Some(background::WaitAuthority::new(mode, session, &permissions, model)?)
+            } else { None };
+            Some((owner, progress.model_id().await, authority))
+        } else {
+            None
+        };
         let cancel_bridge = crate::tool_composition::CancellationBridge::new(
             scope.cancel.clone(),
-            session_cancel,
+            active_run.as_ref().map(|run| run.cancel.clone()),
         );
         let cancel = cancel_bridge.flag();
         for _ in 0..4 {
@@ -1639,49 +1810,82 @@ pub(crate) fn execute_tool_call_scoped<'a>(
                 return Err("tool call aborted".into());
             }
             let mut effective = permissions.clone();
-            effective.extend(
-                state
-                    .inner
-                    .permission_approvals
-                    .read()
-                    .await
-                    .get(&approval_scope)
-                    .cloned()
-                    .unwrap_or_default(),
-            );
+            // A detached run has only the turn's base authority. It cannot
+            // pick up session approvals or request a new grant after handoff.
+            if scope.background_owner.is_none() {
+                effective.extend(
+                    state.inner.permission_approvals.read().await.get(&approval_scope)
+                        .cloned().unwrap_or_default(),
+                );
+            }
             effective.extend(one_time_rules.clone());
-            let execution = match execute_stateful_tool_call(
-                state,
-                session_id,
-                message_id,
-                call_id,
-                directory,
-                &effective,
-                tool_name,
-                hooked_input.clone(),
-                env.clone(),
-                cancel.clone(),
-                &snapshot,
-                scope.progress.clone(),
-            )
-            .await
+            let execution = if let (Some((owner, model, authority)), Some(run)) =
+                (&background_context, &active_run)
             {
-                Ok(Some(result)) => Ok(result),
-                Ok(None) => {
-                    execute_tool_call_with_env_and_cancel(
-                        state,
-                        Some(session_id),
-                        directory,
-                        effective,
-                        tool_name,
-                        hooked_input.clone(),
-                        env.clone(),
-                        cancel.clone(),
-                        &snapshot,
-                    )
-                    .await
+                match crate::ensure_tool_permission(&effective, "compose", "*") {
+                    Ok(()) => {
+                        use crate::tool_composition::background::Work;
+                        let work = if let Some(id) = restart_target.as_ref().and_then(Value::as_str) {
+                            Work::ResumeWait { id: id.to_owned(),
+                                value: hooked_input.get("resumeValue").cloned().unwrap_or(Value::Null),
+                                authority: authority.clone().ok_or("restartable background authority is missing")?,
+                            }
+                        } else {
+                            Work::Start { code: background_code.ok_or("background compose requires code")?.to_owned(),
+                                input: hooked_input.get("input").cloned(), durable: explicit_detached_durable || restart_mode.is_some(),
+                                wait: authority.clone(),
+                            }
+                        };
+                        return crate::tool_composition::background::Launch {
+                            owner: owner.clone(),
+                            message: message_id.clone(),
+                            model: model.clone(),
+                            permissions,
+                            snapshot: snapshot.clone(),
+                            work,
+                        }
+                        .start(state, &run.id, &run.cancel, |ack| {
+                            plugin::tool_execute_after(&snapshot, &ctx, ack)
+                                .map_err(|err| err.to_string())
+                        }).await;
+                    }
+                    Err(error) => Err(error.to_string()),
                 }
-                Err(error) => Err(error),
+            } else {
+                match execute_stateful_tool_call(
+                    state,
+                    session_id,
+                    message_id,
+                    call_id,
+                    directory,
+                    &effective,
+                    &permissions,
+                    tool_name,
+                    hooked_input.clone(),
+                    env.clone(),
+                    cancel.clone(),
+                    &snapshot,
+                    scope.progress.clone(),
+                )
+                .await
+                {
+                    Ok(Some(result)) => Ok(result),
+                    Ok(None) => {
+                        execute_tool_call_with_env_and_cancel(
+                            state,
+                            Some(session_id),
+                            directory,
+                            effective,
+                            tool_name,
+                            hooked_input.clone(),
+                            env.clone(),
+                            cancel.clone(),
+                            &snapshot,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                }
             };
             match execution {
                 Ok(mut result) => {
@@ -1735,7 +1939,7 @@ pub(crate) fn execute_tool_call_scoped<'a>(
                         );
                         return Err(error);
                     };
-                    if unattended {
+                    if unattended || scope.background_owner.is_some() {
                         return Err(crate::permission_runtime::permission_denied(
                             permission,
                             patterns.first().cloned().unwrap_or_else(|| "*".to_string()),
@@ -1782,7 +1986,7 @@ pub(crate) fn execute_tool_call_scoped<'a>(
     })
 }
 
-async fn apply_central_metadata_bounds(
+pub(crate) async fn apply_central_metadata_bounds(
     state: &AppState,
     session: &neoism_agent_core::SessionInfo,
     result: &mut tool::ToolExecutionResult,
@@ -1845,7 +2049,7 @@ fn truncate_direct_tool_result(
     Ok(result)
 }
 
-fn apply_central_output_truncation(
+pub(crate) fn apply_central_output_truncation(
     result: &mut tool::ToolExecutionResult,
 ) -> Result<(), String> {
     // User shell output is already bounded by local_process (1 MiB/stream).

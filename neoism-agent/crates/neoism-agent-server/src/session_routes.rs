@@ -614,6 +614,7 @@ pub(crate) async fn session_delete(
     if !state.inner.store.delete_session(&session_id).await? {
         return Err(ApiError::not_found("Session not found"));
     }
+    state.inner.composition_background.cancel_session(&session_id);
     state.inner.statuses.write().await.remove(&session_id);
     if let Some(session) = deleted_session.as_ref() {
         let runtime = neoism_agent_plugin_api::RuntimeScope::Session {

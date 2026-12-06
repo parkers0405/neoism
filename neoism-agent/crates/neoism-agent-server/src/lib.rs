@@ -1,5 +1,10 @@
 #![recursion_limit = "512"]
 
+#[cfg(feature = "reviewed-store-smoke")]
+pub use tool_composition::run_reviewed_store_smoke;
+#[cfg(feature = "reviewed-local")]
+pub use tool_composition::{local_reviewed_intent, LocalIntentCommand, LocalIntentOutcome};
+
 #[cfg(test)]
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;

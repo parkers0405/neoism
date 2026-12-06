@@ -6,12 +6,30 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "=0.22.1"
+chrono = { version = "=0.4.45", default-features = false }
+chrono-tz = { version = "=0.10.4", default-features = false }
+icu_calendar = "=2.4.0"
+icu_datetime = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
+icu_time = "=2.4.0"
+fixed_decimal = "=0.7.3"
+icu_decimal = "=2.4.0"
+writeable = "=0.6.4"
+icu_collator = "=2.4.0"
+icu_locale_core = "=2.4.0"
+num-bigint = "=0.4.6"
+num-traits = "=0.2.19"
 oxc_allocator = "=0.95.0"
 oxc_ast = "=0.95.0"
 oxc_parser = { version = "=0.95.0", default-features = false }
+oxc_regular_expression = "=0.95.0"
 oxc_span = "=0.95.0"
 oxc_syntax = "=0.95.0"
-serde.workspace = true
-serde_json.workspace = true
+regex-automata = { version = "0.4.14", default-features = false, features = ["std", "syntax", "nfa-pikevm", "unicode"] }
+serde = { workspace = true, features = ["rc"] }
+serde_json = { workspace = true, features = ["raw_value"] }
 futures.workspace = true
 tokio.workspace = true
+unicode-normalization = "=0.1.25"
+url = "=2.5.8"
+uuid.workspace = true

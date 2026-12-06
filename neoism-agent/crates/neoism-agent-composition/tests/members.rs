@@ -140,7 +140,7 @@ async fn caught_error_text_keeps_json_origin_and_primitive_coercion() {
     assert_eq!(host.calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         value(run("try{throw 'x';}catch(e){console.log(e);return String(e);}").await),
-        json!("throw: x")
+        json!("x")
     );
 }
 #[tokio::test]
@@ -149,13 +149,13 @@ async fn static_unsupported_members_fail_before_any_tools() {
         "'x'.noSuchMethod();",
         "[].noSuchMethod();",
         "JSON.noSuchMethod();",
-        "Math.random();",
+        "Math.noSuchMethod();",
         "Object.create({});",
-        "String.raw('x');",
-        "Number.isNaN(0);",
+        "String.noSuchMethod('x');",
+        "Number.noSuchMethod(0);",
         "const s='x';s.noSuchMethod();",
         "let s='x';s.noSuchMethod();",
-        "const a=[];a.pop();",
+        "const a=[];a.noSuchMethod();",
         "const j=JSON;j.noSuchMethod();",
         "'x'.length();",
     ] {

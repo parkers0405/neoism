@@ -871,6 +871,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "calendrical_calculations"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5abbd6eeda6885048d357edc66748eea6e0268e3dd11f326fff5bd248d779c26"
+dependencies = [
+ "core_maths",
+ "displaydoc",
+]
+
+[[package]]
 name = "cast"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1142,7 +1152,7 @@ checksum = "9885fa71e26b8ab7855e2ec7cae6e9b380edff76cd052e07c683a0319d51b3a2"
 
 [[package]]
 name = "corcovado"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "bytes",
  "cfg-if 0.1.10",
@@ -1270,6 +1280,15 @@ dependencies = [
  "core-graphics 0.24.0",
  "foreign-types",
  "libc",
+]
+
+[[package]]
+name = "core_maths"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77745e017f5edba1a9c1d854f6f3a52dac8a12dd5af5d2f54aecf61e43d80d30"
+dependencies = [
+ "libm",
 ]
 
 [[package]]
@@ -2127,6 +2146,17 @@ name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
+
+[[package]]
+name = "fixed_decimal"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2214fb00f669ee96bee5bb29dfb1ddabe058b2bc426817efc79afa03c9bc55ae"
+dependencies = [
+ "displaydoc",
+ "smallvec",
+ "writeable",
+]
 
 [[package]]
 name = "flate2"
@@ -3006,6 +3036,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "icu_calendar"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a68ffb801cc7acb8dcae62da7c692c47934698d2dd4f479ddee1eb442763dea1"
+dependencies = [
+ "calendrical_calculations",
+ "displaydoc",
+ "icu_calendar_data",
+ "icu_locale_core",
+ "icu_locale_fallback",
+ "icu_provider",
+ "ixdtf",
+ "tinystr",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_calendar_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "514da54e79efa36b5976232d5b3d1d8ee1b47b19ab658f1b1ebe39221696c2d8"
+
+[[package]]
 name = "icu_collator"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3041,6 +3094,58 @@ dependencies = [
  "zerofrom",
  "zerovec",
 ]
+
+[[package]]
+name = "icu_datetime"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c338aa7ebff734470e216a4196fa84b123a366cc786c445741b6f5647412c3c"
+dependencies = [
+ "displaydoc",
+ "fixed_decimal",
+ "icu_calendar",
+ "icu_datetime_data",
+ "icu_decimal",
+ "icu_locale_core",
+ "icu_locale_fallback",
+ "icu_pattern",
+ "icu_plurals",
+ "icu_provider",
+ "icu_time",
+ "potential_utf",
+ "tinystr",
+ "writeable",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_datetime_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bddb757c2df1635453c4e8cb2d4ba7ad026e904893f29699315826c0951bbd9"
+
+[[package]]
+name = "icu_decimal"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1150ad5e272740670464934ee76facda43ef2e11f85c27b7ba76ccb33edf2d05"
+dependencies = [
+ "displaydoc",
+ "fixed_decimal",
+ "icu_decimal_data",
+ "icu_locale_core",
+ "icu_locale_fallback",
+ "icu_plurals",
+ "icu_provider",
+ "writeable",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_decimal_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5595ab78370d48abd24a062f3db115d5108dd0b65634352036cae532aebb0df8"
 
 [[package]]
 name = "icu_locale"
@@ -3121,6 +3226,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc"
 
 [[package]]
+name = "icu_pattern"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc43ce0e76ee8cb0482dc6e2dbb9b76278e8038f45daabf2a2877577e2ceb18f"
+dependencies = [
+ "displaydoc",
+ "either",
+ "serde",
+ "writeable",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_plurals"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ef046647b445acf95ce0f8083fa292467d3df649959fa9a20f3f8abfd957c5d"
+dependencies = [
+ "fixed_decimal",
+ "icu_locale_fallback",
+ "icu_plurals_data",
+ "icu_provider",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_plurals_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d43ff7df2c1a1d41588a6ddcba354d513d4a3e10eec22c06fe56d13c12a848ea"
+
+[[package]]
 name = "icu_properties"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3180,6 +3317,31 @@ name = "icu_segmenter_data"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "913a7d294ad056474749152107309fdee3ec17d2482d1ab70fdc61a81c64b9a3"
+
+[[package]]
+name = "icu_time"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17d45ee651f21433b1c6352311f2ad9b5253c26be0e25d9a0869cb8247b8cfde"
+dependencies = [
+ "calendrical_calculations",
+ "displaydoc",
+ "icu_calendar",
+ "icu_locale_core",
+ "icu_provider",
+ "icu_time_data",
+ "ixdtf",
+ "serde",
+ "writeable",
+ "zerotrie",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_time_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6d7d711f44237fa9300406ab6e521148594056862343370b5df265a0d15c088"
 
 [[package]]
 name = "id-arena"
@@ -3424,6 +3586,12 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+
+[[package]]
+name = "ixdtf"
+version = "0.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
 
 [[package]]
 name = "jobserver"
@@ -4230,11 +4398,11 @@ checksum = "7a2f6120a8da26bea3587731072111062c5d8c51ca3a3a75a716bd8b735d5882"
 
 [[package]]
 name = "neoism"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 
 [[package]]
 name = "neoism-agent"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4258,7 +4426,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-agent-builtins"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4284,22 +4452,40 @@ dependencies = [
 
 [[package]]
 name = "neoism-agent-composition"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
+ "fixed_decimal",
  "futures",
+ "icu_calendar",
+ "icu_collator",
+ "icu_datetime",
+ "icu_decimal",
+ "icu_locale_core",
+ "icu_time",
+ "num-bigint",
+ "num-traits",
  "oxc_allocator",
  "oxc_ast",
  "oxc_parser",
+ "oxc_regular_expression",
  "oxc_span",
  "oxc_syntax",
+ "regex-automata",
  "serde",
  "serde_json",
  "tokio",
+ "unicode-normalization",
+ "url",
+ "uuid",
+ "writeable",
 ]
 
 [[package]]
 name = "neoism-agent-core"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "getrandom 0.2.17",
  "rand 0.8.5",
@@ -4310,7 +4496,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-agent-neoism-adapter"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "neoism-agent-service-api",
  "neoism-agent-workspace-search-fff",
@@ -4325,7 +4511,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-agent-node"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "axum",
  "futures",
@@ -4340,7 +4526,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-agent-plugin-api"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "futures-core",
  "neoism-agent-core",
@@ -4354,7 +4540,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-agent-server"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4413,7 +4599,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-agent-service-api"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
@@ -4434,7 +4620,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-agent-workspace-search-fff"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -4451,7 +4637,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-backend"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "dirs 6.0.0",
  "libc",
@@ -4471,7 +4657,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-cloud-host"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4493,7 +4679,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-cloud-runtime"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4509,7 +4695,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-customization"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -4518,7 +4704,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-extensions"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "bzip2",
  "dirs 5.0.1",
@@ -4540,7 +4726,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-grapheme-width"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "phf 0.13.1",
  "ucd-trie",
@@ -4548,7 +4734,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-neoworld"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "anyhow",
  "neoism-neoworld-core",
@@ -4560,11 +4746,11 @@ dependencies = [
 
 [[package]]
 name = "neoism-neoworld-core"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 
 [[package]]
 name = "neoism-paint"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "approx",
  "bytemuck",
@@ -4603,7 +4789,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-product-docs"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "serde_json",
  "sha2",
@@ -4611,7 +4797,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-protocol"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -4622,7 +4808,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-remarkable"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "neoism-sync",
  "neoism-ui",
@@ -4631,14 +4817,14 @@ dependencies = [
 
 [[package]]
 name = "neoism-rm-agent"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "neoism-sync",
 ]
 
 [[package]]
 name = "neoism-sync"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "loro",
  "mdns-sd",
@@ -4649,7 +4835,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-terminal-pty"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "base64 0.22.1",
  "corcovado",
@@ -4662,7 +4848,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-terminal-types"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "bitflags 2.13.2",
  "serde",
@@ -4671,7 +4857,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-ui"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -4733,7 +4919,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-update-helper"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "dirs 6.0.0",
  "futures",
@@ -4749,7 +4935,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-workspace-daemon"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -4809,7 +4995,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-workspace-index"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "dirs 6.0.0",
  "dunce",
@@ -4826,7 +5012,7 @@ dependencies = [
 
 [[package]]
 name = "neoui"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "taffy",
  "unicode-segmentation",
@@ -7716,7 +7902,7 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "teletypewriter"
-version = "0.7.179-nightly.chat-first.20261205.5"
+version = "0.7.179-nightly.chat-first.20261205.6"
 dependencies = [
  "corcovado",
  "dirs 6.0.0",
@@ -9906,6 +10092,9 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+dependencies = [
+ "either",
+]
 
 [[package]]
 name = "wyhash"

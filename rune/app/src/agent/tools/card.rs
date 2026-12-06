@@ -102,11 +102,21 @@ fn header(cx: &Cx, m: &HistoryMessage, spec: Header) -> El {
     let available = (w - cx.pt(66.0) - status_w - disclosure_w).max(0.0);
     let show_counts = !counts.is_empty() && available >= counts_w + cx.pt(36.0);
     let title_avail = available - if show_counts { counts_w } else { 0.0 };
-    let title = header_title(m);
-    let title = cx.text(title, 14.0).fit(title_avail).color(cx.color(p.dim));
-    let title_w = title.width();
     let text_x = cx.pt(42.0);
-    row = row.child(title.at(text_x, cx.pt(2.0)));
+    let title_w = if m.tool == "compose" {
+        use crate::agent::activity::{SCRIPT_LABEL, ScriptLetters};
+        let size = cx.pt(11.0);
+        let width = title_avail.min(size * SCRIPT_LABEL.len() as f32);
+        let live = (super::is_running(&m.status) && std::env::var("NEOISM_REDUCED_MOTION").as_deref() != Ok("1"))
+            .then(|| cx.app.tools.script_letters.get_or_init(|| ScriptLetters::new(p)));
+        row = row.child(ScriptLetters::view(p, size, width, live).absolute(text_x, cx.pt(5.0)));
+        width
+    } else {
+        let title = cx.text(header_title(m), 14.0).fit(title_avail).color(cx.color(p.dim));
+        let width = title.width();
+        row = row.child(title.at(text_x, cx.pt(2.0)));
+        width
+    };
     if show_counts {
         let mut x = text_x + title_w + cx.pt(12.0);
         for (label, color) in counts {

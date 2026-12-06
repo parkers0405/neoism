@@ -178,6 +178,28 @@ pub(crate) fn app_with_cors(state: AppState, allowed_origins: &[String]) -> Rout
             post(v2_prompt_async),
         )
         .route("/v2/sessions/:session_id/abort", post(session_abort))
+        .route(
+            "/v2/sessions/:session_id/compose-checkpoints",
+            get(crate::session_prompt_routes::session_compose_checkpoint_list),
+        )
+        .route(
+            "/v2/sessions/:session_id/compose-checkpoints/:checkpoint_id",
+            delete(crate::session_prompt_routes::session_compose_checkpoint_discard),
+        )
+        .route(
+            "/v2/sessions/:session_id/compose/:run_id/pause",
+            post(crate::session_prompt_routes::session_compose_pause)
+                .get(crate::session_prompt_routes::session_compose_pause_status),
+        )
+        .route(
+            "/v2/sessions/:session_id/compose-jobs",
+            get(crate::tool_composition::background::list),
+        )
+        .route(
+            "/v2/sessions/:session_id/compose-jobs/:job_id",
+            get(crate::tool_composition::background::status)
+                .delete(crate::tool_composition::background::stop),
+        )
         .route("/v2/sessions/:session_id/compact", post(v2_compact))
         .route("/v2/sessions/:session_id/wait", post(v2_wait))
         .route("/v2/sessions/:session_id/context", get(v2_context))
@@ -1310,7 +1332,7 @@ async fn authenticate_request(
                 _ => {}
             }
         }
-        if authorized_session && mutation_requires_session_control(&request) {
+        if authorized_session && requires_session_control(&request) {
             if let Some(session_id) = owned_session.as_deref() {
                 match state
                     .inner
@@ -1554,14 +1576,23 @@ mod system_metadata_tests {
     }
 }
 
-fn mutation_requires_session_control(request: &Request<Body>) -> bool {
-    if matches!(
-        *request.method(),
-        Method::GET | Method::HEAD | Method::OPTIONS
-    ) {
+fn requires_session_control(request: &Request<Body>) -> bool {
+    let path = request.uri().path();
+    if matches!(*request.method(), Method::GET | Method::HEAD) {
+        // Composition status/results use the same control lease as pause/stop.
+        return path.strip_prefix("/v2/sessions/").is_some_and(|rest| {
+            let mut parts = rest.split('/');
+            matches!(rest.split_once('/'), Some((session, "compose-checkpoints" | "compose-jobs")) if !session.is_empty()) || matches!(
+                (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()),
+                (Some(session), Some("compose"), Some(run), Some("pause"), None)
+                | (Some(session), Some("compose-jobs"), Some(run), None, None)
+                    if !session.is_empty() && !run.is_empty()
+            )
+        });
+    }
+    if *request.method() == Method::OPTIONS {
         return false;
     }
-    let path = request.uri().path();
     !path.ends_with("/control")
         && (path.contains("/sessions/")
             || path.starts_with("/session/")
@@ -1742,7 +1773,7 @@ fn request_session_id(uri: &axum::http::Uri) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
-fn session_id_from_path(path: &str) -> Option<&str> {
+pub(crate) fn session_id_from_path(path: &str) -> Option<&str> {
     // Plugin routes (/v2/plugins/...) are excluded on purpose: their session
     // scope is resolved via `find_scoped_plugin_session`, which validates the
     // segment against a RouteScope::Session descriptor instead of guessing
@@ -1898,6 +1929,34 @@ mod hosted_plugin_authorization_tests {
     fn session_projects_discovery_authorizes_each_root_not_a_request_directory() {
         assert!(!requires_directory_scope("/v2/session-projects"));
         assert_eq!(session_id_from_path("/v2/session-projects"), None);
+    }
+
+    #[test]
+    fn compose_pause_reads_share_the_post_control_gate() {
+        let path = "/v2/sessions/ses_123/compose/tool_123/pause";
+        assert_eq!(session_id_from_path(path), Some("ses_123"));
+        for method in [Method::POST, Method::GET, Method::HEAD] {
+            let request = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
+            assert!(requires_session_control(&request));
+        }
+        let request = Request::get("/v2/sessions/ses_123/runtime").body(Body::empty()).unwrap();
+        assert!(!requires_session_control(&request));
+    }
+
+    #[test]
+    fn compose_job_reads_share_the_stop_control_gate() {
+        let path = "/v2/sessions/ses_123/compose-jobs/tool_123";
+        assert_eq!(session_id_from_path(path), Some("ses_123"));
+        for method in [Method::DELETE, Method::GET, Method::HEAD] {
+            let request = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
+            assert!(requires_session_control(&request));
+        }
+        let collection = "/v2/sessions/ses_123/compose-jobs";
+        assert_eq!(session_id_from_path(collection), Some("ses_123"));
+        for method in [Method::GET, Method::HEAD] {
+            let request = Request::builder().method(method).uri(collection).body(Body::empty()).unwrap();
+            assert!(requires_session_control(&request));
+        }
     }
 
     #[test]

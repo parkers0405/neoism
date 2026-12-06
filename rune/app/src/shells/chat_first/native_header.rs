@@ -58,7 +58,7 @@ pub(super) fn poll(app: &mut App) -> bool {
 fn native_header_visible(app: &App) -> bool {
     app.settings.is_none() && !app.mobile_pairing.gate && !app.mobile_pairing.adding
         // Keep Rune's overlay drawing order and let its scrims receive the first tap.
-        && app.modal.is_none() && app.attach.preview.is_none() && app.picker.is_none()
+        && app.modal.is_none() && app.attach.preview.is_none() && !app.attach.pdf.is_open() && app.picker.is_none()
         && app.browser.is_none() && app.form.is_none() && app.prompt.is_none()
         && app.project_add.is_none() && app.project_menu.is_none() && app.context.is_none()
         && app.composer.picker.is_none() && !app.mobile_composer_menu && !app.has_prompt()

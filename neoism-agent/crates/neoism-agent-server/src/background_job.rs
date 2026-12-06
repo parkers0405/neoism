@@ -23,7 +23,7 @@ use crate::state::AppState;
 use crate::tool::{self, process, shell_scan};
 use crate::{ensure_tool_permission, now_millis};
 
-const BACKGROUND_TASK_COMPLETION_SYSTEM_MARKER: &str =
+pub(crate) const BACKGROUND_TASK_COMPLETION_SYSTEM_MARKER: &str =
     "Agent runtime notification: background shell task completion.";
 const DEFAULT_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 const DEFAULT_OUTPUT_LIMIT_BYTES: usize = 256 * 1024;
@@ -112,6 +112,7 @@ pub(crate) async fn running_jobs_for_family(
                     }),
             );
         }
+        jobs.extend(state.inner.composition_background.running_for_family(state, family).await);
         let after = state.inner.background_jobs_revision.load(Ordering::Acquire);
         if before != after {
             continue;
@@ -591,7 +592,7 @@ async fn finish_background_job(
     publish_background_job_completion(state, &job).await;
 }
 
-async fn publish_background_jobs_updated(state: &AppState, session_id: &str) {
+pub(crate) async fn publish_background_jobs_updated(state: &AppState, session_id: &str) {
     let root_id = match state.inner.store.get_session(session_id).await {
         Ok(Some(session)) => {
             crate::execution_activity::root_session_id(state, &session).await

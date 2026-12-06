@@ -43,6 +43,10 @@ pub struct SavedWorkspace {
     /// Unsaved editor text by workspace-relative path.
     #[serde(default)]
     pub unsaved: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_view: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    chat_drafts: Vec<SavedTab>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -116,7 +120,7 @@ fn lock_file(path: &Path) -> std::io::Result<File> {
 
 impl Saved {
     fn has_unsaved_work(&self) -> bool {
-        self.workspaces.iter().any(|w| !w.unsaved.is_empty() || w.tabs.iter().any(|tab| match tab {
+        self.workspaces.iter().any(|w| !w.unsaved.is_empty() || w.tabs.iter().chain(&w.chat_drafts).any(|tab| match tab {
             SavedTab::Home { draft } | SavedTab::Terminal { draft } | SavedTab::Agent { draft, .. } => !draft.is_empty(),
             _ => false,
         }))
@@ -187,8 +191,8 @@ pub struct Writer {
 }
 
 /// Capture one workspace from its parts (the active one lives on `App`, the rest in parked state).
-pub fn capture_workspace(name: &str, cwd: &str, tabs: &[Tab], active: usize, layout: &Layout,
-    sidebar: Option<Sidebar>, unsaved: BTreeMap<String, String>) -> SavedWorkspace {
+pub(crate) fn capture_workspace(name: &str, cwd: &str, tabs: &[Tab], active: usize, layout: &Layout,
+    sidebar: Option<Sidebar>, unsaved: BTreeMap<String, String>, navigation: &crate::tabs::ChatNavigation) -> SavedWorkspace {
     let index_of = |id: u64| tabs.iter().position(|t| t.id == id);
     fn node(n: &Node, focus: u64, index_of: &dyn Fn(u64) -> Option<usize>) -> SavedNode {
         match n {
@@ -205,15 +209,10 @@ pub fn capture_workspace(name: &str, cwd: &str, tabs: &[Tab], active: usize, lay
         }
     }
     let tabs_saved = tabs.iter().map(|t| {
-        let draft = t.draft.text.clone();
         match &t.kind {
-            TabKind::Home => SavedTab::Home { draft },
-            TabKind::Terminal => SavedTab::Terminal { draft },
-            TabKind::Agent { session } => SavedTab::Agent {
-                session: session.clone(), draft,
-                pills: t.draft.pills().filter(|(_, id)| id.starts_with("paste:") || id.starts_with("skill:"))
-                    .map(|(r, id)| SavedPill { start: r.start, end: r.end, id: id.into(), payload: t.pastes.get(id).cloned() }).collect(),
-            },
+            TabKind::Home => SavedTab::Home { draft: t.draft.text.clone() },
+            TabKind::Terminal => SavedTab::Terminal { draft: t.draft.text.clone() },
+            TabKind::Agent { session } => save_chat_draft(session.clone(), &t.draft, &t.pastes),
             TabKind::Editor { path } | TabKind::Image { path } => SavedTab::Editor { path: path.clone() },
             TabKind::Database { path } => SavedTab::Database { path: path.clone() },
             TabKind::GitDiff => SavedTab::GitDiff,
@@ -221,7 +220,21 @@ pub fn capture_workspace(name: &str, cwd: &str, tabs: &[Tab], active: usize, lay
     }).collect();
     let sidebar = sidebar.map(|s| match s { Sidebar::Conversations => "conversations", Sidebar::Files => "files", Sidebar::Notes => "notes" }.to_owned());
     SavedWorkspace { name: name.to_owned(), cwd: cwd.to_owned(), tabs: tabs_saved, layout: node(&layout.root, layout.focus, &index_of),
-        active: active.min(tabs.len().saturating_sub(1)), sidebar, unsaved }
+        active: active.min(tabs.len().saturating_sub(1)), sidebar, unsaved,
+        history_view: navigation.view.and_then(index_of),
+        chat_drafts: navigation.drafts.iter().filter(|(_, draft)| !draft.edit.text.is_empty())
+            .map(|(session, draft)| save_chat_draft(session.clone(), &draft.edit, &draft.pastes)).collect() }
+}
+
+fn save_chat_draft(session: Option<String>, edit: &rune::TextEdit, pastes: &std::collections::HashMap<String, String>) -> SavedTab {
+    SavedTab::Agent { session, draft: edit.text.clone(),
+        pills: edit.pills().filter(|(_, id)| id.starts_with("paste:") || id.starts_with("skill:"))
+            .map(|(r, id)| SavedPill { start: r.start, end: r.end, id: id.into(), payload: pastes.get(id).cloned() }).collect() }
+}
+
+fn restore_pills(edit: &mut rune::TextEdit, pills: Vec<SavedPill>) -> std::collections::HashMap<String, String> {
+    edit.set_marks(pills.iter().map(|p| rune::MarkRange { start: p.start, end: p.end, mark: rune::Mark::Pill(p.id.clone()) }).collect());
+    pills.into_iter().filter_map(|p| p.payload.map(|payload| (p.id, payload))).collect()
 }
 
 impl App {
@@ -252,7 +265,7 @@ impl App {
 
     pub fn capture_session(&self) -> Saved {
         let active = capture_workspace(&self.workspace_name, &self.cwd, &self.tabs, self.active, &self.layout,
-            self.sidebar, App::unsaved_buffers(&self.buffers));
+            self.sidebar, App::unsaved_buffers(&self.buffers), &self.chat_navigation);
         // Only local workspaces come back next launch: one on another server needs its
         // connection (a tunnel, a password) made again.
         let local = |i: usize| self.workspaces.get(i).is_some_and(|entry| entry.server.is_none());
@@ -309,6 +322,7 @@ impl App {
         // Start from nothing: the opening Home tab and its shell are replaced.
         for id in self.tabs.iter().map(|t| t.id).collect::<Vec<_>>() { self.terminals.remove(&id); }
         self.tabs.clear();
+        self.chat_navigation = Default::default();
         self.layout = Layout::default();
         let mut ids = Vec::with_capacity(saved.tabs.len());
         for tab in saved.tabs {
@@ -342,12 +356,21 @@ impl App {
             if let Some(session) = session { self.load_session_history(&session); }
             if let Some(tab) = self.tabs.last_mut() {
                 tab.draft.replace_text(&draft);
-                tab.draft.set_marks(pills.iter().map(|p| rune::MarkRange { start: p.start, end: p.end, mark: rune::Mark::Pill(p.id.clone()) }).collect());
-                tab.pastes = pills.into_iter().filter_map(|p| p.payload.map(|payload| (p.id, payload))).collect();
+                tab.pastes = restore_pills(&mut tab.draft, pills);
             }
             ids.push(self.tabs.last().map(|t| t.id));
         }
-        if self.tabs.is_empty() { self.open_tab(TabKind::Home); }
+        if self.tabs.is_empty() { self.open_starting_tab(); }
+        if self.single_chat_view() && let Some(index) = saved.history_view {
+            self.chat_navigation.view = ids.get(index).copied().flatten();
+        }
+        for saved in saved.chat_drafts {
+            if let SavedTab::Agent { session, draft, pills } = saved {
+                let mut edit = rune::TextEdit::new(&draft);
+                let pastes = restore_pills(&mut edit, pills);
+                self.chat_navigation.drafts.insert(session, crate::tabs::ChatDraft { edit, pastes, selection: None, attachments: Vec::new() });
+            }
+        }
         if let Some(layout) = rebuild(&saved.layout, &ids) { self.layout = layout; }
         // Every tab sits in some pane even if the saved tree lost it.
         for tab in self.tabs.iter().map(|t| t.id).collect::<Vec<_>>() {
@@ -495,7 +518,7 @@ mod tests {
         assert_eq!(panes[0].active, 1);
         assert_eq!(layout.focused().tabs, vec![12]);
         let tabs: Vec<Tab> = [10, 11, 12].iter().map(|id| Tab { id: *id, kind: TabKind::Home, draft: rune::TextEdit::new(""), pastes: Default::default(), pending_prompt: None, selection: None }).collect();
-        let back = capture_workspace("w", "/", &tabs, 2, &layout, None, BTreeMap::new());
+        let back = capture_workspace("w", "/", &tabs, 2, &layout, None, BTreeMap::new(), &Default::default());
         assert_eq!(back.layout, saved);
     }
 

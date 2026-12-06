@@ -371,7 +371,7 @@ impl Default for Settings {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LayoutDropdown { Header, ChatWidth }
+pub(crate) enum LayoutDropdown { Header, ChatWidth, InputBar }
 
 impl Settings {
     /// Visible schema rows: settings-visible, no wildcard paths, ordered by category then label.

@@ -142,6 +142,21 @@ fn lsp_fixture(s: &mut App) {
     ]}}));
 }
 
+fn lsp_completion_fixture(app: &mut App) {
+    lsp_fixture(app);
+    if let Some(b) = app.active_buffer_mut() {
+        b.doc.mode = editor::document::Mode::Insert;
+        b.doc.set_cursor(editor::vim::Pos { line: 2, col: 12 });
+        b.lsp.completion = Some(editor::lsp::Completion { seq: 9, line: 2, start: 10, items: Vec::new(), selected: 0 });
+    }
+    let item = |label: &str, kind: &str, detail: &str| serde_json::json!({"label": label, "kind": kind, "detail": detail, "insert_text": label});
+    app.apply_editor_reply(serde_json::json!({"LspCompletions": {"seq": 9, "items": [
+        item("push", "method", "fn(&mut self, T)"), item("push_within_capacity", "method", "fn(&mut self, T) -> Result"),
+        item("pop", "method", "fn(&mut self) -> Option<T>"), item("capacity", "method", "fn(&self) -> usize"),
+        item("PUBLIC", "constant", "usize"),
+    ]}}));
+}
+
 fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let started = std::time::Instant::now();
     #[cfg(feature = "frame-profile")]
@@ -367,6 +382,7 @@ fn app_spec() -> AppSpec<App> {
                     "id": "inline-image", "role": "Assistant", "kind": "Assistant", "text": source,
                 }]).to_string());
             }),
+            ("assistant-gallery", agent::gallery::scene),
             ("timeline-pdf", agent::pdf::scene),
             ("welcome-fire", |s| {
                 s.wordmark.fire_enabled = true;
@@ -893,20 +909,7 @@ fn app_spec() -> AppSpec<App> {
             // The real daemon: open the launch directory's `src/main.rs` (language servers attach).
             ("lsp-live", |s| s.open_file("src/main.rs", Some(2))),
             // Insert mode after `items.pu`: the completion menu.
-            ("lsp-complete", |s| {
-                lsp_fixture(s);
-                if let Some(b) = s.buffers.get_mut("src/demo.rs") {
-                    b.doc.mode = editor::document::Mode::Insert;
-                    b.doc.set_cursor(editor::vim::Pos { line: 2, col: 12 });
-                    b.lsp.completion = Some(editor::lsp::Completion { seq: 9, line: 2, start: 10, items: Vec::new(), selected: 0 });
-                }
-                let item = |label: &str, kind: &str, detail: &str| serde_json::json!({"label": label, "kind": kind, "detail": detail, "insert_text": label});
-                s.apply_editor_reply(serde_json::json!({"LspCompletions": {"seq": 9, "items": [
-                    item("push", "method", "fn(&mut self, T)"), item("push_within_capacity", "method", "fn(&mut self, T) -> Result"),
-                    item("pop", "method", "fn(&mut self) -> Option<T>"), item("capacity", "method", "fn(&self) -> usize"),
-                    item("PUBLIC", "constant", "usize"),
-                ]}}));
-            }),
+            ("lsp-complete", lsp_completion_fixture),
             // Nine questions and answers: the question rail in the right gutter.
             ("question-rail", |s| {
                 let messages: Vec<serde_json::Value> = (0..9).flat_map(|i| [

@@ -179,8 +179,13 @@ fn open_chat_draft(app: &mut App, reuse: bool) {
         app.tree.query.focused = false;
     }
     app.close_prompt_picker();
-    let draft = app.tabs.iter().find(|tab| reuse && matches!(tab.kind, TabKind::Agent { session: None })).map(|tab| tab.id);
-    if let Some(id) = draft { app.select_tab(id); }
+    let single = reuse && app.single_chat_view();
+    let draft = app.tabs.iter().find(|tab| reuse && matches!(tab.kind, TabKind::Agent { session: None })
+        && (!single || tab.pending_prompt.is_none())).map(|tab| tab.id);
+    if let Some(id) = draft {
+        app.select_tab(id);
+        if single { app.leave_chat_view(); }
+    } else if reuse { app.open_chat_with_draft(None); }
     else { app.open_tab(TabKind::Agent { session: None }); }
     app.tabs[app.active].draft.focused = false;
     app.focus = Focus::Content;

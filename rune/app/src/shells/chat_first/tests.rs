@@ -5,6 +5,34 @@ use crate::app::{App, Focus};
 use crate::tabs::TabKind;
 use crate::ui::theme::rgb;
 
+#[cfg(not(target_os = "ios"))]
+#[test]
+fn screenshot_paste_sends_the_image_with_or_without_composer_focus() {
+    let pixels = image::RgbaImage::from_fn(2, 3, |x, y| image::Rgba([x as u8 * 200, y as u8 * 100, 40, 255]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let image = rune::ClipboardImage::from_png(png.into_inner()).unwrap();
+    for focused in [false, true] {
+        let mut app = App::new_surface(String::new(), true);
+        app.load_fixture("clipboard-chat", "Screenshot paste", "[]");
+        app.focus = Focus::Content;
+        app.tabs[app.active].draft.focused = focused;
+        let clipboard = rune::clipboard::memory();
+        clipboard.set_content(rune::ClipboardContent::default().with_image(image.clone()));
+        let mut rt = rune::Runtime::new(app, root, (1100.0, 674.0), rune::Env::new(true, 1.0));
+        rt.use_clipboard(&clipboard);
+        rt.frame(0.0);
+        assert_eq!(rt.has_focus(), focused);
+        rt.update(|_, tx| tx.request_paste());
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let (attachments, _) = rt.state.take_attachments("clipboard-chat");
+        assert_eq!(attachments.len(), 1, "composer focused: {focused}");
+        assert_eq!(attachments[0].kind, "image/png");
+        assert_eq!(image::load_from_memory(&attachments[0].bytes).unwrap().into_rgba8(), pixels);
+    }
+}
+
 #[test]
 fn chat_scroll_to_bottom_arrow_is_above_composer_and_resumes_following() {
     for width in [1252.0, 390.0] {
@@ -79,6 +107,47 @@ fn new_chat_tab_keeps_existing_unsent_drafts() {
 }
 
 #[test]
+fn browsing_with_tabs_hidden_only_keeps_the_current_chat_and_explicit_tabs() {
+    let mut app = App::new_surface(String::new(), true);
+    app.set_content_tabs_visible(false);
+    for i in 0..20 { app.open_conversation(&format!("chat-{i}")); }
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.active_session().as_deref(), Some("chat-19"));
+    assert!(!app.sessions.contains_key("chat-0"));
+    app.set_content_tabs_visible(true);
+    let kept = app.active_tab().id;
+    app.open_conversation("chat-0");
+    assert_eq!(app.tabs.len(), 2);
+    let other = app.active_tab().id;
+    app.set_content_tabs_visible(false);
+    app.open_conversation("chat-1");
+    assert_eq!(app.tabs.len(), 3);
+    app.open_conversation("chat-19");
+    assert_eq!(app.active_tab().id, kept);
+    assert_eq!(app.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(), [kept, other]);
+}
+
+#[test]
+fn hidden_chat_navigation_keeps_drafts_through_restart_without_extra_tabs() {
+    let mut app = App::new_surface(String::new(), true);
+    app.set_content_tabs_visible(false);
+    app.tabs[app.active].draft.replace_text("An unsent new chat");
+    app.open_conversation("first");
+    app.tabs[app.active].draft.replace_text("A reply to first");
+    app.open_conversation("second");
+    let snapshot = serde_json::to_string(&app.capture_session()).unwrap();
+    let mut app = App::new_surface(String::new(), true);
+    app.set_content_tabs_visible(false);
+    app.restore_session(serde_json::from_str(&snapshot).unwrap());
+    assert_eq!(app.active_session().as_deref(), Some("second"));
+    app.open_conversation("first");
+    assert_eq!(app.active_tab().draft.text, "A reply to first");
+    super::new_chat(&mut app);
+    assert_eq!(app.active_tab().draft.text, "An unsent new chat");
+    assert_eq!(app.tabs.len(), 1);
+}
+
+#[test]
 fn history_highlights_only_the_open_chat_on_mobile() {
     for mobile in [true, false] {
         let mut app = App::new_surface(String::new(), true);
@@ -95,6 +164,37 @@ fn history_highlights_only_the_open_chat_on_mobile() {
         let active = elements.iter().find(|e| e.key.as_deref() == Some("thread:mobile-preview")).unwrap();
         assert_eq!(first.fill, first_fill, "only desktop should paint the default keyboard row");
         assert_eq!(active.fill, active_fill, "the open chat must retain its highlight");
+    }
+}
+
+#[test]
+fn workspace_switch_restores_each_conversation_scroll() {
+    let mut app = App::new_surface("/first".into(), true);
+    open_history(&mut app);
+    let threads = |host: &str| (0..40).map(|i| serde_json::from_value(serde_json::json!({
+        "session_id": format!("{host}-{i}"), "title": format!("Chat {i}"),
+    })).unwrap()).collect();
+    app.threads = threads("first");
+    let mut rt = rune::Runtime::new(app, root, (390.0, 844.0), rune::Env::default());
+    let settle = |rt: &mut rune::Runtime<App>| { for _ in 0..6 { rt.frame(1.0 / 60.0); } };
+    let scroll = |rt: &mut rune::Runtime<App>, offset| {
+        rt.update(|app, tx| tx.scroll_to_instant(app.conversation_list_key(), 0.0, offset));
+        settle(rt);
+        assert!((rt.state.conv_follow.scroll.get().0 - offset).abs() < 1.0);
+    };
+    settle(&mut rt);
+    scroll(&mut rt, 450.0);
+    rt.update(|app, _| {
+        app.new_workspace_from_strip();
+        app.threads = threads("second");
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.conv_follow.scroll.get().0, 0.0);
+    scroll(&mut rt, 200.0);
+    for (index, expected) in [(0, 450.0), (1, 200.0)] {
+        rt.update(|app, _| app.select_workspace(index));
+        settle(&mut rt);
+        assert!((rt.state.conv_follow.scroll.get().0 - expected).abs() < 1.0);
     }
 }
 
@@ -282,6 +382,46 @@ fn sidebar_popovers_open_after_switching_workspaces_without_moving_controls() {
             settle(&mut rt);
         }
     }
+}
+
+#[test]
+fn editor_completion_stays_open_while_typing_in_chat_first() {
+    use rune::{Key, KeyEvent};
+    let mut app = App::new_surface("/test".into(), true);
+    app.editor_vi = true;
+    app.open_file("demo.rs", None);
+    app.apply_opened_file("demo.rs", b"items");
+    let mut rt = rune::Runtime::new(app, root, (900.0, 600.0), rune::Env::default());
+    rt.on_key = Some(super::navigation::on_key);
+    let frame = |rt: &mut rune::Runtime<App>| { for _ in 0..30 { rt.frame(1.0 / 60.0); } };
+    let key = |rt: &mut rune::Runtime<App>, key| {
+        rt.key(KeyEvent { key, mods: Default::default() });
+        frame(rt);
+    };
+    frame(&mut rt);
+    key(&mut rt, Key::Text("A".into()));
+    assert!(rt.state.active_buffer().unwrap().lsp.completion.is_none());
+    key(&mut rt, Key::Text(".".into()));
+    let seq = rt.state.active_buffer().unwrap().lsp.completion.as_ref().unwrap().seq;
+    rt.update(|app, _| app.apply_editor_reply(serde_json::json!({"LspCompletions": {
+        "seq": seq, "items": [
+            {"label": "push", "kind": "method", "insert_text": "push", "payload": {"textEdit": {
+                "range": {"start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 6}},
+                "newText": "push()"
+            }}},
+            {"label": "pop", "kind": "method", "insert_text": "pop"}
+        ]
+    }})));
+    frame(&mut rt);
+    let popup = |rt: &rune::Runtime<App>| rt.elements().iter().any(|e| e.key.as_deref() == Some("lsp-completion"));
+    assert!(popup(&rt));
+    key(&mut rt, Key::Text("p".into()));
+    key(&mut rt, Key::Text("u".into()));
+    assert!(popup(&rt), "typing a longer prefix should not hide the popup");
+    key(&mut rt, Key::Tab);
+    assert_eq!(rt.state.active_buffer().unwrap().doc.lines, ["items.push()"]);
+    assert!(rt.state.active_buffer().unwrap().lsp.completion.is_none());
+    assert!(!popup(&rt));
 }
 
 #[test]

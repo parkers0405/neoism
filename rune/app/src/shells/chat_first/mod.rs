@@ -20,6 +20,6 @@ pub(crate) use pairing::{
     restore_device,
 };
 pub(crate) use preferences::{
-    DEFAULT_FONT_SIZE, DesktopChrome, HeaderStyle, header_palette, save_zoom, theme_path,
+    DEFAULT_FONT_SIZE, DesktopChrome, HeaderStyle, InputBarStyle, header_palette, save_zoom, theme_path,
 };
-pub(crate) use view::welcome;
+pub(crate) use view::{composer_footer, welcome};

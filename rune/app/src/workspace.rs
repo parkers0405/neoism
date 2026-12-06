@@ -379,6 +379,13 @@ pub struct State {
     tree_follow: crate::ui::follow::Follow,
     conv_selected: usize,
     conv_follow: crate::ui::follow::Follow,
+    conv_query: rune::TextEdit,
+    conv_query_seen: bool,
+    conv_header: Option<crate::agent::ConvHeader>,
+    conv_all: bool,
+    catalog: crate::agent::Catalog,
+    thread_paging: crate::agent::ThreadPaging,
+    collapsed_projects: std::collections::HashSet<String>,
     pending_g: bool,
     buffers: HashMap<String, crate::editor::Buffer>,
     finder: Option<crate::finder::Finder>,
@@ -395,6 +402,7 @@ pub struct State {
     threads: Vec<ThreadSummary>,
     sessions: HashMap<String, Session>,
     tabs: Vec<Tab>,
+    chat_navigation: crate::tabs::ChatNavigation,
     active: usize,
     layout: crate::panes::Layout,
     field_tab: Option<u64>,
@@ -416,7 +424,7 @@ impl State {
     /// This parked workspace as recovery data (`session.rs`).
     pub(crate) fn capture(&self) -> crate::session::SavedWorkspace {
         crate::session::capture_workspace(&self.workspace_name, &self.cwd, &self.tabs, self.active, &self.layout,
-            self.sidebar, App::unsaved_buffers(&self.buffers))
+            self.sidebar, App::unsaved_buffers(&self.buffers), &self.chat_navigation)
     }
 
     fn from_app(app: App) -> Self {
@@ -434,6 +442,13 @@ impl State {
             tree_follow: app.tree_follow,
             conv_selected: app.conv_selected,
             conv_follow: app.conv_follow,
+            conv_query: app.conv_query,
+            conv_query_seen: app.conv_query_seen,
+            conv_header: app.conv_header,
+            conv_all: app.conv_all,
+            catalog: app.catalog,
+            thread_paging: app.thread_paging,
+            collapsed_projects: app.collapsed_projects,
             pending_g: app.pending_g,
             buffers: app.buffers,
             finder: app.finder,
@@ -450,6 +465,7 @@ impl State {
             threads: app.threads,
             sessions: app.sessions,
             tabs: app.tabs,
+            chat_navigation: app.chat_navigation,
             active: app.active,
             layout: app.layout,
             field_tab: app.field_tab,
@@ -478,6 +494,13 @@ impl State {
         std::mem::swap(&mut self.tree_follow, &mut app.tree_follow);
         std::mem::swap(&mut self.conv_selected, &mut app.conv_selected);
         std::mem::swap(&mut self.conv_follow, &mut app.conv_follow);
+        std::mem::swap(&mut self.conv_query, &mut app.conv_query);
+        std::mem::swap(&mut self.conv_query_seen, &mut app.conv_query_seen);
+        std::mem::swap(&mut self.conv_header, &mut app.conv_header);
+        std::mem::swap(&mut self.conv_all, &mut app.conv_all);
+        std::mem::swap(&mut self.catalog, &mut app.catalog);
+        std::mem::swap(&mut self.thread_paging, &mut app.thread_paging);
+        std::mem::swap(&mut self.collapsed_projects, &mut app.collapsed_projects);
         std::mem::swap(&mut self.pending_g, &mut app.pending_g);
         std::mem::swap(&mut self.buffers, &mut app.buffers);
         std::mem::swap(&mut self.finder, &mut app.finder);
@@ -494,6 +517,7 @@ impl State {
         std::mem::swap(&mut self.threads, &mut app.threads);
         std::mem::swap(&mut self.sessions, &mut app.sessions);
         std::mem::swap(&mut self.tabs, &mut app.tabs);
+        std::mem::swap(&mut self.chat_navigation, &mut app.chat_navigation);
         std::mem::swap(&mut self.active, &mut app.active);
         std::mem::swap(&mut self.layout, &mut app.layout);
         std::mem::swap(&mut self.field_tab, &mut app.field_tab);
@@ -523,9 +547,22 @@ pub fn new_id() -> String {
 }
 
 impl App {
-    /// The roots of this window's other workspaces (the project dropdown lists them).
+    pub(crate) fn set_content_tabs_visible(&mut self, visible: bool) {
+        self.chat_chrome.content_tabs = visible;
+        if visible {
+            // A browsing view becomes a regular tab once the user chooses to show tabs.
+            self.chat_navigation.view = None;
+            for state in self.workspaces.iter_mut().filter_map(|entry| entry.state.as_mut()) {
+                state.chat_navigation.view = None;
+            }
+        }
+    }
+
+    /// The project dropdown can offer other roots on this workspace's server.
     pub fn window_roots(&self) -> Vec<String> {
-        self.workspaces.iter().filter_map(|e| e.state.as_ref()).map(|s| s.cwd.trim_end_matches('/').to_owned()).collect()
+        let server = self.server.link.current.as_ref().map(|s| s.id.as_str());
+        self.workspaces.iter().filter(|e| e.server.as_deref() == server).filter_map(|e| e.state.as_ref())
+            .map(|s| s.cwd.trim_end_matches('/').to_owned()).collect()
     }
 
     fn swap_workspace(&mut self, index: usize) {
@@ -574,6 +611,15 @@ impl App {
         self.open_workspace(Opening { id: new_id(), title, cwd, target: None, link: Default::default() });
     }
 
+    /// The workspace strip's + carries over the visible sidebar, not its contents or focus.
+    pub(crate) fn new_workspace_from_strip(&mut self) {
+        let (previous, sidebar) = (self.workspace_active, self.sidebar);
+        self.new_workspace();
+        if self.workspace_active != previous {
+            self.sidebar = sidebar;
+        }
+    }
+
     /// Open a workspace in a new tab and go to it: its own daemon socket (to `target`), tabs
     /// and state; the other tabs keep theirs.
     pub fn open_workspace(&mut self, opening: Opening) {
@@ -591,9 +637,11 @@ impl App {
         fresh.next_tab = self.next_tab;
         // Tab ids stay unique across the window (Rune element keys and scroll handles).
         fresh.tabs.clear();
+        fresh.chat_navigation = Default::default();
+        fresh.chat_chrome = self.chat_chrome;
         fresh.layout = Default::default();
         fresh.terminals.clear();
-        fresh.open_tab(if self.chat_first { TabKind::Agent { session: None } } else { TabKind::Home });
+        fresh.open_starting_tab();
         if self.chat_first {
             fresh.conv_all = true;
             fresh.tabs[0].draft.focused = false;
@@ -786,6 +834,8 @@ impl App {
     }
 
     fn retain_window_rects(&mut self) {
+        // Open menus snapshot the previous workspace's rows and selection.
+        self.close_project_menu();
         // Stable chrome may not move across workspaces, so Rune will not send another
         // on_layout. Keep its menu anchors or clicks open state with no visible popup.
         self.rects.retain(|key, _| key.starts_with("workspace-") || key.starts_with("reorder:workspace:")
@@ -904,6 +954,23 @@ mod tests {
         assert!(state.server_connected());
         state.connection = crate::app::Connection::Disconnected("client disconnected".into());
         assert!(!state.server_connected());
+    }
+
+    #[test]
+    fn workspace_plus_inherits_sidebar_but_normal_creation_does_not() {
+        let mut app = App::new();
+        app.sidebar = Some(Sidebar::Files);
+        app.new_workspace_from_strip();
+        assert_eq!(app.workspace_active, 1);
+        assert_eq!(app.sidebar, Some(Sidebar::Files));
+        app.new_workspace();
+        assert_eq!(app.workspace_active, 2);
+        assert_eq!(app.sidebar, None);
+        app.new_workspace_from_strip();
+        assert_eq!(app.workspace_active, 3);
+        assert_eq!(app.sidebar, None);
+        app.select_workspace(0);
+        assert_eq!(app.sidebar, Some(Sidebar::Files));
     }
 
     #[test]

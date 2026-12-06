@@ -104,12 +104,11 @@ fn header(cx: &Cx, m: &HistoryMessage, spec: Header) -> El {
     let title_avail = available - if show_counts { counts_w } else { 0.0 };
     let text_x = cx.pt(42.0);
     let title_w = if m.tool == "compose" {
-        use crate::agent::activity::{SCRIPT_LABEL, ScriptLetters};
-        let size = cx.pt(11.0);
-        let width = title_avail.min(size * SCRIPT_LABEL.len() as f32);
+        use crate::agent::activity::ScriptLetters;
         let live = (super::is_running(&m.status) && std::env::var("NEOISM_REDUCED_MOTION").as_deref() != Ok("1"))
             .then(|| cx.app.tools.script_letters.get_or_init(|| ScriptLetters::new(p)));
-        row = row.child(ScriptLetters::view(p, size, width, live).absolute(text_x, cx.pt(5.0)));
+        let (title, width) = ScriptLetters::view(p, cx.app.ty, title_avail, live);
+        row = row.child(title.absolute(text_x, cx.pt(2.0)));
         width
     } else {
         let title = cx.text(header_title(m), 14.0).fit(title_avail).color(cx.color(p.dim));

@@ -132,7 +132,7 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
             .child(text("Appearance").font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
             .child(item("mobile-settings-themes", Category::Themes))
             .child(item("mobile-settings-backgrounds", Category::Backgrounds))
-            .child_if(!cfg!(target_os = "ios"), || item("mobile-settings-top-chrome", Category::Layout))
+            .child(item("mobile-settings-top-chrome", Category::Layout))
             .child_if(!cfg!(target_os = "ios"), || text("Editing").mt(8.0).font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
             .child_if(!cfg!(target_os = "ios"), || item("mobile-settings-vi", Category::Vi))
             .child_if(!cfg!(target_os = "ios"), || item("mobile-settings-controls", Category::Keybinds));
@@ -166,7 +166,7 @@ fn desktop_preferences(app: &App, s: f32) -> El {
     col().w_full().mt(8.0).gap(10.0)
         .child(text("Tabs").font(app.ty.sans(12.0, 550.0)).color(rgb(app.pal.dim)))
         .child(mobile_toggle(app, s, "mobile-layout-content-tabs", "Show content tabs", app.chat_chrome.content_tabs)
-            .on_press(|a: &mut App| { a.chat_chrome.content_tabs = !a.chat_chrome.content_tabs; a.chat_chrome.save(); }))
+            .on_press(|a: &mut App| { a.set_content_tabs_visible(!a.chat_chrome.content_tabs); a.chat_chrome.save(); }))
         .child(mobile_toggle(app, s, "mobile-layout-workspace-tabs", "Show workspace tabs", app.chat_chrome.workspace_tabs)
             .on_press(|a: &mut App| { a.chat_chrome.workspace_tabs = !a.chat_chrome.workspace_tabs; a.chat_chrome.save(); }))
         .child(mobile_toggle(app, s, "mobile-layout-status-bar", "Show status bar", app.chat_chrome.status_bar)
@@ -177,7 +177,10 @@ fn layout_preferences(app: &App, settings: &Settings, s: f32) -> El {
     let p = app.pal;
     let value = CHROME_OPTIONS.iter().find(|(_, _, style)| *style == app.chat_chrome.header).map_or("Match theme", |(_, label, _)| *label);
     let width = CHAT_WIDTH_OPTIONS.iter().find(|(_, _, width)| *width == app.chat_chrome.chat_width_percent).map_or("Auto", |(_, label, _)| *label);
-    let body = col().w_full().padding(20.0).gap(10.0)
+    let input_style = INPUT_BAR_OPTIONS.iter().find(|(_, _, style)| *style == app.chat_chrome.input_bar_style)
+        .map_or("Single line", |(_, label, _)| *label);
+    let body = col().w_full().padding(20.0).gap(10.0);
+    let body = if cfg!(target_os = "ios") { body } else { body
         .child(text("Header").font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
         .child(row().w_full().h(54.0).px(14.0).gap(10.0).center_y()
             .radius(10.0).fill(rgb(p.surface)).border(1.0, rgb(p.border))
@@ -188,8 +191,14 @@ fn layout_preferences(app: &App, settings: &Settings, s: f32) -> El {
         .child(row().key("chat-width-setting").w_full().h(54.0).px(14.0).gap(10.0).center_y()
             .radius(10.0).fill(rgb(p.surface)).border(1.0, rgb(p.border))
             .child(text("Chat width").font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
-            .child(layout_trigger(app, settings, LayoutDropdown::ChatWidth, "chat-width-trigger", "Chat width", width)))
-        .child(desktop_preferences(app, s));
+            .child(layout_trigger(app, settings, LayoutDropdown::ChatWidth, "chat-width-trigger", "Chat width", width))) };
+    let body = body
+        .child(text("Input bar").font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
+        .child(row().w_full().h(54.0).px(14.0).gap(10.0).center_y()
+            .radius(10.0).fill(rgb(p.surface)).border(1.0, rgb(p.border))
+            .child(text("Style").font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)).grow(1.0))
+            .child(layout_trigger(app, settings, LayoutDropdown::InputBar, "input-bar-style-trigger", "Input bar style", input_style)))
+        .child_if(!cfg!(target_os = "ios"), || desktop_preferences(app, s));
     col().key("top-chrome-settings-scroll").w_full().h(0.0).grow(1.0).min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false }).child(body)
 }
@@ -208,7 +217,13 @@ fn layout_trigger(app: &App, settings: &Settings, dropdown: LayoutDropdown, key:
 }
 
 use super::LayoutDropdown;
-use crate::shells::chat_first::HeaderStyle;
+use crate::shells::chat_first::{HeaderStyle, InputBarStyle};
+const INPUT_BAR_OPTIONS: [(&str, &str, InputBarStyle); 4] = [
+    ("input-bar-style:single-line", "Single line", InputBarStyle::SingleLine),
+    ("input-bar-style:unified", "Unified", InputBarStyle::Unified),
+    ("input-bar-style:outlined", "Outlined", InputBarStyle::Outlined),
+    ("input-bar-style:below-input", "Below input", InputBarStyle::BelowInput),
+];
 const CHROME_OPTIONS: [(&str, &str, HeaderStyle); 3] = [("top-chrome-theme", "Match theme", HeaderStyle::Theme),
     ("top-chrome-black", "Black", HeaderStyle::Black), ("top-chrome-wallpaper", "Wallpaper", HeaderStyle::Wallpaper)];
 const CHAT_WIDTH_OPTIONS: [(&str, &str, Option<u8>); 13] = [
@@ -228,6 +243,8 @@ pub(crate) fn chrome_dropdown(app: &App) -> Option<El> {
             CHROME_OPTIONS.into_iter().map(|(key, label, style)| (key, label, app.chat_chrome.header == style)).collect()),
         LayoutDropdown::ChatWidth => ("chat-width-trigger", "chat-width-dropdown",
             CHAT_WIDTH_OPTIONS.into_iter().map(|(key, label, width)| (key, label, app.chat_chrome.chat_width_percent == width)).collect()),
+        LayoutDropdown::InputBar => ("input-bar-style-trigger", "input-bar-style-dropdown",
+            INPUT_BAR_OPTIONS.into_iter().map(|(key, label, style)| (key, label, app.chat_chrome.input_bar_style == style)).collect()),
     };
     let [x, y, width, height] = *app.rects.get(trigger)?;
     let p = app.pal;
@@ -248,6 +265,7 @@ pub(crate) fn chrome_dropdown(app: &App) -> Option<El> {
                         match dropdown {
                             LayoutDropdown::Header => a.chat_chrome.header = CHROME_OPTIONS[index].2,
                             LayoutDropdown::ChatWidth => a.chat_chrome.chat_width_percent = CHAT_WIDTH_OPTIONS[index].2,
+                            LayoutDropdown::InputBar => a.chat_chrome.input_bar_style = INPUT_BAR_OPTIONS[index].2,
                         }
                         a.chat_chrome.save();
                     }

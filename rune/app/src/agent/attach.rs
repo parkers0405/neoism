@@ -175,9 +175,41 @@ impl App {
         for event in pulldown_cmark::Parser::new(source) {
             let pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { dest_url, .. }) = event else { continue };
             let src = dest_url.to_string();
-            if let Some(image) = self.markdown_image_at(&src, &self.cwd) { result.insert(src, image); }
+            let image = if let Some(session) = self.remote_image_session() {
+                if src.starts_with("data:image/") { self.markdown_image_at(&src, &self.cwd) }
+                else { self.remote_chat_image(session, &src) }
+            } else { self.markdown_image_at(&src, &self.cwd) };
+            if let Some(image) = image { result.insert(src, image); }
         }
         result
+    }
+
+    fn remote_image_session(&self) -> Option<&str> {
+        self.daemon.as_ref()?.http_target()?;
+        match &self.tabs.get(self.active)?.kind {
+            TabKind::Agent { session: Some(session) } => Some(session),
+            _ => None,
+        }
+    }
+
+    fn remote_chat_image(&self, session: &str, source: &str) -> Option<rune::Image> {
+        let key = remote_image_key(session, source);
+        if let Some(image) = self.attach.images.borrow().get(&key) { return image.clone(); }
+        // Cache pending/failed requests as well: repainting must not flood the socket.
+        self.attach.images.borrow_mut().insert(key, None);
+        self.daemon.as_ref()?.agent(&neoism_protocol::agent::AgentClientMessage::GetChatImage {
+            session_id: session.to_owned(), source: source.to_owned(),
+        });
+        None
+    }
+
+    pub(super) fn apply_chat_image(&mut self, session: &str, source: &str, bytes: Vec<u8>) {
+        let key = remote_image_key(session, source);
+        if !self.attach.images.borrow().contains_key(&key) { return; }
+        let image = self.images.as_ref().filter(|_| !bytes.is_empty()).map(|cache| cache.load(bytes));
+        if let Some(image) = &image { self.attach.inline_pending.borrow_mut().push(image.clone()); }
+        self.attach.images.borrow_mut().insert(key, image);
+        self.attach.inline_version.set(self.attach.inline_version.get().wrapping_add(1));
     }
 
     /// Shared note-body/cover loader. `base_dir` is the note's directory, never the
@@ -211,9 +243,19 @@ impl App {
     }
 
     pub fn preview_inline_image(&mut self, src: &str, name: &str) {
-        let Some(path) = inline_path(src, &self.cwd).or_else(|| src.starts_with("data:image/").then(|| src.to_owned())) else { return };
+        let Some(preview) = self.inline_preview(src, name) else { return };
         self.attach.preview_gallery.clear();
-        self.attach.preview = Some(Preview { key: format!("inline:{path}"), name: name.to_owned() });
+        self.attach.preview = Some(preview);
+    }
+
+    pub(super) fn inline_preview(&self, src: &str, name: &str) -> Option<Preview> {
+        let key = if !src.starts_with("data:image/") && let Some(session) = self.remote_image_session() {
+            remote_image_key(session, src)
+        } else {
+            let path = inline_path(src, &self.cwd).or_else(|| src.starts_with("data:image/").then(|| src.to_owned()))?;
+            format!("inline:{path}")
+        };
+        Some(Preview { key, name: name.to_owned() })
     }
 
     /// The attachment button opens the file browser for chat media.
@@ -376,6 +418,10 @@ impl App {
 
     /// A history attachment's image, keyed by its message and place.
     pub fn history_image(&self, message_id: &str, index: usize, a: &HistoryAttachment) -> Option<rune::Image> {
+        if !a.url.starts_with("data:") {
+            return if let Some(session) = self.remote_image_session() { self.remote_chat_image(session, &a.url) }
+                else { self.markdown_image_at(&a.url, &self.cwd) };
+        }
         let url = a.url.clone();
         self.attachment_image(&format!("history:{message_id}:{index}"), move || history_bytes(&url))
     }
@@ -399,6 +445,16 @@ impl App {
         let gallery = &self.attach.preview_gallery;
         let Some(index) = gallery.iter().position(|p| p.key == current.key) else { return };
         self.attach.preview = Some(gallery[(index as isize + step).rem_euclid(gallery.len() as isize) as usize].clone());
+    }
+
+    fn open_image_gallery(&mut self, gallery: Vec<Preview>, selected: usize) {
+        self.attach.preview = gallery.get(selected).cloned();
+        self.attach.preview_gallery = gallery;
+    }
+
+    pub(super) fn gallery_preview(&self, key: String, name: String, image: Option<rune::Image>) -> Preview {
+        self.attach.images.borrow_mut().insert(key.clone(), image);
+        Preview { key, name }
     }
 }
 
@@ -443,6 +499,10 @@ pub(super) fn inline_path(src: &str, cwd: &str) -> Option<String> {
         } else { std::path::PathBuf::from(src) }
     };
     Some(if path.is_absolute() { path } else { base.join(path) }.to_string_lossy().into_owned())
+}
+
+fn remote_image_key(session: &str, source: &str) -> String {
+    format!("chat-image:{session}:{}:{source}", source.len())
 }
 
 /// The composer's attachment strip: a 64 pt thumbnail (or the file's name) and a × per
@@ -492,17 +552,22 @@ pub fn message_strip(app: &App, message_id: &str, attachments: &[HistoryAttachme
 }
 
 fn photo_strip(app: &App, message_id: &str, attachments: &[HistoryAttachment], max_w: f32) -> Option<El> {
-    let s = app.ty.scale();
     let images: Vec<(usize, &HistoryAttachment)> = attachments.iter().enumerate().filter(|(_, a)| a.mime.starts_with("image/")).collect();
     if images.is_empty() { return None; }
-    let count = images.len();
-    let selected = app.attach.stacks.get(message_id).copied().unwrap_or(0) % count;
-    let size = (MESSAGE_THUMB * s).min((max_w - 28.0 * s).max(1.0));
-    let gallery: Vec<_> = images.iter().map(|(index, a)| Preview {
-        key: format!("history:{message_id}:{index}"), name: a.filename.clone(),
-    }).collect();
     // Decode all members once so cycling and opening the gallery never produces missing keys.
     let decoded: Vec<_> = images.iter().map(|(index, a)| app.history_image(message_id, *index, a)).collect();
+    let gallery: Vec<_> = images.iter().zip(&decoded).map(|((index, a), image)|
+        app.gallery_preview(format!("history:{message_id}:{index}"), a.filename.clone(), image.clone())).collect();
+    Some(photo_stack(app, message_id, gallery, decoded, max_w, false))
+}
+
+/// The same stack, swipe policy and full-window gallery for both message roles and sources.
+pub(super) fn photo_stack(app: &App, message_id: &str, gallery: Vec<Preview>, decoded: Vec<Option<rune::Image>>, max_w: f32, caption: bool) -> El {
+    let s = app.ty.scale();
+    let count = gallery.len();
+    let selected = app.attach.stacks.get(message_id).copied().unwrap_or(0) % count;
+    let name = gallery[selected].name.clone();
+    let size = (MESSAGE_THUMB * s).min((max_w - 28.0 * s).max(1.0));
     let height = if count == 1 {
         decoded[0].as_ref().and_then(|image| image.size()).map(|[w, h]| (size * h as f32 / w.max(1) as f32).clamp(size * 0.5, size * 1.3)).unwrap_or(size)
     } else { size };
@@ -519,8 +584,7 @@ fn photo_strip(app: &App, message_id: &str, attachments: &[HistoryAttachment], m
     }
     let id = message_id.to_owned();
     let stack = stack.on_press(move |a: &mut App| {
-        a.attach.preview = Some(gallery[selected].clone());
-        a.attach.preview_gallery = gallery.clone();
+        a.open_image_gallery(gallery.clone(), selected);
     }).on_wheel(move |a: &mut App, e: rune::WheelEvent, _: &mut Tx| {
         if count < 2 || !(e.dx.abs() > e.dy.abs() || e.mods.shift) { return false; }
         if e.momentum { return true; }
@@ -529,14 +593,19 @@ fn photo_strip(app: &App, message_id: &str, attachments: &[HistoryAttachment], m
         if step != 0 {
             let index = a.attach.stacks.entry(id.clone()).or_default();
             *index = (*index as isize + step).rem_euclid(count as isize) as usize;
+            // Assistant rows and Markdown blocks are memoized, unlike user bubbles.
+            a.attach.inline_version.set(a.attach.inline_version.get().wrapping_add(1));
         }
         true
     });
-    let mut photos = col().items_end().child(stack);
+    let mut photos = col().w(size + 28.0 * s).items_end().child(stack);
     if count > 1 {
         photos = photos.child(text(format!("{} / {}", selected + 1, count)).font(app.ty.sized(10.0)).color(rgb(app.pal.muted)));
     }
-    Some(photos)
+    if caption && !name.is_empty() {
+        photos = photos.child(text(name).font(app.ty.sized(11.0)).color(rgb(app.pal.muted)).max_w(size).wrap());
+    }
+    photos
 }
 
 /// The full-window preview (`ImagePreviewModal`): a dark backdrop, the image fitted 32 pt in
@@ -574,7 +643,9 @@ pub fn preview(app: &App, [top, right, bottom, left]: [f32; 4]) -> El {
     if let Some(index) = gallery_index.filter(|_| count > 1) {
         modal = modal.child(text(format!("{} / {}", index + 1, count)).font(app.ty.sized(12.0)).color(rgb(p.fg)).absolute(left + safe_w / 2.0 - 20.0, h - bottom - 26.0));
         for (label, step, x) in [("<", -1, left + 12.0), (">", 1, w - right - 52.0)] {
-            modal = modal.child(el().w(40.0).h(48.0).absolute(x, top + safe_h / 2.0 - 24.0).radius(8.0).fill(rgb(p.surface)).center()
+            modal = modal.child(el().key(if step < 0 { "image-preview-previous" } else { "image-preview-next" })
+                .label(if step < 0 { "Previous image" } else { "Next image" })
+                .w(40.0).h(48.0).absolute(x, top + safe_h / 2.0 - 24.0).radius(8.0).fill(rgb(p.surface)).center()
                 .child(text(label).font(app.ty.sized(24.0)).color(rgb(p.fg)))
                 .on_press(move |a: &mut App| a.step_image_preview(step)));
         }
@@ -717,6 +788,56 @@ mod tests {
         for src in ["https://example.com/a.png", "javascript:alert(1)", "data:image/png;base64,AQID"] {
             assert!(inline_path(src, cwd).is_none());
         }
+    }
+
+    #[test]
+    fn assistant_gallery_keeps_duplicate_sources_distinct_and_browses_both_directions() {
+        let mut app = App::new();
+        let gallery = vec![
+            app.gallery_preview("assistant:0".into(), "Town".into(), None),
+            app.gallery_preview("assistant:1".into(), "Woodland".into(), None),
+            app.gallery_preview("assistant:2".into(), "Inventory".into(), None),
+        ];
+        app.open_image_gallery(gallery, 1);
+        assert_eq!(app.attach.preview.as_ref().unwrap().name, "Woodland");
+        app.step_image_preview(1);
+        assert_eq!(app.attach.preview.as_ref().unwrap().name, "Inventory");
+        app.step_image_preview(1);
+        assert_eq!(app.attach.preview.as_ref().unwrap().name, "Town");
+        app.step_image_preview(-1);
+        assert_eq!(app.attach.preview.as_ref().unwrap().name, "Inventory");
+        app.preview_inline_image("single.png", "Single");
+        assert!(app.attach.preview_gallery.is_empty());
+    }
+
+    #[test]
+    fn remote_markdown_requests_host_bytes_once_and_opens_decoded_preview() {
+        let mut app = App::new();
+        app.load_fixture("remote-images", "Screenshots", "[]");
+        app.images = Some(rune::ImageCache::new(Arc::new(|| {})));
+        let (daemon, requests) = crate::daemon::Daemon::capture_requests();
+        daemon.retarget(crate::daemon::Target { url: "wss://desktop.invalid/mobile-device/session".into(), ..Default::default() });
+        app.daemon = Some(daemon);
+        let session = app.remote_image_session().unwrap().to_owned();
+        let source = "evidence/latest-walkthrough/town%20view.png";
+        let markdown = format!("## Town and woodland\n![Town]({source})");
+        assert!(app.markdown_images(&markdown).is_empty());
+        assert!(app.markdown_images(&markdown).is_empty());
+        let sent = requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, serde_json::json!({"GetChatImage":{"session_id":session,"source":source}}));
+        let bytes = include_bytes!("../../assets/splash/neoism-wordmark.png").to_vec();
+        app.apply_agent(neoism_protocol::agent::AgentServerMessage::ChatImage { session_id: session, source: source.into(), bytes });
+        let images = app.markdown_images(&markdown);
+        assert!(images[source].wait().is_ok());
+        let attachments = [HistoryAttachment { filename: "Town".into(), url: source.into(), mime: "image/png".into() }];
+        assert!(message_strip(&app, "assistant-photo", &attachments, 300.0).is_some());
+        assert!(app.attach.images.borrow()["history:assistant-photo:0"].as_ref().unwrap().wait().is_ok());
+        assert!(app.inline_images_changed());
+        assert!(requests().is_empty());
+        app.preview_inline_image(source, "Town");
+        let preview = app.attach.preview.as_ref().unwrap();
+        assert!(app.attach.images.borrow()[&preview.key].as_ref().unwrap().error().is_none());
     }
 
     #[test]

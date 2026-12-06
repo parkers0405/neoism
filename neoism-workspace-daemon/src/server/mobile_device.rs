@@ -896,6 +896,7 @@ mod tests {
             json!({"Agent":{"request_id":2,"message":{"ConnectDisconnect":{"provider_id":"a"}}}}),
             json!({"Agent":{"request_id":2,"message":{"DeleteThread":{"session_id":"ses_a"}}}}),
             json!({"Agent":{"request_id":2,"message":{"GetHistory":{"session_id":"../admin"}}}}),
+            json!({"Agent":{"request_id":2,"message":{"GetChatImage":{"session_id":"../admin","source":"private.png"}}}}),
         ] {
             socket.send(send(denied)).await.unwrap();
             let reply: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
@@ -913,6 +914,54 @@ mod tests {
         assert!(matches!(connect_async(request(&token)).await, Err(Error::Http(response)) if response.status() == 401));
         operator_task.abort();
         phone_task.abort();
+    }
+
+    #[tokio::test]
+    async fn mobile_chat_image_reads_session_workspace_over_authenticated_socket() {
+        use image_rs::ImageEncoder;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        fs::create_dir_all(root.join("evidence/latest-walkthrough")).unwrap();
+        let path = root.join("evidence/latest-walkthrough/town view.png");
+        let mut png = Vec::new();
+        image_rs::codecs::png::PngEncoder::new(&mut png).write_image(&[1, 2, 3, 255], 1, 1, image_rs::ExtendedColorType::Rgba8).unwrap();
+        fs::write(&path, &png).unwrap();
+        fs::write(dir.path().join("outside.png"), &png).unwrap();
+        let directory = root.to_string_lossy().into_owned();
+        let (upstream, upstream_task) = serve(Router::new()
+            .route("/v2/health", get(|| async { Json(json!({"healthy":true,"version":"test","providerCredentialStore":"test"})) }))
+            .route("/v2/sessions/test-session", get(move || { let directory = directory.clone(); async move { Json(json!({"id":"test-session","directory":directory})) } }))).await;
+        let mut state = state();
+        state.agent_endpoint = format!("http://{upstream}");
+        let now = Instant::now();
+        let code = state.credentials.lock().mint("secret phrase", now).unwrap();
+        let token = state.credentials.lock().claim(&code, "My iPhone".into(), "secret phrase", now).unwrap();
+        let (phone, phone_task) = serve(phone_router(state)).await;
+        let ws = format!("ws://{phone}/mobile-device/session");
+        assert!(matches!(connect_async(ws.as_str()).await, Err(Error::Http(response)) if response.status() == 401));
+        let mut request = ws.into_client_request().unwrap();
+        request.headers_mut().insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        let (mut socket, _) = connect_async(request).await.unwrap();
+        socket.send(Frame::Text(json!({"Workspace":{"request_id":1,"message":{"Hello":{}}}}).to_string().into())).await.unwrap();
+        let _ = socket.next().await.unwrap().unwrap();
+        for (source, allowed) in [
+            ("evidence/latest-walkthrough/town%20view.png".to_owned(), true),
+            (path.to_string_lossy().into_owned(), true),
+            ("../outside.png".to_owned(), false),
+            ("https://example.com/image.png".to_owned(), false),
+        ] {
+            socket.send(Frame::Text(json!({"Agent":{"request_id":2,"message":{"GetChatImage":{"session_id":"test-session","source":source}}}}).to_string().into())).await.unwrap();
+            let reply = timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
+            let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+            let image = &reply["AgentReply"]["message"]["ChatImage"];
+            assert_eq!(image["source"], source);
+            assert_eq!(image["bytes"], json!(if allowed { png.clone() } else { Vec::new() }));
+        }
+        socket.send(Frame::Text(json!({"Files":{"request_id":3,"message":{"ReadFile":{"path":path}}}}).to_string().into())).await.unwrap();
+        let denied = socket.next().await.unwrap().unwrap();
+        assert!(denied.to_text().unwrap().contains("Not allowed on mobile chat"));
+        phone_task.abort();
+        upstream_task.abort();
     }
 
     #[tokio::test]

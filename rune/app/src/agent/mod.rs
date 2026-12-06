@@ -7,6 +7,7 @@ mod activity;
 pub(crate) use activity::flames as activity_flames;
 mod anchor;
 pub mod attach;
+pub(crate) mod gallery;
 pub mod pdf;
 mod composer;
 mod composer_tokens;
@@ -492,6 +493,7 @@ impl App {
         self.finished.remove(session_id);
         if let Some(index) = self.tabs.iter().position(|t| t.kind == TabKind::Agent { session: Some(session_id.into()) }) {
             self.select_tab(self.tabs[index].id);
+            if self.single_chat_view() { self.leave_chat_view(); }
             return;
         }
         // A tab already showing this conversation's family (one of its sub-agents, or the
@@ -500,10 +502,11 @@ impl App {
         let family = self.tabs.iter().find(|t| matches!(&t.kind, TabKind::Agent { session: Some(id) } if self.families.root_of(id) == root)).map(|t| t.id);
         if let Some(tab) = family {
             self.select_tab(tab);
+            if self.single_chat_view() { self.leave_chat_view(); }
             self.view_session(session_id);
             return;
         }
-        self.open_tab(TabKind::Agent { session: Some(session_id.into()) });
+        self.open_chat_with_draft(Some(session_id.into()));
         self.load_session(session_id);
     }
 
@@ -714,6 +717,7 @@ impl App {
 
     /// The window is leaving this workspace: none of its conversations are on screen any more.
     pub(crate) fn conversations_hidden(&mut self) {
+        self.scrollers.stop(&self.conversation_list_key());
         for session in self.sessions.values_mut() { session.shown = false; }
     }
 
@@ -958,6 +962,7 @@ impl App {
             AgentServerMessage::TodoUpdate { session_id, todos } => {
                 self.sessions.entry(session_id).or_default().todos = Some(todos);
             }
+            AgentServerMessage::ChatImage { session_id, source, bytes } => self.apply_chat_image(&session_id, &source, bytes),
             AgentServerMessage::ThreadForked { session_id, .. } => {
                 self.fork_pending = None;
                 self.refresh_threads();
@@ -1029,6 +1034,11 @@ impl App {
                 }
             }
             AgentServerMessage::HistoryChunk { session_id, messages, next_cursor } => {
+                // A page requested before leaving a chat must not repopulate the closed view.
+                if self.chat_first && !self.sessions.contains_key(&session_id) {
+                    self.prefetching.remove(&session_id);
+                    return false;
+                }
                 // A read started before an edit cannot resurrect the removed turn.
                 if self.sessions.get(&session_id).is_some_and(|s| !s.history_edits.pending.is_empty()) { return false; }
                 // Task cards name their child sessions; seed the family so it can be walked.

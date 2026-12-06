@@ -52,7 +52,7 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             && app.focused_field_mut().is_none() && app.picker.is_none() && app.finder.is_none()
             && app.composer.picker.is_none() && app.menu.is_none() => app.replay_empty_wordmark(),
         (Key::Enter, Focus::Workspaces(index)) => {
-            if index == app.workspaces.len() { app.new_workspace(); } else { app.select_workspace(index); }
+            if index == app.workspaces.len() { app.new_workspace_from_strip(); } else { app.select_workspace(index); }
             true
         }
         (Key::Enter, Focus::Buffers(index)) => {
@@ -443,7 +443,7 @@ impl App {
             }
             Focus::Sidebar if self.active_tree().is_some() => self.rects.get("file-tree-rows").copied(),
             // The header stops sit above the scrolled list: unclipped there.
-            Focus::Sidebar if self.sidebar == Some(crate::app::Sidebar::Conversations) && self.conv_header.is_none() => self.rects.get("conversation-list").copied(),
+            Focus::Sidebar if self.sidebar == Some(crate::app::Sidebar::Conversations) && self.conv_header.is_none() => self.rects.get(&self.conversation_list_key()).copied(),
             _ => None,
         }
     }

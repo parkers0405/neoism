@@ -848,6 +848,7 @@ pub(crate) mod events;
 mod goals;
 pub(crate) mod handlers;
 pub(crate) mod mobile;
+mod chat_image;
 pub(crate) mod subagent_picker;
 pub(crate) mod http;
 pub(crate) mod turn;

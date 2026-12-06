@@ -11,6 +11,9 @@ pub(crate) struct DesktopChrome {
     pub workspace_tabs: bool,
     pub status_bar: bool,
     pub hide_chat_title: bool,
+    pub input_bar_style: InputBarStyle,
+    #[serde(skip_serializing)]
+    hide_composer_footer: bool,
     pub chat_width_percent: Option<u8>,
     pub header: HeaderStyle,
 }
@@ -18,6 +21,10 @@ pub(crate) struct DesktopChrome {
 #[derive(Clone, Copy, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum HeaderStyle { #[default] Theme, Black, Wallpaper }
+
+#[derive(Clone, Copy, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum InputBarStyle { #[default] SingleLine, Unified, Outlined, BelowInput }
 
 pub(crate) fn header_palette(app: &App) -> &'static crate::ui::theme::Palette {
     if app.chat_first && app.chat_chrome.header == HeaderStyle::Black { crate::ui::theme::palette("pastel_dark") } else { app.pal }
@@ -27,7 +34,9 @@ impl DesktopChrome {
     fn path() -> std::path::PathBuf { crate::config::dir().join("chat-chrome.json") }
 
     pub(super) fn load() -> Self {
-        std::fs::read(Self::path()).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
+        let mut chrome: Self = std::fs::read(Self::path()).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default();
+        if chrome.hide_composer_footer { chrome.input_bar_style = InputBarStyle::SingleLine; }
+        chrome
     }
 
     pub(crate) fn save(self) {

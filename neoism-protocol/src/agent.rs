@@ -36,6 +36,8 @@ use serde::{Deserialize, Serialize};
 /// Inbound client messages — chrome / web UI -> daemon agent session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AgentClientMessage {
+    /// Read a raster image inside this conversation's host-side workspace.
+    GetChatImage { session_id: String, source: String },
     // -- Original direct-proxy surface (preserve verbatim) -------------
     /// Submit a user prompt to the running session.
     SendMessage {
@@ -554,6 +556,8 @@ pub enum AgentClientMessage {
 /// Outbound server messages — daemon agent session -> chrome.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AgentServerMessage {
+    /// Bounded image data; an empty payload means unavailable or unauthorized.
+    ChatImage { session_id: String, source: String, bytes: Vec<u8> },
     // -- Original direct-proxy surface (preserve verbatim) -------------
     /// Emitted exactly once after `spawn` when the daemon couldn't
     /// initialise (typically missing `NEOISM_AGENT_API_KEY`). The

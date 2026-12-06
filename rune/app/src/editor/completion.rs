@@ -13,6 +13,29 @@ fn offset(lines: &[String], pos: &Value) -> Option<usize> {
     Some(lines[..line].iter().map(|l| l.len() + 1).sum::<usize>() + col)
 }
 
+/// Keep only suggestions whose edits still mean "replace the typed prefix" after typing more.
+pub(super) fn reuse_prefix_item(item: &mut EditorLspCompletionItem, line: usize, start: usize, end: usize) -> bool {
+    let Some(payload) = item.payload.as_mut() else { return true };
+    if payload["additionalTextEdits"].as_array().is_some_and(|edits| !edits.is_empty()) {
+        return false;
+    }
+    let Some(edit) = payload.get_mut("textEdit").and_then(Value::as_object_mut) else { return true };
+    let at = |pos: &Value, col: usize| {
+        pos["line"].as_u64() == Some(line as u64) && pos["character"].as_u64() == Some(col as u64)
+    };
+    let mut has_range = false;
+    for key in ["range", "insert", "replace"] {
+        if let Some(range) = edit.get(key) {
+            if !at(&range["start"], start) || !at(&range["end"], end) { return false; }
+            has_range = true;
+        }
+    }
+    if has_range {
+        for key in ["range", "insert", "replace"] { edit.remove(key); }
+    }
+    true
+}
+
 pub fn apply(doc: &mut Document, start: usize, item: &EditorLspCompletionItem) -> bool {
     let line = doc.cursor_line;
     let base: usize = doc.lines[..line].iter().map(|l| l.len() + 1).sum();

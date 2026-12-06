@@ -4,7 +4,7 @@
 //!
 //! A connection belongs to a workspace: connecting to a server or an SSH system opens a new
 //! workspace tab on it (its own daemon socket, a cloud on its tab), next to the local ones,
-//! and picking one that is already open goes to its tab. Local Server goes to a local tab.
+//! even if another tab is already on it. Paired devices and Local Server reuse their tabs.
 
 use super::form::{Draft, Form, Kind};
 use super::{Connected, Operation, Selection};
@@ -136,6 +136,11 @@ impl ServerState {
 }
 
 impl App {
+    /// Paired-device selection is navigation, unlike desktop Systems/Servers selection.
+    fn reuse_device_workspace(&self, selection: &Selection) -> bool {
+        self.chat_first && (selection.id.starts_with("mobile:") || crate::device_pair::is_session(&selection.endpoint))
+    }
+
     fn start_job(&mut self, id: String, title: &str, body: &str, job: impl FnOnce() -> Result<Outcome, String> + Send + 'static) {
         if self.server.pending.is_some() { return; }
         self.server.progress_hidden = false;
@@ -206,6 +211,7 @@ impl App {
     /// Dial a server (or a system, or Local Server) and switch to it once it answers.
     pub fn connect_server(&mut self, selection: Selection) {
         if selection.id == self.server.current_id() && selection.system.is_none()
+            && (selection.is_local() || self.reuse_device_workspace(&selection))
             && !(self.chat_first && crate::device_pair::is_session(&selection.endpoint)
                 && self.server.link.current.as_ref().is_some_and(|current| current.auth_token != selection.auth_token))
         { return; }
@@ -301,8 +307,7 @@ impl App {
         true
     }
 
-    /// Open a verified connection: a new workspace tab on that server, or the tab already
-    /// on it; Local Server is a local tab.
+    /// Open a verified connection in a new tab; paired devices and Local Server navigate.
     fn switch_connection(&mut self, connected: Connected) {
         let Connected { selection, target, workspace, tunnel } = connected;
         let Some(target) = target else {
@@ -313,7 +318,7 @@ impl App {
             }
             return;
         };
-        if let Some(index) = self.workspace_on(Some(&selection.id)) {
+        if self.reuse_device_workspace(&selection) && let Some(index) = self.workspace_on(Some(&selection.id)) {
             self.select_workspace(index);
             if self.chat_first && self.workspace_active == index && crate::device_pair::is_session(&selection.endpoint)
                 && self.server.link.current.as_ref().is_some_and(|current| current.auth_token != selection.auth_token)
@@ -333,7 +338,10 @@ impl App {
         }
         let (id, title, cwd, adopt) = match workspace {
             // The SSH home workspace (`prepareSshWorkspace`): created at the remote home.
-            Some((id, title)) => (id, title, "~".to_owned(), None),
+            Some((id, title)) => {
+                let id = if self.workspaces.iter().any(|entry| entry.id == id) { crate::workspace::new_id() } else { id };
+                (id, title, "~".to_owned(), None)
+            }
             // The daemon picks the workspace once it handshakes (`adopt_workspace`).
             None => (crate::workspace::new_id(), selection.name.clone(), "~".to_owned(), Some(Adopt::Resolve)),
         };
@@ -355,7 +363,12 @@ impl App {
     pub(crate) fn adopt_workspace(&mut self, workspace: &serde_json::Value) {
         if self.server.link.adopt.take().is_none() { return; }
         let Some(id) = workspace["id"].as_str() else { return };
-        self.workspace_id = id.to_owned();
+        // ResolveInitialWorkspace can return the same host workspace for every socket.
+        // Keep this tab's fresh identity when that record is already open, then register
+        // it as a distinct daemon workspace at the resolved root instead of aliasing it.
+        if !self.workspaces.iter().enumerate().any(|(index, entry)| index != self.workspace_active && entry.id == id) {
+            self.workspace_id = id.to_owned();
+        }
         if let Some(title) = workspace["title"].as_str() { self.workspace_name = title.to_owned(); }
         // The strip must stop using the temporary ID too, before selection or reordering.
         let entry = &mut self.workspaces[self.workspace_active];
@@ -516,6 +529,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeated_remote_selection_preserves_tabs_and_unique_ids_in_both_desktop_shells() {
+        for chat_first in [false, true] {
+            for ssh in [false, true] {
+                let mut app = App::new_surface(String::new(), chat_first);
+                let selection = Selection { id: "remote".into(), system: ssh.then(|| "box".into()), ..Default::default() };
+                let connect = || Connected { selection: selection.clone(), target: Some(Default::default()),
+                    workspace: ssh.then(|| ("ssh-home".into(), "Box home".into())), tunnel: None };
+                app.switch_connection(connect());
+                app.adopt_workspace(&serde_json::json!({"id": "host-home", "root_dir": "/home/remote"}));
+                let first = app.workspace_id.clone();
+                app.tabs[0].draft.replace_text("first remote draft");
+                // Select the computer while its existing cloud tab is active.
+                app.switch_connection(connect());
+                app.adopt_workspace(&serde_json::json!({"id": "host-home", "root_dir": "/home/remote"}));
+                let second = app.workspace_id.clone();
+                assert_eq!((app.workspaces.len(), app.workspace_active), (3, 2));
+                assert_ne!(first, second);
+                assert!(app.active_tab().draft.text.is_empty());
+                assert!(app.reorder_workspace_tab(&second, &first, false));
+                let index = app.workspaces.iter().position(|entry| entry.id == first).unwrap();
+                app.select_workspace(index);
+                assert_eq!(app.active_tab().draft.text, "first remote draft");
+                assert_eq!(app.workspaces.iter().filter(|entry| entry.server.as_deref() == Some("remote")).count(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn paired_device_connections_reuse_the_existing_tab() {
+        for endpoint in ["wss://mac.example/mobile-device/session", "wss://fast.example/session"] {
+            let mut app = App::new_surface(String::new(), true);
+            let selection = Selection { id: format!("mobile:{endpoint}"), endpoint: endpoint.into(), ..Default::default() };
+            let connect = || Connected { selection: selection.clone(), target: Some(Default::default()), workspace: None, tunnel: None };
+            app.switch_connection(connect());
+            app.tabs[0].draft.replace_text("device draft");
+            let id = app.workspace_id.clone();
+            app.select_workspace(0);
+            app.switch_connection(connect());
+            assert_eq!((app.workspaces.len(), app.workspace_active), (2, 1));
+            assert_eq!(app.workspace_id, id);
+            assert_eq!(app.active_tab().draft.text, "device draft");
+            app.connect_server(selection);
+            assert!(app.server.pending.is_none());
+        }
+    }
+
+    #[test]
     fn re_pairing_replaces_the_selected_mac_credential_without_losing_its_draft() {
         let mut app = App::new_surface(String::new(), true);
         let mut selection = Selection { id: "mac".into(), endpoint: "wss://mac.example/mobile-device/session".into(), auth_token: Some("old".into()), ..Default::default() };
@@ -565,10 +625,18 @@ mod tests {
         assert_eq!((app.workspaces.len(), app.workspace_active), (2, 0));
         assert!(!app.server.remote());
         assert_eq!((app.workspace_id.clone(), app.workspace_name.as_str(), app.cwd.clone()), (local.0, "local-ws", local.1));
-        // The same server again: its tab, not a third one.
+        // The same server again: a distinct third tab, even if the daemon resolves the
+        // same initial workspace. Both previous tabs and their state remain available.
         app.switch_connection(Connected { selection: remote, target: Some(target), workspace: None, tunnel: None });
-        assert_eq!((app.workspaces.len(), app.workspace_active), (2, 1));
+        assert_eq!((app.workspaces.len(), app.workspace_active), (3, 2));
+        let fresh = app.workspace_id.clone();
+        app.adopt_workspace(&serde_json::json!({"id": "w-remote", "title": "Team project", "root_dir": "/srv/project"}));
+        assert_eq!(app.workspace_id, fresh);
+        assert_ne!(app.workspace_id, "w-remote");
+        assert_eq!(app.workspaces[2].id, fresh);
         assert_eq!(app.cwd, "/srv/project");
+        app.select_workspace(1);
+        assert_eq!(app.workspace_id, "w-remote");
     }
 
     #[test]

@@ -902,9 +902,20 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
                             } else {
                               let diagram_version = if crate::ui::mermaid::contains_fence(piece) { diagrams } else { (0, 0) };
                               rune::memo(format!("md:{n}:{k}"), (piece, look, arriving, revision.0, diagram_version), || {
-                                let images = app.markdown_images(piece);
-                                let (rendered, diagrams) = crate::ui::mermaid::prepare(app, piece, &format!("message:{}:{n}:{k}", message.id), timeline_width(app));
-                                Markdown::new(rendered.into_owned())
+                                 let images = app.markdown_images(piece);
+                                 let mut content = col().w_full();
+                                 for part in super::gallery::parts(piece) {
+                                 let piece = match part {
+                                     super::gallery::Part::Photos { range, photos } => {
+                                         let gallery_key = format!("markdown-gallery:{tab_id}:{}:{n}:{k}:{}", message.id, range.start);
+                                         content = content.child(super::gallery::view(app, &gallery_key, &photos, &images, timeline_width(app)));
+                                         continue;
+                                     }
+                                     super::gallery::Part::Text(text) => text,
+                                 };
+                                 let (rendered, diagrams) = crate::ui::mermaid::prepare(app, piece, &format!("message:{}:{n}:{k}", message.id), timeline_width(app));
+                                 let images = images.clone();
+                                 content = content.child(Markdown::new(rendered.into_owned())
                                  .images(move |src| images.get(src).cloned())
                                  .image_frame(|image, frame| {
                                      let src = frame.src.to_owned();
@@ -923,7 +934,9 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
                                 .on_link_tx(|a: &mut App, url: &str, _: &mut Tx| a.open_link(url))
                                 .render(&style)
                                 // One selection spans the whole transcript, not just this block.
-                                .selection_group(false)
+                                 .selection_group(false));
+                                 }
+                                 content
                               })
                             };
                             prose_column = prose_column.child(if k > 0 && space > 0.0 { col().w_full().pt(space).child(block) } else { block });

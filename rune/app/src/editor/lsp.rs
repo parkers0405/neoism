@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 /// Edits settle this long before the text is re-synced (typing bursts sync once).
 const SYNC_DEBOUNCE: Duration = Duration::from_millis(120);
+const COMPLETION_DEBOUNCE: Duration = Duration::from_millis(80);
 /// Characters that ask the servers for member completions.
 const TRIGGERS: &[char] = &['.', ':'];
 
@@ -128,7 +129,7 @@ pub struct BufferLsp {
     pub completion: Option<Completion>,
     pointer: Option<(usize, usize, [f32; 4], Instant)>,
     pointer_sent: bool,
-    complete_at: Option<(Instant, Option<char>)>,
+    complete_at: Option<Instant>,
     /// The pointer is over the hover card: it stays open to be read and scrolled.
     pub over_card: bool,
     /// The pointer left the word (or the card): the card closes then unless it comes back.
@@ -364,17 +365,17 @@ impl App {
         if let Some((line, col, anchor)) = hover {
             self.lsp_hover_at(line, col, Some(anchor));
         }
-        let completion = self.active_buffer_mut().and_then(|b| {
-            let (at, trigger) = b.lsp.complete_at?;
+        let refresh_completion = self.active_buffer_mut().is_some_and(|b| {
+            let Some(at) = b.lsp.complete_at else { return false };
             if at > now {
                 next = Some(next.unwrap_or(at - now).min(at - now));
-                return None;
+                return false;
             }
             b.lsp.complete_at = None;
-            Some(trigger)
+            true
         });
-        if let Some(trigger) = completion {
-            self.lsp_complete(trigger);
+        if refresh_completion && self.focus == crate::app::Focus::Content {
+            self.lsp_complete(None);
         }
         next
     }
@@ -618,7 +619,7 @@ impl App {
 
     /// Ask for completions for the word at the cursor (`trigger`: the member char just typed).
     fn lsp_complete(&mut self, trigger: Option<char>) {
-        let Some(buffer) = self.active_buffer().filter(|b| b.lsp_enabled()) else {
+        let Some(buffer) = self.active_buffer().filter(|b| b.lsp_enabled() && b.doc.mode == Mode::Insert && b.prompt.is_none()) else {
             return;
         };
         let seq = next_seq();
@@ -635,6 +636,7 @@ impl App {
         let Some(buffer) = self.active_buffer_mut() else {
             return;
         };
+        buffer.lsp.complete_at = None;
         // While the same word is still being typed, keep showing the last items until new ones land.
         let items = buffer
             .lsp
@@ -726,12 +728,12 @@ impl App {
     /// After the editor took `key`: open, refresh or close the completion popup. Only text typed
     /// in insert mode asks for completions (VS Code, nvim-cmp): the `A`, `o` or `i` that entered
     /// insert mode is a command, not a word being typed.
-    pub(crate) fn lsp_key_after(&mut self, key: &super::input::Key, was_inserting: bool) {
+    pub(crate) fn lsp_key_after(&mut self, key: &super::input::Key, was_inserting: bool, previous: super::vim::Pos) {
         use super::input::Key;
         let Some(buffer) = self.active_buffer_mut() else {
             return;
         };
-        if buffer.doc.mode != Mode::Insert || !was_inserting {
+        if buffer.doc.mode != Mode::Insert || !was_inserting || !buffer.lsp_enabled() {
             buffer.lsp.completion = None;
             buffer.lsp.complete_at = None;
             return;
@@ -739,29 +741,28 @@ impl App {
         let line = &buffer.doc.lines[buffer.doc.cursor_line];
         let start = word_start(line, buffer.doc.cursor_col);
         let typed = buffer.doc.cursor_col - start;
-        let open = buffer
-            .lsp
-            .completion
-            .as_ref()
-            .is_some_and(|c| c.line == buffer.doc.cursor_line && c.start == start);
-        match key {
-            Key::Char(c) if is_word(*c) || TRIGGERS.contains(c) => {
-                // Supersede in-flight results now; issue only after a short typing pause.
-                buffer.lsp.completion = None;
-                buffer.lsp.complete_at = Some((
-                    Instant::now() + Duration::from_millis(80),
-                    TRIGGERS.contains(c).then_some(*c),
-                ));
-            }
-            Key::Backspace if open && typed > 0 => {
-                buffer.lsp.completion = None;
-                buffer.lsp.complete_at =
-                    Some((Instant::now() + Duration::from_millis(80), None));
-            }
+        let trigger = match *key {
+            Key::Char(c) if TRIGGERS.contains(&c) => Some(c),
+            Key::Char(c) if is_word(c) => None,
+            Key::Backspace if typed > 0 => None,
             _ => {
                 buffer.lsp.completion = None;
                 buffer.lsp.complete_at = None;
+                return;
             }
+        };
+        if trigger.is_none() && let Some(completion) = buffer.lsp.completion.as_mut().filter(|c| {
+            c.line == buffer.doc.cursor_line && c.line == previous.line && c.start == start && previous.col >= start
+        }) {
+            completion.seq = 0; // No request can answer for the new prefix yet.
+            completion.selected = 0;
+            completion.items.retain_mut(|item| super::completion::reuse_prefix_item(
+                item, completion.line, completion.start, previous.col,
+            ));
+            buffer.lsp.complete_at = Some(Instant::now() + COMPLETION_DEBOUNCE);
+        } else {
+            buffer.lsp.completion = None;
+            self.lsp_complete(trigger);
         }
     }
 
@@ -773,6 +774,7 @@ impl App {
         let Some(completion) = buffer.lsp.completion.take() else {
             return;
         };
+        buffer.lsp.complete_at = None;
         let doc = &mut buffer.doc;
         let Some(line) = doc.lines.get(completion.line) else {
             return;

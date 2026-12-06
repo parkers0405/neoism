@@ -167,6 +167,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workspace_switch_restores_its_project_filter_and_options() {
+        use crate::workspace::{Opening, new_id};
+
+        let mut app = App::new();
+        app.cwd = "/local/current".into();
+        app.conv_query.replace_text("local chat");
+        let local = app.workspace_id.clone();
+        let mut link = crate::servers::flow::Link::default();
+        link.current = Some(crate::servers::Selection { id: "remote".into(), ..Default::default() });
+        app.open_workspace(Opening {
+            id: new_id(), title: "Remote".into(), cwd: "/remote/current".into(), target: None, link,
+        });
+        app.activate_project(super::super::projects::ALL_PROJECTS);
+        app.conv_query.replace_text("remote chat");
+        let project = |directory: &str| vec![SessionProjectSummary { directory: directory.into(), updated_ms: 1 }];
+        app.apply_session_projects(IDENTITY, project("/remote/other"), vec![serde_json::json!({
+            "id": "remote", "title": "remote chat", "directory": "/remote/other",
+        })]);
+        app.with_workspace(&local, |app| {
+            app.apply_session_projects(IDENTITY, project("/local/other"), vec![]);
+            app.threads = vec![serde_json::from_value(serde_json::json!({
+                "session_id": "local", "title": "local chat", "directory": "/local/current",
+            })).unwrap()];
+        });
+
+        for (index, host, other, all) in [(1, "remote", "local", true), (0, "local", "remote", false), (1, "remote", "local", true)] {
+            app.select_workspace(index);
+            assert!(app.project_menu.is_none(), "the previous workspace's menu must close");
+            assert_eq!(app.conv_query.text, format!("{host} chat"));
+            let chats: Vec<_> = app.conversation_order().iter().map(|chat| chat.session_id.as_str()).collect();
+            assert_eq!(chats, [host]);
+            app.open_project_menu();
+            let rows = app.project_menu.as_ref().unwrap().visible();
+            assert_eq!(rows[0].current, all);
+            assert_eq!(rows[1].description, format!("/{host}/current"));
+            assert_eq!(rows[1].current, !all);
+            assert!(rows.iter().any(|row| row.description == format!("/{host}/other")));
+            assert!(!rows.iter().any(|row| row.description.starts_with(&format!("/{other}/"))));
+        }
+    }
+
+    #[test]
     fn paired_new_chat_defaults_to_host_home_and_keeps_a_chosen_root() {
         let mut app = App::new_surface("~".into(), true);
         app.server.link.current = Some(crate::servers::Selection {

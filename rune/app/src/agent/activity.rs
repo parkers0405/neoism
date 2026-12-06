@@ -107,7 +107,7 @@ fn letter_wave(time: f32, i: usize, scale: f32) -> [f32; 2] {
      -(phase.sin() * 2.4 + (motion * 0.72).cos() * 0.8) * scale]
 }
 
-pub(crate) const SCRIPT_LABEL: &str = "Silly Script";
+const SCRIPT_LABEL: &str = "Silly Script";
 pub(crate) struct ScriptLetters([(Live<[f32; 2]>, Live<Color>); SCRIPT_LABEL.len()]);
 
 fn script_ink(p: &Palette, phase: f32) -> Color {
@@ -128,20 +128,30 @@ impl ScriptLetters {
         }
     }
 
-    pub(crate) fn view(p: &Palette, size: f32, width: f32, live: Option<&Self>) -> El {
-        let font = flames::font(size);
-        let mut letters = row().w(width).h(size);
-        for (i, ch) in SCRIPT_LABEL.chars().take((width / size) as usize).enumerate() {
-            let layer = |dx, ink| text(ch.to_string()).font(font).absolute(dx, dx).color(ink);
-            let mut cell = el().w(size).h(size);
+    pub(crate) fn view(p: &Palette, ty: crate::ui::theme::Type, max_width: f32, live: Option<&Self>) -> (El, f32) {
+        let font = ty.sans(14.0, 900.0);
+        let shadow = ty.scale();
+        let mut width = 0.0;
+        let mut letters = row();
+        for (i, ch) in SCRIPT_LABEL.char_indices() {
+            let glyph = &SCRIPT_LABEL[i..i + ch.len_utf8()];
+            let advance = rune::text::advance(glyph, font);
+            if width + advance + shadow > max_width { break; }
+            width += advance;
+            let mut cell = el().w(advance);
+            if ch == ' ' {
+                letters = letters.child(cell);
+                continue;
+            }
+            let layer = |dx, ink| text(glyph).font(font).absolute(dx, dx).color(ink);
             let mut face = layer(0.0, script_ink(p, i as f32 * 0.8));
             if let Some(bindings) = live {
                 cell = cell.live_offset(&bindings.0[i].0);
                 face = face.live_text_color(&bindings.0[i].1);
             }
-            letters = letters.child(cell.child(layer(size * 0.25, rgb(p.bg))).child(layer(size * 0.13, rgb(p.dim))).child(face));
+            letters = letters.child(cell.child(layer(shadow, mix(rgb(p.bg), rgb(p.dim), 0.38))).child(face));
         }
-        letters
+        (letters.w(width).h(18.0 * ty.scale()), width)
     }
 }
 

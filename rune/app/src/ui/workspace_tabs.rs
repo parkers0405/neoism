@@ -72,7 +72,7 @@ pub(crate) fn view(app: &App, show_qr: bool) -> El {
     let add = el().key("workspace-new").w(32.0).h(if app.chat_first { 30.0 } else { TAB_ROW_H }).center();
     let add = if app.chat_first { add.label("New workspace tab").radius(10.0).hover(rgb(p.hover)).cursor(rune::Cursor::Pointer) } else { add };
     let strip = strip.child(add.child(icon(app, glyph::PLUS, 0.8, rgb(if app.chat_first { p.dim } else { p.muted })))
-        .on_press(App::new_workspace)
+        .on_press(App::new_workspace_from_strip)
         .on_layout(|a: &mut App, r: [f32; 4]| { a.rects.insert("workspace-new".into(), r); }));
     // The action stays visible even when the workspace tabs overflow horizontally.
     row().w_full().h(bar_h).fill(if app.chat_first { rune::Color::TRANSPARENT } else { rgb(p.surface) })

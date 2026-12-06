@@ -273,10 +273,10 @@ fn native_exists(_: &Window) -> anyhow::Result<bool> {
 // messaging and invalid-element errors must remain errors, not missing focus.
 #[cfg(any(target_os = "macos", test))]
 fn ax_optional_value(status: i32, has_value: bool) -> anyhow::Result<bool> {
-    match (status,has_value) {
-        (0,true)=>Ok(true),
-        (-25212,false)=>Ok(false), // kAXErrorNoValue
-        _=>anyhow::bail!("AX attribute query failed (status {status}, value={has_value}); check Accessibility permission"),
+    match (status, has_value) {
+        (0, true) => Ok(true),
+        (-25212, _) => Ok(false), // kAXErrorNoValue; AX may still populate the out pointer.
+        _ => anyhow::bail!("AX attribute query failed (status {status}, value={has_value}); check Accessibility permission"),
     }
 }
 
@@ -546,10 +546,13 @@ fn process_start(pid: u32) -> anyhow::Result<String> {
             size,
         )
     };
+    if read <= 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("Cannot query process lifetime for PID {pid}"));
+    }
     ensure!(
         read == size && info.pbi_pid == pid,
-        "Cannot query process lifetime: {}",
-        std::io::Error::last_os_error()
+        "Invalid process lifetime reply for PID {pid}"
     );
     Ok(format!(
         "{}:{}",
@@ -566,31 +569,51 @@ fn native_list() -> anyhow::Result<Vec<Window>> {
     let _dpi = super::platform::DpiGuard::new()?;
     #[cfg(target_os = "macos")]
     let focused = macos::focused_id()?;
-    xcap::Window::all()?
-        .into_iter()
-        .map(|w| {
-            Ok(Window {
-                id: qualified_identity(&w.id()?.to_string(), w.pid()?)?,
-                pid: w.pid()?,
-                app: w.app_name()?,
-                title: w.title()?,
-                x: w.x()?,
-                y: w.y()?,
-                width: w.width()?,
-                height: w.height()?,
-                focused: {
-                    #[cfg(target_os = "windows")]
-                    {
-                        w.is_focused()?
-                    }
-                    #[cfg(target_os = "macos")]
-                    {
-                        Some(w.id()?) == focused
-                    }
-                },
-            })
-        })
-        .collect()
+    let mut windows = Vec::new();
+    for w in xcap::Window::all()? {
+        let window_id = w.id()?;
+        let pid = w.pid()?;
+        let identity = qualified_identity(&window_id.to_string(), pid);
+        #[cfg(target_os = "macos")]
+        let Some(identity) = macos_list_identity(identity)? else {
+            continue;
+        };
+        #[cfg(target_os = "windows")]
+        let identity = identity?;
+        windows.push(Window {
+            id: identity,
+            pid,
+            app: w.app_name()?,
+            title: w.title()?,
+            x: w.x()?,
+            y: w.y()?,
+            width: w.width()?,
+            height: w.height()?,
+            #[cfg(target_os = "windows")]
+            focused: w.is_focused()?,
+            #[cfg(target_os = "macos")]
+            focused: Some(window_id) == focused,
+        });
+    }
+    Ok(windows)
+}
+#[cfg(target_os = "macos")]
+fn macos_list_identity(identity: anyhow::Result<String>) -> anyhow::Result<Option<String>> {
+    match identity {
+        // CoreGraphics can enumerate protected system windows and windows whose
+        // owner just exited. Omit them rather than issuing an unverified token.
+        Err(error)
+            if matches!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error),
+                Some(libc::EPERM | libc::EACCES | libc::ESRCH)
+            ) =>
+        {
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
 }
 #[cfg(target_os = "windows")]
 fn native_focus(
@@ -1111,6 +1134,7 @@ mod tests {
     #[test]
     fn mac_absent_focus_is_optional_but_permission_and_transport_errors_are_not() {
         assert!(!ax_optional_value(-25212, false).unwrap());
+        assert!(!ax_optional_value(-25212, true).unwrap());
         assert!(ax_optional_value(0, true).unwrap());
         for status in [-25211, -25204, -25205, -25202, -25200] {
             assert!(
@@ -1122,6 +1146,26 @@ mod tests {
             ax_optional_value(0, false).is_err(),
             "malformed successful reply is not absent focus"
         );
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_listing_keeps_verified_windows_and_skips_only_denied_or_exited_owners() {
+        let identity = qualified_identity("42", std::process::id()).unwrap();
+        let lookup_error = |errno| {
+            Err(std::io::Error::from_raw_os_error(errno)).context("Cannot query process lifetime")
+        };
+        let listed = [
+            lookup_error(libc::EPERM),
+            lookup_error(libc::EACCES),
+            Ok(identity.clone()),
+            lookup_error(libc::ESRCH),
+        ]
+        .into_iter()
+        .filter_map(|result| macos_list_identity(result).transpose())
+        .collect::<anyhow::Result<Vec<_>>>()
+        .unwrap();
+        assert_eq!(listed, [identity]);
+        assert!(macos_list_identity(lookup_error(libc::EIO)).is_err());
     }
     #[test]
     fn identity_does_not_depend_on_title_but_rejects_reused_handle() {

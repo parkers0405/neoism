@@ -68,7 +68,71 @@ pub struct Tab {
     pub selection: Option<crate::agent::slash::Selection>,
 }
 
+#[derive(Default)]
+pub(crate) struct ChatNavigation {
+    pub(crate) view: Option<u64>,
+    pub(crate) drafts: std::collections::BTreeMap<Option<String>, ChatDraft>,
+}
+
+pub(crate) struct ChatDraft {
+    pub(crate) edit: TextEdit,
+    pub(crate) pastes: std::collections::HashMap<String, String>,
+    pub(crate) selection: Option<crate::agent::slash::Selection>,
+    pub(crate) attachments: Vec<crate::agent::attach::Attached>,
+}
+
 impl App {
+    pub(crate) fn single_chat_view(&self) -> bool {
+        self.chat_first && (cfg!(target_os = "ios") || !self.chat_chrome.content_tabs)
+    }
+
+    pub(crate) fn open_starting_tab(&mut self) {
+        let index = self.open_tab(if self.chat_first { TabKind::Agent { session: None } } else { TabKind::Home });
+        if self.single_chat_view() { self.chat_navigation.view = Some(self.tabs[index].id); }
+    }
+
+    pub(crate) fn open_chat_with_draft(&mut self, session: Option<String>) {
+        let key = session.as_deref().map(|id| self.families.root_of(id).to_owned());
+        let index = self.open_tab(TabKind::Agent { session });
+        if let Some(draft) = self.chat_navigation.drafts.remove(&key) {
+            let tab = &mut self.tabs[index];
+            let focused = tab.draft.focused;
+            tab.draft = draft.edit;
+            tab.draft.focused = focused;
+            tab.pastes = draft.pastes;
+            tab.selection = draft.selection;
+            if !draft.attachments.is_empty() { self.attach.pending.insert(tab.id, draft.attachments); }
+            self.composer.selection_owner = None;
+            self.restore_composer_selection();
+        }
+        if self.single_chat_view() {
+            self.leave_chat_view();
+            self.chat_navigation.view = Some(self.tabs[self.active].id);
+        }
+    }
+
+    /// Retire the previous History view once another tab has been selected. A prompt still
+    /// waiting for ThreadCreated needs its original tab until the daemon assigns it a session.
+    pub(crate) fn leave_chat_view(&mut self) {
+        let Some(id) = self.chat_navigation.view else { return };
+        if id == self.tabs[self.active].id { return; }
+        self.chat_navigation.view = None;
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else { return };
+        let tab = &mut self.tabs[index];
+        if tab.pending_prompt.is_some() { return; }
+        let TabKind::Agent { session } = &tab.kind else { return };
+        let key = session.as_deref().map(|id| self.families.root_of(id).to_owned());
+        let attachments = self.attach.pending.remove(&id).unwrap_or_default();
+        if !tab.draft.text.is_empty() || !attachments.is_empty() || tab.selection.is_some() {
+            self.chat_navigation.drafts.insert(key, ChatDraft {
+                edit: std::mem::replace(&mut tab.draft, TextEdit::new("")),
+                pastes: std::mem::take(&mut tab.pastes),
+                selection: tab.selection.take(), attachments,
+            });
+        }
+        self.close_tab_now(index);
+    }
+
     pub fn open_tab(&mut self, kind: TabKind) -> usize {
         self.open_tab_with_terminal_command(kind, None)
     }
@@ -113,6 +177,7 @@ impl App {
     pub(crate) fn close_tab_now(&mut self, index: usize) {
         if index >= self.tabs.len() { return; }
         let removed = self.tabs.remove(index);
+        if self.chat_navigation.view == Some(removed.id) { self.chat_navigation.view = None; }
         self.attach.pending.remove(&removed.id);
         self.clear_draft_attachment_images(removed.id);
         if matches!(removed.kind, TabKind::Image { .. }) { self.forget_image_viewer(removed.id); }
@@ -127,7 +192,7 @@ impl App {
             if !self.tabs.iter().any(|t| t.kind == removed.kind) { self.databases.remove(path); }
         }
         if !self.layout.remove(removed.id) {
-            self.open_tab(if self.chat_first { TabKind::Agent { session: None } } else { TabKind::Home });
+            self.open_starting_tab();
             return;
         }
         self.show_focused_pane();

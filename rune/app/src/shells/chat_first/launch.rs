@@ -52,6 +52,8 @@ pub fn run() {
             ("backgrounds", |app| { fixture(app); open_history(app); open_settings(app); app.settings.as_mut().unwrap().category = crate::settings::Category::Backgrounds; }),
             ("composer-menu", |app| { fixture(app); app.mobile_composer_menu = true; }),
             ("chat", fixture),
+            ("chat-context", context_fixture),
+            ("chat-context-open", |app| { context_fixture(app); app.toggle_context_panel(); }),
             ("chat-title-hidden", |app| {
                 fixture(app);
                 app.chat_chrome.content_tabs = true;
@@ -132,6 +134,7 @@ pub fn run() {
                 let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../neoism-frontend/shared/assets/illuminated/public-domain/reusable-art/A.jpeg");
                 app.reload_wallpaper_from(Some(serde_json::json!({"ui": {"window": {"background-image": {"path": path, "opacity": 0.6}}}})));
             }),
+            ("lsp-complete", crate::lsp_completion_fixture),
             ("editor-scroll", |app| {
                 if cfg!(target_os = "ios") { return; }
                 fixture(app);
@@ -161,6 +164,15 @@ pub fn run() {
             ("history-menu", |app| { fixture(app); open_history(app); app.open_chat_context("preview-history-3", [100.0, 280.0]); }),
             ("links", |app| { fixture(app); app.load_fixture("mobile-links", "Website links", r#"[{"id":"links","kind":"Assistant","role":"Assistant","text":"Open [Example](https://example.com) in the in-app browser."}]"#); }),
             ("timeline-pdf", |app| { fixture(app); crate::agent::pdf::scene(app); }),
+            ("assistant-gallery", |app| { fixture(app); crate::agent::gallery::scene(app); }),
+            ("timeline-inline-image", |app| {
+                fixture(app);
+                let source = concat!("## Screenshots\n\n### Town and woodland\n\n![Town preview](", env!("CARGO_MANIFEST_DIR"), "/assets/splash/neoism-wordmark.png)");
+                for image in app.markdown_images(source).values() { let _ = image.wait(); }
+                app.load_fixture("inline-image", "Screenshots", &serde_json::json!([{
+                    "id": "inline-image", "role": "Assistant", "kind": "Assistant", "text": source,
+                }]).to_string());
+            }),
             ("models", |app| app.open_selection(crate::agent::slash::Kind::Model)),
             ("systems", |app| { fixture(app); open_history(app); preview_system(app); }),
             ("crafting", |app| {
@@ -171,6 +183,8 @@ pub fn run() {
         ..AppSpec::new("Neoism", WINDOW_SIZE, init, root)
     };
     let app = rune::App::new(spec);
+    #[cfg(target_os = "windows")]
+    let app = app.titlebar(rune::Titlebar::new(30.0));
     #[cfg(target_os = "ios")]
     let app = app.on_window(native_header::attach);
     #[cfg(target_os = "macos")]
@@ -199,11 +213,12 @@ pub fn run() {
 fn init() -> App {
     let directory = std::env::current_dir().map(|path| path.display().to_string()).unwrap_or_default();
     let mut app = App::new_surface(directory, true);
+    app.chat_chrome = DesktopChrome::load();
     if !cfg!(target_os = "ios") {
         let name = crate::startup::hostname();
         let short_name = name.split('.').next().filter(|name| !name.is_empty());
         app.mobile_pairing.local_name = Some(short_name.unwrap_or("This computer").to_owned());
-        app.chat_chrome = DesktopChrome::load();
+        app.set_content_tabs_visible(app.chat_chrome.content_tabs);
     }
     if !app.uses_shared_desktop_settings() {
         app.load_mobile_background();
@@ -221,6 +236,22 @@ fn init() -> App {
     app.conv_all = true;
     app.tabs[0].draft.focused = false;
     app
+}
+
+fn context_fixture(app: &mut App) {
+    fixture(app);
+    app.load_fixture("mobile-context", "Context preview", r#"[
+        {"id":"prompt","kind":"User","role":"User","text":"What should I tackle next?"},
+        {"id":"answer","kind":"Assistant","role":"Assistant","text":"Start with the smallest change you can test.","usage":{"input":14200,"output":300,"total":14500,"context_limit":200000}}
+    ]"#);
+    use neoism_protocol::agent::{AgentServerMessage, ModelInfo, ProviderInfo};
+    app.apply_agent(AgentServerMessage::ProviderCatalog { providers: vec![ProviderInfo {
+        id: "openai".into(), name: "OpenAI".into(), models: vec![ModelInfo {
+            id: "gpt-6.1-sol".into(), name: "GPT-6.1 Sol".into(), context_limit: Some(200000),
+        }],
+    }], catalog_status: None, request_id: None });
+    app.composer.selection.model = "openai/gpt-6.1-sol".into();
+    app.tabs[app.active].draft.focused = false;
 }
 
 pub(super) fn fixture(app: &mut App) {

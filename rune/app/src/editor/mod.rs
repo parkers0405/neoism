@@ -157,7 +157,7 @@ fn editor_key(event: &rune::KeyEvent) -> Option<Key> {
         K::Text(t) if m.ctrl => {
             // Some layouts deliver the control code (`\u{4}` for Ctrl+D) rather than the letter.
             let c = t.chars().next()?;
-            Key::Ctrl(if (c as u32) < 0x20 { (c as u8 + b'a' - 1) as char } else { c.to_ascii_lowercase() })
+            Key::Ctrl(if c == '\0' { ' ' } else if (c as u32) < 0x20 { (c as u8 + b'a' - 1) as char } else { c.to_ascii_lowercase() })
         }
         K::Text(t) => {
             let mut chars = t.chars();
@@ -454,7 +454,7 @@ impl App {
         if (buffer.doc.cursor(), buffer.doc.revision) != before || std::mem::take(&mut buffer.doc.follow_cursor) {
             self.editor_follow = true;
         }
-        self.lsp_key_after(&key, was_inserting);
+        self.lsp_key_after(&key, was_inserting, before.0);
         match outcome {
             Outcome::Handled => true,
             Outcome::Unhandled => false,

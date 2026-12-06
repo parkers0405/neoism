@@ -24,7 +24,10 @@ pub(super) fn view(app: &App, composer: [f32; 4], key: &str, title: String, foot
         let previous = a.rects.insert(measure_key.clone(), rect);
         if previous.is_some_and(|old| old[2] == rect[2] && old[3] == rect[3]) { tx.live_only(); }
     });
-    let mut card = el().key(format!("{key}-picker")).w(cw).h(height).fill(rgb(p.bg))
+    let animated_context = app.chat_first && kind == super::Kind::Context;
+    let base = el().key(format!("{key}-picker")).w(cw).h(height).fill(rgb(p.bg));
+    let base = if animated_context { base.transition(super::view::composer_transition(s)) } else { base };
+    let mut card = base
         .radius(14.0 * s).border(s, rgb(p.border)).clip_rounded(14.0 * s)
         .on_press(|_: &mut App| {})
         // A finger dragged over the panel scrolls it, point for point.
@@ -59,6 +62,10 @@ pub(super) fn view(app: &App, composer: [f32; 4], key: &str, title: String, foot
     if footer_h > 0.0 {
         card = card.child(text(footer).font(app.ty.small()).color(rgb(p.muted))
             .w((cw - 28.0 * s).max(0.0)).truncate().absolute(14.0 * s, header_h + body_h + 6.0 * s));
+    }
+    if animated_context {
+        return super::view::chat_picker_layer().child(super::view::chat_picker_scrim(app, false))
+            .child(card.absolute(cx, cy - height - 6.0 * s));
     }
     el().key("prompt-picker-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_drag(|_: &mut App, _: &mut rune::Drag, _: &mut Tx| {}).on_press(|a: &mut App| a.close_prompt_picker()))

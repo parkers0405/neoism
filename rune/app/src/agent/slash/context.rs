@@ -63,7 +63,8 @@ pub(super) fn view(app: &App, composer: [f32; 4]) -> El {
 impl App {
     /// The token count under the composer: open the context panel, or close it.
     pub fn toggle_context_panel(&mut self) {
-        if self.composer.picker.as_ref().is_some_and(|p| p.kind == Kind::Context) { return self.close_prompt_picker(); }
-        self.focus_picker(Picker::new(Kind::Context, "Context", Vec::new()));
+        let close = self.composer.picker.as_ref().is_some_and(|p| p.kind == Kind::Context);
+        self.close_prompt_picker();
+        if !close { self.focus_picker(Picker::new(Kind::Context, "Context", Vec::new())); }
     }
 }

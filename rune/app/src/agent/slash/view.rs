@@ -81,8 +81,34 @@ pub(crate) fn composer_transition(scale: f32) -> rune::Transition {
     rune::Transition::scale(0.94).combined(rune::Transition::offset(0.0, 14.0 * scale))
 }
 
+pub(super) fn chat_picker_layer() -> El {
+    el().key("prompt-picker-layer").transition(rune::Transition::none()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+}
+
+/// Keep the footer buttons reachable without allowing clicks through to the transcript.
+pub(super) fn chat_picker_scrim(app: &App, modal: bool) -> El {
+    let drag = |_: &mut App, _: &mut rune::Drag, _: &mut rune::Tx| {};
+    let hit = || el().on_drag(drag).on_press_tx(|a: &mut App, tx: &mut rune::Tx| {
+        a.dismiss_prompt_picker();
+        tx.animated();
+    });
+    let scrim = el().key("prompt-picker-scrim").transition(rune::Transition::none()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    let footer = (!modal && app.chat_chrome.input_bar_style != crate::shells::chat_first::InputBarStyle::SingleLine)
+        .then(|| app.rects.get(&format!("chat-composer-footer:{}", app.active_tab().id))).flatten();
+    let Some(&[x, y, w, h]) = footer else {
+        return scrim.child(hit().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(if modal { Color::BLACK.alpha(0.4) } else { Color::TRANSPARENT }));
+    };
+    scrim.child(hit().pin(Some(0.0), Some(0.0), Some(0.0), None).h(y.max(0.0)))
+        .child(hit().pin(Some(0.0), Some((y + h).max(0.0)), Some(0.0), Some(0.0)))
+        .child(hit().pin(Some(0.0), Some(y), None, None).w(x.max(0.0)).h(h))
+        .child(hit().pin(Some(x + w), Some(y), Some(0.0), None).h(h))
+}
+
 pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
-    let (Some(picker), Some(&composer)) = (app.composer.picker.as_ref(), app.rects.get(&format!("composer-card:{}", app.active_tab().id))) else { return el() };
+    let (Some(picker), Some(&composer)) = (app.composer.picker.as_ref(), app.rects.get(&format!("composer-card:{}", app.active_tab().id))) else {
+        return if app.chat_first { chat_picker_layer() } else { el() };
+    };
     let p = app.pal;
     let s = app.ty.scale();
     // Opened out (the corner arrows in its header), a menu is a modal in the middle of the
@@ -469,7 +495,7 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
         .scroll(rune::ScrollSpec { stick_bottom: false }).child(options));
 
     let card = rune::col().key("prompt-picker").w(cw).h(height).fill(rgb(p.bg)).radius(RADIUS * s).border(1.0, rgb(p.fg).alpha(0.1))
-        .shadow(8.0 * s, 28.0 * s, Color::BLACK.alpha(0.45)).transition(rune::Transition::scale(0.94).combined(rune::Transition::offset(0.0, 14.0 * s))).clip_rounded(RADIUS * s)
+        .shadow(8.0 * s, 28.0 * s, Color::BLACK.alpha(0.45)).transition(composer_transition(s)).clip_rounded(RADIUS * s)
         .on_press(|_: &mut App| {})
         // The native viewports handle gestures before they reach the card. Block gestures
         // over the other columns from reaching the conversation behind it.
@@ -478,6 +504,7 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
         .child(rune::row().w(cw).h(body_h).child(strip).child(rune::col().w(list_w).h(body_h).child(search).child(list))
             .child_if(!app.chat_first, || side))
         .children(footer);
+    if app.chat_first { return chat_picker_layer().child(chat_picker_scrim(app, modal)).child(card.absolute(cx, y)); }
     let scrim = el().key("prompt-picker-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(if modal { Color::BLACK.alpha(0.4) } else { Color::TRANSPARENT })
         .on_drag(swallow_drag)

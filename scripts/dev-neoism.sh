@@ -84,12 +84,12 @@ chmod 700 "${runtime_dir}"
 # Keep normal user config/theme/fonts by default. Only isolate the local
 # runtime and workspace state so the checkout can run beside the installed app.
 export NEOISM_DAEMON_DATA_DIR="${NEOISM_DEV_DAEMON_DATA_DIR:-${state_root}/daemon-data}"
-export NEOISM_DAEMON_SOCKET="${NEOISM_DEV_DAEMON_SOCKET:-${runtime_dir}/neoism.sock}"
-export NEOISM_DAEMON_ADDR="${NEOISM_DEV_DAEMON_ADDR:-127.0.0.1:0}"
 export NEOISM_IPC_SOCKET="${NEOISM_DEV_IPC_SOCKET:-${runtime_dir}/command.sock}"
 export NEOISM_STATE_DIR="${NEOISM_DEV_STATE_DIR:-${state_root}/state}"
 
 if [[ "$frontend" == gpuix ]]; then
+  export NEOISM_DAEMON_SOCKET="${NEOISM_DEV_DAEMON_SOCKET:-${runtime_dir}/neoism.sock}"
+  export NEOISM_DAEMON_ADDR="${NEOISM_DEV_DAEMON_ADDR:-127.0.0.1:0}"
   export NEOISM_GPUIX_STATE_PATH="${NEOISM_DEV_SESSION_PATH:-${state_root}/session.json}"
   exec bash scripts/gpuix.sh "$frontend_command" "$@"
 fi
@@ -100,6 +100,13 @@ if [[ -n "${XDG_RUNTIME_DIR:-}" && "${WAYLAND_DISPLAY:-wayland-0}" != /* && -S "
   export WAYLAND_DISPLAY="${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-0}"
 fi
 export XDG_RUNTIME_DIR="$runtime_dir"
+# Rune discovers a published TCP endpoint, not the legacy Unix socket. Pinning
+# either address suppresses --auto-port and leaves it waiting forever for that
+# publication. Also discard the installed app's connection/credential overrides
+# when this launcher is invoked from one of its terminals.
+unset NEOISM_DAEMON_ADDR NEOISM_DAEMON_SOCKET NEOISM_GPUIX_DAEMON_URL
+unset NEOISM_AGENT_SERVER NEOISM_SERVER NEOISM_DAEMON_TOKEN NEOISM_AGENT_SIGNING_KEY
+unset NEOISM_RUNE_NO_DAEMON
 export XDG_STATE_HOME="${NEOISM_DEV_STATE_HOME:-${state_root}/state-home}"
 export NEOISM_WORKSPACE_REGISTRY="${NEOISM_WORKSPACE_REGISTRY:-${state_root}/workspaces.json}"
 # Rune's existing daemon override uses the legacy prefix even for native launches.

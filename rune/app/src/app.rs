@@ -6,7 +6,7 @@ use crate::daemon::{Daemon, Family, Inbound, Inbox};
 use crate::ui::status::GitSummary;
 use serde_json::json;
 use crate::home::Terminal;
-use crate::tabs::{Tab, TabKind};
+use crate::tabs::Tab;
 use crate::ui::theme::{Palette, Type, palette};
 use crate::wordmark::Wordmark;
 use neoism_protocol::agent::ThreadSummary;
@@ -333,6 +333,7 @@ pub struct App {
     pub threads: Vec<ThreadSummary>,
     pub sessions: HashMap<String, Session>,
     pub tabs: Vec<Tab>,
+    pub(crate) chat_navigation: crate::tabs::ChatNavigation,
     /// Index of the focused pane's active tab.
     pub active: usize,
     /// The split panes and the tabs each one holds.
@@ -444,6 +445,7 @@ impl App {
             threads: Vec::new(),
             sessions: HashMap::new(),
             tabs: Vec::new(),
+            chat_navigation: Default::default(),
             active: 0,
             layout: Default::default(),
             render_tab: Default::default(),
@@ -547,7 +549,7 @@ impl App {
             terminals: HashMap::new(),
             pending_pty: Default::default(),
         };
-        app.open_tab(if chat_first { TabKind::Agent { session: None } } else { TabKind::Home });
+        app.open_starting_tab();
         app.workspaces.push(crate::workspace::Entry { id: app.workspace_id.clone(), title: app.workspace_name.clone(), server: None, state: None });
         app
     }

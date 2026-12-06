@@ -111,6 +111,15 @@ pub struct Composer {
 }
 
 impl Composer {
+    pub(crate) fn model_display_name(&self) -> String {
+        let model = &self.selection.model;
+        if model.is_empty() { return "Select model".into(); }
+        let Some((provider, id)) = model.split_once('/') else { return model.clone() };
+        self.providers.iter().find(|p| p.id.eq_ignore_ascii_case(provider))
+            .and_then(|p| p.models.iter().find(|m| m.id.eq_ignore_ascii_case(id) || m.id.eq_ignore_ascii_case(model)))
+            .filter(|m| !m.name.is_empty()).map_or_else(|| id.to_owned(), |m| m.name.clone())
+    }
+
     /// The catalog's context window for `model` (`provider/id`, or an alias's id).
     pub fn context_limit(&self, model: &str) -> Option<u64> {
         let (provider, id) = model.split_once('/')?;

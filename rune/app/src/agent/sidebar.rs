@@ -23,7 +23,6 @@ pub(crate) fn ago(updated_ms: u64) -> String {
     }
 }
 
-const LIST_KEY: &str = "conversation-list";
 /// Rows kept between the keyboard row and the list's edge (`side_panel::SCROLL_OFF_ROWS`).
 const SCROLL_OFF_ROWS: f32 = 3.0;
 
@@ -69,6 +68,14 @@ fn header_rect_key(header: ConvHeader) -> &'static str {
 }
 
 impl App {
+    pub(crate) fn conversation_list_key(&self) -> String {
+        let entry = &self.workspaces[self.workspace_active];
+        match &entry.server {
+            Some(server) => format!("conversation-list:remote:{server}:{}", entry.id),
+            None => format!("conversation-list:local:{}", entry.id),
+        }
+    }
+
     /// The dashboard (`~`, `/`, or the filter on "All projects"): every project's conversations,
     /// grouped by folder.
     pub fn conversations_dashboard(&self) -> bool { self.conv_all || catalog_scope(&self.cwd).is_none() }
@@ -276,12 +283,13 @@ impl App {
     /// measured in the row's own height).
     pub fn conversation_follow(&mut self, tx: &mut rune::Tx) {
         if !self.conv_follow.pending { return; }
-        let (Some(row), Some(list)) = (self.rects.get(&format!("conv:{}", self.conv_selected)).copied(), self.rects.get(LIST_KEY).copied()) else {
+        let key = self.conversation_list_key();
+        let (Some(row), Some(list)) = (self.rects.get(&format!("conv:{}", self.conv_selected)).copied(), self.rects.get(&key).copied()) else {
             self.conv_follow.pending = false;
             return;
         };
         let top = row[1] - list[1];
-        self.conv_follow.apply_span(LIST_KEY, top, row[3], SCROLL_OFF_ROWS * row[3], tx);
+        self.conv_follow.apply_span(&key, top, row[3], SCROLL_OFF_ROWS * row[3], tx);
     }
 
     /// The window cursor in the panel: a block in the keyboard card's left padding, one title
@@ -461,6 +469,9 @@ pub fn conversations(app: &App) -> El {
             .on_press(move |a: &mut App| a.load_more_chats(&directory)))
     };
     let mirror = app.conv_follow.scroll.clone();
+    let saved_offset = mirror.get().0;
+    let list_key = app.conversation_list_key();
+    let layout_key = list_key.clone();
     let notch = 3.0 * crate::editor::view::line_height(app);
     let mut list = col().w_full().px(8.0 * s).pt(4.0 * s).pb(12.0 * s).gap(ROW_GAP * s);
     let rows = app.conversation_rows();
@@ -512,13 +523,18 @@ pub fn conversations(app: &App) -> El {
     sidebar
         .child(header)
         .children(app.chat_first.then(|| crate::shells::chat_first::device_trigger(app)))
-        .child(col().key(LIST_KEY).w_full().grow(1.0).shrink().scroll(ScrollSpec { stick_bottom: false })
+        .child(col().key(list_key.clone()).w_full().grow(1.0).shrink().scroll(ScrollSpec { stick_bottom: false })
             .on_scroll_offset(move |pos| mirror.set((pos.offset[1], pos.max[1], pos.viewport[1])))
-            .on_layout(|a: &mut App, r: [f32; 4]| { a.rects.insert(LIST_KEY.into(), r); })
+            .on_layout_tx(move |a: &mut App, r, tx| {
+                // Rune drops the viewport when parked; restore the offset captured before its first report.
+                if a.rects.insert(layout_key.clone(), r).is_none() && saved_offset > 0.0 {
+                    tx.scroll_to_instant(&layout_key, 0.0, saved_offset);
+                }
+            })
             // The shared wheel/trackpad feel (`ui/scroll.rs`).
             .on_wheel(move |a: &mut App, e: rune::WheelEvent, tx: &mut rune::Tx| {
                 let mirror = a.conv_follow.scroll.clone();
-                crate::ui::scroll::handle(&mut a.scrollers, LIST_KEY, &e, notch, std::rc::Rc::new(move || { let (o, m, _) = mirror.get(); (o, m) }), tx)
+                crate::ui::scroll::handle(&mut a.scrollers, &list_key, &e, notch, std::rc::Rc::new(move || { let (o, m, _) = mirror.get(); (o, m) }), tx)
             })
             .child(list))
 }

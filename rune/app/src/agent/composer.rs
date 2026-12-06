@@ -293,15 +293,30 @@ pub fn composer(app: &App, max_w: f32) -> El {
         None
     };
     let bar = if compact {
+        use crate::shells::chat_first::InputBarStyle;
         let inset = if desktop_chat { (app.ty.size * 0.25).max(6.0) } else { 6.0 };
         let single_line_height = (app.ty.size * 1.6).max(send_size) + 2.0 * inset;
-        row().key("composer-pill").min_h(single_line_height).w_full().px(inset).py(inset).gap(inset).center_y().radius(single_line_height / 2.0)
+        let chrome = |body: El| body.radius(single_line_height / 2.0)
             .backdrop_blur(10.0).fill(rgb(p.bg).mix(rgb(p.surface), 0.42).alpha(if cfg!(target_os = "ios") { 0.97 } else { 0.78 }))
-            .border(1.0, rgb(p.fg).alpha(0.13)).shadow(3.0, 14.0, Color::BLACK.alpha(0.14))
+            .border(1.0, rgb(p.fg).alpha(0.13)).shadow(3.0, 14.0, Color::BLACK.alpha(0.14));
+        let input_row = row().key("composer-pill").min_h(single_line_height).w_full().px(inset).py(inset).gap(inset).center_y()
             .child(plus())
             .child(rune::auto_grow(input, 1, 6).w(0.0).grow(1.0).min_w(0.0).mr(cursor_room))
             .child_opt(mic())
-            .child(send)
+            .child(send);
+        let style = app.chat_chrome.input_bar_style;
+        match style {
+            InputBarStyle::SingleLine => chrome(input_row),
+            InputBarStyle::BelowInput => col().w_full().gap(3.0 * cs).child(chrome(input_row))
+                .child(crate::shells::chat_first::composer_footer(app)),
+            InputBarStyle::Unified | InputBarStyle::Outlined => {
+                let input_row = if style == InputBarStyle::Outlined {
+                    input_row.radius(single_line_height / 2.0).border(1.0, rgb(p.fg).alpha(0.13))
+                } else { input_row };
+                chrome(col().key("composer-pill-with-footer").w_full().child(input_row)
+                    .child(crate::shells::chat_first::composer_footer(app)))
+            }
+        }
     } else {
         col().w_full().gap(if mobile_draft { 8.0 } else { 22.0 })
             .child(if mobile_draft { col().w_full().pr(cursor_room).child(input.min_h((app.ty.size * 1.6).max(52.0))) } else { input })

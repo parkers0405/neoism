@@ -123,7 +123,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         } else { heading().grow(1.0).shrink() })
         .child_if(desktop_chrome, || button(app, "mobile-new-terminal", "New terminal tab", Icon::Terminal, true)
             .mr(6.0).on_press(new_terminal_tab))
-        .child(if (history && !desktop_chrome) || glass { el().w(HEADER_BUTTON) }
+        .child(if side_open || glass { el().w(HEADER_BUTTON) }
             else { button(app, "mobile-new-chat", "New chat", Icon::Edit, desktop_chrome).on_press(new_chat) });
     let chat = row().key("mobile-chat-body").w_full().grow(1.0).shrink().clip_rounded(0.0)
         .child_if(history && !pairing, || sidebar_frame(sidebar(app)))
@@ -150,9 +150,14 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(close_history)))
         .child_if(show_git, || crate::ui::sidebar::view(app, "git", crate::git::view(app).fill(rgb(p.bg)), git_default, 180.0, git_max, true));
     if !cfg!(target_os = "ios") { crate::ui::window_cursor::track_caret(app, cx); }
-    col().key("app-shell").w_full().h_full().fill(rgb(p.bg))
+    let shell = col().key("app-shell").w_full().h_full().fill(rgb(p.bg))
         .pt(top).pr(right).pb(bottom).pl(left)
-        .on_layout(|a: &mut App, [_, _, w, h]: [f32; 4]| a.window = [w, h])
+        .on_layout(|a: &mut App, [_, _, w, h]: [f32; 4]| a.window = [w, h]);
+    // A screenshot has no text, and the transcript can be active without a focused input.
+    let shell = if desktop_chrome && (!side_open || docked) && app.modal.is_none() && app.accepts_chat_image_paste() {
+        shell.on_paste_content(|a: &mut App, content, _| a.paste_window_content(content))
+    } else { shell };
+    shell
         .child_if(!cfg!(target_os = "ios") && show_wallpaper, || crate::ui::wallpaper::view(app))
         .child_if(desktop_chrome, || el().key("mobile-chrome-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), None)
             .h(header_bottom).fill(header_fill)
@@ -187,6 +192,43 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child(crate::agent::pdf::preview(app, [top, right, bottom, left]))
         .child_if(!cfg!(target_os = "ios"), || app.heartbeat.view())
         .children(crate::ui::phone_share::copy_toast(app))
+}
+
+pub(crate) fn composer_footer(app: &App) -> El {
+    use crate::agent::slash::{Kind, provider_mark};
+    let p = app.pal;
+    let s = app.ty.scale();
+    let tab = app.active_tab().id;
+    let active = app.composer.picker.as_ref().map(|p| p.kind);
+    let model = app.composer.model_display_name();
+    let font = app.ty.sans(12.5, 500.0);
+    let ink = |kind| rgb(if active == Some(kind) { p.fg } else { p.dim });
+    row().key(format!("chat-composer-footer:{tab}")).w_full().px(16.0 * s).pb(7.0 * s).center_y()
+        .on_layout_tx(move |a: &mut App, rect: [f32; 4], tx: &mut rune::Tx| {
+            a.rects.insert(format!("chat-composer-footer:{tab}"), rect);
+            if !a.composer.picker.as_ref().is_some_and(|p| matches!(p.kind, Kind::Model | Kind::Context)) { tx.live_only(); }
+        })
+        .children(app.context_label().map(|label| el().key("chat-context-usage").role("button").label(format!("Context usage: {label}"))
+            .h(26.0 * s).mr(12.0 * s).center().cursor(rune::Cursor::Pointer)
+            .child(text(label).font(font.clone()).color(ink(Kind::Context)))
+            .on_press_tx(|a: &mut App, tx: &mut rune::Tx| {
+                a.mobile_composer_menu = false;
+                a.toggle_context_panel();
+                tx.animated();
+            })))
+        .child(el().grow(1.0))
+        .child(row().key("chat-composer-model").role("button").label(format!("Choose model: {model}"))
+            .h(26.0 * s).gap(5.0 * s).center_y().shrink().min_w(0.0).cursor(rune::Cursor::Pointer)
+            .child(provider_mark(app, 13.0 * s))
+            .child(text(model).font(font).color(ink(Kind::Model)).truncate().shrink())
+            .child(text(crate::ui::theme::glyph::CHEVRON_DOWN).font(app.ty.icon_sized(10.0)).color(ink(Kind::Model)))
+            .on_press_tx(|a: &mut App, tx: &mut rune::Tx| {
+                a.mobile_composer_menu = false;
+                let close = a.composer.picker.as_ref().is_some_and(|p| p.kind == Kind::Model);
+                a.close_prompt_picker();
+                if !close { a.open_selection(Kind::Model); }
+                tx.animated();
+            }))
 }
 
 fn sidebar(app: &App) -> El {

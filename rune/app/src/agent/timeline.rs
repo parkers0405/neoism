@@ -5,6 +5,7 @@ use super::composer::composer;
 use super::prose;
 use super::tools;
 use crate::app::App;
+use crate::ui::ChildIf;
 use crate::ui::theme::rgb;
 use crate::wordmark;
 use neoism_protocol::agent::{HistoryMessage, HistoryMessageKind};
@@ -195,13 +196,18 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     };
     // Away from the end, one press glides back to the newest message (the terminal's
     // `block-jump-latest`), just above the composer's right edge.
-    let jump = match (session.filter(|s| s.away), composer_top(app, tab_id), app.rects.get(&format!("agent-area:{tab_id}"))) {
+    let jump_button = || {
+        let s = app.ty.scale();
+        let id = session_id.to_owned();
+        el().key("jump-latest").radius(4.0 * s).fill(rgb(p.surface))
+            .child(crate::home::action_button(app, format!("agent-jump-latest:{tab_id}"), crate::ui::feather::Icon::Down, false, None)
+                .label("Scroll to bottom")
+                .on_press_tx(move |a: &mut App, tx: &mut Tx| a.jump_to_latest(&id, tx)))
+    };
+    let jump = match (session.filter(|s| s.away && (!app.chat_first || child)), composer_top(app, tab_id), app.rects.get(&format!("agent-area:{tab_id}"))) {
         (Some(_), Some(card_top), Some(area)) => {
             let s = app.ty.scale();
-            let id = session_id.to_owned();
-            el().key("jump-latest").radius(4.0 * s).fill(rgb(p.surface))
-                .child(crate::home::action_button(app, format!("agent-jump-latest:{tab_id}"), crate::ui::feather::Icon::Down, false, None)
-                    .on_press_tx(move |a: &mut App, tx: &mut Tx| a.jump_to_latest(&id, tx)))
+            jump_button()
                 .pin(None, None, Some((pad - 16.0).max(12.0)), Some(area[1] + area[3] - card_top + 10.0 * s))
         }
         _ => el(),
@@ -216,8 +222,15 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         .child(pinned).child(rail).child(jump);
     if child { return pane; }
     if app.chat_first {
+        // Anchor to the responsive composer's actual column, not cached pane/card rects.
+        // Those may be absent after a workspace switch with unchanged geometry. Keep the
+        // control outside the card's blur/clip and above its right edge at every width.
+        let column = col().w_full().max_w(composer_max).child(composer(app, composer_max))
+            .child_if(session.is_some_and(|s| s.away), || el().key("chat-jump-anchor")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None).h(0.0)
+                .child(jump_button().pin(None, None, Some(0.0), Some(10.0 * app.ty.scale()))));
         let bar = col().key("agent-composer-overlay").w_full().px(composer_pad).pb(10.0).items_center()
-            .child(composer(app, composer_max));
+            .child(column);
         return pane.child(if cfg!(target_os = "ios") { bar } else { bar.pin(Some(0.0), None, Some(0.0), Some(0.0)) });
     }
     pane.child(col().w_full().px((pad - 16.0).max(12.0)).pb(6.0)

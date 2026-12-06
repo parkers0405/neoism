@@ -6,6 +6,66 @@ use crate::tabs::TabKind;
 use crate::ui::theme::rgb;
 
 #[test]
+fn chat_scroll_to_bottom_arrow_is_above_composer_and_resumes_following() {
+    for width in [1252.0, 390.0] {
+        let mut app = App::new_surface(String::new(), true);
+        fixture(&mut app);
+        app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+        let messages: Vec<_> = (0..30).map(|i| serde_json::json!({"id": format!("reply-{i}"), "kind": "Assistant", "role": "Assistant", "text": format!("Reply {i}: scroll back to read earlier messages, then return to the latest response.")})).collect();
+        app.load_fixture("mobile-preview", "Scroll to latest", &serde_json::to_string(&messages).unwrap());
+        let mut rt = rune::Runtime::with_text(app, root, (width, 674.0), rune::Env::new(true, 1.0),
+            rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO)));
+        rt.poll = Some(|a, _, _| a.timeline_away_tick());
+        let settle = |rt: &mut rune::Runtime<App>| for _ in 0..120 { rt.frame(1.0 / 60.0); };
+        settle(&mut rt);
+        rt.update(|_, tx| tx.scroll_to_instant("conversation:mobile-preview", 0.0, 0.0));
+        settle(&mut rt);
+        let session = &rt.state.sessions["mobile-preview"];
+        assert!(session.away, "fixture must be scrolled away: {:?}", session.scroll.get());
+        // Workspace switches clear these cached bounds; unchanged layout need not report
+        // them again. The responsive arrow must not depend on either measurement.
+        rt.update(|a, _| {
+            let id = a.active_tab().id;
+            a.rects.remove(&format!("agent-area:{id}"));
+        });
+        settle(&mut rt);
+        let key = format!("agent-jump-latest:{}", rt.state.active_tab().id);
+        let button = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(&key)).expect("scroll-to-bottom arrow");
+        let [x, y, w, h] = button.rect;
+        let card = rt.state.rects[&format!("composer-card:{}", rt.state.active_tab().id)];
+        if let Some(prefix) = std::env::var_os("NEOISM_RUNE_JUMP_PNG") {
+            // SVG icon decoding is asynchronous; give the headless image worker time.
+            for _ in 0..30 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                rt.frame(1.0 / 60.0);
+            }
+            use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};
+            let gpu = Gpu::headless();
+            let target = Offscreen::with_format(&gpu.device, width as u32, 674, OFFSCREEN_FORMAT);
+            let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (width as u32, 674));
+            renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+            target.copy(&mut enc);
+            renderer.submit(&gpu.queue, enc);
+            let path = format!("{}-{width}.png", prefix.to_string_lossy());
+            rune::render::write_png(std::path::Path::new(&path), width as u32, 674, &target.read(&gpu.device)).unwrap();
+        }
+        assert!(w > 0.0 && h > 0.0 && y >= 0.0 && y + h <= card[1], "arrow {:?} must sit above composer {card:?}", button.rect);
+        assert!(x >= card[0] && x + w <= card[0] + card[2] + 1.0, "arrow {:?} must align inside composer {card:?}", button.rect);
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+        let session = &rt.state.sessions["mobile-preview"];
+        let (offset, max) = session.scroll.get();
+        assert!((max - offset).abs() <= 1.0 && session.following_bottom.get(), "click must resume following: {offset}/{max}");
+        assert!(!session.away);
+        assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some(&key)));
+    }
+}
+
+#[test]
 fn new_chat_tab_keeps_existing_unsent_drafts() {
     let mut app = App::new_surface(String::new(), true);
     new_chat_tab(&mut app);

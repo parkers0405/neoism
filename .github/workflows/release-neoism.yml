@@ -92,7 +92,10 @@ jobs:
                  if [[ "$REQUESTED_PLATFORM" == all ]]; then
                    jq -e --arg commit "$commit" '.isDraft and .targetCommitish == $commit' <<< "$existing"
                  else
-                   jq -e '.isDraft == false and .isPrerelease' <<< "$existing"
+                    # Retry a failed platform while sibling builds still run.
+                    # Draft retries must keep the original pinned source; published
+                    # nightlies may also accept a platform-specific fix commit.
+                    jq -e --arg commit "$commit" '.isPrerelease and (.isDraft == false or .targetCommitish == $commit)' <<< "$existing"
                  fi
                else
                  [[ "$REQUESTED_PLATFORM" == all ]] || exit 1

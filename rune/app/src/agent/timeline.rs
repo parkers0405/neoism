@@ -1236,6 +1236,56 @@ mod reasoning_tests {
     }
 
     #[test]
+    fn standalone_phone_images_replace_broken_icons_after_host_reply() {
+        let mut app = App::new();
+        let source = "/tmp/neoism-aligned-outlined-send-below.png";
+        app.load_fixture("phone-images", "Preview Neoism’s Context Percentage", &serde_json::json!([{
+            "id":"styles", "role":"Assistant", "kind":"Assistant",
+            "text":format!("## 6. Outlined: Send below\n\n![Outlined: Send below]({source})")
+        }]).to_string());
+        app.chat_first = true;
+        app.connection = crate::app::Connection::Connected;
+        app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+        let (daemon, requests) = crate::daemon::Daemon::capture_requests();
+        daemon.retarget(crate::daemon::Target { url:"wss://desktop.invalid/mobile-device/session".into(), ..Default::default() });
+        app.daemon = Some(daemon);
+        let mut rt = rune::Runtime::new(app, |a: &App, _: &mut rune::Cx<App>| {
+            col().w_full().child(message_row(a, &a.sessions["phone-images"].messages[0], false))
+        }, (390.0, 844.0), rune::Env::new(true, 1.0));
+        let mut output = std::env::var_os("NEOISM_RUNE_IMAGE_PNG").map(|prefix| {
+            use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};
+            let gpu = Gpu::headless();
+            let target = Offscreen::with_format(&gpu.device, 390, 844, OFFSCREEN_FORMAT);
+            let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            (prefix, gpu, target, renderer)
+        });
+        let mut capture = |rt: &mut rune::Runtime<App>, suffix: &str| {
+            if let Some((prefix, gpu, target, renderer)) = output.as_mut() {
+                renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (390, 844));
+                renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                renderer.draw(&mut enc, &target.view, [0.04, 0.04, 0.04, 1.0]);
+                target.copy(&mut enc); renderer.submit(&gpu.queue, enc);
+                rune::render::write_png(std::path::Path::new(&format!("{}{suffix}.png", prefix.to_string_lossy())), 390, 844, &target.read(&gpu.device)).unwrap();
+            }
+        };
+        rt.frame(1.0 / 60.0);
+        assert_eq!(requests().len(), 1);
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Outlined: Send below")));
+        capture(&mut rt, "-before");
+        let bytes = std::env::var_os("NEOISM_RUNE_IMAGE_BYTES").map(|path| std::fs::read(path).unwrap())
+            .unwrap_or_else(|| include_bytes!("../../assets/splash/neoism-wordmark.png").to_vec());
+        rt.state.apply_chat_image("phone-images", source, bytes);
+        rt.state.markdown_images(&format!("![Outlined: Send below]({source})"))[source].wait().unwrap();
+        rt.state.inline_images_changed();
+        rt.update(|_, _| {});
+        for _ in 0..60 { rt.frame(1.0 / 60.0); }
+        assert!(!rt.elements().iter().any(|e| e.text.as_deref() == Some("Outlined: Send below")), "standalone image must replace the broken-icon alt text, not stay memoized");
+        assert!(requests().is_empty());
+        capture(&mut rt, "-after");
+    }
+
+    #[test]
     fn reasoning_wraps_to_the_available_width_without_overlapping() {
         let mut wide_height = 0.0;
         for width in [720.0, 320.0] {

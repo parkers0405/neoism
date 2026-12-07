@@ -324,8 +324,9 @@ mod tests {
         assert_eq!(app.workspace_active, 1);
         assert_eq!(app.active_tab().id, visible);
         assert!(app.active_tab().draft.text.is_empty());
-        assert_eq!(app.attach.pending[&origin][0].mime, "image/png");
+        assert!(!app.attach.pending.contains_key(&origin), "parked attachments stay with their workspace");
         app.select_workspace(0);
+        assert_eq!(app.attach.pending[&origin][0].mime, "image/png");
         assert_eq!(app.active_tab().id, next_tab);
         assert!(app.active_tab().draft.text.is_empty());
         assert!(app.tabs.iter().find(|tab| tab.id == origin).unwrap().draft.text.contains("[image1]"));

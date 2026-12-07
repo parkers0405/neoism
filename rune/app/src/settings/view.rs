@@ -205,7 +205,7 @@ fn layout_preferences(app: &App, settings: &Settings, s: f32) -> El {
 
 fn layout_trigger(app: &App, settings: &Settings, dropdown: LayoutDropdown, key: &'static str, label: &str, value: &str) -> El {
     let p = app.pal;
-    row().key(key).label(format!("{label}: {value}")).w(166.0).shrink().h(34.0).px(10.0).gap(8.0).center_y()
+    row().key(key).label(format!("{label}: {value}")).w(if dropdown == LayoutDropdown::InputBar { 186.0 } else { 166.0 }).shrink().h(34.0).px(10.0).gap(8.0).center_y()
         .radius(7.0).fill(rgb(p.bg)).border(1.0, rgb(if settings.chrome_dropdown == Some(dropdown) { p.accent } else { p.border }))
         .hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
         .child(text(value).font(app.ty.sans(14.0, 500.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
@@ -218,11 +218,13 @@ fn layout_trigger(app: &App, settings: &Settings, dropdown: LayoutDropdown, key:
 
 use super::LayoutDropdown;
 use crate::shells::chat_first::{HeaderStyle, InputBarStyle};
-const INPUT_BAR_OPTIONS: [(&str, &str, InputBarStyle); 4] = [
+const INPUT_BAR_OPTIONS: [(&str, &str, InputBarStyle); 6] = [
     ("input-bar-style:single-line", "Single line", InputBarStyle::SingleLine),
     ("input-bar-style:unified", "Unified", InputBarStyle::Unified),
     ("input-bar-style:outlined", "Outlined", InputBarStyle::Outlined),
     ("input-bar-style:below-input", "Below input", InputBarStyle::BelowInput),
+    ("input-bar-style:unified-send-below", "Unified: Send below", InputBarStyle::UnifiedSendBelow),
+    ("input-bar-style:outlined-send-below", "Outlined: Send below", InputBarStyle::OutlinedSendBelow),
 ];
 const CHROME_OPTIONS: [(&str, &str, HeaderStyle); 3] = [("top-chrome-theme", "Match theme", HeaderStyle::Theme),
     ("top-chrome-black", "Black", HeaderStyle::Black), ("top-chrome-wallpaper", "Wallpaper", HeaderStyle::Wallpaper)];

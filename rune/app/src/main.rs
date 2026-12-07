@@ -342,6 +342,7 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         app.fps_live.set(ui::status::fps_label(fps.unwrap_or(0)));
     }
     let images_changed = app.inline_images_changed();
+    if let Some(delay) = app.chat_image_retry_delay() { wake!("chat-images", delay); }
     let pdf_changed = app.attach.pdf.poll(app.waker.clone());
     let rerun = spelling_changed || diagrams_changed || images_changed || pdf_changed || animating || changed || tree_drag_changed || table_changed || scroll_restoring || family_changed || shared_changed || presence_changed || stream_due || fps_changed || caret_changed || focus_changed || panes_changed || skit || activity_changed || flashing || mouse_changed || mode_changing || rail_bottom;
     // `NEOISM_RUNE_TRACE_POLL=1`: which term re-ran the views (each is a full view run).

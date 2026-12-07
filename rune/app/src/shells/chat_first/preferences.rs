@@ -24,7 +24,7 @@ pub(crate) enum HeaderStyle { #[default] Theme, Black, Wallpaper }
 
 #[derive(Clone, Copy, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum InputBarStyle { #[default] SingleLine, Unified, Outlined, BelowInput }
+pub(crate) enum InputBarStyle { #[default] SingleLine, Unified, Outlined, BelowInput, UnifiedSendBelow, OutlinedSendBelow }
 
 pub(crate) fn header_palette(app: &App) -> &'static crate::ui::theme::Palette {
     if app.chat_first && app.chat_chrome.header == HeaderStyle::Black { crate::ui::theme::palette("pastel_dark") } else { app.pal }

@@ -602,6 +602,7 @@ impl App {
             Inbound::Connecting => if matches!(self.connection, Connection::Connecting | Connection::Connected) { self.connection = Connection::Connecting },
             Inbound::Connected { again } => {
                 self.connection = Connection::Connected;
+                self.retry_chat_images();
                 self.workspace_ready = false;
                 self.agent_resync_due |= again;
                 self.server.link.answered();

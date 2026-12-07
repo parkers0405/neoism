@@ -339,7 +339,7 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
     let (p, s) = (app.pal, app.ty.scale());
     // Opened out, the card is a modal in the middle of the window with room for more models.
     let modal = app.composer.card_modal;
-    let footer_h = if app.chat_first { (58.0 * s).max(50.0) } else { 0.0 };
+    let footer_h = if app.chat_first { (66.0 * s).max(50.0) } else { 0.0 };
     let [cx, cy, cw, _] = if modal {
         let width = app.window[0] - safe_left - safe_right;
         let w = (820.0 * s).min((width - 48.0).max(1.0));
@@ -454,27 +454,49 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
         let selected = levels.iter().position(|level| level.current).unwrap_or(0);
         let label = levels.get(selected).filter(|_| levels.len() > 1).map(|level| thinking_label(&level.title))
             .unwrap_or_else(|| "Unavailable".into());
-        let mut track = rune::row().key("model-reasoning-slider").label("Reasoning level").w_full().grow(1.0).center_y().gap(4.0);
-        if levels.len() > 1 {
+        let track = (levels.len() > 1).then(|| {
+            let width = (cw - 28.0 * s).max(1.0);
+            let thumb = (28.0 * s).min(width);
+            let height = 24.0 * s;
+            let radius = height / 2.0;
+            let inset = thumb / 2.0;
+            let travel = width - thumb;
+            let last = (levels.len() - 1) as f32;
+            let stop = |index| inset + travel * index as f32 / last;
+            let center = stop(selected);
+            let mut pill = el().w(width).h(height).radius(radius).clip_rounded(radius)
+                .fill(rgb(p.fg).alpha(0.12)).border(1.0, rgb(p.fg).alpha(0.16))
+                .child(el().w(center).h(height).fill(rgb(p.blue)).absolute(0.0, 0.0));
+            let dot = 4.0 * s;
             for index in 0..levels.len() {
-                track = track.child(el().grow(1.0).h(4.0).radius(2.0)
-                    .fill(if index <= selected { rgb(p.blue) } else { rgb(p.fg).alpha(0.12) }));
+                pill = pill.child(el().w(dot).h(dot).radius(dot / 2.0)
+                    .fill(if index < selected { Color::WHITE.alpha(0.35) } else { rgb(p.fg).alpha(0.35) })
+                    .absolute(stop(index) - dot / 2.0, (height - dot) / 2.0));
             }
             let values: Vec<_> = levels.iter().map(|level| level.value.clone()).collect();
-            track = track.cursor(rune::Cursor::Pointer).on_drag(move |a: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
-                let index = ((d.x / d.w.max(1.0)).clamp(0.0, 1.0) * (values.len() - 1) as f32).round() as usize;
-                if a.composer.selection.thinking != values[index] {
-                    a.set_thinking(values[index].clone());
-                    tx.instant();
-                }
-            });
-        }
+            el().key("model-reasoning-slider").label("Reasoning level").w_full().grow(1.0).center()
+                .cursor(rune::Cursor::Pointer).instant_changes()
+                .child(el().w(width).h(thumb)
+                    .child(pill.absolute(0.0, (thumb - height) / 2.0))
+                    .child(el().w(thumb).h(thumb).radius(inset).fill(Color::WHITE)
+                        .shadow(1.0 * s, 4.0 * s, Color::BLACK.alpha(0.22)).absolute(center - inset, 0.0)))
+                .on_drag(move |a: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
+                    if d.cancelled() { tx.live_only(); return; }
+                    let index = (((d.x - inset) / (d.w - thumb).max(1.0)).clamp(0.0, 1.0) * last).round() as usize;
+                    if a.composer.selection.thinking != values[index] {
+                        a.set_thinking(values[index].clone());
+                        tx.instant();
+                    } else {
+                        tx.live_only();
+                    }
+                })
+        });
         rune::col().key("model-reasoning-bar").w(cw).h(footer_h).px(14.0 * s).pt(8.0 * s)
             .border_sides([1.0, 0.0, 0.0, 0.0], rgb(p.fg).alpha(0.08))
             .child(rune::row().w_full().center_y()
                 .child(text(if model.to_ascii_lowercase().contains("claude") { "Thinking" } else { "Reasoning" }).font(sans(12.0 * s, 550.0)).color(rgb(p.dim)).grow(1.0))
                 .child(text(label).font(sans(12.0 * s, 550.0)).color(rgb(p.fg))))
-            .child(track)
+            .children(track)
     });
     if model.is_empty() {
         options = options.child(text("Pick a model first").font(sans(12.5 * s, 400.0)).color(rgb(p.muted)).mx(8.0 * s).mt(8.0 * s));

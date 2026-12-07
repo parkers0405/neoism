@@ -103,6 +103,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let sidebar_switch = desktop_chrome && side_open;
     let switch_gap = 6.0;
     let switch_width = if sidebar_switch { HEADER_BUTTON + switch_gap } else { 0.0 };
+    let show_new_chat = !side_open && !glass;
     let nav = row().key("mobile-controls").w_full().h(nav_height).px(HEADER_INSET).center_y()
         .child(if glass { el().w(HEADER_BUTTON) } else {
             if desktop_chrome { button(app, "mobile-history", if side_open { "Close sidebar" } else { "Open sidebar" }, Icon::Menu, true).on_press(toggle_sidebar) }
@@ -122,9 +123,9 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
                     .child(crate::panes::tab_row(app, app.layout.focused(), false).w(0.0).grow(1.0).min_w(0.0)))
         } else { heading().grow(1.0).shrink() })
         .child_if(desktop_chrome, || button(app, "mobile-new-terminal", "New terminal tab", Icon::Terminal, true)
-            .mr(6.0).on_press(new_terminal_tab))
-        .child(if side_open || glass { el().w(HEADER_BUTTON) }
-            else { button(app, "mobile-new-chat", "New chat", Icon::Edit, desktop_chrome).on_press(new_chat) });
+            .mr(if show_new_chat { 6.0 } else { 0.0 }).on_press(new_terminal_tab))
+        .child_if(show_new_chat, || button(app, "mobile-new-chat", "New chat", Icon::Edit, desktop_chrome).on_press(new_chat))
+        .child_if(!desktop_chrome && !show_new_chat, || el().w(HEADER_BUTTON));
     let chat = row().key("mobile-chat-body").w_full().grow(1.0).shrink().clip_rounded(0.0)
         .child_if(history && !pairing, || sidebar_frame(sidebar(app)))
         .child_if(files && !pairing, || sidebar_frame(col().h_full().fill(rgb(p.bg))
@@ -194,7 +195,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .children(crate::ui::phone_share::copy_toast(app))
 }
 
-pub(crate) fn composer_footer(app: &App) -> El {
+pub(crate) fn composer_footer(app: &App, plus: Option<El>, send: Option<El>) -> El {
     use crate::agent::slash::{Kind, provider_mark};
     let p = app.pal;
     let s = app.ty.scale();
@@ -203,11 +204,14 @@ pub(crate) fn composer_footer(app: &App) -> El {
     let model = app.composer.model_display_name();
     let font = app.ty.sans(12.5, 500.0);
     let ink = |kind| rgb(if active == Some(kind) { p.fg } else { p.dim });
-    row().key(format!("chat-composer-footer:{tab}")).w_full().px(16.0 * s).pb(7.0 * s).center_y()
+    row().key(format!("chat-composer-footer:{tab}")).w_full()
+        .pl(if plus.is_some() { 7.0 * s } else { 16.0 * s })
+        .pr(if send.is_some() { 7.0 * s } else { 16.0 * s }).pb(7.0 * s).center_y()
         .on_layout_tx(move |a: &mut App, rect: [f32; 4], tx: &mut rune::Tx| {
             a.rects.insert(format!("chat-composer-footer:{tab}"), rect);
             if !a.composer.picker.as_ref().is_some_and(|p| matches!(p.kind, Kind::Model | Kind::Context)) { tx.live_only(); }
         })
+        .children(plus)
         .children(app.context_label().map(|label| el().key("chat-context-usage").role("button").label(format!("Context usage: {label}"))
             .h(26.0 * s).mr(12.0 * s).center().cursor(rune::Cursor::Pointer)
             .child(text(label).font(font.clone()).color(ink(Kind::Context)))
@@ -229,6 +233,7 @@ pub(crate) fn composer_footer(app: &App) -> El {
                 if !close { a.open_selection(Kind::Model); }
                 tx.animated();
             }))
+        .children(send.map(|button| button.ml(8.0 * s)))
 }
 
 fn sidebar(app: &App) -> El {

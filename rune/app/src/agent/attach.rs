@@ -60,6 +60,8 @@ pub struct Attachments {
     images: RefCell<HashMap<String, Option<rune::Image>>>,
     inline_pending: RefCell<Vec<rune::Image>>,
     inline_version: std::cell::Cell<usize>,
+    /// Missing replies and negative replies must not poison the cache forever.
+    remote_retry: RefCell<HashMap<String, std::time::Instant>>,
     pub preview: Option<Preview>,
     preview_gallery: Vec<Preview>,
     stacks: HashMap<String, usize>,
@@ -157,17 +159,43 @@ impl App {
 
     /// A decode changes Markdown's placeholder into an image, including inside memoized rows.
     pub fn inline_images_changed(&self) -> bool {
+        let expired = self.expire_chat_images(std::time::Instant::now());
         let mut pending = self.attach.inline_pending.borrow_mut();
         let before = pending.len();
         pending.retain(|image| !image.is_ready());
         let ready = before - pending.len();
-        if ready == 0 { return false; }
+        if ready == 0 { return expired; }
         self.attach.inline_version.set(self.attach.inline_version.get().wrapping_add(ready));
         true
     }
 
     pub fn inline_images_version(&self) -> usize {
         self.attach.inline_version.get()
+    }
+
+    pub(crate) fn chat_image_retry_delay(&self) -> Option<std::time::Duration> {
+        self.attach.remote_retry.borrow().values().min().map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
+    }
+
+    fn expire_chat_images(&self, now: std::time::Instant) -> bool {
+        let mut images = self.attach.images.borrow_mut();
+        let mut changed = false;
+        self.attach.remote_retry.borrow_mut().retain(|key, deadline| {
+            if *deadline > now { return true; }
+            images.remove(key);
+            changed = true;
+            false
+        });
+        if changed { self.attach.inline_version.set(self.attach.inline_version.get().wrapping_add(1)); }
+        changed
+    }
+
+    /// A daemon upgrade/reconnect can make formerly unavailable images readable.
+    /// Evict only unfinished requests; decoded images remain useful offline.
+    pub(crate) fn retry_chat_images(&self) {
+        let mut images = self.attach.images.borrow_mut();
+        for key in self.attach.remote_retry.borrow_mut().drain().map(|(key, _)| key) { images.remove(&key); }
+        self.attach.inline_version.set(self.attach.inline_version.get().wrapping_add(1));
     }
 
     pub fn markdown_images(&self, source: &str) -> HashMap<String, rune::Image> {
@@ -195,11 +223,17 @@ impl App {
     fn remote_chat_image(&self, session: &str, source: &str) -> Option<rune::Image> {
         let key = remote_image_key(session, source);
         if let Some(image) = self.attach.images.borrow().get(&key) { return image.clone(); }
-        // Cache pending/failed requests as well: repainting must not flood the socket.
+        // One request per source per minute, including missing replies from older
+        // daemons. Poll invalidates the memo when due; only rendered rows re-request.
+        if self.connection != crate::app::Connection::Connected { return None; }
+        self.attach.remote_retry.borrow_mut().insert(key.clone(), std::time::Instant::now() + std::time::Duration::from_secs(60));
         self.attach.images.borrow_mut().insert(key, None);
         self.daemon.as_ref()?.agent(&neoism_protocol::agent::AgentClientMessage::GetChatImage {
             session_id: session.to_owned(), source: source.to_owned(),
         });
+        // Requests originate during view construction, after poll. Arrange one
+        // poll to arm the deadline even if the host never sends any reply.
+        if let Some(wake) = &self.waker { wake(); }
         None
     }
 
@@ -207,6 +241,7 @@ impl App {
         let key = remote_image_key(session, source);
         if !self.attach.images.borrow().contains_key(&key) { return; }
         let image = self.images.as_ref().filter(|_| !bytes.is_empty()).map(|cache| cache.load(bytes));
+        if image.is_some() { self.attach.remote_retry.borrow_mut().remove(&key); }
         if let Some(image) = &image { self.attach.inline_pending.borrow_mut().push(image.clone()); }
         self.attach.images.borrow_mut().insert(key, image);
         self.attach.inline_version.set(self.attach.inline_version.get().wrapping_add(1));
@@ -818,6 +853,7 @@ mod tests {
         let (daemon, requests) = crate::daemon::Daemon::capture_requests();
         daemon.retarget(crate::daemon::Target { url: "wss://desktop.invalid/mobile-device/session".into(), ..Default::default() });
         app.daemon = Some(daemon);
+        app.connection = crate::app::Connection::Connected;
         let session = app.remote_image_session().unwrap().to_owned();
         let source = "evidence/latest-walkthrough/town%20view.png";
         let markdown = format!("## Town and woodland\n![Town]({source})");
@@ -838,6 +874,68 @@ mod tests {
         app.preview_inline_image(source, "Town");
         let preview = app.attach.preview.as_ref().unwrap();
         assert!(app.attach.images.borrow()[&preview.key].as_ref().unwrap().error().is_none());
+    }
+
+    #[test]
+    fn unavailable_external_images_retry_after_upgrade_or_timeout_without_request_flood() {
+        let mut app = App::new();
+        app.load_fixture("remote-images", "Screenshots", "[]");
+        let (daemon, requests) = crate::daemon::Daemon::capture_requests();
+        daemon.retarget(crate::daemon::Target { url: "wss://desktop.invalid/mobile-device/session".into(), ..Default::default() });
+        app.daemon = Some(daemon);
+        let source = "/tmp/neoism-aligned-outlined-send-below.png";
+        let markdown = format!("## 6. Outlined: Send below\n\n![Outlined: Send below]({source})");
+        app.connection = crate::app::Connection::Connecting;
+        app.markdown_images(&markdown);
+        assert!(requests().is_empty(), "do not queue image reads while disconnected");
+        app.connection = crate::app::Connection::Connected;
+        app.markdown_images(&markdown);
+        assert_eq!(requests().len(), 1);
+        app.apply_chat_image("remote-images", source, Vec::new());
+        for _ in 0..10 { app.markdown_images(&markdown); }
+        assert!(requests().is_empty(), "empty replies must not trigger a repaint loop");
+        let version = app.inline_images_version();
+        app.retry_chat_images();
+        assert_ne!(app.inline_images_version(), version, "invalidate memoized standalone Markdown too");
+        app.markdown_images(&markdown);
+        assert_eq!(requests().len(), 1, "retry after the serving daemon upgrades");
+        assert!(app.expire_chat_images(std::time::Instant::now() + std::time::Duration::from_secs(61)));
+        app.markdown_images(&markdown);
+        assert_eq!(requests().len(), 1, "recover lost/unsupported replies with bounded scheduling");
+        app.images = Some(rune::ImageCache::new(Arc::new(|| {})));
+        app.apply_chat_image("remote-images", source, include_bytes!("../../assets/splash/neoism-wordmark.png").to_vec());
+        app.retry_chat_images();
+        assert!(app.markdown_images(&markdown)[source].wait().is_ok());
+        assert!(requests().is_empty(), "keep successful images across reconnects");
+    }
+
+    #[test]
+    fn parked_workspace_reconnect_retries_only_its_own_images() {
+        let mut app = App::new();
+        app.load_fixture("remote-images", "Screenshots", "[]");
+        let (daemon, requests) = crate::daemon::Daemon::capture_requests();
+        daemon.retarget(crate::daemon::Target { url: "wss://desktop.invalid/mobile-device/session".into(), ..Default::default() });
+        app.daemon = Some(daemon);
+        app.connection = crate::app::Connection::Connected;
+        let source = "/tmp/neoism-aligned-outlined-send-below.png";
+        let markdown = format!("![Outlined: Send below]({source})");
+        app.markdown_images(&markdown);
+        app.apply_chat_image("remote-images", source, Vec::new());
+        assert_eq!(requests().len(), 1);
+        let original = app.workspace_id.clone();
+        app.new_workspace();
+        assert!(app.attach.images.borrow().is_empty(), "host image caches must not leak into another workspace");
+        app.with_workspace(&original, |parked| {
+            parked.apply_inbound(crate::daemon::Inbound::Connected { again: true });
+            assert!(parked.attach.remote_retry.borrow().is_empty());
+            assert!(!parked.attach.images.borrow().contains_key(&remote_image_key("remote-images", source)));
+        });
+        requests(); // Reconnect also refreshes catalog/history.
+        app.select_workspace(0);
+        app.markdown_images(&markdown);
+        assert_eq!(requests().iter().filter(|(_, value)| value.get("GetChatImage").is_some()).count(), 1);
+        app.markdown_images(&markdown);
+        assert!(requests().is_empty());
     }
 
     #[test]

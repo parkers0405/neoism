@@ -296,25 +296,28 @@ pub fn composer(app: &App, max_w: f32) -> El {
         use crate::shells::chat_first::InputBarStyle;
         let inset = if desktop_chat { (app.ty.size * 0.25).max(6.0) } else { 6.0 };
         let single_line_height = (app.ty.size * 1.6).max(send_size) + 2.0 * inset;
+        let style = app.chat_chrome.input_bar_style;
+        let buttons_below = matches!(style, InputBarStyle::UnifiedSendBelow | InputBarStyle::OutlinedSendBelow);
+        let (send_in_input, send_in_footer) = if buttons_below { (None, Some(send)) } else { (Some(send), None) };
         let chrome = |body: El| body.radius(single_line_height / 2.0)
             .backdrop_blur(10.0).fill(rgb(p.bg).mix(rgb(p.surface), 0.42).alpha(if cfg!(target_os = "ios") { 0.97 } else { 0.78 }))
             .border(1.0, rgb(p.fg).alpha(0.13)).shadow(3.0, 14.0, Color::BLACK.alpha(0.14));
         let input_row = row().key("composer-pill").min_h(single_line_height).w_full().px(inset).py(inset).gap(inset).center_y()
-            .child(plus())
-            .child(rune::auto_grow(input, 1, 6).w(0.0).grow(1.0).min_w(0.0).mr(cursor_room))
+            .child_opt((!buttons_below).then(plus))
+            .child(rune::auto_grow(input, 1, 6).w(0.0).grow(1.0).min_w(0.0).mr(cursor_room)
+                .ml(if buttons_below { 12.0 * cs } else { 0.0 }))
             .child_opt(mic())
-            .child(send);
-        let style = app.chat_chrome.input_bar_style;
+            .child_opt(send_in_input);
         match style {
             InputBarStyle::SingleLine => chrome(input_row),
             InputBarStyle::BelowInput => col().w_full().gap(3.0 * cs).child(chrome(input_row))
-                .child(crate::shells::chat_first::composer_footer(app)),
-            InputBarStyle::Unified | InputBarStyle::Outlined => {
-                let input_row = if style == InputBarStyle::Outlined {
+                .child(crate::shells::chat_first::composer_footer(app, None, None)),
+            InputBarStyle::Unified | InputBarStyle::Outlined | InputBarStyle::UnifiedSendBelow | InputBarStyle::OutlinedSendBelow => {
+                let input_row = if matches!(style, InputBarStyle::Outlined | InputBarStyle::OutlinedSendBelow) {
                     input_row.radius(single_line_height / 2.0).border(1.0, rgb(p.fg).alpha(0.13))
                 } else { input_row };
                 chrome(col().key("composer-pill-with-footer").w_full().child(input_row)
-                    .child(crate::shells::chat_first::composer_footer(app)))
+                    .child(crate::shells::chat_first::composer_footer(app, buttons_below.then(|| plus().w(40.0).h(36.0)), send_in_footer)))
             }
         }
     } else {

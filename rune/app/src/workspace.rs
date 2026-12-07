@@ -408,6 +408,7 @@ pub struct State {
     field_tab: Option<u64>,
     sidebar: Option<Sidebar>,
     composer: crate::agent::slash::Composer,
+    attach: crate::agent::attach::Attachments,
     focus: Focus,
     terminals: HashMap<u64, Terminal>,
     pending_pty: VecDeque<u64>,
@@ -471,6 +472,7 @@ impl State {
             field_tab: app.field_tab,
             sidebar: app.sidebar,
             composer: app.composer,
+            attach: app.attach,
             focus: app.focus,
             terminals: app.terminals,
             pending_pty: app.pending_pty,
@@ -512,6 +514,7 @@ impl State {
         std::mem::swap(&mut self.daemon, &mut app.daemon);
         std::mem::swap(&mut self.inbox, &mut app.inbox);
         std::mem::swap(&mut self.connection, &mut app.connection);
+        std::mem::swap(&mut self.attach, &mut app.attach);
         std::mem::swap(&mut self.workspace_name, &mut app.workspace_name);
         std::mem::swap(&mut self.cwd, &mut app.cwd);
         std::mem::swap(&mut self.threads, &mut app.threads);

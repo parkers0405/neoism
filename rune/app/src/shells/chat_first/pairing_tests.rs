@@ -2,8 +2,38 @@
 
 use super::{
     App, ChatProfile, Device, accept_scanned_invite, ask_forget, claim_body, forget_at, pair_device,
-    parse_invite, remember_device_at, select_device,
+    parse_invite, remember_device_at, restore_devices_at, save_devices_at, select_device, select_local_device,
 };
+use crate::app::Sidebar;
+
+#[test]
+fn desktop_launches_locally_and_switching_systems_keeps_history_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mobile-devices.json");
+    let remote = Device { name: "Studio".into(), endpoint: "wss://studio.invalid/session".into(), token: "fixture".into(), profile: None };
+    save_devices_at(std::slice::from_ref(&remote), &path).unwrap();
+    let mut app = App::new_surface("/local".into(), true);
+    app.mobile_pairing.local_name = Some("This computer".into());
+    restore_devices_at(&mut app, &path);
+    assert_eq!(app.workspaces.len(), 1, "a saved desktop must not reopen on launch");
+    assert!(app.server.link.current.is_none());
+    assert!(app.mobile_pairing.saved == [remote.clone()], "the system must stay in the picker");
+
+    app.sidebar = Some(Sidebar::Conversations);
+    for _ in 0..2 {
+        app.mobile_pairing.devices = true;
+        select_device(&mut app, remote.clone());
+        assert_eq!(app.server.link.current.as_ref().unwrap().endpoint, remote.endpoint);
+        assert_eq!(app.sidebar, Some(Sidebar::Conversations));
+        assert!(!app.mobile_pairing.devices);
+
+        app.mobile_pairing.devices = true;
+        select_local_device(&mut app);
+        assert!(app.server.link.current.is_none());
+        assert_eq!(app.sidebar, Some(Sidebar::Conversations));
+        assert!(!app.mobile_pairing.devices);
+    }
+}
 
 #[test]
 fn forget_system_cancels_safely_and_drops_only_the_confirmed_saved_connection() {

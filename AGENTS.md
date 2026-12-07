@@ -15,6 +15,12 @@ The desktop frontend is a native Rust app built on [Rune](https://github.com/ano
 The workspace daemon (`neoism-workspace-daemon`), agent server (`neoism-agent`) and the wire protocol
 (`neoism-protocol`) are unchanged by the frontend rewrite. The Rune app is a daemon client.
 
+## Cargo build artifacts
+
+During build-heavy work, check the size of the workspace's Cargo output occasionally (`du -sh target` for the default location; use the configured target or build directory if overridden). Reclaim space when build artifacts reach about 100 GiB or the disk is running low. Do not clean on a schedule or before every build; keep the incremental cache when space is not an issue.
+
+Before cleaning, verify the output directories belong to this workspace and no builds or tests are using them. Preview with `cargo clean --dry-run` from the workspace root, using the same directory overrides as the build. Prefer cleaning an unused profile with `cargo clean --profile <name>` if that frees enough space; otherwise use `cargo clean` and expect a full rebuild. Do not clean shared output directories or `~/.cargo` as part of this policy.
+
 ## Performance
 
 Follow the rules in `rune/README.md` ("Data and performance rules") and measure frame pacing with presentation

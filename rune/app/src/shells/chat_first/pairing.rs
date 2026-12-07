@@ -9,6 +9,7 @@ pub(crate) use view::device_trigger;
 pub(super) use view::{device_picker, pairing_view};
 
 use super::navigation::close_history;
+use crate::app::Sidebar;
 use crate::app::{App, Connection};
 use crate::device_pair::ChatProfile;
 
@@ -88,21 +89,28 @@ fn save_devices_at(devices: &[Device], path: &std::path::Path) -> std::io::Resul
 
 pub(crate) fn restore_device(app: &mut App) {
     if std::env::var_os("NEOISM_RUNE_OFFLINE").is_some() { return; }
+    restore_devices_at(app, &devices_path());
+}
+
+fn restore_devices_at(app: &mut App, path: &std::path::Path) {
     app.mobile_pairing.gate = app.mobile_pairing.local_name.is_none();
-    app.mobile_pairing.saved = std::fs::read(devices_path()).ok()
+    app.mobile_pairing.saved = std::fs::read(path).ok()
         .and_then(|contents| serde_json::from_slice(&contents).ok()).unwrap_or_default();
-    if let Some(device) = app.mobile_pairing.saved.first().cloned() {
+    // On desktop the saved list is an address book, not a list of systems to reopen.
+    if app.mobile_pairing.local_name.is_some() {
+        select_local_device(app);
+    } else if let Some(device) = app.mobile_pairing.saved.first().cloned() {
         app.mobile_pairing.gate = false;
         select_device(app, device);
-    } else if app.mobile_pairing.local_name.is_some() {
-        select_local_device(app);
     }
 }
 
 fn select_local_device(app: &mut App) {
     let Some(index) = app.workspaces.iter().position(|entry| entry.server.is_none()) else { return };
-    close_history(app);
+    app.mobile_pairing.devices = false;
+    let history_open = app.sidebar == Some(Sidebar::Conversations);
     app.select_workspace(index);
+    if history_open { app.sidebar = Some(Sidebar::Conversations); }
     if app.workspace_active != index || app.daemon.is_some() || std::env::var_os("NEOISM_RUNE_OFFLINE").is_some() { return; }
     if let Some(wake) = app.waker.clone() {
         let (daemon, inbox) = crate::daemon::Daemon::start(move || wake());
@@ -114,7 +122,7 @@ fn select_local_device(app: &mut App) {
 fn select_device(app: &mut App, device: Device) {
     app.mobile_pairing.devices = false;
     app.mobile_pairing.adding = false;
-    close_history(app);
+    let history_open = app.sidebar == Some(Sidebar::Conversations);
     let selection = device.selection();
     if let Some(index) = app.workspaces.iter().position(|entry| entry.server.as_deref() == Some(&selection.id)) {
         app.select_workspace(index);
@@ -126,6 +134,7 @@ fn select_device(app: &mut App, device: Device) {
         app.open_workspace(crate::workspace::Opening { id: crate::workspace::new_id(), title: selection.name.clone(), cwd: "~".into(), target: Some(target),
             link });
     }
+    if history_open { app.sidebar = Some(Sidebar::Conversations); }
     remember_device(app, device);
 }
 

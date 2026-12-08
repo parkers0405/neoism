@@ -14,17 +14,26 @@ pub fn button(app: &App, height: f32) -> El {
 }
 
 pub(crate) fn open(app: &mut App) {
+    open_default_with(app, crate::daemon::quick_invite_target);
+}
+
+fn open_default_with(app: &mut App, local: impl FnOnce() -> Result<(url::Url, String), String>) {
     if cfg!(target_os = "ios") || app.server.link.current.is_some() || app.server.connecting().is_some() {
-        open_with(app, crate::daemon::quick_invite_target);
+        open_with(app, local);
         return;
     }
+    open_scoped_with(app, false, local);
+}
+
+pub(super) fn advanced(app: &mut App) {
+    if cfg!(target_os = "ios") || app.server.link.current.is_some() || app.server.connecting().is_some() { return; }
     use super::modal::{Action, Button};
     let button = |label: &str, action| Button { label: label.into(), key: String::new(), action };
     let mut buttons = vec![button("Chat only", Action::PairChatOnly)];
     if crate::startup::absolute(&app.cwd) { buttons.push(button("Share current folder", Action::PairFolder)); }
     buttons.push(button("Share entire system", Action::PairSystem));
     buttons.push(button("Cancel", Action::Close));
-    app.modal = Some(Modal { title: "Pair this computer".into(),
+    app.modal = Some(Modal { title: "Advanced pairing".into(),
         body: format!("Choose what an added device can browse.\n\nCurrent folder: {}\n\nEntire system starts at the filesystem root (current drive on Windows) and includes sensitive files your account can read. Files are read-only.", app.cwd),
         buttons, selected: 0 });
 }
@@ -90,6 +99,10 @@ fn open_with(app: &mut App, local: impl FnOnce() -> Result<(url::Url, String), S
 }
 
 pub(super) fn open_scoped(app: &mut App, system: bool) {
+    open_scoped_with(app, system, crate::daemon::quick_invite_target);
+}
+
+fn open_scoped_with(app: &mut App, system: bool, local: impl FnOnce() -> Result<(url::Url, String), String>) {
     if cfg!(target_os = "ios") || app.server.link.current.is_some() || app.server.connecting().is_some() { return; }
     let root = if system && !cfg!(windows) { Some(std::path::Path::new("/")) }
         else if system { std::path::Path::new(&app.cwd).ancestors().last() }
@@ -99,10 +112,12 @@ pub(super) fn open_scoped(app: &mut App, system: bool) {
         return;
     };
     let body = serde_json::json!({"file_scope": {"kind": if system { "system" } else { "directory" }, "path": path}});
-    app.modal = Some(match crate::daemon::quick_invite_target() {
+    let generating = Modal::notice("Pair a phone", &format!("Generating a one-time code…\n\nRead-only files: {path}"));
+    app.device_qr = None;
+    app.modal = Some(match local() {
         Ok((endpoint, token)) => {
             request_invite(app, endpoint, token, false, body);
-            Modal::notice("Pair a phone", "Generating a one-time code…")
+            generating
         }
         Err(error) => Modal::notice("Pairing unavailable", &error),
     });
@@ -130,6 +145,7 @@ pub(crate) fn ready(app: &mut App, invite: String) -> Modal {
     app.device_qr = Some(invite_with_profile(app, invite));
     let mut modal = Modal::notice(QR_TITLE, "");
     modal.buttons.insert(0, super::modal::Button { label: "Copy pairing link".into(), key: "Enter".into(), action: super::modal::Action::CopyDeviceInvite });
+    modal.buttons.insert(1, super::modal::Button { label: "Advanced sharing…".into(), key: String::new(), action: super::modal::Action::PairAdvanced });
     modal
 }
 
@@ -262,23 +278,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quick_reply_displays_scan_only_qr_without_password_form() {
+    async fn normal_pairing_requests_current_folder_and_opens_qr_directly() {
         use axum::{Json, Router, http::HeaderMap, routing::post};
         const INVITE: &str = "neoism://device?origin=https://desk.invalid&v=2&code=fixture";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mobile-device/quick-invite", listener.local_addr().unwrap()).parse().unwrap();
         let service = Router::new().route("/mobile-device/quick-invite", post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
             assert_eq!(headers["authorization"], "Bearer local-test");
-            assert_eq!(body, serde_json::json!({}));
-            Json(serde_json::json!({"invite": INVITE}))
+            assert_eq!(body, serde_json::json!({"file_scope":{"kind":"directory","path":std::env::temp_dir()}}));
+            Json(serde_json::json!({"invite": INVITE, "file_scope_granted": true}))
         }));
         let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
         let mut app = App::new_surface(String::new(), true);
+        app.cwd = std::env::temp_dir().to_str().unwrap().into();
         app.local_name = "Párker + %".into();
         app.orbs = super::super::orb::Orbs::new(Some(app.local_name.clone()));
         let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
         app.waker = Some(std::sync::Arc::new(move || { let _ = send.send(()); }));
-        open_with(&mut app, || Ok((url, "local-test".into())));
+        open_default_with(&mut app, || Ok((url, "local-test".into())));
+        let generating = app.modal.as_ref().unwrap();
+        assert!(generating.body.starts_with("Generating a one-time code"));
+        assert_eq!(generating.buttons.len(), 1);
+        assert_eq!(generating.buttons[0].action, super::super::modal::Action::Close);
+        assert!(app.device_invite.as_ref().unwrap().scoped);
         tokio::time::timeout(std::time::Duration::from_secs(5), receive.recv()).await.unwrap().unwrap();
         assert!(poll(&mut app, &mut Tx::default()));
         assert!(app.server.connecting().is_none());
@@ -290,10 +312,50 @@ mod tests {
         assert_eq!(parsed.profile.unwrap(), crate::device_pair::ChatProfile { author: app.local_name.clone(), gold: true });
         let modal = app.modal.as_ref().unwrap();
         assert_eq!(modal.title, QR_TITLE);
-        assert_eq!(modal.buttons.len(), 2);
+        assert_eq!(modal.buttons.len(), 3);
         assert_eq!(modal.buttons[0].action, super::super::modal::Action::CopyDeviceInvite);
-        assert_eq!(modal.buttons[1].action, super::super::modal::Action::Close);
+        assert_eq!(modal.buttons[1].action, super::super::modal::Action::PairAdvanced);
+        assert_eq!(modal.buttons[2].action, super::super::modal::Action::Close);
         server.abort();
+    }
+
+    #[test]
+    fn normal_pairing_without_a_local_folder_does_not_grant_a_broader_scope() {
+        let mut app = App::new_surface(String::new(), true);
+        app.cwd = "relative".into();
+        open_default_with(&mut app, || panic!("must not request an unscoped or system invite"));
+        assert_eq!(app.modal.unwrap().title, "Pairing unavailable");
+        assert!(app.device_invite.is_none());
+    }
+
+    #[test]
+    fn whole_system_sharing_requires_the_advanced_action() {
+        use super::super::modal::Action;
+        let mut app = App::new_surface(String::new(), true);
+        app.modal = Some(ready(&mut app, "neoism://device?origin=https://desk.invalid&v=2&code=fixture".into()));
+        assert!(!app.modal.as_ref().unwrap().buttons.iter().any(|b| b.action == Action::PairSystem));
+        app.run_modal_action(Action::PairAdvanced);
+        let modal = app.modal.as_ref().unwrap();
+        assert_eq!(modal.title, "Advanced pairing");
+        assert!(modal.body.contains("sensitive files"));
+        assert!(modal.buttons.iter().any(|b| b.action == Action::PairSystem));
+        assert!(app.device_invite.is_none());
+        assert!(app.device_qr.is_none());
+    }
+
+    #[test]
+    fn scoped_pairing_requires_daemon_acknowledgment() {
+        let mut app = App::new_surface(String::new(), true);
+        app.modal = Some(Modal::notice("Pair a phone", "Generating a one-time code…"));
+        app.device_invite = Some(PendingInvite {
+            reply: std::sync::Arc::new(std::sync::Mutex::new(Some(Ok(InviteReply {
+                invite: "neoism://device?origin=https://desk.invalid&v=2&code=fixture".into(),
+                file_scope_granted: false,
+            })))), copy: false, scoped: true,
+        });
+        assert!(poll(&mut app, &mut Tx::default()));
+        assert_eq!(app.modal.unwrap().title, "Pairing unavailable");
+        assert!(app.device_qr.is_none());
     }
 
     #[test]

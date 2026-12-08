@@ -36,7 +36,7 @@ function executableMain() {
   });
 }
 
-async function fixture(t, { scenario = 'normal' } = {}) {
+async function fixture(t, { scenario = 'normal', context = {} } = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'neoism opencode ')));
   const executable = join(dir, 'fake-opencode');
   await writeFile(executable, `#!${process.execPath}\n(${executableMain.toString()})();\n`, { mode: 0o700 });
@@ -89,6 +89,9 @@ async function fixture(t, { scenario = 'normal' } = {}) {
       send('permission.asked', { id: 'per_native', sessionID: current, permission: 'bash', patterns: ['pwd'], metadata: { command: 'pwd' }, tool: { callID: 'call_tool' } });
       send('question.asked', { id: 'que_native', sessionID: current, questions: [{ question: 'Which?', header: 'Choice', options: [{ label: 'A', description: 'First' }], multiple: true }] });
     }
+    if (scenario === 'bridge') {
+      send('permission.asked', { id: 'per_native', sessionID: current, permission: 'neoism_session_message', patterns: ['*'], metadata: {}, tool: { callID: 'call_bridge' } });
+    }
     if (scenario === 'children') {
       const s = { id: 'ses_child', directory: dir, parentID: current, title: 'Native child' };
       sessions.set(s.id, s); histories.set(s.id, []);
@@ -109,6 +112,7 @@ async function fixture(t, { scenario = 'normal' } = {}) {
     assert.equal(req.headers.authorization, 'test-auth-checked');
     assert.equal(req.headers['x-test-private-auth'], 'true');
     assert.equal(decodeURIComponent(req.headers['x-test-cwd']), dir);
+    if (url.pathname === '/mcp' && req.method === 'POST') return json(res, { [body.name]: { status: 'connected' } });
     if (url.pathname === '/global/health') return json(res, { healthy: true, version: '1.18.35' });
     if (url.pathname === '/config/providers') return json(res, { providers: [{ id: 'host', models: {
       default: { id: 'default', name: 'Host model', limit: { context: 12345 }, variants: { deep: {} } },
@@ -163,7 +167,7 @@ async function fixture(t, { scenario = 'normal' } = {}) {
   await new Promise(res => server.listen(0, '127.0.0.1', res));
   const previous = process.env.NEOISM_OPENCODE_TEST_CONTROL;
   process.env.NEOISM_OPENCODE_TEST_CONTROL = `http://127.0.0.1:${server.address().port}`;
-  const adapter = createAdapter({ cwd: dir, executable });
+  const adapter = createAdapter({ cwd: dir, executable, ...context });
   t.after(async () => {
     await adapter.close(); server.closeAllConnections(); await new Promise(res => server.close(res));
     if (previous === undefined) delete process.env.NEOISM_OPENCODE_TEST_CONTROL; else process.env.NEOISM_OPENCODE_TEST_CONTROL = previous;
@@ -324,4 +328,25 @@ test('startup timeout is bounded and failed runtime cannot silently fall back', 
   t.after(async () => { await adapter.close(); await rm(dir, { recursive: true, force: true }); });
   await assert.rejects(adapter.open(), /readiness timed out/);
   await assert.rejects(adapter.open(), /readiness timed out/);
+});
+test('messaging bridge is registered at runtime (not via env/config); only its exact tool permission is auto-answered', async t => {
+  const messaging = { serverName: 'neoism', toolName: 'session_message', url: 'http://127.0.0.1:9/mcp', headers: { Authorization: 'Bearer t' } };
+  const f = await fixture(t, { scenario: 'bridge', context: { messaging } });
+  const { sessionId } = await f.adapter.open();
+  assert.deepEqual(f.requests.find(r => r.path === '/mcp').body,
+    { name: 'neoism', config: { type: 'remote', url: messaging.url, headers: messaging.headers, enabled: true } });
+  const calls = [];
+  const running = f.adapter.start({ sessionId, text: 'msg', emit() {}, request: async (...args) => { calls.push(args); return { decision: 'deny' }; } });
+  await until(() => f.permit);
+  assert.deepEqual(f.permit, { reply: 'once' });
+  assert.deepEqual(calls, []);
+  await f.complete(); await running;
+
+  const plain = await fixture(t, { scenario: 'bridge' });
+  const opened = await plain.adapter.open();
+  assert.equal(plain.requests.some(r => r.path === '/mcp'), false);
+  const denied = plain.adapter.start({ sessionId: opened.sessionId, text: 'msg', emit() {}, request: async () => ({ decision: 'deny' }) });
+  await until(() => plain.permit);
+  assert.deepEqual(plain.permit, { reply: 'reject' });
+  await plain.complete(); await denied;
 });

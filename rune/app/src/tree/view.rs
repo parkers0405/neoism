@@ -3,7 +3,7 @@
 //! the theme folder colour; file labels are dim until selected.
 
 use crate::app::{App, Focus};
-use crate::ui::icons;
+use crate::ui::{ChildIf, icons};
 use crate::ui::theme::{NERD, rgb};
 use rune::tok::TextStyle;
 use crate::ui::follow::Reveal;
@@ -97,8 +97,13 @@ pub fn view(app: &App) -> El {
         }
         list = list.child(line);
     }
-    if searching && rows.is_empty() {
-        list = list.child(text("No matching files").font(app.ty.chat_sized(13.0)).color(rgb(p.muted)).ml(12.0 * s).mt(14.0 * s));
+    if rows.is_empty() {
+        let status = if app.paired_chat_device() && (notes || tree.paired_root.is_none()) { "No files shared. Ask the host to pair this device again with file access." }
+            else if let Some(error) = &tree.listing_error { error }
+            else if !tree.loaded() { "Waiting for the workspace files..." }
+            else if searching { "No matching files" }
+            else { "This folder is empty" };
+        list = list.child(text(status.to_owned()).font(app.ty.chat_sized(13.0)).color(rgb(p.muted)).wrap().ml(12.0 * s).mr(12.0 * s).mt(14.0 * s));
     }
     let mirror = app.tree_follow.scroll.clone();
     let notch = 3.0 * crate::editor::view::line_height(app);
@@ -121,6 +126,8 @@ pub fn view(app: &App) -> El {
             }
             header
         })
+        .child_opt(tree.paired_root.as_ref().map(|root| text(root.clone()).key("paired-files-root")
+            .font(app.ty.chat_sized(12.0)).color(rgb(p.dim)).truncate().ml(16.0 * s).mr(8.0 * s)))
         .child_opt(chat_shell.then(|| row().w_full().h(48.0).pl(16.0 * s).pr(10.0 * s).center_y().gap(2.0 * s)
             .child(text(crate::ui::theme::glyph::SEARCH_LINE).font(app.ty.icon_sized(13.0)).color(rgb(p.muted)).mr(8.0 * s))
             .child(rune::text_input(&tree.query, app.ty.chat_sized(14.0)).key("file-tree-search").label("Search files")
@@ -141,15 +148,15 @@ pub fn view(app: &App) -> El {
                     }
                     false
         }))
-            .child(crate::agent::sidebar::header_button(app, crate::agent::ConvHeader::Projects, crate::ui::theme::glyph::FILTER, 15.0, app.project_menu.is_some())
+            .child_if(!app.paired_chat_device(), || crate::agent::sidebar::header_button(app, crate::agent::ConvHeader::Projects, crate::ui::theme::glyph::FILTER, 15.0, app.project_menu.is_some())
                 .key("file-tree-projects").label("Filter projects")
                 .on_press(|a: &mut App| {
                     a.tree.query.focused = false;
                     if a.project_menu.is_some() { a.close_project_menu(); } else { a.open_project_menu(); }
                 }))
-            .child(crate::agent::sidebar::header_button(app, crate::agent::ConvHeader::AddProject, crate::ui::theme::glyph::FOLDER_PLUS_LINE, 14.5, app.project_add.is_some())
+            .child_if(!app.paired_chat_device(), || crate::agent::sidebar::header_button(app, crate::agent::ConvHeader::AddProject, crate::ui::theme::glyph::FOLDER_PLUS_LINE, 14.5, app.project_add.is_some())
                 .key("file-tree-add-project").label("Add project").on_press(|a: &mut App| { a.tree.query.focused = false; a.open_project_add(); }))
-            .child(crate::agent::sidebar::header_button(app, crate::agent::ConvHeader::NewChat, crate::ui::theme::glyph::COMPOSE, 12.5, false)
+            .child_if(!app.paired_chat_device(), || crate::agent::sidebar::header_button(app, crate::agent::ConvHeader::NewChat, crate::ui::theme::glyph::COMPOSE, 12.5, false)
                 .key("file-tree-new-chat").label("New chat").on_press(crate::shells::chat_first::new_chat))))
         .child(col().key(SCROLL_KEY).w_full().grow(1.0).shrink().scroll(ScrollSpec { stick_bottom: false })
             .on_scroll_offset(move |pos| mirror.set((pos.offset[1], pos.max[1], pos.viewport[1])))

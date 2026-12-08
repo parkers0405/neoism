@@ -1,4 +1,4 @@
-//! An opt-in TLS listener that serves only the paired-device chat plane.
+//! An opt-in TLS listener for paired chat and explicitly scoped read-only files.
 
 use super::{extract_bearer, socket::ServiceServerMessage};
 use crate::agent::{self, mobile::MobileAgent};
@@ -13,6 +13,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use neoism_protocol::{agent::{AgentClientMessage, AgentServerMessage, MOBILE_CHAT_MAX_MESSAGE_BYTES}, workspace::WorkspaceServerMessage};
+use neoism_protocol::files::FilesServerMessage;
 use parking_lot::Mutex;
 use rand::{rngs::OsRng, RngCore};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
@@ -28,6 +29,8 @@ use uuid::Uuid;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod provision;
 mod quick;
+mod scoped_files;
+use scoped_files::FileScope;
 
 const INVITE_TTL: Duration = Duration::from_secs(60);
 const MAX_INVITES: usize = 16;
@@ -59,10 +62,12 @@ struct Invite {
     expires: Instant,
     password: Digest32,
     remaining_attempts: u8,
+    file_scope: Option<FileScope>,
 }
 
 struct Device {
     info: DeviceInfo,
+    file_scope: Option<FileScope>,
     // Dropping the sender terminates all active sessions for this device.
     // None while a failed durable revoke awaits retry. Keep its ID listable,
     // but neither existing nor new sessions may use this credential.
@@ -82,6 +87,14 @@ struct DeviceInfo {
 struct StoredDevice {
     token_hash: Digest32,
     info: DeviceInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_scope: Option<FileScope>,
+}
+
+struct AuthenticatedDevice {
+    label: String,
+    alive: watch::Receiver<()>,
+    file_scope: Option<FileScope>,
 }
 
 const REGISTRY_FILE: &str = "devices-v1.json";
@@ -169,7 +182,8 @@ impl RegistryStore {
         }
         check_private(&path, false)?;
         let file = private_options().read(true).open(path)?;
-        anyhow::ensure!(file.metadata()?.len() <= 128 * 1024, "oversized mobile registry");
+        // Allow up to MAX_DEVICES bounded UTF-8 scope paths, including JSON escapes.
+        anyhow::ensure!(file.metadata()?.len() <= 2 * 1024 * 1024, "oversized mobile registry");
         let devices: Vec<StoredDevice> = serde_json::from_reader(file)?;
         anyhow::ensure!(devices.len() <= MAX_DEVICES, "too many stored mobile devices");
         Ok(devices)
@@ -227,9 +241,11 @@ impl Credentials {
         let store = RegistryStore::open(root)?;
         let mut devices = HashMap::new();
         let mut ids = std::collections::HashSet::new();
-        for StoredDevice { token_hash, info } in store.load()? {
+        for StoredDevice { token_hash, info, file_scope } in store.load()? {
             anyhow::ensure!(ids.insert(info.device_id) && !devices.contains_key(&token_hash), "duplicate stored mobile device");
-            devices.insert(token_hash, Device { info, alive: Some(watch::channel(()).0) });
+            // Never re-resolve a stored grant through potentially changed symlinks.
+            anyhow::ensure!(file_scope.as_ref().is_none_or(FileScope::valid_stored), "invalid stored mobile file scope");
+            devices.insert(token_hash, Device { info, file_scope, alive: Some(watch::channel(()).0) });
         }
         Ok(Self { devices, invites: HashMap::new(), store: Some(store) })
     }
@@ -237,14 +253,14 @@ impl Credentials {
     fn persist_change(&self, add: Option<StoredDevice>) -> Result<(), StatusCode> {
         if let Some(store) = &self.store {
             let devices = self.devices.iter().filter(|(_, device)| device.alive.is_some())
-                .map(|(hash, device)| StoredDevice { token_hash: *hash, info: device.info.clone() })
+                .map(|(hash, device)| StoredDevice { token_hash: *hash, info: device.info.clone(), file_scope: device.file_scope.clone() })
                 .chain(add).collect::<Vec<_>>();
             store.replace(&devices).map_err(write_error)?;
         }
         Ok(())
     }
 
-    fn mint(&mut self, password: &str, now: Instant) -> Result<String, StatusCode> {
+    fn mint(&mut self, password: &str, now: Instant, file_scope: Option<FileScope>) -> Result<String, StatusCode> {
         self.invites.retain(|_, invite| invite.expires > now);
         if self.invites.len() >= MAX_INVITES || self.devices.len() >= MAX_DEVICES {
             return Err(StatusCode::TOO_MANY_REQUESTS);
@@ -254,6 +270,7 @@ impl Credentials {
             expires: now + INVITE_TTL,
             password: password_digest(&code, password),
             remaining_attempts: MAX_PASSWORD_ATTEMPTS,
+            file_scope,
         });
         Ok(code)
     }
@@ -275,18 +292,23 @@ impl Credentials {
         let token = secret("ndm_");
         let token_hash = digest(&token);
         let info = DeviceInfo { device_id: Uuid::new_v4(), device_label: label };
-        self.persist_change(Some(StoredDevice { token_hash, info: info.clone() }))?;
+        let file_scope = invite.file_scope.clone();
+        self.persist_change(Some(StoredDevice { token_hash, info: info.clone(), file_scope: file_scope.clone() }))?;
         self.invites.remove(&key);
-        self.devices.insert(token_hash, Device { info, alive: Some(watch::channel(()).0) });
+        self.devices.insert(token_hash, Device { info, file_scope, alive: Some(watch::channel(()).0) });
         Ok(token)
     }
 
-    fn authenticate(&self, token: &str) -> Option<(String, watch::Receiver<()>)> {
+    fn authenticate(&self, token: &str) -> Option<AuthenticatedDevice> {
         if !token.starts_with("ndm_") || token.len() != 47 {
             return None;
         }
         let device = self.devices.get(&digest(token))?;
-        Some((device.info.device_label.clone(), device.alive.as_ref()?.subscribe()))
+        Some(AuthenticatedDevice {
+            label: device.info.device_label.clone(),
+            alive: device.alive.as_ref()?.subscribe(),
+            file_scope: device.file_scope.clone(),
+        })
     }
 
     fn revoke(&mut self, id: Uuid) -> Result<bool, StatusCode> {
@@ -317,7 +339,11 @@ struct MintBody { password: String }
 struct ClaimBody { code: String, device_label: String, #[serde(default)] password: String }
 
 #[derive(Serialize)]
-struct InviteReply { invite: String }
+struct InviteReply {
+    invite: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_scope_granted: Option<bool>,
+}
 
 #[derive(Serialize)]
 struct ClaimReply { token: String }
@@ -337,11 +363,12 @@ async fn invite(State(state): State<MobileState>, peer: Option<ConnectInfo<Socke
     if !valid_password(&body.password) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    mint_invite(&state, &body.password)
+    mint_invite(&state, &body.password, None)
 }
 
-fn mint_invite(state: &MobileState, password: &str) -> Result<Response, StatusCode> {
-    let code = state.credentials.lock().mint(password, Instant::now())?;
+fn mint_invite(state: &MobileState, password: &str, file_scope: Option<FileScope>) -> Result<Response, StatusCode> {
+    let file_scope_granted = file_scope.as_ref().map(|_| true);
+    let code = state.credentials.lock().mint(password, Instant::now(), file_scope)?;
     let mut uri = Url::parse("neoism://device").expect("static invite URI");
     uri.query_pairs_mut()
         .append_pair("origin", state.origin.as_str().trim_end_matches('/'))
@@ -349,7 +376,7 @@ fn mint_invite(state: &MobileState, password: &str) -> Result<Response, StatusCo
         .append_pair("name", &state.name);
     if let Some(ca) = &state.ca { uri.query_pairs_mut().append_pair("ca", ca); }
     if password.is_empty() { uri.query_pairs_mut().append_pair("v", "2"); }
-    Ok(private_json(InviteReply { invite: uri.into() }))
+    Ok(private_json(InviteReply { invite: uri.into(), file_scope_granted }))
 }
 
 async fn claim(State(state): State<MobileState>, uri: Uri, Json(body): Json<ClaimBody>) -> Result<Response, StatusCode> {
@@ -383,26 +410,27 @@ async fn upgrade(State(state): State<MobileState>, uri: Uri, headers: HeaderMap,
     if uri.query().is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let (label, alive) = extract_bearer(&headers)
+    let AuthenticatedDevice { label, mut alive, file_scope } = extract_bearer(&headers)
         .and_then(|token| state.credentials.lock().authenticate(&token))
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let permit = state.sessions.clone().try_acquire_owned().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(ws.max_frame_size(MOBILE_CHAT_MAX_MESSAGE_BYTES).max_message_size(MOBILE_CHAT_MAX_MESSAGE_BYTES).on_upgrade(move |socket| async move {
         let _permit = permit;
-        let mut alive = alive;
         tokio::select! {
             biased;
             _ = alive.changed() => {},
-            _ = session(socket, state.agent_endpoint, label) => {},
+            _ = session(socket, state.agent_endpoint, label, file_scope) => {},
         }
     }))
 }
 
-/// A separate input enum keeps all non-chat services out of this dispatch.
+/// This listener never dispatches through the general services router.
 #[derive(Deserialize)]
 enum Input {
     Workspace { #[serde(default)] request_id: u64, message: WorkspaceInput },
     Agent { request_id: u64, message: AgentClientMessage },
+    // Ignore workspace_root entirely; only the credential can select the root.
+    Files { request_id: u64, message: scoped_files::Request },
 }
 
 #[derive(Deserialize)]
@@ -425,6 +453,10 @@ fn agent_reply(request_id: u64, message: AgentServerMessage) -> ServiceServerMes
     ServiceServerMessage::AgentReply { request_id, message }
 }
 
+fn files_reply(request_id: u64, message: FilesServerMessage) -> ServiceServerMessage {
+    ServiceServerMessage::FilesReply { request_id, message }
+}
+
 async fn hello(socket: &mut WebSocket) -> Option<u64> {
     while let Some(Ok(frame)) = socket.recv().await {
         match frame {
@@ -439,12 +471,15 @@ async fn hello(socket: &mut WebSocket) -> Option<u64> {
     None
 }
 
-async fn session(mut socket: WebSocket, endpoint: String, label: String) {
+async fn session(mut socket: WebSocket, endpoint: String, label: String, file_scope: Option<FileScope>) {
     let Ok(Some(request_id)) = timeout(Duration::from_secs(5), hello(&mut socket)).await else { return; };
     if !send(&mut socket, workspace_reply(request_id, WorkspaceServerMessage::HelloAck {
         accepted: true, reason: Some("mobile device bearer".into()), peer_identity: None,
         connected_host_id: Some(crate::workspace::machine_host_id()), workspace_lifecycle: false,
     })).await { return; }
+    if let Some(scope) = &file_scope {
+        if !send(&mut socket, files_reply(0, scope.locations())).await { return; }
+    }
     let (tx, mut rx) = agent::reply_queue::channel();
     let mut agent = MobileAgent::new(endpoint, label, tx);
     loop {
@@ -461,6 +496,10 @@ async fn session(mut socket: WebSocket, endpoint: String, label: String) {
                     Ok(Input::Agent { request_id, message }) => match agent.admit(message) {
                         Ok(()) => continue,
                         Err(message) => agent_reply(request_id, AgentServerMessage::Error { message: message.into() }),
+                    },
+                    Ok(Input::Files { request_id, message }) => match &file_scope {
+                        Some(scope) => files_reply(request_id, scoped_files::dispatch(scope.clone(), message).await),
+                        None => workspace_reply(0, WorkspaceServerMessage::Error { message: "Not allowed on mobile chat".into() }),
                     },
                     _ => workspace_reply(0, WorkspaceServerMessage::Error { message: "Not allowed on mobile chat".into() }),
                 },
@@ -682,7 +721,7 @@ mod tests {
             assert_eq!(origin.port(), Some(actual.port()));
             assert!(hosts.iter().all(|(a, _, _, _)| a != &actual));
             let now = Instant::now();
-            let code = credentials.mint("", now).unwrap();
+            let code = credentials.mint("", now, None).unwrap();
             let token = credentials.claim(&code, "phone".into(), "", now).unwrap();
             hosts.push((actual, listener, credentials, token));
         }
@@ -727,8 +766,8 @@ mod tests {
         let password = "private pairing phrase";
         let mut registry = Credentials::open(root.path()).unwrap();
         assert!(Credentials::open(root.path()).is_err(), "two listeners must not overwrite each other's snapshots");
-        let code = registry.mint(password, now).unwrap();
-        let pending = registry.mint(password, now).unwrap();
+        let code = registry.mint(password, now, None).unwrap();
+        let pending = registry.mint(password, now, None).unwrap();
         let token = registry.claim(&code, "phone".into(), password, now).unwrap();
         let id = registry.devices[&digest(&token)].info.device_id;
         let dir = root.path().join("mobile-device");
@@ -750,8 +789,9 @@ mod tests {
 
         let mut restored = Credentials::open(root.path()).unwrap();
         assert_eq!(restored.claim(&pending, "other".into(), password, now), Err(StatusCode::UNAUTHORIZED));
-        let (label, session) = restored.authenticate(&token).unwrap();
+        let AuthenticatedDevice { label, alive: session, file_scope } = restored.authenticate(&token).unwrap();
         assert_eq!(label, "phone");
+        assert!(file_scope.is_none());
         assert_eq!(restored.revoke(id), Ok(true));
         assert!(session.has_changed().is_err(), "revoke must close restored sessions");
         drop(restored);
@@ -762,11 +802,41 @@ mod tests {
     }
 
     #[test]
+    fn scoped_credential_survives_restart_and_revocation() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        let scope = FileScope::Directory { path: shared.to_str().unwrap().into() }.validate().unwrap();
+        let mut registry = Credentials::open(root.path()).unwrap();
+        let now = Instant::now();
+        let legacy_code = registry.mint("", now, None).unwrap();
+        let legacy_token = registry.claim(&legacy_code, "legacy".into(), "", now).unwrap();
+        let scoped_code = registry.mint("", now, Some(scope.clone())).unwrap();
+        let scoped_token = registry.claim(&scoped_code, "scoped".into(), "", now).unwrap();
+        let id = registry.devices[&digest(&scoped_token)].info.device_id;
+        drop(registry);
+
+        // A temporarily missing root must not retarget the grant or break
+        // loading other paired devices.
+        fs::remove_dir(&shared).unwrap();
+        let mut registry = Credentials::open(root.path()).unwrap();
+        assert!(registry.authenticate(&legacy_token).unwrap().file_scope.is_none());
+        let scoped = registry.authenticate(&scoped_token).unwrap();
+        assert_eq!(scoped.file_scope, Some(scope));
+        assert_eq!(registry.revoke(id), Ok(true));
+        assert!(scoped.alive.has_changed().is_err());
+        drop(registry);
+        let registry = Credentials::open(root.path()).unwrap();
+        assert!(registry.authenticate(&scoped_token).is_none());
+        assert!(registry.authenticate(&legacy_token).is_some());
+    }
+
+    #[test]
     fn mobile_registry_rejects_corruption_without_resetting_devices() {
         let root = tempfile::tempdir().unwrap();
         let mut registry = Credentials::open(root.path()).unwrap();
         let now = Instant::now();
-        let code = registry.mint("password", now).unwrap();
+        let code = registry.mint("password", now, None).unwrap();
         registry.claim(&code, "phone".into(), "password", now).unwrap();
         drop(registry);
         let path = root.path().join("mobile-device").join(REGISTRY_FILE);
@@ -780,7 +850,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut registry = Credentials::open(root.path()).unwrap();
         let now = Instant::now();
-        let code = registry.mint("password", now).unwrap();
+        let code = registry.mint("password", now, None).unwrap();
         let path = root.path().join("mobile-device").join(REGISTRY_FILE);
         fs::create_dir(&path).unwrap(); // an atomic file replacement cannot replace a directory
         assert_eq!(registry.claim(&code, "phone".into(), "password", now), Err(StatusCode::INTERNAL_SERVER_ERROR));
@@ -788,7 +858,7 @@ mod tests {
         fs::remove_dir(&path).unwrap();
         let token = registry.claim(&code, "phone".into(), "password", now).unwrap();
         let id = registry.devices[&digest(&token)].info.device_id;
-        let (_, session) = registry.authenticate(&token).unwrap();
+        let session = registry.authenticate(&token).unwrap().alive;
         let backup = path.with_extension("bak");
         fs::rename(&path, &backup).unwrap();
         fs::create_dir(&path).unwrap();
@@ -806,15 +876,15 @@ mod tests {
     fn mobile_invite_has_single_consumer_expiry_and_password_attempt_limit() {
         let mut registry = Credentials::default();
         let now = Instant::now();
-        let code = registry.mint("correct", now).unwrap();
+        let code = registry.mint("correct", now, None).unwrap();
         let claim = |registry: &mut Credentials, code, password, now| registry.claim(code, "phone".into(), password, now);
         assert_eq!(claim(&mut registry, &code, "correct", now + INVITE_TTL), Err(StatusCode::UNAUTHORIZED));
-        let code = registry.mint("correct", now).unwrap();
+        let code = registry.mint("correct", now, None).unwrap();
         for _ in 0..MAX_PASSWORD_ATTEMPTS {
             assert_eq!(claim(&mut registry, &code, "bad", now), Err(StatusCode::UNAUTHORIZED));
         }
         assert_eq!(claim(&mut registry, &code, "correct", now), Err(StatusCode::UNAUTHORIZED));
-        let code = registry.mint("correct", now).unwrap();
+        let code = registry.mint("correct", now, None).unwrap();
         assert_eq!(claim(&mut registry, &code, "bad", now), Err(StatusCode::UNAUTHORIZED));
         let token = claim(&mut registry, &code, "correct", now).unwrap();
         assert!(registry.authenticate(&token).is_some());
@@ -959,7 +1029,7 @@ mod tests {
         let mut state = state();
         state.agent_endpoint = format!("http://{upstream}");
         let now = Instant::now();
-        let code = state.credentials.lock().mint("secret phrase", now).unwrap();
+        let code = state.credentials.lock().mint("secret phrase", now, None).unwrap();
         let token = state.credentials.lock().claim(&code, "My iPhone".into(), "secret phrase", now).unwrap();
         let (phone, phone_task) = serve(phone_router(state)).await;
         let ws = format!("ws://{phone}/mobile-device/session");
@@ -1021,7 +1091,7 @@ mod tests {
         let mut state = state();
         state.agent_endpoint = format!("http://{upstream}");
         let now = Instant::now();
-        let code = state.credentials.lock().mint("secret phrase", now).unwrap();
+        let code = state.credentials.lock().mint("secret phrase", now, None).unwrap();
         let token = state.credentials.lock().claim(&code, "My iPhone".into(), "secret phrase", now).unwrap();
         let (phone, phone_task) = serve(phone_router(state)).await;
         let mut request = format!("ws://{phone}/mobile-device/session").into_client_request().unwrap();

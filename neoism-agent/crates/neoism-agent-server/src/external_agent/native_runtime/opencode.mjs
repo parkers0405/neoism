@@ -107,6 +107,8 @@ export function createAdapter(context) {
   const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
   const selections = new Map();
   const lifetime = new AbortController();
+  const messaging = context.messaging?.url ? context.messaging : undefined;
+  const bridgeTool = messaging ? `${messaging.serverName}_${messaging.toolName}` : undefined;
   const timeoutMs = context.startupTimeoutMs ?? 15000;
   async function ready() {
     if (closed) throw new Error('OpenCode runtime closed');
@@ -144,6 +146,17 @@ export function createAdapter(context) {
         child.on('exit', () => active?.fail(new Error('OpenCode server exited')));
         const health = await http('/global/health');
         if (!health?.healthy) throw new Error('OpenCode server health check failed');
+        if (messaging) {
+          // Runtime-only registration: never written to OpenCode config, and the
+          // bearer token is not placed in the environment inherited by shell tools.
+          try {
+            await http('/mcp', { method: 'POST', body: { name: messaging.serverName,
+              config: { type: 'remote', url: messaging.url, headers: { ...messaging.headers }, enabled: true } } });
+          } catch {
+            // Provider errors may echo the registration body, including its bearer token.
+            process.stderr.write('OpenCode session messaging bridge unavailable: MCP registration failed\n');
+          }
+        }
       } catch (error) { await kill(); throw error; }
     })();
     return startup;
@@ -256,7 +269,9 @@ export function createAdapter(context) {
       (async () => {
         if (type === 'permission.asked') {
           let decision = 'deny';
-          try { ({ decision } = await request('permission.request', { id: p.id, toolCallId: p.tool?.callID,
+          // The bridge routes through this turn and Rust enforces permissions for it.
+          if (bridgeTool && p.permission === bridgeTool) decision = 'allow_once';
+          else try { ({ decision } = await request('permission.request', { id: p.id, toolCallId: p.tool?.callID,
             toolName: p.permission, title: p.patterns?.join(', '), input: p.metadata })); } catch { /* cancellation denies */ }
           if (alive()) await http(`/permission/${enc(p.id)}/reply`, { method: 'POST', body: {
             reply: decision === 'allow_once' ? 'once' : decision === 'allow_session' ? 'always' : 'reject' } });

@@ -182,6 +182,23 @@ impl App {
         if self.git_panel.pending.is_some() { self.git_look(); }
     }
 
+    fn refresh_git_tab(&mut self) {
+        match self.git_panel.tab {
+            Tab::Changes => self.refresh_git_panel(),
+            Tab::Pulls => self.git_pulls_load(),
+            Tab::Issues => self.git_issues_load(),
+        }
+    }
+
+    pub(crate) fn git_refresh_shortcut(&mut self, event: &KeyEvent) -> bool {
+        let m = event.mods;
+        let primary = m.cmd && if cfg!(target_os = "macos") { !m.ctrl } else { !m.logo };
+        if !self.git_panel.open || self.settings.is_some() || self.browser.is_some()
+            || !primary || m.alt || m.shift || !event.is_command('r') { return false; }
+        self.refresh_git_tab();
+        true
+    }
+
     /// Stage a file or a whole folder, or unstage it when all of it is staged already.
     fn git_stage(&mut self, path: &str) {
         self.focus = Focus::Details;
@@ -366,14 +383,16 @@ pub fn view(app: &App) -> El {
     let state = &app.git_panel;
     let tab = |name: &'static str, which: Tab| {
         let on = state.tab == which;
-        col().key(format!("git-tab:{name}")).h_full().px(8.0 * s).center()
-            .child(text(name).font(app.ty.sans(12.5, if on { 600.0 } else { 450.0 })).color(rgb(if on { p.fg } else { p.muted })))
+        col().key(format!("git-tab:{name}")).h_full().px(8.0 * s).center().shrink()
+            .child(text(name).font(app.ty.sans(12.5, if on { 600.0 } else { 450.0 })).color(rgb(if on { p.fg } else { p.muted })).truncate())
             .child(el().absolute(8.0 * s, (HEAD_H - 2.0) * s).w_full().h(2.0 * s).radius(s).fill(if on { rgb(p.fg) } else { rune::Color::TRANSPARENT }))
             .on_press(move |a: &mut App| a.git_show_tab(which))
     };
     let header = row().h(HEAD_H * s).w_full().pl(8.0 * s).pr(8.0 * s).center_y().border_sides([0.0, 0.0, 1.0, 0.0], rgb(p.border))
         .child(tab("Changes", Tab::Changes)).child(tab("Pull requests", Tab::Pulls)).child(tab("Issues", Tab::Issues))
         .child(el().grow(1.0))
+        .child(review::icon_tool(app, "git-panel-refresh", crate::ui::feather::Icon::Refresh, "Refresh", false)
+            .label("Refresh Git panel").on_press(|a: &mut App| a.refresh_git_tab()))
         .child(button(app, "×").on_press(|a: &mut App| a.toggle_git_panel()));
     let card = col().w_full().h_full().fill(rgb(panel_bg(p))).border(s, rgb(p.border)).radius(14.0 * s).clip_rounded(14.0 * s).child(header);
     let card = match state.tab {
@@ -681,6 +700,30 @@ pub fn long_fixture(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_shortcut_reloads_the_pull_list_while_search_is_focused() {
+        let mut app = App::new();
+        pulls_fixture(&mut app, false);
+        app.daemon = None;
+        let mut rt = rune::Runtime::new(app, |a: &App, _: &mut rune::Cx<App>| view(a), (400.0, 674.0), rune::Env::new(true, 1.0));
+        rt.on_key = Some(crate::keys::on_key);
+        rt.frame(1.0 / 120.0);
+        let [x, y, _, _] = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("git-pulls-query")).unwrap().rect;
+        rt.pointer_down(x + 12.0, y + 14.0);
+        rt.pointer_up(x + 12.0, y + 14.0);
+        rt.key(Key::Text("a".into()).into());
+        rt.frame(1.0 / 120.0);
+        assert!(rt.state.git_panel.pulls.query.focused);
+        assert!(rt.state.git_panel.pulls.error.is_none());
+        let mac = cfg!(target_os = "macos");
+        let mods = rune::Mods { cmd: true, ctrl: !mac, logo: mac, ..Default::default() };
+        rt.key(KeyEvent { key: Key::Command('r'), mods });
+        rt.frame(1.0 / 120.0);
+        assert_eq!(rt.state.git_panel.pulls.error.as_deref(), Some("Not connected to the workspace daemon."));
+        assert_eq!(rt.state.git_panel.pulls.query.text, "a");
+        assert!(rt.state.git_panel.pulls.query.focused);
+    }
 
     #[test]
     fn shift_return_grows_the_commit_box_and_keeps_it_bounded() {

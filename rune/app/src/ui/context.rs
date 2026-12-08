@@ -124,6 +124,7 @@ impl App {
 
     /// Right-click on a tree row (`index`) or on the tree's blank space (`None`).
     pub fn open_tree_context(&mut self, index: Option<usize>, at: [f32; 2]) {
+        if self.paired_chat_device() { return; }
         let Some(sidebar) = self.sidebar.filter(|s| matches!(s, Sidebar::Files | Sidebar::Notes)) else { return };
         let notes = sidebar == Sidebar::Notes;
         let tree = if notes { &mut self.notes } else { &mut self.tree };

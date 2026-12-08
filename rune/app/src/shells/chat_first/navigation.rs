@@ -119,7 +119,7 @@ pub(crate) fn desktop_shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> 
             return true;
         }
     }
-    let Some(action) = crate::settings::rebind::chat_binding(&app.keybindings, event, tx) else { return false; };
+    let Some(action) = crate::settings::rebind::chat_binding(&app.keybindings, event, tx) else { return app.git_refresh_shortcut(event); };
     if app.picker.is_some() && action != "opencommandpalette" { return false; }
     match action {
         "selectnexttab" | "selectprevtab" => {

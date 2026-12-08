@@ -154,6 +154,11 @@ fn mcp_scope(entry: &Value) -> &'static str {
     match entry["configScope"].as_str() { Some("global") => "Global", Some("workspace") => "Workspace", _ => "Unknown scope" }
 }
 
+pub(super) fn mcp_connected(entry: &Value) -> bool {
+    let state = entry.get("status").filter(|s| s.is_object()).unwrap_or(entry);
+    entry["runtimeConnected"].as_bool().unwrap_or(state["status"] == "connected")
+}
+
 /// MCP servers with their state (`mcp_options_from_status`). Each row's value carries what the
 /// actions stage needs.
 pub fn mcp_servers(status: &Value) -> Vec<Row> {
@@ -181,7 +186,7 @@ pub fn mcp_servers(status: &Value) -> Vec<Row> {
             "name": name,
             "configScope": entry.get("configScope"),
             "enabled": entry["enabled"].as_bool().unwrap_or(status != "disabled"),
-            "connected": entry["runtimeConnected"].as_bool().unwrap_or(status == "connected"),
+            "connected": mcp_connected(entry),
             "oauthCapable": oauth,
             "hasCredentials": entry["hasCredentials"].as_bool().unwrap_or(false),
             "configWritable": writable,

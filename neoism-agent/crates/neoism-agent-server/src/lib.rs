@@ -113,6 +113,7 @@ mod tool;
 mod tool_routes;
 mod tool_composition;
 mod tool_runtime;
+mod session_messaging;
 mod tool_selection;
 mod utility_runtime;
 mod v2_routes;

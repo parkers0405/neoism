@@ -771,7 +771,9 @@ pub(crate) async fn drain_prompt_queue(state: AppState, session_id: String) {
             break;
         };
         let create_reply = !request.no_reply;
-        no_reply_completion = None;
+        let peer_note = request.no_reply
+            && request.system.as_deref() == Some(crate::session_messaging::SYSTEM);
+        if !peer_note { no_reply_completion = None; }
         match crate::session_prompt::append_prompt_admission(
             &state,
             &session_id,
@@ -782,7 +784,7 @@ pub(crate) async fn drain_prompt_queue(state: AppState, session_id: String) {
         .await
         {
             Ok(message) => {
-                if !create_reply {
+                if !create_reply && !peer_note {
                     if let neoism_agent_core::MessageInfo::User(info) = message.info {
                         no_reply_completion = Some(info.id);
                     }

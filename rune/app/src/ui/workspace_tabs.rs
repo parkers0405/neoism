@@ -22,6 +22,24 @@ pub fn strip_wheel(app: &mut App, key: &str, e: &rune::WheelEvent, tx: &mut rune
     true
 }
 
+pub(crate) fn preview_style(tab: El, active: bool, p: &crate::ui::theme::Palette) -> Result<El, El> {
+    use rune::{Color, Cursor};
+    let Ok(style) = std::env::var("NEOISM_TAB_PREVIEW") else { return Err(tab); };
+    let accent = rgb(p.accent);
+    let marks = match style.as_str() {
+        "underline" => vec![el().pin(Some(7.0), None, Some(7.0), Some(1.0)).h(2.0).radius(1.0).fill(accent)],
+        "dot" => vec![el().pin(Some(2.0), Some(12.0), None, None).w(4.0).h(4.0).radius(2.0).fill(accent)],
+        "top" => vec![el().pin(Some(4.0), Some(1.0), Some(4.0), None).h(2.0).fill(accent)],
+        "pixel" => vec![
+            el().pin(Some(1.0), Some(4.0), None, None).w(7.0).h(7.0).border_sides([2.0, 0.0, 0.0, 2.0], accent),
+            el().pin(None, None, Some(1.0), Some(4.0)).w(7.0).h(7.0).border_sides([0.0, 2.0, 2.0, 0.0], accent),
+        ],
+        _ => return Err(tab),
+    };
+    Ok(tab.corners([0.0; 4]).fill(if active && style == "top" { rgb(p.surface) } else { Color::TRANSPARENT })
+        .cursor(Cursor::Pointer).hover(rgb(p.hover)).children(marks.into_iter().filter(|_| active)))
+}
+
 pub(crate) fn view(app: &App, show_qr: bool) -> El {
     let p = crate::shells::chat_first::header_palette(app);
     let mirror = app.chrome_scroll.clone();
@@ -62,8 +80,10 @@ pub(crate) fn view(app: &App, show_qr: bool) -> El {
             .on_layout(move |a: &mut App, r: [f32; 4]| {
                 a.rects.insert(ui::tab_drag::Source::Workspace(identity.clone()).rect_key(), r);
             });
-        let tab = if app.chat_first { tab.corners([12.0; 4]).cursor(rune::Cursor::Pointer)
-            .fill(rgb(if active { p.surface } else { p.bg })).hover(rgb(p.hover)).border(1.0, rgb(p.fg).alpha(if active { 0.18 } else { 0.10 })) } else { tab };
+        let tab = if app.chat_first { preview_style(tab, active, p).unwrap_or_else(|tab| {
+            tab.corners([12.0; 4]).cursor(rune::Cursor::Pointer)
+                .fill(rgb(if active { p.surface } else { p.bg })).hover(rgb(p.hover)).border(1.0, rgb(p.fg).alpha(if active { 0.18 } else { 0.10 }))
+        }) } else { tab };
         let tab = if !app.chat_first || !cfg!(target_os = "ios") {
             tab.on_drag(move |a: &mut App, d: &mut rune::Drag, tx: &mut rune::Tx| a.drag_tab(ui::tab_drag::Source::Workspace(drag_identity.clone()), d, tx))
         } else { tab };

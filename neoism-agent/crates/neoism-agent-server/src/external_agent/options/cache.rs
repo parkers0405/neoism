@@ -74,7 +74,9 @@ pub(super) fn key(
         executables.push((path, meta.map(|m| m.len()), modified));
     }
     let revision = Sha256::digest([include_str!("../native_runtime/host.mjs"), include_str!("../native_runtime/codex.mjs"),
-        include_str!("../native_runtime/claude.mjs"), include_str!("../native_runtime/opencode.mjs"), include_str!("../native_runtime/package-lock.json")].join("\n").as_bytes());
+        include_str!("../native_runtime/claude.mjs"), include_str!("../native_runtime/opencode.mjs"),
+        include_str!("../native_runtime/bridge.mjs"), include_str!("../native_runtime/json-rpc.mjs"),
+        include_str!("../native_runtime/package-lock.json")].join("\n").as_bytes());
     let context = serde_json::to_vec(&(
         VERSION,
         runtime.native_driver_id(),

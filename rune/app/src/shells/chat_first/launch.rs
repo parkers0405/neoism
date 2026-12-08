@@ -80,6 +80,13 @@ pub fn run() {
                     insert: true, rainbow: false, updated_at_ms: 0,
                 }]);
             }),
+            ("paired-files", |app| {
+                fixture(app);
+                app.server.link.current = Some(crate::servers::Selection { endpoint: "wss://host.example.invalid/mobile-device/session".into(), ..Default::default() });
+                app.tree.paired_root = Some("/srv/example".into());
+                app.sidebar = Some(Sidebar::Files);
+                app.apply_dir_listing("", &serde_json::json!([{"name":"src","is_dir":true},{"name":"README.md"}]));
+            }),
             ("workspace-phone-share", |app| {
                 fixture(app);
                 let invite = include_str!("../../../fixtures/device-v2-qr.txt").trim();
@@ -90,6 +97,16 @@ pub fn run() {
                 open_history(app);
                 app.chat_chrome.workspace_tabs = true;
                 app.chat_chrome.content_tabs = true;
+            }),
+            ("tab-design-preview", |app| {
+                app.open_workspace(crate::workspace::Opening { id: "preview-second".into(), title: "Design notes".into(), cwd: "/projects/design-notes".into(), target: None, link: Default::default() });
+                app.select_workspace(0);
+                app.open_file("layout.rs", None);
+                app.open_tab(crate::tabs::TabKind::Terminal);
+                fixture(app);
+                app.chat_chrome.workspace_tabs = true;
+                app.chat_chrome.content_tabs = true;
+                app.chat_chrome.hide_chat_title = true;
             }),
             ("chat-tab-navigation", |app| {
                 fixture(app);

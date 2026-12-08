@@ -40,6 +40,8 @@ mod events;
 mod helpers;
 #[path = "external_agent/lifecycle.rs"]
 mod lifecycle;
+#[path = "external_agent/messaging.rs"]
+mod messaging;
 #[path = "external_agent/native.rs"]
 pub(crate) mod native;
 #[path = "external_agent/options.rs"]

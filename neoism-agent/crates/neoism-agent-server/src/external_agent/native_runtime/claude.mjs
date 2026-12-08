@@ -124,7 +124,11 @@ export function createAdapter(context) {
   if (typeof sdk?.query !== 'function') throw new Error('Claude Agent SDK module with query() is required');
   let runtime, active, sessionId = null, expectedSession, model, models = [], commands = [], account;
   let selection = { options: {} }, closed = false, opening;
+  // Like T3 Code's request/retry budget: silence in a request, not total turn duration.
+  const requestTimeoutMs = 10 * 60 * 1000;
   const toolOwners = new Map(), messageOwners = new Map(), taskOwners = new Map(), streamOwners = new Map();
+  const messaging = context.messaging?.url ? context.messaging : undefined;
+  const bridgeTool = messaging ? `mcp__${messaging.serverName}__${messaging.toolName}` : undefined;
   const capabilities = () => ({ resume: typeof sdk.getSessionInfo === 'function',
     history: typeof sdk.getSessionMessages === 'function' && typeof sdk.getSessionInfo === 'function',
     completeHistory: false,
@@ -149,7 +153,11 @@ export function createAdapter(context) {
     const turn = toolOwners.get(options.toolUseID) ?? active;
     if (!turn || turn.done) return { behavior: 'deny', message: 'No active Rust-owned turn' };
     toolOwners.set(options.toolUseID, turn);
+    // The bridge re-routes through this turn and Rust enforces inherited permissions
+    // for session_message itself; a native prompt for it would be redundant.
+    if (bridgeTool && name === bridgeTool) return { behavior: 'allow', updatedInput: input };
     const signal = options.signal;
+    turn.unansweredSince = null;
     const invoke = async () => {
       if (name === 'AskUserQuestion') {
         const questions = (input.questions ?? []).map((q, i) => ({ id: String(i), question: q.question, header: q.header,
@@ -188,14 +196,23 @@ export function createAdapter(context) {
       // Force a Rust policy check even for tools native permission rules auto-allow.
       hooks: { PreToolUse: [{ hooks: [async () => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask' } })] }] },
       ...(context.executable ? { pathToClaudeCodeExecutable: context.executable } : {}),
+      ...(messaging ? { mcpServers: { [messaging.serverName]: { type: 'http', url: messaging.url, headers: { ...messaging.headers } } } } : {}),
       ...(resume ? { resume } : {}), ...(selection.model ? { model: selection.model } : {}),
       ...(selection.options.effort ? { effort: selection.options.effort } : {}) };
     const query = sdk.query({ prompt: queue, options });
     const state = { query, queue, controller, stopping: false };
+    state.fail = error => {
+      state.error ??= error;
+      if (runtime === state && active) { active.done = true; active.reject(state.error); active = null; }
+      state.queue.end();
+      state.controller.abort();
+      try { state.query.close(); } catch { /* Preserve the original failure. */ }
+    };
     runtime = state;
     state.pump = (async () => {
       try {
         for await (const m of query) {
+          if (state.stopping || state.error) break;
           if (m.session_id && !m.parent_tool_use_id) {
             if (expectedSession && expectedSession !== m.session_id) throw new Error(`Claude resumed a different session: ${m.session_id}`);
             sessionId = m.session_id;
@@ -203,6 +220,24 @@ export function createAdapter(context) {
           }
           const turn = ownerFor(m);
           if (!turn) continue;
+          // Background children must not disguise a hung root API request.
+          const root = !m.parent_tool_use_id && !(m.type === 'system' && m.subtype.startsWith('task_'));
+          if (root && !turn.stallError) {
+            if (m.type === 'system' && m.subtype === 'api_retry') {
+              turn.retrySince = Date.now();
+              turn.unansweredSince = null;
+              turn.emit({ type: 'runtime.status', sessionId, status: 'retrying',
+                message: `Claude API retry ${m.attempt}/${m.max_retries}: ${m.error ?? 'connection error'}`,
+                attempt: m.attempt, maxAttempts: m.max_retries, retryDelayMs: m.retry_delay_ms });
+            } else if (m.type === 'system' && m.subtype === 'status' && m.status === 'requesting') {
+              turn.unansweredSince = Date.now();
+            } else if (m.type === 'stream_event' || (m.type === 'assistant' && !m.error && m.message?.model !== '<synthetic>')) {
+              turn.unansweredSince = null;
+              if (turn.retrySince !== null) turn.emit({ type: 'runtime.status', sessionId, status: 'running' });
+              turn.retrySince = null;
+              turn.providerError = undefined;
+            }
+          }
           if (sessionId && !m.parent_tool_use_id && !turn.identityAnnounced) {
             turn.identityAnnounced = true;
             turn.emit({ type: 'conversation.updated', sessionId,
@@ -210,12 +245,24 @@ export function createAdapter(context) {
           }
           turn.project(m);
           if (m.type === 'system' && m.subtype === 'init') model = m.model;
-          if (m.type === 'assistant' && m.error) throw new Error(`Claude Code ${m.error}; authentication remains native-owned`);
+          if (m.type === 'assistant' && m.error) {
+            const error = new Error(`Claude Code ${m.error}`);
+            if (m.error === 'authentication_failed') throw error;
+            // An API error notice is not a terminal result: the CLI may still recover.
+            if (root) {
+              turn.providerError = error;
+              turn.retrySince ??= Date.now();
+            }
+          }
           if (m.type === 'auth_status' && m.error) throw new Error(`Claude Code authentication: ${m.error}`);
           if (m.type === 'result' && !m.parent_tool_use_id && !turn.done) {
             turn.done = true;
             if (active === turn) active = null;
-            if (m.is_error || m.subtype !== 'success') {
+            if (turn.stallError || turn.providerError) {
+              turn.reject(turn.stallError ?? turn.providerError);
+              if (turn.stallError) state.fail(turn.stallError);
+            }
+            else if (m.is_error || m.subtype !== 'success') {
               const error = new Error(`Claude Code ${m.subtype}: ${(m.errors ?? []).join('; ')}`);
               if (/oauth session expired|authentication_failed/i.test(error.message)) state.error = error;
               turn.reject(error);
@@ -225,11 +272,7 @@ export function createAdapter(context) {
         }
         if (!state.stopping) throw new Error('Claude SDK stream ended before adapter close');
       } catch (error) {
-        state.error = error;
-        if (active) { active.done = true; active.reject(error); active = null; }
-        state.queue.end();
-        state.controller.abort();
-        state.query.close();
+        state.fail(error);
       }
     })();
     try {
@@ -247,7 +290,13 @@ export function createAdapter(context) {
     state.stopping = true;
     state.queue.end();
     state.controller.abort();
-    try { await state.query.close(); } finally { await state.pump; }
+    let timer;
+    try {
+      await Promise.race([
+        (async () => { try { await state.query.close(); } finally { await state.pump; } })(),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Claude SDK did not close after interruption')), 5000); }),
+      ]);
+    } finally { clearTimeout(timer); }
   }
   async function ensure() {
     check();
@@ -321,10 +370,44 @@ export function createAdapter(context) {
       if (next) await configure({ sessionId: id, selection: next });
       if (typeof emit !== 'function' || typeof request !== 'function') throw new Error('Turn-bound emit and request callbacks are required');
       const done = deferred();
-      const turn = { ...done, emit, request, done: false, interrupted: false, project: projector(emit, sessionId) };
+      const turn = { ...done, emit, request, done: false, interrupted: false, unansweredSince: Date.now(), retrySince: null };
+      const tools = new Set();
+      turn.project = projector(event => {
+        // The pinned SDK predates requesting status frames. Root tool results mark
+        // the next API round; a quiet running tool is not an unanswered request.
+        if (!event.scope && !turn.stallError) {
+          if (event.type === 'tool.started') { tools.add(event.id); turn.unansweredSince = null; }
+          if (['tool.completed', 'tool.failed'].includes(event.type)) {
+            tools.delete(event.id);
+            if (!tools.size) turn.unansweredSince = Date.now();
+          }
+        }
+        emit(event);
+      }, sessionId);
       active = turn;
-      runtime.queue.push({ type: 'user', session_id: sessionId ?? '', parent_tool_use_id: null, message: { role: 'user', content: text } });
-      return done.promise;
+      const state = runtime;
+      let lastCheck = Date.now(), stopTimer;
+      const watchdog = setInterval(() => {
+        const now = Date.now();
+        // Give the native transport time to recover after sleep or event-loop suspension.
+        if (now - lastCheck > 30000) {
+          if (turn.unansweredSince !== null) turn.unansweredSince = now;
+          if (turn.retrySince !== null) turn.retrySince = now;
+        }
+        lastCheck = now;
+        const since = turn.retrySince ?? turn.unansweredSince;
+        if (turn.done || turn.interruption || turn.stallError || since === null || now - since < requestTimeoutMs) return;
+        turn.stallError = new Error('Claude API request stopped responding for 10 minutes. Completion was not confirmed. Send a follow-up to resume the saved session; the interrupted prompt was not replayed.');
+        // Let the CLI settle first; late retry/progress frames cannot undo this stop.
+        stopTimer = setTimeout(() => { if (!turn.done && active === turn) state.fail(turn.stallError); }, 10000);
+        Promise.resolve().then(() => state.query.interrupt()).catch(() => {
+          if (!turn.done && active === turn) state.fail(turn.stallError);
+        });
+      }, 10000);
+      try {
+        state.queue.push({ type: 'user', session_id: sessionId ?? '', parent_tool_use_id: null, message: { role: 'user', content: text } });
+        return await done.promise;
+      } finally { clearInterval(watchdog); clearTimeout(stopTimer); }
     },
     async interrupt({ sessionId: id } = {}) {
       check();

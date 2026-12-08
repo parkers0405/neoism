@@ -50,6 +50,7 @@ const EXCLUDED: &[&str] = &[
     "plan_exit",
     "complete_goal",
     "move_chat",
+    "session_message",
     "background_task",
     "background_task_result",
     "workflow",

@@ -607,6 +607,7 @@ impl App {
                 self.agent_resync_due |= again;
                 self.server.link.answered();
                 if self.paired_chat_device() {
+                    self.reset_paired_tree();
                     // The isolated chat socket does not register or switch daemon workspaces.
                     self.server.link.adopt = None;
                     self.conv_all = true;
@@ -625,7 +626,7 @@ impl App {
             // The lid opened on a connection that survived it: nothing was lost on the way
             // here, but the agent behind the daemon may have moved on meanwhile.
             Inbound::Woke => self.agent_resync(false),
-            Inbound::Disconnected(reason) => { self.goal_celebration.cancel(); self.connection.disconnected(reason, std::time::Instant::now()); self.tunnel_lost(); self.git_disconnected(); self.database_disconnected(); self.directory_disconnected(); self.editor_save_error(None, "Connection lost; buffer kept open. Verify the file before retrying."); },
+            Inbound::Disconnected(reason) => { self.reset_paired_tree(); self.goal_celebration.cancel(); self.connection.disconnected(reason, std::time::Instant::now()); self.tunnel_lost(); self.git_disconnected(); self.database_disconnected(); self.directory_disconnected(); self.editor_save_error(None, "Connection lost; buffer kept open. Verify the file before retrying."); },
             Inbound::Agent(message) => { self.apply_agent(*message); }
             Inbound::Crdt { request_id, message } => { self.apply_crdt(request_id, *message); }
             Inbound::Editor(message) => self.apply_editor_message(*message),
@@ -641,8 +642,10 @@ impl App {
                 if let Ok(typed) = serde_json::from_value(message) { self.apply_search(typed); }
             }
             Inbound::Reply { family, message, request_id } if family == "Files" => {
+                if self.paired_file_reply(request_id, &message) { return; }
                 if self.root_probe_reply(request_id, &message) { return; }
-                if let Some(error) = message["Error"]["message"].as_str() && self.tree_creation_error(request_id, error) { return; }
+                if let Some(error) = message["Error"]["message"].as_str()
+                    && (self.tree_creation_error(request_id, error) || self.tree_listing_error(request_id, error)) { return; }
                 self.apply_files(&message);
                 if let Some(listing) = message.get("DirListing") {
                     self.apply_tree_listing_reply(request_id, listing["path"].as_str().unwrap_or_default(), &listing["entries"]);
@@ -674,6 +677,7 @@ impl App {
             Inbound::Reply { family, message, request_id } if family == "Workspace" => {
                 self.workspace_reply(request_id, &message);
                 if let Some(dir) = message["NotesVaultResolved"]["notes_vault_dir"].as_str() { self.apply_notes_vault(dir); }
+                if let Some(error) = message["Error"]["message"].as_str() { self.tree_listing_error(request_id, error); }
             }
             Inbound::Database { request_id, message } => self.apply_database_reply(request_id, message),
             Inbound::Reply { family, message, request_id } if family == "Config" => { self.apply_config_reply(request_id, &message); }

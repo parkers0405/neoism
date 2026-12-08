@@ -498,6 +498,9 @@ async fn execute_stateful_tool_call(
                 metadata: Some(json!({ "todos": todos })),
             }))
         }
+        "session_message" => {
+            crate::session_messaging::execute(state, session_id.as_str(), &input, permissions).await.map(Some)
+        }
         "session_search" => {
             ensure_tool_permission(permissions, "session_search", "*")?;
             let query = input
@@ -1952,9 +1955,10 @@ pub(crate) fn execute_tool_call_scoped<'a>(
                     // parse as a permission-required error), so agent-level
                     // denies — e.g. `task` for sub-agents — keep denying even
                     // in skip-permissions mode.
-                    // Clipboard replacement requires its own human grant even when
-                    // ordinary tool prompts are globally skipped.
+                    // Clipboard replacement and cross-chat opt-in need a human
+                    // grant even when ordinary tool prompts are globally skipped.
                     if permission != "computer_clipboard"
+                        && !(permission == "session_message" && patterns.iter().any(|pattern| pattern == "configure"))
                         && dangerously_skip_permissions_enabled(snapshot.config())
                     {
                         one_time_rules.extend(patterns.into_iter().map(|pattern| {

@@ -151,6 +151,9 @@ impl NativeSession {
         let initialize = session.client.call("runtime.initialize", json!({
             "provider":runtime.provider_id(), "cwd":cwd, "executable":cli, "npm":npm,
             "dependencyRoot":dependencies, "policy":policy, "preview":owner.is_none(),
+            // Every owned (non-preview) conversation gets the scoped send/list/read
+            // bridge, so root external chats can read their inbox; never configure.
+            "messaging":owner.is_some(),
         }), Duration::from_secs(300)).await;
         if let Err(error) = initialize { session.close().await; return Err(error); }
         match session.call("runtime.describe", json!({})).await {
@@ -212,11 +215,14 @@ impl NativeSession {
                         }
                     }
                     WireEvent::Request { id, operation, method, params } => {
-                        let projector = session.operations.lock().await.get(&operation).map(|entry| entry.projector.clone());
+                        let projector = session.operations.lock().await.get(&operation)
+                            .map(|entry| (entry.projector.clone(), entry.finished));
                         let client = session.client.clone();
                         tokio::spawn(async move {
                             let result = match projector {
-                                Some(projector) => projector.interaction(&method, &params).await,
+                                // Background provider work may outlive its turn; messaging may not.
+                                Some((_, true)) if method == "session.message" => Err("session_message requires an active Neoism turn".into()),
+                                Some((projector, _)) => projector.interaction(&method, &params).await,
                                 None => Err("native interaction has no owning Neoism turn".into()),
                             };
                             client.reply(id, result).await;
@@ -555,6 +561,7 @@ async fn prepare_runtime() -> Result<(PathBuf, PathBuf), String> {
         ("json-rpc.mjs", include_str!("native_runtime/json-rpc.mjs")),
         ("claude.mjs", include_str!("native_runtime/claude.mjs")),
         ("opencode.mjs", include_str!("native_runtime/opencode.mjs")),
+        ("bridge.mjs", include_str!("native_runtime/bridge.mjs")),
     ];
     const MANIFEST: &str = include_str!("native_runtime/package.json");
     const LOCK: &str = include_str!("native_runtime/package-lock.json");

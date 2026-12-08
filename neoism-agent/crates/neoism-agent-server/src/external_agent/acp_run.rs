@@ -235,16 +235,30 @@ fn session_setup_method(
     Err(format!("{} ACP adapter advertises neither loadSession nor sessionCapabilities.resume; cannot continue persisted chat", runtime.display_name()))
 }
 
+fn is_auth_error(runtime: ExternalRuntime, error: &AcpRpcError) -> bool {
+    // Some adapters report authentication required as a bare Unauthorized error.
+    runtime.is_sign_in_error(&error.message)
+        || (error.code == -32000 && error.message.trim().eq_ignore_ascii_case("unauthorized"))
+}
+
+/// Retry without MCP only on clear evidence that the adapter rejected the
+/// advertised `mcpServers` themselves: JSON-RPC invalid params (-32602) whose
+/// message names MCP. Anything else (internal errors, timeouts, a dead adapter,
+/// auth, generic invalid params) may mean the session was created or the
+/// outcome is unknown, so it is reported as-is and never retried.
+fn retry_without_mcp(runtime: ExternalRuntime, error: &AcpRpcError) -> bool {
+    error.code == -32602
+        && error.message.to_ascii_lowercase().contains("mcp")
+        && !is_auth_error(runtime, error)
+}
+
 pub(super) fn session_setup_error(
     runtime: ExternalRuntime,
     method: &str,
     error: &AcpRpcError,
     initialize: &Value,
 ) -> String {
-    // Some adapters report authentication required as a bare Unauthorized error.
-    let auth_required = runtime.is_sign_in_error(&error.message)
-        || (error.code == -32000 && error.message.trim().eq_ignore_ascii_case("unauthorized"));
-    if auth_required {
+    if is_auth_error(runtime, error) {
         let methods = initialize["authMethods"]
             .as_array()
             .into_iter()
@@ -288,19 +302,60 @@ pub(super) async fn setup_acp_session(
     runtime: ExternalRuntime,
     cancellation: Arc<AtomicBool>,
 ) -> Result<Value, String> {
+    setup_acp_session_with_mcp(
+        client,
+        initialize,
+        cwd,
+        existing_external_id,
+        runtime,
+        cancellation,
+        Vec::new(),
+    )
+    .await
+    .map(|(response, _)| response)
+}
+
+/// Like [`setup_acp_session`], advertising `mcp_servers` on session/new, load or
+/// resume. Only if the adapter explicitly rejects the MCP servers (see
+/// [`retry_without_mcp`]) is setup retried once without them, so providers
+/// lacking support keep working; every other failure is returned unchanged. The
+/// returned flag reports whether the MCP servers were accepted. Never log the
+/// params: they carry the per-run bridge credential.
+pub(super) async fn setup_acp_session_with_mcp(
+    client: &AcpClient,
+    initialize: &Value,
+    cwd: &str,
+    existing_external_id: Option<String>,
+    runtime: ExternalRuntime,
+    cancellation: Arc<AtomicBool>,
+    mcp_servers: Vec<Value>,
+) -> Result<(Value, bool), String> {
     let method =
         session_setup_method(&initialize, existing_external_id.as_deref(), runtime)?;
-    let params = if let Some(session_id) = existing_external_id.as_deref() {
-        json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": [] })
-    } else {
-        json!({ "cwd": cwd, "mcpServers": [] })
+    let params = |servers: Vec<Value>| match existing_external_id.as_deref() {
+        Some(session_id) => json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": servers }),
+        None => json!({ "cwd": cwd, "mcpServers": servers }),
     };
-    let session_response = tokio::select! {
-        result = client.request(method, params, Duration::from_secs(45)) => {
-            result.map_err(|error| session_setup_error(runtime, method, &error, &initialize))?
-        }
+    let mut attached = !mcp_servers.is_empty();
+    let mut result = tokio::select! {
+        result = client.request(method, params(mcp_servers), Duration::from_secs(45)) => result,
         _ = wait_for_cancel(cancellation.clone()) => return Err("Session aborted".into()),
     };
+    if attached && result.as_ref().is_err_and(|error| retry_without_mcp(runtime, error)) {
+        tracing::warn!(
+            target: "neoism_agent::external",
+            provider = runtime.provider_id(),
+            method,
+            "ACP adapter rejected Neoism MCP servers; retrying without session_message"
+        );
+        attached = false;
+        result = tokio::select! {
+            result = client.request(method, params(Vec::new()), Duration::from_secs(45)) => result,
+            _ = wait_for_cancel(cancellation.clone()) => return Err("Session aborted".into()),
+        };
+    }
+    let session_response =
+        result.map_err(|error| session_setup_error(runtime, method, &error, &initialize))?;
     // load/resume return {} by the ACP specification. An explicit mismatched
     // ID is an error; never create a new conversation behind a persisted ID.
     if let Some(existing) = existing_external_id.as_deref() {
@@ -329,7 +384,7 @@ pub(super) async fn setup_acp_session(
                 runtime.display_name()
             )
         })?;
-    Ok(session_response)
+    Ok((session_response, attached))
 }
 
 async fn settle_acp_run(
@@ -419,15 +474,31 @@ pub(crate) async fn run_acp_prompt(
         "external ACP runtime initialized"
     );
 
-    let setup = setup_acp_session(
+    // Scoped session_message access lives exactly as long as this owned run:
+    // `messaging` is dropped (server shut down) on every return path below.
+    let (mut messaging, mcp_servers) = super::messaging::attach(
+        state,
+        &child,
+        runtime,
+        &step.assistant_id,
+        &initialize,
+        cancellation.clone(),
+    )
+    .await;
+    let (setup, mcp_attached) = setup_acp_session_with_mcp(
         &client,
         &initialize,
         &cwd,
         external_session_id(&child, runtime),
         runtime,
         cancellation.clone(),
+        mcp_servers,
     )
     .await?;
+    if !mcp_attached {
+        messaging = None;
+    }
+    let _messaging = messaging;
     let acp_session_id = setup["sessionId"]
         .as_str()
         .ok_or("ACP session has no ID")?
@@ -826,6 +897,62 @@ mod negotiation_tests {
             runtime
         )
         .is_err());
+    }
+
+    #[test]
+    fn only_explicit_mcp_rejection_falls_back_without_mcp() {
+        let runtime = ExternalRuntime::Kiro;
+        let error = |code: i64, message: &str| AcpRpcError { code, message: message.into() };
+        assert!(retry_without_mcp(runtime, &error(-32602, "unsupported mcpServers entry")));
+        assert!(retry_without_mcp(runtime, &error(-32602, "MCP server transport not supported")));
+        for unrelated in [
+            error(-32603, "Internal error: mcp server crashed"),
+            error(-32000, "session/new failed after creating session"),
+            error(-32602, "Invalid params: cwd must be absolute"),
+            error(-32000, "ACP session/new timed out"),
+            error(-32000, "ACP session/new response channel closed"),
+            error(-32000, "auth_required"),
+            error(-32000, "Unauthorized"),
+            error(-32602, "auth_required: mcp login"),
+            error(-32601, "Method not found: mcp"),
+        ] {
+            assert!(!retry_without_mcp(runtime, &unrelated), "{}", unrelated.message);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn internal_setup_error_with_mcp_is_reported_without_retry() {
+        let init = json!({"jsonrpc":"2.0","id":1,"result":{
+            "protocolVersion":1,"agentCapabilities":{}
+        }})
+        .to_string();
+        let failed = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"internal failure"}}"#;
+        // A retry would be answered by exit 3, surfacing a different error.
+        let script = format!(
+            "read line; printf '%s\\n' '{init}'; read line; printf '%s\\n' '{failed}'; read line; exit 3"
+        );
+        let (client, _events) = AcpClient::spawn(
+            AcpServerConfig::new("mock", "Mock", "/bin/sh", std::env::temp_dir())
+                .args(["-c", &script]),
+        )
+        .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let init = initialize_acp_client(&client, ExternalRuntime::Cursor, cancel.clone())
+            .await
+            .unwrap();
+        let error = setup_acp_session_with_mcp(
+            &client,
+            &init,
+            "/tmp",
+            None,
+            ExternalRuntime::Cursor,
+            cancel,
+            vec![json!({"name":"neoism","command":"node","args":[],"env":[]})],
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("code -32603") && error.contains("internal failure"), "{error}");
     }
 
     #[test]

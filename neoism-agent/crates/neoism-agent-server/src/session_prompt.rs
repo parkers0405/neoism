@@ -78,6 +78,8 @@ pub(crate) async fn append_prompt_admission(
         return Err(ApiError::conflict("Agent is shutting down"));
     }
     let restarting = admission.is_some_and(|(id, _, _)| id.starts_with("restart:"));
+    let peer_message = request.system.as_deref() == Some(crate::session_messaging::SYSTEM);
+    let passive_peer_message = peer_message && request.no_reply;
     // The message ID survives restart recovery, so a recovered wake is still text-only.
     let workflow_wake = request.message_id.as_ref().is_some_and(|id| {
         id.as_str().starts_with(crate::workflow::WORKFLOW_WAKE_MESSAGE_PREFIX)
@@ -95,7 +97,9 @@ pub(crate) async fn append_prompt_admission(
         .get_session(session_id)
         .await?
         .ok_or_else(|| ApiError::not_found("Session not found"))?;
-    if crate::external_agent::root_runtime(&info).is_some() {
+    if crate::external_agent::root_runtime(&info).is_some()
+        && !passive_peer_message
+    {
         if workflow_wake {
             return Err(ApiError::bad_request("Workflow wakes require a built-in Neoism chat"));
         }
@@ -205,8 +209,10 @@ pub(crate) async fn append_prompt_admission(
         .unwrap_or_else(|| agents.default_agent().to_string());
     let agent_info = agents
         .get(&agent_name)
+        // External inbox notes are persisted locally, not executed by a built-in agent.
+        .or_else(|| passive_peer_message.then(|| agents.get(agents.default_agent())).flatten())
         .ok_or_else(|| ApiError::bad_request(format!("unknown agent {agent_name}")))?;
-    if info.agent.is_none() {
+    if info.agent.is_none() && !passive_peer_message {
         info.agent = Some(agent_name.clone());
     }
     let message_id = message_id.unwrap_or_else(|| Id::ascending(IdKind::Message));
@@ -219,7 +225,7 @@ pub(crate) async fn append_prompt_admission(
     let reply_model = model.clone();
     recovery_request.model = Some(reply_model.clone());
     recovery_request.agent = Some(agent_info.name.clone());
-    info.model = Some(model_ref_from_user_model(&reply_model));
+    if !passive_peer_message { info.model = Some(model_ref_from_user_model(&reply_model)); }
     let request_system = system.filter(|system| !system.trim().is_empty());
     let starts_top_level_execution =
         request_may_start_execution(info.parent_id.is_none(), request_system.as_deref());
@@ -294,7 +300,7 @@ pub(crate) async fn append_prompt_admission(
         }
     }
     let should_generate_model_title =
-        !workflow_wake && info.parent_id.is_none() && is_default_session_title(&info.title);
+        !workflow_wake && !peer_message && info.parent_id.is_none() && is_default_session_title(&info.title);
     let title_source = should_generate_model_title
         .then(|| title_source_from_parts(&parts))
         .flatten();

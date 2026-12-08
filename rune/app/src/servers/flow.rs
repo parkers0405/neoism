@@ -325,6 +325,7 @@ impl App {
             {
                 // Renew the socket without throwing away this Mac's open chats and drafts.
                 self.server.link.current = Some(selection);
+                self.reset_paired_tree();
                 self.workspace_ready = false;
                 self.connection = crate::app::Connection::Connecting;
                 self.agent_resync_due = true;

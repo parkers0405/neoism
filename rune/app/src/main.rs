@@ -180,12 +180,14 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let changed = changed | goal_celebration::poll(app, tx);
     let changed = changed | connection_celebration::poll(app, tx);
     let (inbound_changed, inbound_pending) = app.drain();
+    let (mcp_wait, mcp_changed) = app.mcp_oauth_tick(std::time::Instant::now());
+    if let Some(wait) = mcp_wait { wake!("mcp-oauth", wait); }
     let changed = changed | app.poll_workflows();
     let (reconnect_wait, reconnect_changed) = app.connection.reconnect_notice(std::time::Instant::now());
     if let Some(wait) = reconnect_wait { wake!("reconnect-notice", wait); }
     let changed = changed | reconnect_changed;
     let fonts_changed = app.sync_font_families(tx);
-    let changed = changed | inbound_changed | fonts_changed | app.take_decoded_previews() | app.poll_server() | app.sync_terminals(tx);
+    let changed = changed | inbound_changed | mcp_changed | fonts_changed | app.take_decoded_previews() | app.poll_server() | app.sync_terminals(tx);
     let changed = changed | (app.chat_first && crate::shells::chat_first::poll_pairing(app)) | app.poll_background_import();
     let changed = changed | crate::ui::phone_share::poll(app, tx);
     #[cfg(target_os = "ios")]

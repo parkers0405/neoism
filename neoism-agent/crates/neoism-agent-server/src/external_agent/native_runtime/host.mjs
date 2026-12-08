@@ -1,6 +1,7 @@
 import { createAdapter as codex } from './codex.mjs';
 import { createAdapter as claude } from './claude.mjs';
 import { createAdapter as opencode } from './opencode.mjs';
+import { createMessagingBridge, TOOL_NAME, TOOL_DESCRIPTION, BASIC_TOOL_SCHEMA } from './bridge.mjs';
 import { createRequire } from 'node:module';
 import { readFile, open, unlink, realpath, access } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep, resolve } from 'node:path';
@@ -108,7 +109,7 @@ async function managedSdk({ dependencyRoot, npm }, signal) {
 export function createHost({ output, write, adapters = factories, sdk, loadSdk = managedSdk, requestTimeoutMs = 120000 } = {}) {
   if (!output && !write) throw new Error('Native host requires an output or NDJSON write callback');
   const sink = output ?? (message => write(JSON.stringify(message) + '\n'));
-  let tail = Promise.resolve(), outputError, adapter, metadata, initializing, closePromise;
+  let tail = Promise.resolve(), outputError, adapter, metadata, initializing, closePromise, bridge;
   let initialized = false, closed = false, sequence = 0;
   const pending = new Map(), inbound = new Set(), abort = new AbortController();
   let rejectClosed;
@@ -128,7 +129,7 @@ export function createHost({ output, write, adapters = factories, sdk, loadSdk =
   }
   function request(method, params, operationId) {
     if (closed) return Promise.reject(rpcError('Native runtime is closed'));
-    if (!['permission.request', 'question.request'].includes(method)) return Promise.reject(rpcError(`Unsupported native interaction: ${method}`, -32601));
+    if (!['permission.request', 'question.request', 'session.message'].includes(method)) return Promise.reject(rpcError(`Unsupported native interaction: ${method}`, -32601));
     if (operationId === undefined) return Promise.reject(rpcError('Native interaction requires a turn-bound operationId'));
     return new Promise((resolveReply, reject) => {
       const id = `neoism-host:interaction:${++sequence}`;
@@ -152,7 +153,8 @@ export function createHost({ output, write, adapters = factories, sdk, loadSdk =
     pending.clear();
     closePromise = (async () => {
       if (initializing) await initializing.catch(() => {});
-      if (adapter) await adapter.close();
+      try { if (adapter) await adapter.close(); }
+      finally { await bridge?.close(); }
     })();
     return closePromise;
   }
@@ -167,8 +169,16 @@ export function createHost({ output, write, adapters = factories, sdk, loadSdk =
     initializing = (async () => {
       const injected = params.provider === 'claude' ? sdk ?? await Promise.race([loadSdk(params, abort.signal), stopped]) : undefined;
       if (closed) throw rpcError('Native runtime is closed');
+      // Only Rust-owned, non-preview conversations may message sessions. Codex
+      // uses its stdio dynamic tools; MCP clients use the loopback bridge.
+      let messaging;
+      if (params.messaging === true && !params.preview) {
+        if (params.provider === 'codex') messaging = Object.freeze({ toolName: TOOL_NAME, description: TOOL_DESCRIPTION, inputSchema: BASIC_TOOL_SCHEMA });
+        else { bridge = await createMessagingBridge(); messaging = bridge.descriptor; }
+        if (closed) throw rpcError('Native runtime is closed');
+      }
       adapter = await factory({ cwd: params.cwd, executable: params.executable ?? null, sdk: injected,
-        policy: params.policy, preview: params.preview,
+        policy: params.policy, preview: params.preview, messaging,
         emit: event => notify(event, id === undefined ? undefined : String(id)), request: (method, values) => request(method, values) });
       if (closed) { await adapter.close(); adapter = undefined; throw rpcError('Native runtime is closed'); }
       metadata = await Promise.race([adapter.describe(), stopped]);
@@ -178,6 +188,7 @@ export function createHost({ output, write, adapters = factories, sdk, loadSdk =
     try { return await initializing; }
     catch (error) {
       if (adapter && !closed) { await adapter.close().catch(() => {}); adapter = undefined; }
+      if (!closed) { await bridge?.close(); bridge = undefined; }
       throw error;
     } finally { initializing = undefined; }
   }
@@ -205,8 +216,12 @@ export function createHost({ output, write, adapters = factories, sdk, loadSdk =
       case 'turn.start': {
         if (id === undefined) throw rpcError('turn.start requires a request ID', -32600);
         const operationId = String(id);
-        return call('start', { ...params, emit: event => notify(event, operationId),
-          request: (name, values) => request(name, values, operationId) });
+        const turnRequest = (name, values) => request(name, values, operationId);
+        // MCP bridge calls carry no turn identity: they belong to this turn only while it runs.
+        const release = bridge?.bind(turnRequest);
+        try {
+          return await call('start', { ...params, emit: event => notify(event, operationId), request: turnRequest });
+        } finally { release?.(); }
       }
       case 'turn.interrupt': return call('interrupt', params);
       case 'turn.steer': if (!capabilities.steer) unsupported('steer'); return call('steer', params);

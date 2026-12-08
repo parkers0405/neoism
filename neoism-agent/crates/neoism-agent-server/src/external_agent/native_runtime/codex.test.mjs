@@ -390,3 +390,41 @@ test('delta-only text/reasoning retain content at sparse completion and terminal
   assert.equal(events.find(e => e.type === 'reasoning.completed').text, 'thought');
   assert.equal(outputs(events, 'done'), 'done');
 });
+test('session_message dynamic tool is registered on new threads only and calls stay bound to the owning turn', async t => {
+  const messaging = { toolName: 'session_message', description: 'msg', inputSchema: { type: 'object' } };
+  const rpc = new FakeRpc();
+  const adapter = createAdapter({ cwd: '/workspace', executable: '/installed/codex', messaging }, rpc);
+  t.after(() => adapter.close());
+  await adapter.open({});
+  await adapter.open({ sessionId: 'thread-1' });
+  const [created, resumed] = rpc.calls.filter(c => c[0] === 'thread/start' || c[0] === 'thread/resume');
+  assert.deepEqual(created[1].dynamicTools.map(tool => tool.name), ['session_message']);
+  assert.equal(resumed[1].dynamicTools, undefined);
+  const call = (args, extra = {}) => rpc.interaction('item/tool/call', { threadId: 'thread-1', turnId: `turn-${rpc.serial}`, callId: 'c', tool: 'session_message', arguments: args, ...extra }, 9);
+  await assert.rejects(call({ action: 'list' }), /no active owning turn/);
+
+  const seen = [];
+  const { result } = await start(adapter, async (method, params) => { seen.push([method, params]); return { title: 'Sent', output: 'delivered' }; });
+  assert.deepEqual(await call({ action: 'send', message: 'hi', wake: true }), { contentItems: [{ type: 'inputText', text: 'delivered' }], success: true });
+  assert.equal((await call({ action: 'read', after: 'msg_1' })).success, true);
+  const refused = await call({ action: 'configure', enabled: true });
+  assert.equal(refused.success, false);
+  assert.match(refused.contentItems[0].text, /user-only/);
+  await assert.rejects(call({ action: 'list' }, { tool: 'shell' }), /Unsupported Codex dynamic tool/);
+  await assert.rejects(call({ action: 'list' }, { namespace: 'other' }), /Unsupported Codex dynamic tool/);
+  await assert.rejects(call({ action: 'list' }, { turnId: 'turn-stale' }), /Stale Codex turn/);
+  assert.deepEqual(seen, [['session.message', { input: { action: 'send', message: 'hi', wake: true } }],
+    ['session.message', { input: { action: 'read', after: 'msg_1' } }]]);
+  rpc.end();
+  await result;
+  await assert.rejects(call({ action: 'list' }), /no active owning turn/);
+});
+
+test('without a messaging descriptor Codex threads get no dynamic tool and calls are refused', async t => {
+  const { rpc, adapter } = await fixture(t);
+  assert.equal(rpc.calls.find(c => c[0] === 'thread/start')[1].dynamicTools, undefined);
+  const { result } = await start(adapter);
+  await assert.rejects(rpc.interaction('item/tool/call', { threadId: 'thread-1', turnId: 'turn-1', callId: 'c', tool: 'session_message', arguments: { action: 'list' } }, 9), /Unsupported Codex dynamic tool/);
+  rpc.end();
+  await result;
+});

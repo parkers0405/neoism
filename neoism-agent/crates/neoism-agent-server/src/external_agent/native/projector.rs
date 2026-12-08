@@ -9,6 +9,9 @@ use tokio::sync::Mutex;
 pub(crate) struct NativeProjector {
     pub(super) state: Weak<crate::state::InnerState>,
     pub(super) cancellation: Arc<AtomicBool>,
+    /// Closed when the turn finishes (any status). Only session messaging uses it,
+    /// so background provider work keeps its normal cancellation semantics.
+    pub(super) messaging_closed: Arc<AtomicBool>,
     pub(super) runtime: ExternalRuntime,
     pub(super) data: Mutex<Projection>,
 }
@@ -61,6 +64,7 @@ impl NativeProjector {
     ) -> Arc<Self> {
         Arc::new(Self {
             state: Arc::downgrade(&state.inner), cancellation, runtime,
+            messaging_closed: Arc::new(AtomicBool::new(false)),
             data: Mutex::new(Projection {
                 root: Scope { session: session.clone(), message_id: step.assistant_id.clone(),
                     live: step.live_message.clone(), texts: HashMap::new(), tools: HashMap::new(), closed: false, usage: json!({}) },
@@ -260,6 +264,9 @@ impl NativeProjector {
     }
 
     pub(crate) async fn finish(&self, status: &str) -> Result<(), String> {
+        // First, before any fallible step: pending session_message calls and their
+        // permission prompts must not outlive the turn.
+        self.messaging_closed.store(true, Ordering::SeqCst);
         let state = self.app()?;
         let mut data = self.data.lock().await;
         data.finish = Some(status.into());

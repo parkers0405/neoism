@@ -1,6 +1,18 @@
 //! Authentication is a deliberate workflow, not a dismiss-on-background-click menu.
 use super::{Kind, catalog};
 use crate::app::App;
+use neoism_protocol::agent::AgentClientMessage as Client;
+use std::time::{Duration, Instant};
+
+pub(super) struct McpOauthCheck {
+    directory: String,
+    next: Instant,
+    deadline: Instant,
+    was_connected: bool,
+}
+
+const MCP_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const MCP_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
 
 impl App {
     pub(crate) fn authentication_picker_open(&self) -> bool {
@@ -19,11 +31,53 @@ impl App {
             && name.is_none_or(|name| self.composer.mcp_server.as_deref() == Some(name))
     }
 
-    pub(super) fn refresh_mcp_activity(&mut self) {
-        if !std::mem::take(&mut self.composer.mcp_refresh_requested) { return; }
+    pub(super) fn begin_mcp_oauth_check(&mut self, name: &str) {
+        let now = Instant::now();
+        self.composer.mcp_oauth_check = Some(McpOauthCheck {
+            directory: self.cwd.clone(),
+            next: now + MCP_CHECK_INTERVAL,
+            deadline: now + MCP_CHECK_TIMEOUT,
+            was_connected: catalog::mcp_connected(&self.composer.mcp_status[name]),
+        });
+    }
+
+    pub(crate) fn mcp_oauth_tick(&mut self, now: Instant) -> (Option<Duration>, bool) {
+        let Some(check) = self.composer.mcp_oauth_check.as_ref() else { return (None, false) };
+        if check.directory != self.cwd || !self.current_mcp_picker(self.composer.mcp_server.as_deref()) {
+            self.composer.mcp_oauth_check = None;
+            return (None, false);
+        }
+        if now >= check.deadline {
+            self.composer.mcp_oauth_check = None;
+            self.composer.mcp_authorizing = false;
+            self.composer.mcp_refresh_requested = false;
+            if let Some(activity) = self.composer.picker.as_mut().and_then(|p| p.activity.as_mut()) {
+                activity.body = "Neoism could not confirm authorization. Check the browser and try connecting again.".into();
+                activity.status = "Authorization not confirmed".into();
+                activity.busy = false;
+                activity.url = None;
+            }
+            return (None, true);
+        }
+        // OAuth is a workspace operation; chat-scoped streams do not carry its completion.
+        // An already-connected runtime is not proof that reauthorization finished.
+        if check.was_connected { return (Some(check.deadline - now), false); }
+        if now < check.next { return (Some(check.next.min(check.deadline) - now), false); }
+        let directory = check.directory.clone();
+        self.composer.mcp_oauth_check.as_mut().unwrap().next = now + MCP_CHECK_INTERVAL;
+        self.agent_send(Client::ShowMcp { directory: Some(directory) });
+        (Some(MCP_CHECK_INTERVAL), false)
+    }
+
+    pub(super) fn refresh_mcp_activity(&mut self, directory: Option<&str>) {
+        let notified = std::mem::take(&mut self.composer.mcp_refresh_requested);
         let Some(name) = self.composer.mcp_server.as_deref() else { return };
         let Some(picker) = self.composer.picker.as_mut().filter(|p| p.kind == Kind::McpActions) else { return };
         if !picker.activity.as_ref().is_some_and(|a| a.busy) { return; }
+        let connected_after_oauth = self.composer.mcp_oauth_check.as_ref().is_some_and(|check|
+            !check.was_connected && directory == Some(check.directory.as_str())
+                && catalog::mcp_connected(&self.composer.mcp_status[name]));
+        if !notified && !connected_after_oauth { return; }
         let Some(row) = catalog::mcp_servers(&self.composer.mcp_status).into_iter()
             .find(|r| serde_json::from_str::<serde_json::Value>(&r.value).ok().is_some_and(|v| v["name"] == name)) else { return };
         let Ok(entry) = serde_json::from_str::<serde_json::Value>(&row.value) else { return };
@@ -31,6 +85,7 @@ impl App {
         let state = state.get("status").filter(|s| s.is_object()).unwrap_or(state);
         let connected = entry["connected"].as_bool() == Some(true);
         self.composer.mcp_authorizing = false;
+        self.composer.mcp_oauth_check = None;
         picker.query.clear();
         let mut rows = catalog::mcp_actions(&entry);
         rows.insert(0, super::picker::Row::new("Done", "", "", catalog::DONE));
@@ -145,6 +200,47 @@ mod tests {
         }
         app.accept_picker_row(Some(0), &mut Tx::default());
         assert!(app.composer.picker.is_none());
+    }
+
+    #[test]
+    fn mcp_oauth_finishes_from_workspace_catalog_without_a_change_event() {
+        let mut app = app(Kind::McpActions);
+        let directory = app.cwd.clone();
+        app.begin_mcp_oauth_check("pending-mcp");
+        let activity = app.composer.picker.as_mut().unwrap().activity.as_mut().unwrap();
+        activity.url = Some("https://example.invalid/sign-in".into());
+        let next = app.composer.mcp_oauth_check.as_ref().unwrap().next;
+        assert_eq!(app.mcp_oauth_tick(next), (Some(MCP_CHECK_INTERVAL), false));
+        app.apply_slash_event(&Server::McpCatalog {
+            status: json!({"pending-mcp": {"status": {"status": "needs_auth"}}, "other": {"runtimeConnected": true}}),
+            directory: Some(directory.clone()),
+        });
+        let connected = json!({"pending-mcp": {"status": {"status": "connected"}, "runtimeConnected": true}});
+        app.apply_slash_event(&Server::McpCatalog { status: connected.clone(), directory: Some(format!("{directory}/other")) });
+        app.apply_slash_event(&Server::McpFailed { name: None, error: "Catalog temporarily unavailable".into() });
+        assert!(app.composer.picker.as_ref().unwrap().activity.as_ref().unwrap().busy);
+        app.apply_slash_event(&Server::McpCatalog { status: connected, directory: Some(directory) });
+        let picker = app.composer.picker.as_ref().unwrap();
+        let activity = picker.activity.as_ref().unwrap();
+        assert_eq!(activity.status, "Connected");
+        assert!(!activity.busy);
+        assert!(activity.url.is_none());
+        assert_eq!(app.mcp_oauth_tick(next), (None, false));
+        app.accept_picker_row(Some(0), &mut Tx::default());
+        assert!(app.composer.picker.is_none());
+    }
+
+    #[test]
+    fn mcp_reauthorization_does_not_treat_a_preexisting_connection_as_success() {
+        let mut app = app(Kind::McpActions);
+        let catalog = Server::McpCatalog {
+            status: json!({"pending-mcp": {"runtimeConnected": true}}),
+            directory: Some(app.cwd.clone()),
+        };
+        app.apply_slash_event(&catalog);
+        app.begin_mcp_oauth_check("pending-mcp");
+        app.apply_slash_event(&catalog);
+        assert!(app.composer.picker.as_ref().unwrap().activity.as_ref().unwrap().busy);
     }
 
     #[test]

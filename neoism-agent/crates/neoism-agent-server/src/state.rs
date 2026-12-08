@@ -52,6 +52,7 @@ pub(crate) struct InnerState {
     >,
     pub(crate) statuses: RwLock<HashMap<String, SessionStatus>>,
     pub(crate) session_coordinator: crate::session_coordinator::SessionCoordinator,
+    pub(crate) session_messaging: Mutex<crate::session_messaging::Traffic>,
     pub(crate) composition_pauses: crate::tool_composition::ActivePauses,
     pub(crate) composition_background: crate::tool_composition::background::BackgroundRuns,
     pub(crate) pending_session_moves:
@@ -1190,6 +1191,7 @@ impl AppState {
                 workspace_plugin_generations: Mutex::new(HashMap::new()),
                 statuses: RwLock::new(HashMap::new()),
                 session_coordinator: Default::default(),
+                session_messaging: Default::default(),
                 composition_pauses: Default::default(),
                 composition_background: Default::default(),
                 pending_session_moves: Mutex::new(HashMap::new()),
@@ -2774,6 +2776,10 @@ impl SessionStore {
                 Vec::new(),
             )
             .await?;
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS session_messaging_settings (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, enabled INTEGER NOT NULL DEFAULT 0)",
+            Vec::new(),
+        ).await?;
         self.db
             .execute(
                 r#"
@@ -3755,6 +3761,47 @@ impl SessionStore {
             .collect::<anyhow::Result<Vec<SessionInfo>>>()?;
         self.hydrate_host_associations(&mut sessions).await?;
         Ok(sessions)
+    }
+
+    pub(crate) async fn messaging_chats(&self, tenant: &str, directory: &str, workspace: Option<&str>, limit: usize) -> anyhow::Result<Vec<Value>> {
+        let rows = self.db.fetch_all(
+            &format!("SELECT s.id FROM sessions s JOIN session_messaging_settings m ON m.session_id = s.id AND m.enabled = 1 WHERE {} AND json_extract(info_json, '$.directory') = ?2 AND json_extract(info_json, '$.parentId') IS NULL AND json_extract(info_json, '$.time.archived') IS NULL ORDER BY updated DESC LIMIT ?3", hosting::tenant_predicate("s", "id", "?1")),
+            vec![text(tenant), text(directory), int(limit as i64)],
+        ).await?;
+        let mut chats = Vec::new();
+        for row in rows {
+            // A hosting association can change the effective tenant/workspace.
+            // Never expose catalog entries using the raw storage tenant alone.
+            if let Some(session) = self.get_session(&row.get_str("id")?).await? {
+                if crate::caller::session_tenant(&session) == tenant && session.directory == directory && session.workspace_id.as_deref() == workspace {
+                    chats.push(json!({"session_id":session.id, "title":session.title.chars().take(200).collect::<String>()}));
+                }
+            }
+        }
+        Ok(chats)
+    }
+
+    pub(crate) async fn configure_session_messaging(&self, id: &str, enabled: bool) -> anyhow::Result<()> {
+        // Consent is separate from mutable session snapshots, so an unrelated
+        // run's stale update cannot undo revocation. The JSON flag is display-only.
+        self.db.execute_transaction(vec![
+            ("INSERT INTO session_messaging_settings(session_id, enabled) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET enabled = excluded.enabled".into(), vec![text(id), int(i64::from(enabled))]),
+            ("UPDATE sessions SET info_json = json_set(info_json, '$.sessionMessaging.enabled', json(?)) WHERE id = ?".into(), vec![text(if enabled {"true"} else {"false"}), text(id)]),
+        ]).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn session_messaging_enabled(&self, id: &str) -> anyhow::Result<bool> {
+        Ok(self.db.fetch_optional("SELECT enabled FROM session_messaging_settings WHERE session_id = ?", vec![text(id)]).await?
+            .is_some_and(|row| row.get_i64("enabled").ok() == Some(1)))
+    }
+
+    pub(crate) async fn messaging_inbox(&self, id: &str, limit: usize) -> anyhow::Result<Vec<MessageWithParts>> {
+        let rows = self.db.fetch_all(
+            "SELECT message_json FROM messages WHERE session_id = ? AND id GLOB 'msg_peer_*' ORDER BY position DESC LIMIT ?",
+            vec![text(id), int(limit as i64)],
+        ).await?;
+        rows.into_iter().rev().map(|row| decode_json(row.get_str("message_json")?)).collect()
     }
 
     pub(crate) async fn list_root_sessions_page(

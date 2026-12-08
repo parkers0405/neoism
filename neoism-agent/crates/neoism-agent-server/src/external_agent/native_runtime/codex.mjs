@@ -1,4 +1,5 @@
 import { spawnJsonRpc } from './json-rpc.mjs';
+import { sanitizeInput, resultText, boundedText } from './bridge.mjs';
 
 const capabilities = Object.freeze({ resume: true, history: true, list: true, modelSelection: true, steer: true, toolStreaming: true, reasoning: true, nativeChildren: 'observed' });
 const defined = object => Object.fromEntries(Object.entries(object).filter(([, value]) => value !== undefined && value !== null));
@@ -34,6 +35,7 @@ export function createAdapter(context, injectedTransport) {
     } : { ...common, sandbox };
   }
   let rpc, ready, closed = false, discovery, closing;
+  const messaging = context.messaging?.toolName ? context.messaging : undefined;
   const sessions = new Map(), active = new Map(), childOwners = new Map(), usageBaselines = new Map();
   async function connect() {
     if (closed) throw new Error('Codex adapter is closed');
@@ -272,6 +274,18 @@ export function createAdapter(context, injectedTransport) {
       const result = await ask('question.request', { id: String(id), toolCallId: params.itemId, questions: params.questions.map(q => defined({ id: q.id, question: q.question, header: q.header, options: q.options, multiple: false, custom: q.isOther })) });
       return { answers: Object.fromEntries(Object.entries(result.answers).map(([key, answers]) => [key, { answers }])) };
     }
+    if (method === 'item/tool/call') {
+      // Only the Neoism-registered dynamic tool, never a namespace or other name.
+      if (!messaging || params.namespace != null || params.tool !== messaging.toolName) throw Object.assign(new Error(`Unsupported Codex dynamic tool: ${String(params.tool).slice(0, 64)}`), { code: -32601 });
+      const text = items => ({ contentItems: [{ type: 'inputText', text: items }] });
+      let result;
+      try { result = await ask('session.message', { input: sanitizeInput(params.arguments) }); }
+      catch (error) {
+        if (turn.finished) throw error;
+        return { ...text(boundedText(error.message ?? String(error), 2000)), success: false };
+      }
+      return { ...text(resultText(result)), success: true };
+    }
     if (['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval'].includes(method)) {
       const result = await ask('permission.request', { id: String(id), toolCallId: params.itemId, toolName: method.split('/')[1], title: params.reason ?? params.command ?? 'Codex approval', input: params });
       if (!['allow_once', 'allow_session', 'deny'].includes(result.decision)) throw new Error('Invalid permission decision');
@@ -304,7 +318,9 @@ export function createAdapter(context, injectedTransport) {
     async open({ sessionId, selection } = {}) {
       if (active.has(sessionId)) throw new Error('Cannot reopen Codex during an active turn');
       const requested = await selectionParams(selection);
-      const response = await rpc.request(sessionId ? 'thread/resume' : 'thread/start', { ...threadParams(requested), ...nativePolicy(), ...(sessionId ? { threadId: sessionId } : {}) });
+      // Codex persists thread dynamic tools; resume has no dynamicTools parameter.
+      const response = await rpc.request(sessionId ? 'thread/resume' : 'thread/start', { ...threadParams(requested), ...nativePolicy(),
+        ...(sessionId ? { threadId: sessionId } : messaging ? { dynamicTools: [{ type: 'function', name: messaging.toolName, description: messaging.description, inputSchema: messaging.inputSchema }] } : {}) });
       return confirm(response, requested, sessionId);
     },
     async configure({ sessionId, selection }) {

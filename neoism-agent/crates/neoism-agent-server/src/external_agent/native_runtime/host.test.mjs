@@ -292,3 +292,34 @@ test('real Claude adapter through the host publishes confirmed identity before c
   assert.equal(events.every(f => f.params.operationId === '102'), true);
   assert.ok(frames.indexOf(events.at(-1)) < frames.findIndex(f => f.id === 102));
 });
+test('session messaging is only offered to owned non-preview runtimes; MCP calls bind to the running turn and die with the host', async t => {
+  const preview = setup(); t.after(() => preview.host.close());
+  await preview.init({ provider: 'opencode', messaging: true, preview: true });
+  assert.equal(preview.contexts[0].messaging, undefined);
+  const codex = setup(); t.after(() => codex.host.close());
+  await codex.init({ provider: 'codex', messaging: true });
+  assert.equal(codex.contexts[0].messaging.toolName, 'session_message');
+  assert.equal(codex.contexts[0].messaging.url, undefined);
+
+  const h = setup(); t.after(() => h.host.close());
+  await h.init({ provider: 'opencode', messaging: true });
+  const { url, headers } = h.contexts[0].messaging;
+  const mcp = args => fetch(url, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'session_message', arguments: args } }) }).then(r => r.json());
+  const finish = deferred(), started = deferred();
+  h.adapter.start = () => { started.resolve(); return finish.promise; };
+  const turn = h.send('turn.start', { sessionId: 's', text: 'go' }, 'turn-7');
+  await started.promise;
+  const reply = mcp({ action: 'send', message: 'hello parent' });
+  let frame;
+  while (!(frame = h.frames.find(f => f.method === 'session.message'))) await tick();
+  assert.deepEqual(frame.params, { input: { action: 'send', message: 'hello parent' }, operationId: 'turn-7' });
+  await h.host.receive({ jsonrpc: '2.0', id: frame.id, result: { title: 'Sent', output: 'ok' } });
+  assert.deepEqual((await reply).result, { content: [{ type: 'text', text: 'ok' }], isError: false });
+  finish.resolve({ finish: 'completed' });
+  await turn;
+  assert.match((await mcp({ action: 'list' })).result.content[0].text, /active Neoism turn/);
+  assert.equal(h.frames.filter(f => f.method === 'session.message').length, 1);
+  await h.host.close();
+  await assert.rejects(mcp({ action: 'list' }));
+});

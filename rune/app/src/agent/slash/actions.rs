@@ -463,6 +463,7 @@ impl App {
         self.composer.mcp_server = None;
         self.composer.mcp_authorizing = false;
         self.composer.mcp_refresh_requested = false;
+        self.composer.mcp_oauth_check = None;
         let i = self.active;
         self.tabs[i].draft.focused = !cfg!(target_os = "ios");
     }
@@ -807,6 +808,7 @@ impl App {
         self.composer.mcp_server = None;
         self.composer.mcp_authorizing = false;
         self.composer.mcp_refresh_requested = false;
+        self.composer.mcp_oauth_check = None;
         self.focus_picker(picker);
         self.agent_send(Client::ShowMcp { directory: Some(self.cwd.clone()) });
     }
@@ -834,6 +836,7 @@ impl App {
         };
         self.composer.mcp_authorizing = matches!(action["action"].as_str(), Some("authenticate" | "connect"));
         self.composer.mcp_refresh_requested = false;
+        self.composer.mcp_oauth_check = None;
         self.agent_send(message);
         if let Some(picker) = self.composer.picker.as_mut() {
             picker.activity = Some(Activity { body: format!("{body} {name}"), status: "Working".into(), busy: true, show_input: false, url: None });
@@ -1132,10 +1135,11 @@ impl App {
                 }
                 false
             }
-            Server::McpCatalog { status, .. } => {
+            Server::McpCatalog { status, directory } => {
+                if directory.as_ref().is_some_and(|dir| dir != &self.cwd) { return false; }
                 if let Some(servers) = status.as_object() { for entry in servers.values() { self.mcp_icons.prepare(entry); } }
                 self.composer.mcp_status = status.clone();
-                self.refresh_mcp_activity();
+                self.refresh_mcp_activity(directory.as_deref());
                 if let Some(picker) = self.composer.picker.as_mut().filter(|p| p.kind == Kind::Mcp) {
                     picker.replace(catalog::mcp_servers(status));
                     picker.activity = None;
@@ -1155,6 +1159,7 @@ impl App {
                 if !self.current_mcp_picker(Some(name)) || !self.composer.picker.as_ref().is_some_and(|p| p.activity.as_ref().is_some_and(|a| a.busy)) { return true; }
                 self.composer.mcp_authorizing = true;
                 self.composer.mcp_refresh_requested = false;
+                self.begin_mcp_oauth_check(name);
                 open_in_browser(url);
                 if let Some(picker) = self.composer.picker.as_mut() {
                     picker.activity = Some(Activity { body: format!("Authorize {name} in your browser."), status: "Waiting for authorization".into(), busy: true, show_input: false, url: Some(url.clone()) });
@@ -1163,8 +1168,11 @@ impl App {
             }
             Server::McpFailed { name, error } => {
                 if !self.current_mcp_picker(name.as_deref()) { return true; }
+                // A read-only catalog check can fail while browser authorization is still pending.
+                if name.is_none() && self.composer.mcp_oauth_check.is_some() { return true; }
                 self.composer.mcp_authorizing = false;
                 self.composer.mcp_refresh_requested = false;
+                self.composer.mcp_oauth_check = None;
                 if let Some(picker) = self.composer.picker.as_mut() {
                     picker.activity = Some(Activity { body: error.clone(), status: format!("{} failed", name.as_deref().unwrap_or("MCP")), busy: false, show_input: false, url: None });
                     picker.loading = false;

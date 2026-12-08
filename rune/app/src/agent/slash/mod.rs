@@ -94,6 +94,7 @@ pub struct Composer {
     /// Keep connect/OAuth progress in place until the catalog confirms completion.
     mcp_authorizing: bool,
     mcp_refresh_requested: bool,
+    mcp_oauth_check: Option<lifecycle::McpOauthCheck>,
     connect: Option<ConnectFlow>,
     /// The helper row under the composer (`/hints`).
     pub hints_hidden: bool,

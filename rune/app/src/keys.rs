@@ -132,6 +132,7 @@ pub fn shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if app.bound_shortcut(event, tx) { return true; }
     // Keep the app-wide zoom aliases even when the saved font bindings use Super.
     if zoom_shortcut(app, event, tx) { return true; }
+    if app.git_refresh_shortcut(event) { return true; }
     let m = event.mods;
     let mac = cfg!(target_os = "macos");
     let alt_only = m.alt && !m.ctrl && !m.shift && !m.logo;

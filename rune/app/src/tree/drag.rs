@@ -73,6 +73,7 @@ impl App {
 
     /// A tree row's drag gesture, from press to release.
     pub fn tree_drag(&mut self, index: usize, d: &Drag, _: &mut Tx) {
+        if self.paired_chat_device() { return; }
         if d.phase == Phase::Down {
             self.tree_press_suppressed = false;
             let Some(sidebar) = self.sidebar.filter(|s| matches!(s, Sidebar::Files | Sidebar::Notes)) else { return };

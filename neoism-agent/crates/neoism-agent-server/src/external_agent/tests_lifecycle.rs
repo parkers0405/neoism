@@ -609,6 +609,8 @@ async fn three_provider_roots_run_via_real_http_queue_and_reload() {
             Id::ascending(IdKind::Event)
         ));
         std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root.join(".agent")).unwrap();
+        std::fs::write(root.join(".agent/agent.json"), r#"{"dangerouslySkipPermissions":false}"#).unwrap();
         let db = root.join("agent.sqlite3");
         let (script, log) = mock_adapter(&root, provider);
         let make_services = || {
@@ -820,7 +822,7 @@ async fn three_provider_roots_run_via_real_http_queue_and_reload() {
             .unwrap()
             .unwrap();
         assert_eq!(old_root.title, "first turn");
-        old_root.title = "New session - 1790000000".into();
+        old_root.title = "Renamed external chat".into();
         state.inner.store.update_session(&old_root).await.unwrap();
         let listing: Value = json_response(
             app.clone()
@@ -833,7 +835,9 @@ async fn three_provider_roots_run_via_real_http_queue_and_reload() {
                 .unwrap(),
         )
         .await;
-        assert_eq!(listing["items"][0]["title"], "first turn");
+        // Once bound to a native conversation, this root belongs to its provider
+        // catalog rather than the Neoism-only root listing.
+        assert!(listing["items"].as_array().unwrap().iter().all(|row| row["id"] != session.id.as_str()));
         let persisted: SessionInfo = json_response(
             app.clone()
                 .oneshot(http(
@@ -845,7 +849,7 @@ async fn three_provider_roots_run_via_real_http_queue_and_reload() {
                 .unwrap(),
         )
         .await;
-        assert_eq!(persisted.title, "first turn");
+        assert_eq!(persisted.title, "Renamed external chat");
         assert_eq!(
             persisted.extra["externalAgent"]["externalSessionId"],
             format!("native-{provider}")
@@ -957,12 +961,7 @@ async fn three_provider_roots_run_via_real_http_queue_and_reload() {
                 .unwrap(),
         )
         .await;
-        assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].extra["externalAgent"]["provider"], provider);
-        assert_eq!(
-            page.items[0].extra["externalAgent"]["historyState"],
-            "neoism_only"
-        );
+        assert!(page.items.is_empty(), "a bound provider root must stay out of the Neoism-only index after backfill");
         drop(events);
         // Simulate a crash after the nested assistant was committed but before
         // its status update; restart must settle status without duplicating text.

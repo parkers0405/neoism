@@ -29,6 +29,10 @@ pub enum Action {
     ForgetDevice,
     CopyServerInvite,
     CopyDeviceInvite,
+    PairChatOnly,
+    PairFolder,
+    PairSystem,
+    ClosePairedFile,
     Workflow(crate::workflows::Operation),
 }
 
@@ -109,6 +113,10 @@ impl App {
             Action::ConfirmRemove => self.confirm_remove(),
             Action::ForgetDevice => crate::shells::chat_first::forget_device(self),
             Action::CopyServerInvite | Action::CopyDeviceInvite => {},
+            Action::PairChatOnly => super::phone_share::open_chat_only(self),
+            Action::PairFolder => super::phone_share::open_scoped(self, false),
+            Action::PairSystem => super::phone_share::open_scoped(self, true),
+            Action::ClosePairedFile => {},
             Action::Workflow(operation) => self.confirm_workflow_operation(operation),
         }
     }
@@ -153,7 +161,13 @@ pub fn view(app: &App) -> El {
     if device_qr && let Some(invite) = &app.device_qr {
         body = body.child(super::phone_share::qr_view(app, invite));
     }
-    for line in modal.body.lines() {
+    let paired_file = modal.buttons.iter().any(|b| b.action == Action::ClosePairedFile);
+    if paired_file {
+        body = body.child(col().key("paired-file-preview").w_full().h((app.window[1] * 0.55).max(60.0))
+            .scroll(rune::ScrollSpec { stick_bottom: false })
+            .child(text(modal.body.clone()).font(app.ty.sized(BODY).lh(LINE_H * s)).color(rgb(p.fg)).w_full().wrap()));
+    }
+    for line in modal.body.lines().filter(|_| !paired_file) {
         let line = if desktop_qr && line == FAST_INVITE_PROMPT {
             "Scan with your phone’s camera, then enter the Fast Server password."
         } else { line };

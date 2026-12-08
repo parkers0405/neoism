@@ -14,28 +14,42 @@ pub fn button(app: &App, height: f32) -> El {
 }
 
 pub(crate) fn open(app: &mut App) {
-    open_with(app, crate::daemon::quick_invite_target);
+    if cfg!(target_os = "ios") || app.server.link.current.is_some() || app.server.connecting().is_some() {
+        open_with(app, crate::daemon::quick_invite_target);
+        return;
+    }
+    use super::modal::{Action, Button};
+    let button = |label: &str, action| Button { label: label.into(), key: String::new(), action };
+    let mut buttons = vec![button("Chat only", Action::PairChatOnly)];
+    if crate::startup::absolute(&app.cwd) { buttons.push(button("Share current folder", Action::PairFolder)); }
+    buttons.push(button("Share entire system", Action::PairSystem));
+    buttons.push(button("Cancel", Action::Close));
+    app.modal = Some(Modal { title: "Pair this computer".into(),
+        body: format!("Choose what an added device can browse.\n\nCurrent folder: {}\n\nEntire system starts at the filesystem root (current drive on Windows) and includes sensitive files your account can read. Files are read-only.", app.cwd),
+        buttons, selected: 0 });
 }
 
 pub(crate) struct PendingInvite {
     reply: crate::device_pair::Reply<InviteReply>,
     copy: bool,
+    scoped: bool,
 }
 
 impl PendingInvite {
     pub(crate) fn copies_link(&self) -> bool { self.copy }
 }
 
-fn request_invite(app: &mut App, endpoint: url::Url, token: String, copy: bool) {
-    let reply = crate::device_pair::request(endpoint, serde_json::json!({}), Some(token), None, app.waker.clone());
-    app.device_invite = Some(PendingInvite { reply, copy });
+fn request_invite(app: &mut App, endpoint: url::Url, token: String, copy: bool, body: serde_json::Value) {
+    let scoped = body.get("file_scope").is_some();
+    let reply = crate::device_pair::request(endpoint, body, Some(token), None, app.waker.clone());
+    app.device_invite = Some(PendingInvite { reply, copy, scoped });
 }
 
 pub(crate) fn copy_link(app: &mut App) {
     if cfg!(target_os = "ios") || app.device_invite.is_some() || app.pairing_copy.is_some()
         || app.server.link.current.is_some() || app.server.connecting().is_some() { return; }
     match crate::daemon::quick_invite_target() {
-        Ok((endpoint, token)) => request_invite(app, endpoint, token, true),
+        Ok((endpoint, token)) => request_invite(app, endpoint, token, true, serde_json::json!({})),
         Err(error) => {
             app.mobile_pairing.devices = false;
             app.modal = Some(Modal::notice("Pairing unavailable", &error));
@@ -68,15 +82,40 @@ fn open_with(app: &mut App, local: impl FnOnce() -> Result<(url::Url, String), S
 
     app.modal = Some(match local() {
         Ok((endpoint, token)) => {
-            request_invite(app, endpoint, token, false);
+            request_invite(app, endpoint, token, false, serde_json::json!({}));
             Modal::notice("Pair a phone", "Generating a one-time code…")
         }
         Err(error) => Modal::notice("Pairing unavailable", &error),
     });
 }
 
+pub(super) fn open_scoped(app: &mut App, system: bool) {
+    if cfg!(target_os = "ios") || app.server.link.current.is_some() || app.server.connecting().is_some() { return; }
+    let root = if system && !cfg!(windows) { Some(std::path::Path::new("/")) }
+        else if system { std::path::Path::new(&app.cwd).ancestors().last() }
+        else { Some(std::path::Path::new(&app.cwd)) };
+    let Some(path) = root.filter(|p| p.is_absolute()).and_then(|p| p.to_str()) else {
+        app.modal = Some(Modal::notice("Pairing unavailable", "Open a local folder first."));
+        return;
+    };
+    let body = serde_json::json!({"file_scope": {"kind": if system { "system" } else { "directory" }, "path": path}});
+    app.modal = Some(match crate::daemon::quick_invite_target() {
+        Ok((endpoint, token)) => {
+            request_invite(app, endpoint, token, false, body);
+            Modal::notice("Pair a phone", "Generating a one-time code…")
+        }
+        Err(error) => Modal::notice("Pairing unavailable", &error),
+    });
+}
+
+pub(super) fn open_chat_only(app: &mut App) { open_with(app, crate::daemon::quick_invite_target); }
+
 #[derive(serde::Deserialize)]
-pub(crate) struct InviteReply { invite: String }
+pub(crate) struct InviteReply {
+    invite: String,
+    #[serde(default)]
+    file_scope_granted: bool,
+}
 
 pub(super) const QR_TITLE: &str = "Pair this computer";
 
@@ -95,12 +134,15 @@ pub(crate) fn ready(app: &mut App, invite: String) -> Modal {
 }
 
 pub(crate) fn poll(app: &mut App, tx: &mut Tx) -> bool {
-    let result = app.device_invite.as_ref().and_then(|pending| pending.reply.lock().unwrap().take().map(|result| (pending.copy, result)));
+    let result = app.device_invite.as_ref().and_then(|pending| pending.reply.lock().unwrap().take().map(|result| (pending.copy, pending.scoped, result)));
     let mut changed = result.is_some();
-    if let Some((copy, result)) = result {
+    if let Some((copy, scoped, result)) = result {
         app.device_invite = None;
         if copy || app.modal.as_ref().is_some_and(|m| m.title == "Pair a phone") {
             match result {
+                Ok(reply) if scoped && !reply.file_scope_granted => {
+                    app.modal = Some(Modal::notice("Pairing unavailable", "The host daemon did not grant file access. Update the daemon before sharing files."));
+                }
                 Ok(reply) if crate::device_pair::parse(&reply.invite).is_ok_and(|i| i.scan_only) => {
                     if copy {
                         app.pairing_copy = Some(tx.copy_secret(invite_with_profile(app, reply.invite), Duration::from_secs(60)));
@@ -200,8 +242,10 @@ mod tests {
         app.device_invite = Some(PendingInvite {
             reply: std::sync::Arc::new(std::sync::Mutex::new(Some(Ok(InviteReply {
                 invite: "neoism://device?origin=https://desk.invalid&v=2&code=fixture".into(),
+                file_scope_granted: false,
             })))),
             copy: true,
+            scoped: false,
         });
         let clipboard = rune::clipboard::memory();
         let mut rt = rune::Runtime::new(app, |a, _| copy_toast(a).unwrap_or_else(el), (400.0, 300.0), rune::Env::default());

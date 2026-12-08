@@ -8,6 +8,7 @@ impl NativeProjector {
     pub(crate) async fn interaction(&self, method: &str, params: &Value) -> Result<Value, String> {
         let state = self.app()?;
         if self.cancellation.load(Ordering::Relaxed) { return Err("native interaction cancelled".into()); }
+        if method == "session.message" { return self.session_message(&state, params).await; }
         let (session_id, message_id, directory, tool_input) = {
             let data = self.data.lock().await;
             let key = scope_key(&params["scope"])?;
@@ -115,6 +116,27 @@ impl NativeProjector {
     }
 }
 
+impl NativeProjector {
+    /// External-agent bridge into `session_message`, shared with ACP: the caller is
+    /// always this turn's Neoism session (never a provider-supplied ID), only
+    /// send/list/read are reachable, inherited permissions are re-read per attempt,
+    /// and Ask raises the normal cancellable prompt. Both the turn cancellation and
+    /// `messaging_closed` (set when the turn finishes) abort the call and its prompt.
+    async fn session_message(&self, state: &AppState, params: &Value) -> Result<Value, String> {
+        if self.messaging_closed.load(Ordering::SeqCst) {
+            return Err("session_message requires an active Neoism turn".into());
+        }
+        let (session_id, message_id) = {
+            let data = self.data.lock().await;
+            (data.root.session.id.clone(), data.root.message_id.clone())
+        };
+        let output = super::super::messaging::run_session_message(state, &session_id, &message_id, &params["input"],
+            self.cancellation.clone(), self.messaging_closed.clone()).await?;
+        // Serialized backend JSON, untouched; oversize output is an explicit error in the helper.
+        Ok(json!({"title":"session_message","output":output}))
+    }
+}
+
 struct QuestionCleanup { state: AppState, id: String, armed: bool }
 impl Drop for QuestionCleanup {
     fn drop(&mut self) {
@@ -166,3 +188,7 @@ fn permission_targets(name: &str, input: &Value) -> (String, Vec<String>) {
     if targets.is_empty() { targets.push("*".into()); }
     (permission.into(), targets)
 }
+
+#[cfg(test)]
+#[path = "interaction_tests.rs"]
+mod session_message_tests;

@@ -28,6 +28,7 @@ const TOOL_MEDIA_MESSAGE_SUFFIX: &str = " returned media attachments]";
 pub(crate) fn is_runtime_system_notification(system: &str) -> bool {
     system.contains(SUBTASK_COMPLETION_NOTIFICATION_KIND)
         || system.contains(BACKGROUND_TASK_COMPLETION_NOTIFICATION_KIND)
+        || system == crate::session_messaging::SYSTEM
 }
 
 pub(crate) fn provider_messages(messages: &[MessageWithParts]) -> Vec<ProviderMessage> {

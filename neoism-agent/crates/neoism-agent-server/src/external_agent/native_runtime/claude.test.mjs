@@ -18,7 +18,7 @@ function channel() {
     },
   };
 }
-function harness(overrides = {}) {
+function harness(overrides = {}, context = {}) {
   const queries = [], interactions = [], events = [], historyCalls = [];
   const sdk = {
     query(args) {
@@ -44,7 +44,7 @@ function harness(overrides = {}) {
     async getSessionMessages(id, options) { historyCalls.push({ id, options }); return []; },
     ...overrides,
   };
-  const adapter = createAdapter({ cwd: '/work', executable: '/installed/claude', sdk,
+  const adapter = createAdapter({ cwd: '/work', executable: '/installed/claude', sdk, ...context,
     emit() { throw new Error('Turn events must not use context.emit'); }, request() { throw new Error('Turn interactions must not use context.request'); } });
   const start = (extra = {}) => adapter.start({ text: 'hello', emit: e => events.push(e), request: async (method, params) => {
     interactions.push({ method, params }); return { decision: 'allow_once' };
@@ -229,6 +229,134 @@ test('failed native interrupt is not reported as confirmed cancellation', async 
   h.result(); await rejected;
 });
 
+test('silent transport stalls fail explicitly and a follow-up resumes without replaying the prompt', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
+  const h = harness(); t.after(() => h.adapter.close());
+  await h.adapter.open();
+  const turn = h.start(); await tick();
+  h.send({ type: 'system', subtype: 'init', model: 'sonnet' }); await tick();
+  const rejected = assert.rejects(turn, /Completion was not confirmed/);
+  for (let i = 0; i < 60; i++) t.mock.timers.tick(10000);
+  await tick();
+  assert.equal(h.queries[0].interruptCount, 1);
+  assert.equal(h.queries[0].closeCount, 0);
+  t.mock.timers.tick(10000);
+  await rejected;
+  assert.equal(h.queries[0].args.options.abortController.signal.aborted, true);
+  assert.equal(h.queries[0].inputs.length, 1);
+  const next = h.start({ sessionId: sid, text: 'Check what finished and continue' }); await tick();
+  assert.equal(h.queries.length, 2);
+  assert.equal(h.queries[1].args.options.resume, sid);
+  assert.deepEqual(h.queries[1].inputs.map(m => m.message.content), ['Check what finished and continue']);
+  h.result();
+  assert.equal((await next).finish, 'completed');
+});
+
+test('sleep, live progress, and pending user interactions do not trigger the stall watchdog', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'] });
+  const h = harness(); t.after(() => h.adapter.close());
+  await h.adapter.open();
+  let answer;
+  const turn = h.start({ request: () => new Promise(resolve => { answer = resolve; }) }); await tick();
+  t.mock.timers.setTime(Date.now() + 60 * 60 * 1000);
+  t.mock.timers.tick(10000);
+  assert.equal(h.queries[0].closeCount, 0);
+  for (let i = 0; i < 40; i++) {
+    h.send({ type: 'tool_progress', tool_use_id: 'tool', tool_name: 'Bash', elapsed_time_seconds: i * 10 });
+    await tick();
+    t.mock.timers.tick(10000);
+  }
+  const permission = h.queries[0].args.options.canUseTool('Bash', {}, { toolUseID: 'permission', signal: new AbortController().signal });
+  for (let i = 0; i < 40; i++) t.mock.timers.tick(10000);
+  assert.equal(h.queries[0].closeCount, 0);
+  answer({ decision: 'allow_once' }); await permission;
+  t.mock.timers.tick(10000);
+  h.result();
+  assert.equal((await turn).finish, 'completed');
+});
+
+test('shutdown is bounded even when the SDK stream ignores close', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = harness();
+  await h.adapter.open();
+  h.queries[0].close = () => {};
+  const turn = h.start(); await tick();
+  const rejected = assert.rejects(turn, /adapter closed/);
+  const closing = assert.rejects(h.adapter.close(), /did not close after interruption/);
+  t.mock.timers.tick(5000);
+  await closing;
+  await rejected;
+  h.queries[0].output.end();
+  await tick();
+});
+
+test('native API retries recover in the same turn without resending the prompt', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
+  const h = harness(); t.after(() => h.adapter.close());
+  await h.adapter.open();
+  const turn = h.start(); await tick();
+  for (let attempt = 1; attempt <= 20; attempt++) {
+    h.send({ type: 'system', subtype: 'api_retry', attempt, max_retries: 40, retry_delay_ms: 60000, error: 'connection_error' });
+    h.send({ type: 'assistant', error: 'server_error', message: { id: `error-${attempt}`, model: '<synthetic>', content: [] } });
+    await tick();
+    for (let i = 0; i < 6; i++) t.mock.timers.tick(10000);
+  }
+  assert.equal(h.queries[0].interruptCount, 0);
+  h.send({ type: 'assistant', message: { id: 'recovered', model: 'sonnet', content: [{ type: 'text', text: 'Recovered' }] } });
+  h.result();
+  assert.equal((await turn).finish, 'completed');
+  assert.equal(h.queries.length, 1);
+  assert.equal(h.queries[0].inputs.length, 1);
+  assert.equal(h.events.filter(e => e.status === 'retrying').length, 20);
+  assert.equal(h.events.some(e => e.status === 'running'), true);
+});
+
+test('quiet tools are not timed out, but the API round after their results is watched', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
+  const h = harness(); t.after(() => h.adapter.close());
+  await h.adapter.open();
+  const turn = h.start(); await tick();
+  h.send({ type: 'assistant', message: { id: 'tools', content: [
+    { type: 'tool_use', id: 'slow-a', name: 'Bash', input: {} },
+    { type: 'tool_use', id: 'slow-b', name: 'Bash', input: {} },
+  ] } }); await tick();
+  h.send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'slow-a', content: 'done' }] } }); await tick();
+  for (let i = 0; i < 120; i++) t.mock.timers.tick(10000);
+  assert.equal(h.queries[0].interruptCount, 0);
+  h.send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'slow-b', content: 'done' }] } }); await tick();
+  const rejected = assert.rejects(turn, /Completion was not confirmed/);
+  for (let i = 0; i < 60; i++) {
+    h.send({ type: 'stream_event', parent_tool_use_id: 'background', event: { type: 'message_start', message: { id: `child-${i}` } } });
+    await tick();
+    t.mock.timers.tick(10000);
+  }
+  await tick();
+  assert.equal(h.queries[0].interruptCount, 1);
+  // Even a success-shaped stop result must not conceal the original stall.
+  h.result(); await rejected;
+  assert.equal(h.queries[0].args.options.abortController.signal.aborted, true);
+});
+
+test('synthetic notices and late retries cannot hide a stalled retry or undo its stop', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
+  const h = harness(); t.after(() => h.adapter.close());
+  await h.adapter.open();
+  const turn = h.start(); await tick();
+  h.queries[0].interrupt = () => { h.queries[0].interruptCount++; return new Promise(() => {}); };
+  const rejected = assert.rejects(turn, /Completion was not confirmed/);
+  h.send({ type: 'system', subtype: 'api_retry', attempt: 1 }); await tick();
+  for (let i = 0; i < 60; i++) {
+    h.send({ type: 'assistant', message: { id: `notice-${i}`, model: '<synthetic>', content: [] } }); await tick();
+    t.mock.timers.tick(10000);
+  }
+  await tick();
+  assert.equal(h.queries[0].interruptCount, 1);
+  h.send({ type: 'system', subtype: 'api_retry', attempt: 2 }); await tick();
+  t.mock.timers.tick(10000);
+  await rejected;
+  assert.equal(h.queries[0].args.options.abortController.signal.aborted, true);
+});
+
 test('model and effort choices are SDK-discovered; effort reinitializes using native resume', async t => {
   const h = harness(); t.after(() => h.adapter.close());
   await h.adapter.open();
@@ -354,4 +482,24 @@ test('list pagination uses SDK offset/limit and never fills in an unconfirmed wo
     { dir: '/work', includeWorktrees: false, offset: 100, limit: 100 },
   ]);
   await assert.rejects(h.adapter.list({ cursor: 'bad' }), /Invalid Claude session cursor/);
+});
+test('messaging bridge is configured only with a descriptor; only its exact tool skips the native prompt, and only inside a turn', async t => {
+  const plain = harness(); t.after(() => plain.adapter.close());
+  await plain.adapter.open();
+  assert.equal(plain.queries[0].args.options.mcpServers, undefined);
+
+  const messaging = { serverName: 'neoism', toolName: 'session_message', url: 'http://127.0.0.1:9/mcp', headers: { Authorization: 'Bearer t' } };
+  const h = harness({}, { messaging }); t.after(() => h.adapter.close());
+  await h.adapter.open();
+  assert.deepEqual(h.queries[0].args.options.mcpServers, { neoism: { type: 'http', url: messaging.url, headers: messaging.headers } });
+  const permit = h.queries[0].args.options.canUseTool;
+  const options = id => ({ toolUseID: id, signal: new AbortController().signal });
+  assert.equal((await permit('mcp__neoism__session_message', { action: 'list' }, options('early'))).behavior, 'deny');
+  const turn = h.start(); await tick();
+  assert.deepEqual(await permit('mcp__neoism__session_message', { action: 'list' }, options('m1')), { behavior: 'allow', updatedInput: { action: 'list' } });
+  await permit('mcp__other__session_message', {}, options('m2'));
+  await permit('mcp__neoism__other', {}, options('m3'));
+  assert.deepEqual(h.interactions.map(i => i.params.toolName), ['mcp__other__session_message', 'mcp__neoism__other']);
+  h.result(); await turn;
+  assert.equal((await permit('mcp__neoism__session_message', { action: 'list' }, options('late'))).behavior, 'deny');
 });

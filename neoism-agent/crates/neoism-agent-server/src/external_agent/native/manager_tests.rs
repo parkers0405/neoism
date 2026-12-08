@@ -42,7 +42,7 @@ async fn managed_turns_keep_identity_and_abort_closes_idle_native_background_wor
         let children = state.inner.store.list_child_sessions(session.id.as_str()).await.unwrap();
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].extra["externalAgent"]["status"], "interrupted");
-        assert_eq!(children[0].extra["externalAgent"]["nativeCapabilities"]["resume"], false);
+        assert!(!runtime.owns_session(&children[0]), "observed native children must not become resumable tasks");
         state.shutdown().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }

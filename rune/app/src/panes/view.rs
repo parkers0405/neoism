@@ -135,8 +135,12 @@ pub(crate) fn tab_row(app: &App, pane: &Pane, framed: bool) -> El {
                 a.title_hover(&hover_key, title_w, inside);
             })
             .on_press(move |a: &mut App| { if !std::mem::take(&mut a.suppress_tab_press) { a.select_tab(tab_id); a.focus = Focus::Content; } });
-        item = if app.chat_first { item.radius(10.0).cursor(Cursor::Pointer).hover(rgb(p.hover))
-            .border(1.0, if selected { rgb(p.fg).alpha(0.18) } else { Color::TRANSPARENT }) } else { item };
+        item = if app.chat_first {
+            crate::ui::workspace_tabs::preview_style(item, selected, p).unwrap_or_else(|item| {
+                item.radius(10.0).cursor(Cursor::Pointer).hover(rgb(p.hover))
+                    .border(1.0, if selected { rgb(p.fg).alpha(0.18) } else { Color::TRANSPARENT })
+            })
+        } else { item };
         if !app.chat_first || !cfg!(target_os = "ios") {
             item = item.on_drag(move |a: &mut App, d: &mut Drag, tx: &mut Tx| a.drag_tab(crate::ui::tab_drag::Source::Buffer(tab_id), d, tx));
         }

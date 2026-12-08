@@ -464,7 +464,6 @@ impl App {
     /// Esc closes the preview. Returns whether the key was taken.
     pub fn image_preview_key(&mut self, event: &KeyEvent) -> bool {
         if self.attach.pdf.key(event) {
-            if self.attach.pdf.is_open() && matches!(event.key, rune::Key::Left | rune::Key::Right) { super::pdf::start_reader(self); }
             return true;
         }
         if self.attach.preview.is_none() { return false; }

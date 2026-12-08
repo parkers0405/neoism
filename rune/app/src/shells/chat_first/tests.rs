@@ -7,6 +7,82 @@ use crate::ui::theme::rgb;
 
 #[cfg(not(target_os = "ios"))]
 #[test]
+fn alt_n_toggles_the_default_notes_tree_in_chat_first() {
+    use crate::app::Sidebar;
+    use rune::{Key, KeyEvent, Mods};
+
+    for width in [1100.0, 520.0] {
+        let mut app = App::new_surface("/project".into(), true);
+        app.keybindings = serde_json::json!([]);
+        app.apply_dir_listing("", &serde_json::json!([{"name": "project.txt"}]));
+        app.apply_notes_vault("/default-vault");
+        app.apply_dir_listing("/default-vault", &serde_json::json!([{"name": "daily.md"}]));
+        let mut rt = rune::Runtime::new(app, root, (width, 674.0), rune::Env::default());
+        rt.on_key = Some(super::navigation::on_key);
+        let has = |rt: &rune::Runtime<App>, key| rt.elements().iter().any(|e| e.key.as_deref() == Some(key));
+        let alt_n = || KeyEvent { key: Key::Text("n".into()), mods: Mods { alt: true, ..Default::default() } };
+
+        rt.frame(0.0);
+        assert!(!has(&rt, "tree:daily.md"));
+        rt.key(alt_n());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.sidebar, Some(Sidebar::Notes));
+        assert_eq!(rt.state.focus, Focus::Sidebar);
+        assert!(has(&rt, "tree:daily.md"));
+        assert!(!has(&rt, "tree:project.txt"));
+
+        rt.key(alt_n());
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        assert_eq!(rt.state.sidebar, None);
+        assert!(!has(&rt, "tree:daily.md"));
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+#[test]
+fn notes_sidebar_search_creation_and_settings() {
+    use crate::app::Sidebar;
+    use rune::{Key, KeyEvent};
+
+    let mut app = App::new_surface("/project".into(), true);
+    app.sidebar = Some(Sidebar::Notes);
+    app.apply_notes_vault("/default-vault");
+    app.apply_dir_listing("/default-vault", &serde_json::json!([{"name": "daily.md"}, {"name": "ideas.md"}]));
+    let mut rt = rune::Runtime::new(app, root, (1100.0, 674.0), rune::Env::default());
+    rt.on_key = Some(super::navigation::on_key);
+    let settle = |rt: &mut rune::Runtime<App>| for _ in 0..30 { rt.frame(1.0 / 60.0); };
+    let click = |rt: &mut rune::Runtime<App>, key| {
+        let [x, y, w, h] = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(rt);
+    };
+    settle(&mut rt);
+    click(&mut rt, "notes-search");
+    rt.key(KeyEvent { key: Key::Text("daily".into()), mods: Default::default() });
+    settle(&mut rt);
+    let has = |rt: &rune::Runtime<App>, key| rt.elements().iter().any(|e| e.key.as_deref() == Some(key));
+    assert!(has(&rt, "tree:daily.md"));
+    assert!(!has(&rt, "tree:ideas.md"));
+
+    click(&mut rt, "notes-new-folder");
+    rt.update(|a, _| {
+        a.apply_file_created("New Folder", true);
+        a.notes.query.replace_text("");
+    });
+    settle(&mut rt);
+    assert!(has(&rt, "tree:New Folder"));
+    click(&mut rt, "notes-new-note");
+    rt.update(|a, _| a.apply_file_created("Untitled.md", false));
+    settle(&mut rt);
+    assert_eq!(rt.state.active_tab().kind, TabKind::Editor { path: "/default-vault/Untitled.md".into() });
+
+    click(&mut rt, "mobile-settings");
+    assert!(rt.state.settings.is_some());
+}
+
+#[cfg(not(target_os = "ios"))]
+#[test]
 fn screenshot_paste_sends_the_image_with_or_without_composer_focus() {
     let pixels = image::RgbaImage::from_fn(2, 3, |x, y| image::Rgba([x as u8 * 200, y as u8 * 100, 40, 255]));
     let mut png = std::io::Cursor::new(Vec::new());

@@ -44,6 +44,7 @@ pub fn root(app: &App, cx: &mut Cx<App>) -> El {
         // popups (LSP cards, the slash picker, modals) instead of showing through them.
         .child_if(app.cursor.placed() && !app.cursor.native_glass && !cursor_in_overlay(app), || cursor_quad(app))
         .child(agent::overlay(app, [0.0; 4]))
+        .child(agent::pdf::preview(app, cx.safe_area(), cx.chrome_insets().height))
         .child(crate::editor::lsp_view::overlay(app))
         .child(crate::home::block_menu_overlay(app))
         .child_if(app.project_menu.is_some(), || agent::project_menu(app))

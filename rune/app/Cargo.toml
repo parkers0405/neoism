@@ -40,6 +40,7 @@ similar = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 hayro = "=0.9.0"
+lopdf = { version = "0.48", default-features = false }
 # Servers and Systems: GPUiX's native server registry, Fast Server hosting (OpenTunnel) and
 # Quick-SSH transport (`neoism-frontend/gpuix/native/src`), compiled in by path.
 neoism-agent-service-api = { path = "../../neoism-agent/crates/neoism-agent-service-api", default-features = false }

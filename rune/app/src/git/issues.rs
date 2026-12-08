@@ -74,6 +74,7 @@ impl App {
         if let Some(id) = self.tabs.iter().find(|t| t.kind == TabKind::GitDiff).map(|t| t.id) { self.select_tab(id); } else { self.open_tab(TabKind::GitDiff); }
         self.focus = Focus::Content;
         self.git_panel.pulls.open = None;
+        self.git_panel.pulls.viewing = None;
         let keep = self.git_panel.issues.cache.get(&number).cloned();
         let issues = &mut self.git_panel.issues;
         (issues.open, issues.detail, issues.detail_error, issues.notice, issues.body) = (Some(number), keep, None, None, TextEdit::default());

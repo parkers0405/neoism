@@ -13,11 +13,14 @@ pub struct Pulls {
     pub(super) loaded: bool,
     pub(super) error: Option<String>,
     generation: u64,
-    listing: Option<Pending>,
+    // Keep at most one list and one visible detail request on the hosted read lane.
+    listing: Option<(Pending, ListQuery)>,
+    next_list: Option<ListQuery>,
     /// The pull request open in the diff tab, and what is known of it.
     pub open: Option<u64>,
     pub detail: Option<PullRequestDetail>,
-    reading: Option<Pending>,
+    reading: Option<(Pending, u64)>,
+    refresh_after_action: bool,
     acting: Option<Pending>,
     pub(super) working: Option<&'static str>,
     pub(super) notice: Option<String>,
@@ -30,24 +33,21 @@ pub struct Pulls {
     pub(super) drafts: Vec<PullRequestInlineComment>,
     /// Pull requests already read, so opening one again shows at once while it refreshes.
     cache: std::collections::HashMap<u64, PullRequestDetail>,
-    /// Pull requests still to read ahead of a click, and the one being read.
-    ahead: std::collections::VecDeque<u64>,
-    fetching: Option<Pending>,
 }
+
+#[derive(PartialEq, Eq)]
+struct ListQuery(String, PullRequestFilter);
 
 impl Pulls {
     pub(super) fn filter(&self) -> PullRequestFilter { self.filter.unwrap_or(PullRequestFilter::Open) }
     pub(super) fn busy(&self) -> bool { self.acting.is_some() }
     pub(super) fn disconnected(&mut self) {
-        (self.listing, self.reading, self.fetching) = (None, None, None);
-        self.ahead.clear();
+        (self.listing, self.next_list, self.reading) = (None, None, None);
+        self.refresh_after_action = false;
         if self.acting.take().is_some() { self.detail_error = Some("Connection lost. Refresh the pull request before trying again.".into()); }
         self.working = None;
     }
 }
-
-/// How many of a list's pull requests are read ahead of a click.
-const AHEAD: usize = 5;
 
 /// `2026-11-20T10:00:00Z` as `2026-11-20`.
 pub(super) fn day(stamp: &str) -> &str { stamp.get(..10).unwrap_or(stamp) }
@@ -72,10 +72,20 @@ fn checks_of(state: &str, p: &crate::ui::palettes::Palette) -> Option<(&'static 
 impl App {
     pub fn git_pulls_load(&mut self) {
         let pulls = &mut self.git_panel.pulls;
+        let query = ListQuery(pulls.query.text.trim().to_owned(), pulls.filter());
+        if let Some((_, active)) = &pulls.listing {
+            pulls.next_list = (&query != active).then_some(query);
+            return;
+        }
+        self.git_pulls_send_list(query);
+    }
+
+    fn git_pulls_send_list(&mut self, query: ListQuery) {
+        let pulls = &mut self.git_panel.pulls;
         pulls.generation = pulls.generation.wrapping_add(1);
-        let request = PullRequestRequest::List { query: pulls.query.text.trim().to_owned(), sort: PullRequestSort::Updated, filter: pulls.filter(), cursor: None, generation: pulls.generation };
+        let request = PullRequestRequest::List { query: query.0.clone(), sort: PullRequestSort::Updated, filter: query.1, cursor: None, generation: pulls.generation };
         pulls.error = None;
-        self.git_panel.pulls.listing = self.git_request(GitClientMessage::PullRequest { request }, Operation::Remote);
+        self.git_panel.pulls.listing = self.git_request(GitClientMessage::PullRequest { request }, Operation::Remote).map(|pending| (pending, query));
         if self.git_panel.pulls.listing.is_none() { self.git_panel.pulls.error = self.git_panel.error.take(); }
     }
 
@@ -86,7 +96,10 @@ impl App {
         let keep = self.git_panel.pulls.cache.get(&number).cloned();
         self.git_panel.issues.open = None;
         let pulls = &mut self.git_panel.pulls;
-        if pulls.viewing != Some(number) { pulls.drafts.clear(); }
+        if pulls.viewing != Some(number) {
+            pulls.drafts.clear();
+            pulls.refresh_after_action = false;
+        }
         pulls.open = Some(number);
         pulls.viewing = Some(number);
         pulls.detail = keep;
@@ -98,21 +111,13 @@ impl App {
         self.git_pull_read();
     }
 
-    /// Read the next listed pull request that is not known yet, one at a time, so opening
-    /// it later is instant. A click always goes first: this waits while one is being read.
-    fn git_pull_ahead(&mut self) {
-        let pulls = &mut self.git_panel.pulls;
-        if pulls.fetching.is_some() || pulls.reading.is_some() { return; }
-        while let Some(number) = pulls.ahead.pop_front() {
-            if pulls.cache.contains_key(&number) { continue; }
-            self.git_panel.pulls.fetching = self.git_request(GitClientMessage::PullRequest { request: PullRequestRequest::Read { number } }, Operation::Remote);
-            return;
-        }
-    }
-
     pub fn git_pull_read(&mut self) {
         let Some(number) = self.git_panel.pulls.viewing else { return; };
-        self.git_panel.pulls.reading = self.git_request(GitClientMessage::PullRequest { request: PullRequestRequest::Read { number } }, Operation::Remote);
+        // The current selection is the only follow-up worth dispatching when this read finishes.
+        if self.git_panel.pulls.reading.is_some() { return; }
+        self.git_panel.pulls.detail_error = None;
+        self.git_panel.pulls.reading = self.git_request(GitClientMessage::PullRequest { request: PullRequestRequest::Read { number } }, Operation::Remote).map(|pending| (pending, number));
+        if self.git_panel.pulls.reading.is_none() { self.git_panel.pulls.detail_error = self.git_panel.error.take(); }
     }
 
     /// Run a change to the open pull request; it is read again when the host confirms.
@@ -202,50 +207,47 @@ impl App {
     /// A reply to one of this tab's requests. `false` when it is not one of them.
     pub(super) fn git_pulls_reply(&mut self, message: &GitServerMessage, request_id: u64) -> bool {
         let cwd = self.cwd.clone();
-        let hit = |p: &Option<Pending>| p.as_ref().is_some_and(|p| p.matches(request_id, &cwd));
+        let hit = |p: &Pending| p.matches(request_id, &cwd);
         let pulls = &mut self.git_panel.pulls;
         let error = |message: &GitServerMessage| match message {
             GitServerMessage::PullRequest { reply: PullRequestReply::Error { message, .. } } | GitServerMessage::Error { message } => Some(message.clone()),
             _ => None,
         };
-        if hit(&pulls.listing) {
+        if pulls.listing.as_ref().is_some_and(|(p, _)| hit(p)) {
             pulls.listing = None;
+            if let Some(query) = pulls.next_list.take() {
+                self.git_pulls_send_list(query);
+                return true;
+            }
             pulls.loaded = true;
             match message {
                 GitServerMessage::PullRequest { reply: PullRequestReply::Listed { page } } if page.generation == pulls.generation => {
                     (pulls.items, pulls.total, pulls.error) = (page.items.clone(), page.total_count, None);
-                    pulls.ahead = page.items.iter().take(AHEAD).map(|i| i.summary.number).collect();
                 }
                 other => if let Some(e) = error(other) { pulls.error = Some(e); },
             }
-            self.git_pull_ahead();
             return true;
         }
-        if hit(&pulls.fetching) {
-            pulls.fetching = None;
-            if let GitServerMessage::PullRequest { reply: PullRequestReply::Detail { detail } } = message {
-                pulls.cache.insert(detail.summary.number, detail.clone());
-                if pulls.viewing == Some(detail.summary.number) && pulls.detail.is_none() { pulls.detail = Some(detail.clone()); }
-            }
-            self.git_pull_ahead();
-            return true;
-        }
-        if hit(&pulls.reading) {
+        if let Some((_, number)) = pulls.reading.as_ref().filter(|(p, _)| hit(p)) {
+            let current = pulls.viewing == Some(*number);
             pulls.reading = None;
+            if std::mem::take(&mut pulls.refresh_after_action) || !current {
+                self.git_pull_read();
+                return true;
+            }
             match message {
                 GitServerMessage::PullRequest { reply: PullRequestReply::Detail { detail } } => {
                     pulls.cache.insert(detail.summary.number, detail.clone());
                     if pulls.viewing == Some(detail.summary.number) {
-                        (pulls.detail, pulls.detail_error) = (Some(detail.clone()), None);
+                        pulls.detail = Some(detail.clone());
                         if self.git_panel.review.scope == Scope::Pull(detail.summary.number) { self.git_pull_notes(); }
                     }
                 }
                 other => if let Some(e) = error(other) { pulls.detail_error = Some(e); },
             }
-            self.git_pull_ahead();
             return true;
         }
-        if hit(&pulls.acting) {
+        if pulls.acting.as_ref().is_some_and(hit) {
             pulls.acting = None;
             pulls.working = None;
             match message {
@@ -261,8 +263,15 @@ impl App {
                 },
                 other => if let Some(e) = error(other) { pulls.detail_error = Some(e); },
             }
-            self.git_pull_read();
-            if self.git_panel.open { self.refresh_git_panel(); }
+            if matches!(message, GitServerMessage::PullRequest { reply: PullRequestReply::ReviewSubmitted { .. } | PullRequestReply::ThreadUpdated { .. } | PullRequestReply::Merged { .. } | PullRequestReply::CheckedOut { .. } }) {
+                // A read already in flight may have observed the PR before the write.
+                if pulls.reading.is_some() {
+                    pulls.refresh_after_action = true;
+                } else {
+                    self.git_pull_read();
+                }
+                if self.git_panel.open { self.refresh_git_panel(); }
+            }
             return true;
         }
         false
@@ -577,23 +586,75 @@ pub(super) fn fixture(app: &mut App, open: bool) {
 mod tests {
     use super::*;
 
-    fn pending(id: u64, app: &App) -> Option<Pending> { Some(Pending { id, cwd: app.cwd.clone(), kind: Operation::Remote }) }
+    #[test]
+    fn slow_detail_read_coalesces_refreshes_and_only_loads_the_latest_selection() {
+        let mut app = App::new();
+        let (daemon, requests) = crate::daemon::Daemon::capture_requests();
+        app.daemon = Some(daemon);
+        let read = |number| serde_json::to_value(GitClientMessage::PullRequest { request: PullRequestRequest::Read { number } }).unwrap();
+        let pr_reads = || requests().into_iter().filter_map(|(_, value)| match serde_json::from_value::<GitClientMessage>(value.clone()) {
+            Ok(GitClientMessage::PullRequest { request: PullRequestRequest::Read { .. } }) => Some(value),
+            _ => None,
+        }).collect::<Vec<_>>();
+
+        app.open_git_pull(1);
+        assert_eq!(pr_reads(), vec![read(1)]);
+        let request_id = app.git_panel.pulls.reading.as_ref().unwrap().0.id;
+        for number in 2..20 {
+            app.open_git_pull(number);
+            app.git_pull_read();
+        }
+        assert!(pr_reads().is_empty(), "a blocked worker must not receive stale reads");
+        let failure = GitServerMessage::PullRequest { reply: PullRequestReply::Error { kind: PullRequestErrorKind::Unavailable, message: "Old request failed".into() } };
+        assert!(app.git_pulls_reply(&failure, request_id));
+        assert!(app.git_panel.pulls.detail_error.is_none(), "an old PR's error must not appear on the current PR");
+        assert_eq!(pr_reads(), vec![read(19)]);
+    }
 
     #[test]
-    fn a_stale_page_is_dropped_and_an_error_is_shown() {
+    fn slow_list_keeps_only_latest_search_and_drops_stale_errors() {
         let mut app = App::new();
-        app.git_panel.pulls.generation = 3;
-        app.git_panel.pulls.listing = pending(1, &app);
-        let page = |generation| PullRequestPage { repository: "o/r".into(), viewer: "me".into(), generation, items: vec![], next_cursor: None, total_count: 9 };
-        assert!(app.git_pulls_reply(&GitServerMessage::PullRequest { reply: PullRequestReply::Listed { page: page(2) } }, 1));
-        assert_eq!(app.git_panel.pulls.total, 0, "an answer to an older search is ignored");
-        app.git_panel.pulls.listing = pending(2, &app);
-        assert!(app.git_pulls_reply(&GitServerMessage::PullRequest { reply: PullRequestReply::Listed { page: page(3) } }, 2));
-        assert_eq!(app.git_panel.pulls.total, 9);
-        app.git_panel.pulls.listing = pending(4, &app);
-        assert!(app.git_pulls_reply(&GitServerMessage::PullRequest { reply: PullRequestReply::Error { kind: PullRequestErrorKind::Authentication, message: "Sign in to GitHub".into() } }, 4));
+        let (daemon, requests) = crate::daemon::Daemon::capture_requests();
+        app.daemon = Some(daemon);
+        app.git_pulls_load();
+        assert_eq!(requests().len(), 1);
+        let first = app.git_panel.pulls.listing.as_ref().unwrap().0.id;
+        for query in ["old", "new", "new"] {
+            app.git_panel.pulls.query = TextEdit::new(query);
+            app.git_pulls_load();
+        }
+        assert!(requests().is_empty());
+        let failure = GitServerMessage::PullRequest { reply: PullRequestReply::Error { kind: PullRequestErrorKind::Authentication, message: "Sign in to GitHub".into() } };
+        assert!(app.git_pulls_reply(&failure, first));
+        assert!(app.git_panel.pulls.error.is_none());
+        let sent = requests();
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(serde_json::from_value::<GitClientMessage>(sent[0].1.clone()).unwrap(), GitClientMessage::PullRequest { request: PullRequestRequest::List { query, .. } } if query == "new"));
+        let second = app.git_panel.pulls.listing.as_ref().unwrap().0.id;
+        assert!(!app.git_pulls_reply(&failure, first));
+        assert!(app.git_pulls_reply(&failure, second));
         assert_eq!(app.git_panel.pulls.error.as_deref(), Some("Sign in to GitHub"));
-        assert!(!app.git_pulls_reply(&GitServerMessage::Error { message: "other".into() }, 99), "another request's reply is not taken");
+    }
+
+    #[test]
+    fn successful_mutation_refreshes_after_an_in_flight_read_without_replaying_the_write() {
+        let mut app = App::new();
+        let (daemon, requests) = crate::daemon::Daemon::capture_requests();
+        app.daemon = Some(daemon);
+        super::fixture(&mut app, true);
+        app.git_pull_read();
+        let read = app.git_panel.pulls.reading.as_ref().unwrap().0.id;
+        app.git_pull_review(PullRequestReviewEvent::Approve);
+        let action = app.git_panel.pulls.acting.as_ref().unwrap().id;
+        assert_eq!(requests().len(), 2);
+        let merged = GitServerMessage::PullRequest { reply: PullRequestReply::Merged { number: 128 } };
+        assert!(app.git_pulls_reply(&merged, action));
+        assert!(requests().is_empty());
+        let old_detail = GitServerMessage::PullRequest { reply: PullRequestReply::Detail { detail: app.git_panel.pulls.detail.clone().unwrap() } };
+        assert!(app.git_pulls_reply(&old_detail, read));
+        let sent = requests();
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(serde_json::from_value::<GitClientMessage>(sent[0].1.clone()).unwrap(), GitClientMessage::PullRequest { request: PullRequestRequest::Read { number: 128 } }));
     }
 
     #[test]

@@ -119,6 +119,7 @@ impl Type {
 
 /// Nerd-font glyphs used by the chrome (Cascadia Code NF).
 pub mod glyph {
+    pub const REPLY: &str = "\u{f045a}";
     pub const MENU: &str = "\u{f0c9}";
     pub const FOLDER: &str = "\u{f07b}";
     /// A workspace on another server or an SSH system.

@@ -36,6 +36,10 @@ impl App {
 }
 
 pub fn view(app: &App) -> El {
+    view_with_header(app, None)
+}
+
+pub(crate) fn view_with_header(app: &App, header: Option<El>) -> El {
     let p = app.pal;
     let s = app.ty.scale();
     let Some(tree) = app.active_tree() else { return el() };
@@ -83,7 +87,7 @@ pub fn view(app: &App) -> El {
             .on_press(move |a: &mut App| {
                 // The release that ends a drag is not a click on the row it started on.
                 if std::mem::take(&mut a.tree_press_suppressed) { return; }
-                a.tree.query.focused = false;
+                a.tree_of(if notes { crate::app::Sidebar::Notes } else { crate::app::Sidebar::Files }).query.focused = false;
                 if !a.chat_first { a.focus = Focus::Sidebar; }
                 else { a.focus = Focus::Content; }
                 a.tree_activate(Some(index));
@@ -100,18 +104,17 @@ pub fn view(app: &App) -> El {
     if rows.is_empty() {
         let status = if app.paired_chat_device() && (notes || tree.paired_root.is_none()) { "No files shared. Ask the host to pair this device again with file access." }
             else if let Some(error) = &tree.listing_error { error }
-            else if !tree.loaded() { "Waiting for the workspace files..." }
-            else if searching { "No matching files" }
+            else if !tree.loaded() { if notes { "Waiting for notes..." } else { "Waiting for the workspace files..." } }
+            else if searching { if notes { "No matching notes" } else { "No matching files" } }
             else { "This folder is empty" };
         list = list.child(text(status.to_owned()).font(app.ty.chat_sized(13.0)).color(rgb(p.muted)).wrap().ml(12.0 * s).mr(12.0 * s).mt(14.0 * s));
     }
     let mirror = app.tree_follow.scroll.clone();
     let notch = 3.0 * crate::editor::view::line_height(app);
     let panel = col().key("file-tree").w_full().h_full().fill(rgb(p.bg));
-    let panel = if chat_shell { panel } else { panel.border_sides([0.0, 1.0, 0.0, 0.0], rgb(p.border)) };
+    let panel = if app.chat_first { panel } else { panel.border_sides([0.0, 1.0, 0.0, 0.0], rgb(p.border)) };
     panel
-        .child({
-            let notes = app.sidebar == Some(crate::app::Sidebar::Notes);
+        .child(header.unwrap_or_else(|| {
             let mut header = row().w_full().h(if chat_shell { 39.0 } else { HEADER_H * s }).pl(if chat_shell { 16.0 } else { 16.0 * s }).pr(8.0 * s).center_y()
                 .child(text(if notes { "Notes" } else { "File Tree" }).font(if chat_shell { app.ty.sans(20.0, 650.0) } else { app.ty.sans(13.0, 600.0) }).color(rgb(p.fg)));
             // Notes are made here: a new note or a new folder beside the selection.
@@ -125,7 +128,7 @@ pub fn view(app: &App) -> El {
                     .child(button("notes-new-folder", NEW_FOLDER, true)));
             }
             header
-        })
+        }))
         .child_opt(tree.paired_root.as_ref().map(|root| text(root.clone()).key("paired-files-root")
             .font(app.ty.chat_sized(12.0)).color(rgb(p.dim)).truncate().ml(16.0 * s).mr(8.0 * s)))
         .child_opt(chat_shell.then(|| row().w_full().h(48.0).pl(16.0 * s).pr(10.0 * s).center_y().gap(2.0 * s)

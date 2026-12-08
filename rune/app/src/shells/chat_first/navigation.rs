@@ -6,6 +6,7 @@ use rune::{Key, KeyEvent, Tx};
 
 pub(crate) fn open_history(app: &mut App) {
     app.tree.query.focused = false;
+    app.notes.query.focused = false;
     app.mobile_composer_menu = false;
     app.close_prompt_picker();
     if cfg!(target_os = "ios") {
@@ -26,6 +27,7 @@ pub(crate) fn close_history(app: &mut App) {
         app.chat_sidebar_last = sidebar;
     }
     app.tree.query.focused = false;
+    app.notes.query.focused = false;
     app.sidebar = None;
     app.mobile_pairing.devices = false;
     app.close_project_menu();
@@ -126,12 +128,14 @@ pub(crate) fn desktop_shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> 
             app.step_tab(action == "selectnexttab");
             app.focus = Focus::Content;
         }
-        "togglefiletree" => {
+        "togglefiletree" | "toggleneoismnotes" => {
             app.tree.query.focused = false;
+            app.notes.query.focused = false;
+            app.conv_query.focused = false;
             app.close_prompt_picker();
             app.mobile_pairing.devices = false;
             app.tabs[app.active].draft.focused = false;
-            app.toggle_file_tree();
+            app.toggle_tree(if action == "toggleneoismnotes" { Sidebar::Notes } else { Sidebar::Files });
         }
         "toggleconversations" => toggle_history(app),
         "togglegitdiffpanel" => app.toggle_git_panel(),
@@ -195,6 +199,7 @@ pub(super) fn open_settings(app: &mut App) {
     app.mobile_pairing.devices = false;
     app.close_project_menu();
     app.conv_query.focused = false;
+    app.notes.query.focused = false;
     app.mobile_composer_menu = false;
     app.close_prompt_picker();
     app.tabs[app.active].draft.focused = false;

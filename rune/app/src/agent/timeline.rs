@@ -1033,7 +1033,7 @@ impl Meta for El {
             .child(row().key(format!("reply-actions:{}", message.id)).gap(2.0 * s).mt(6.0 * s).ml(-7.0 * s).group_opacity(0.0, 1.0)
                 .child(action("copy", "\u{f018f}", "Copy").on_press_tx(move |_: &mut App, tx: &mut rune::Tx| tx.copy(copied.clone())))
                 .child(action("fork", "\u{f062c}", "Fork").on_press(move |a: &mut App| a.fork_at(&fork_session, &fork_message)))
-                .child(action("reply", "\u{f045a}", "Reply").on_press(move |a: &mut App| a.reply_to_message(&reply_session, &replied))))
+                .child(action("reply", crate::ui::theme::glyph::REPLY, "Reply").on_press(move |a: &mut App| a.reply_to_message(&reply_session, &replied))))
     }
 }
 

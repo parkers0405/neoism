@@ -1194,6 +1194,14 @@ pub(crate) async fn handle_socket(
                             tokio::sync::mpsc::error::TrySendError::Closed((_, _, rejected)) =>
                                 ("Git request worker is unavailable; request was not executed", rejected),
                         };
+                        tracing::warn!(
+                            request_id,
+                            lane = if pr_read { "hosted_pr_read" } else { "ordered_git" },
+                            operation = git_queue_operation(&rejected),
+                            write = rejected.is_mutation(),
+                            reason = diagnostic,
+                            "Git request rejected before execution",
+                        );
                         let message = if matches!(rejected, GitClientMessage::PullRequest { .. }) {
                             GitServerMessage::PullRequest { reply: neoism_protocol::pull_request::PullRequestReply::Error {
                                 kind: neoism_protocol::pull_request::PullRequestErrorKind::Unavailable,
@@ -2563,6 +2571,28 @@ mod pty_subscription_tests {
 // Bound both queued requests and replies independently of the shared push lane.
 const GIT_QUEUE_CAPACITY: usize = 32;
 type QueuedGitRequest = (u64, std::path::PathBuf, GitClientMessage);
+
+// Log operation names only; requests can carry paths, commit messages and review text.
+fn git_queue_operation(message: &GitClientMessage) -> &'static str {
+    use neoism_protocol::pull_request::PullRequestRequest as Pr;
+    match message {
+        GitClientMessage::PullRequest { request } => match request {
+            Pr::List { .. } => "pr_list",
+            Pr::Read { .. } => "pr_read",
+            Pr::ReadInbox { .. } => "pr_read_inbox",
+            Pr::Discover { .. } => "pr_discover",
+            Pr::Create { .. } => "pr_create",
+            Pr::SubmitReview { .. } => "pr_submit_review",
+            Pr::ReplyThread { .. } => "pr_reply_thread",
+            Pr::ResolveThread { .. } => "pr_resolve_thread",
+            Pr::Checkout { .. } => "pr_checkout",
+            Pr::Merge { .. } => "pr_merge",
+        },
+        GitClientMessage::Issue { .. } => "issue",
+        GitClientMessage::ReadBase { .. } => "read_base",
+        _ => "other_git",
+    }
+}
 
 /// Per-socket ordering matches the former inline dispatcher. In particular,
 /// reads cannot overtake accepted mutations and index writers never fan out.

@@ -124,6 +124,7 @@ pub(crate) fn chat_label(action: &str) -> Option<&'static str> {
         "createworkspaceterminaltab" => "New terminal tab",
         "opencommandpalette" => "Command palette",
         "togglefiletree" => "Toggle Files sidebar",
+        "toggleneoismnotes" => "Toggle Neoism Notes sidebar",
         "toggleconversations" => "Toggle Chats sidebar",
         "togglegitdiffpanel" => "Toggle Git panel",
         "selectnexttab" => "Next tab",

@@ -12,7 +12,7 @@ use super::{
 };
 use crate::app::{App, Connection, Focus, Sidebar};
 use crate::tabs::TabKind;
-use crate::ui::{ChildIf, feather::Icon, theme::rgb};
+use crate::ui::{ChildIf, feather::Icon, theme::{glyph, rgb}};
 use rune::{Cx, El, col, el, row, text};
 
 pub(super) const HEADER_HEIGHT: f32 = 56.0;
@@ -26,6 +26,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let native_titlebar = chrome.height > 0.0 && (chrome.leading > 0.0 || chrome.trailing > 0.0);
     let history = app.sidebar == Some(Sidebar::Conversations);
     let files = app.sidebar == Some(Sidebar::Files);
+    let notes = !cfg!(target_os = "ios") && app.sidebar == Some(Sidebar::Notes);
     #[cfg(target_os = "ios")]
     let glass = native_header::update(app, history);
     #[cfg(not(target_os = "ios"))]
@@ -59,7 +60,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
     if native_titlebar { cx.caption_color(rgb(header_colors.fg)); }
     let available = (app.window[0] - left - right).max(0.0);
     let compact = compact_width(app.window[0]);
-    let side_open = history || files;
+    let side_open = history || files || notes;
     let docked = side_open && (!compact || tool);
     const SIDEBAR_KEY: &str = "chat-shell";
     let default_sidebar_width = if side_open && tool && compact { available * 0.42 }
@@ -128,8 +129,8 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(!desktop_chrome && !show_new_chat, || el().w(HEADER_BUTTON));
     let chat = row().key("mobile-chat-body").w_full().grow(1.0).shrink().clip_rounded(0.0)
         .child_if(history && !pairing, || sidebar_frame(sidebar(app)))
-        .child_if(files && !pairing, || sidebar_frame(col().h_full().fill(rgb(p.bg))
-            .child(crate::tree::view(app).h(0.0).grow(1.0).shrink())
+        .child_if((files || notes) && !pairing, || sidebar_frame(col().h_full().fill(rgb(p.bg))
+            .child(crate::tree::view::view_with_header(app, notes.then(|| notes_header(app))).h(0.0).grow(1.0).shrink())
             .child(sidebar_settings(app))))
         .child(col().key("mobile-chat-content").h_full().w(chat_width).clip_rounded(0.0)
             // On a phone, push the full-width chat offscreen rather than crushing its layout.
@@ -190,7 +191,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(app.context.is_some(), || crate::ui::context::menu_view(app))
         .child_if(app.prompt.is_some(), || crate::ui::context::prompt_view(app))
         .child_if(app.server.progress().is_some(), || crate::servers::flow::progress_view(app))
-        .child(crate::agent::pdf::preview(app, [top, right, bottom, left]))
+        .child(crate::agent::pdf::preview(app, [top, right, bottom, left], chrome.height))
         .child_if(!cfg!(target_os = "ios"), || app.heartbeat.view())
         .children(crate::ui::phone_share::copy_toast(app))
 }
@@ -243,6 +244,47 @@ fn sidebar(app: &App) -> El {
             .child(text("Chats").font(app.ty.sans(20.0, 650.0)).color(rgb(p.fg)).grow(1.0)))
         .child(crate::agent::sidebar::conversations(app).w_full().grow(1.0).shrink())
         .child(sidebar_settings(app))
+}
+
+fn notes_header(app: &App) -> El {
+    use crate::tree::view::SCROLL_KEY;
+    let (p, s) = (app.pal, app.ty.scale());
+    let action = |key, label, icon, size, folder| {
+        let ready = app.notes.root.is_some();
+        let button = el().key(key).label(label).w(26.0 * s).h(26.0 * s).ml(7.0 * s).radius(7.0 * s).center()
+            .child(text(icon).font(app.ty.icon_sized(size)).color(rgb(if ready { p.dim } else { p.muted })));
+        if ready {
+            button.hover(rgb(p.hover)).cursor(rune::Cursor::Pointer).on_press(move |a: &mut App| {
+                a.notes.query.focused = false;
+                a.notes_create(folder);
+            })
+        } else { button }
+    };
+    col().key("notes-header").w_full()
+        .child(row().w_full().h(39.0).px(16.0).center_y()
+            .child(text("Notes").font(app.ty.sans(20.0, 650.0)).color(rgb(p.fg)).grow(1.0)))
+        .child(row().w_full().h(48.0).pl(16.0 * s).pr(10.0 * s).center_y().gap(2.0 * s)
+            .child(text(glyph::SEARCH_LINE).font(app.ty.icon_sized(13.0)).color(rgb(p.muted)).mr(8.0 * s))
+            .child(rune::text_input(&app.notes.query, app.ty.chat_sized(14.0)).key("notes-search").label("Search notes")
+                .caret(rgb(p.fg), crate::ui::cursor::selection(app)).placeholder("Search", rgb(p.muted)).color(rgb(p.fg)).grow(1.0).shrink()
+                .on_edit(|a: &mut App| &mut a.notes.query)
+                .on_input_change(|a: &mut App, tx: &mut rune::Tx| {
+                    a.notes.selected = 0;
+                    a.rects.remove("tree-row");
+                    a.scrollers.stop(SCROLL_KEY);
+                    tx.scroll_to_instant(SCROLL_KEY, 0.0, 0.0);
+                })
+                .on_input_key(|a: &mut App, e: &rune::KeyEvent, tx: &mut rune::Tx| {
+                    if crate::keys::shortcut(a, e, tx) { return true; }
+                    if matches!(e.key, rune::Key::Down | rune::Key::Escape) {
+                        a.notes.query.focused = false;
+                        a.focus = Focus::Sidebar;
+                        return true;
+                    }
+                    false
+                }))
+            .child(action("notes-new-folder", "New folder", glyph::FOLDER_PLUS_LINE, 14.5, true))
+            .child(action("notes-new-note", "New Markdown note", glyph::COMPOSE, 12.5, false)))
 }
 
 fn tab_arrows(app: &App, p: &crate::ui::theme::Palette) -> El {

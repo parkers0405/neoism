@@ -365,7 +365,7 @@ pub fn composer(app: &App, max_w: f32) -> El {
     let replying = app.reply_to.as_ref().filter(|(reply, _)| Some(reply.as_str()) == session).map(|(_, quoted)| {
         row().key("composer-reply").h(40.0).mx(22.0).mb(-10.0).pb(10.0).px(14.0).gap(10.0).center_y().clip_rounded(14.0)
             .fill(rgb(p.bg).mix(rgb(p.surface), 0.5)).corners([14.0, 14.0, 0.0, 0.0]).border(1.0, rgb(p.border))
-            .child(text("\u{f045a}").font(app.ty.icon_sized(13.0)).color(rgb(p.muted)))
+            .child(text(crate::ui::theme::glyph::REPLY).font(app.ty.icon_sized(13.0)).color(rgb(p.muted)))
             .child(text("Replying to").font(app.ty.sans(13.0, 500.0)).color(rgb(p.fg)))
             .child(el().grow(1.0).shrink().min_w(0.0).child(text(quoted.clone()).font(app.ty.sans(13.0, 400.0)).color(rgb(p.muted)).truncate().w_full()))
             .child(el().key("composer-reply-close").w(22.0).h(22.0).radius(6.0).center().hover(rgb(p.fg).alpha(0.1))
@@ -455,7 +455,6 @@ pub fn overlay(app: &App, safe_area: [f32; 4]) -> El {
         .child(if app.has_prompt() { super::prompts::card(app) } else { super::slash::picker_card(app, safe_area) })
         .child(super::attach::preview(app, safe_area))
         // The chat-first shell draws the reader over its whole root instead.
-        .child_opt((!app.chat_first).then(|| super::pdf::preview(app, safe_area)))
 }
 
 impl App {

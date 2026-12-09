@@ -182,6 +182,13 @@ pub fn run() {
             ("links", |app| { fixture(app); app.load_fixture("mobile-links", "Website links", r#"[{"id":"links","kind":"Assistant","role":"Assistant","text":"Open [Example](https://example.com) in the in-app browser."}]"#); }),
             ("timeline-pdf", |app| { fixture(app); crate::agent::pdf::scene(app); }),
             ("assistant-gallery", |app| { fixture(app); crate::agent::gallery::scene(app); }),
+            ("agent-messages", |app| {
+                fixture(app);
+                app.chat_chrome = DesktopChrome::default();
+                app.chat_chrome.chat_width_percent = Some(100);
+                app.set_content_tabs_visible(false);
+                crate::agent::peer_message_scene(app);
+            }),
             ("timeline-inline-image", |app| {
                 fixture(app);
                 let source = concat!("## Screenshots\n\n### Town and woodland\n\n![Town preview](", env!("CARGO_MANIFEST_DIR"), "/assets/splash/neoism-wordmark.png)");

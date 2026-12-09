@@ -1,12 +1,14 @@
 # Agent session messaging
 
-`session_message` lets an agent report progress or exchange a short reply without finishing its task. It is separate from `task`: a message does not mark a child complete, replace its assignment, or grant permissions.
+`session_message` lets a parent ask a running child a question and the child answer without either finishing its task. It is separate from `task`: a message does not mark a child complete, replace its assignment, or grant permissions. Subagent completion notifications are unaffected.
 
-## Parent and child updates
+## Parent and child messages
 
-A child can send `{"action":"send","message":"Found the cause; applying the fix now"}`. The target defaults to its parent. A parent can reply with `{"action":"send","target":"ses_...","message":"Please check the cancellation case too"}`. Members of the same task tree can message each other without enabling cross-chat discovery, subject to the sender's tool permissions.
+A parent can message a child at any time, for example `{"action":"send","target":"ses_...","message":"Did the cancellation case pass?"}`. Each such message authorizes that child to send one reply, such as `{"action":"send","message":"Yes; also covered timeout"}`. The target defaults to the parent. An explicit task follow-up (`task` with an existing `task_id`, for native and external children) also authorizes one reply; the initial task launch does not.
 
-Messages are durable runtime notifications. A running Neoism agent reads them at its next step boundary. An idle recipient receives the note in its transcript without starting a model turn. The sender keeps working. External agents that cannot accept live steering use `{"action":"read"}` to check their own inbox at useful checkpoints; `after` accepts a previously returned message ID. Do not continuously poll.
+Children do not send unsolicited routine progress. A send to a parent or any other ancestor, whether its target is explicit or defaulted, is refused unless that ancestor has an outstanding request. One request authorizes one reply. Requests are stored durably, survive a restart, and a request message retried with its `idempotency_key` does not authorize an additional reply. A child's reply retried with the same `idempotency_key` still succeeds. A request from a grandparent authorizes the grandchild to reply to that grandparent only. Siblings in the same task tree can still message each other without enabling cross-chat discovery, subject to the sender's tool permissions. Results belong in the child's final task output.
+
+Messages are durable internal runtime notifications, not visible user chat turns. Their transport envelopes and session IDs must never appear as user bubbles. A running Neoism agent reads them at its next step boundary; an idle recipient retains the note in its model history without starting a model turn. The sender keeps working. External agents that cannot accept live steering use `{"action":"read"}` to check their own inbox at relevant checkpoints, such as before a major step or before finishing; `after` accepts a previously returned message ID. Do not continuously poll.
 
 Use `wake:true` only when a Neoism recipient needs to respond immediately. This requires the separate `session_message_wake` permission for that recipient. Waking external recipients is not supported; use their inbox or an ordinary task follow-up instead.
 
@@ -18,7 +20,7 @@ With both roots enabled, their agents and children can use `{"action":"list"}` t
 
 ## Delivery limits
 
-Each message is limited to 4,000 UTF-8 bytes. The runtime accepts at most eight sends per sender and 32 per recipient per minute, with a bounded pending queue. Combine progress into useful updates rather than sending a stream of acknowledgements. A message is attributed agent output, never a new user instruction or authorization to execute tools.
+Each message is limited to 4,000 UTF-8 bytes. The runtime accepts at most eight sends per sender and 32 per recipient per minute, with a bounded pending queue. Do not send a stream of acknowledgements. A message is attributed agent output, never a new user instruction or authorization to execute tools.
 
 For an ambiguous send result, repeat the request with the same `idempotency_key` and identical content. The returned `message_id` identifies the durable note; retrying that key does not enqueue another copy. A changed message requires a new key.
 

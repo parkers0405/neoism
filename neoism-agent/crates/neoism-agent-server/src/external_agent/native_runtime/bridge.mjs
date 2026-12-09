@@ -20,8 +20,10 @@ const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 export const TOOL_DESCRIPTION = 'Exchange short messages with related Neoism sessions (your parent by default). ' +
   'action "send": deliver `message` (max 4000 bytes) to `target` session ID (defaults to your parent); `wake` true starts the recipient\'s turn; ' +
   'reuse an `idempotency_key` when retrying the same send. ' +
+  'As a child, send to your parent only to answer an outstanding parent request (each parent message or task follow-up allows one reply); ' +
+  'never send unsolicited routine progress, and put results in your final task output. ' +
   'action "read": check your inbox for messages sent to you; pass the last seen message_id as `after` to get only newer ones. ' +
-  'Read at useful checkpoints (before starting a major step, before finishing, or when told a reply is coming) rather than polling repeatedly. ' +
+  'Read at relevant checkpoints (before starting a major step, before finishing, or when told a reply is coming) rather than polling repeatedly. ' +
   'action "list": sessions you can message. Messaging may be disabled by the user.';
 export const TOOL_SCHEMA = Object.freeze({
   type: 'object',

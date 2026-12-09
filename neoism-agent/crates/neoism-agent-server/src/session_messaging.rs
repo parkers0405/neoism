@@ -27,6 +27,23 @@ async fn root(state: &AppState, source: &SessionInfo) -> Result<SessionInfo, Str
     }
 }
 
+/// Whether `ancestor` is a strict ancestor of `session` (its parent, grandparent, ...).
+async fn is_ancestor(state: &AppState, ancestor: &str, session: &SessionInfo) -> Result<bool, String> {
+    let mut next = session.parent_id.clone();
+    for _ in 0..32 {
+        let Some(id) = next else { return Ok(false); };
+        if id.as_str() == ancestor { return Ok(true); }
+        next = state.inner.store.get_session(id.as_str()).await.map_err(|e| e.to_string())?.and_then(|s| s.parent_id);
+    }
+    Err("Invalid messaging ancestry".into())
+}
+
+/// Lets `child` send one reply to `requester` (an ancestor that just asked it
+/// something). Idempotent per `grant_id`.
+pub(crate) async fn grant_reply(state: &AppState, child: &str, requester: &str, grant_id: &str) -> Result<(), String> {
+    state.inner.store.grant_session_message_reply(child, requester, grant_id).await.map_err(|e| e.to_string())
+}
+
 async fn enabled(state: &AppState, session: &SessionInfo) -> Result<bool, String> {
     state.inner.store.session_messaging_enabled(session.id.as_str()).await.map_err(|e| e.to_string())
 }
@@ -133,21 +150,35 @@ pub(crate) async fn execute(state: &AppState, session_id: &str, input: &Value, p
     let id = Id::parse(IdKind::Message, format!("msg_peer_{:x}", Sha256::digest(format!("{session_id}\0{target_id}\0{key}")))).map_err(|e| e.to_string())?;
     let body = serde_json::to_string(&json!({"sender_session_id":session_id,"recipient_session_id":target_id,"message":message,"wake":wake})).map_err(|e| e.to_string())?;
     if body.len() > 8000 { return Err("Message is too large after JSON escaping; shorten it".into()); }
+    // Upward messages (to a parent or any ancestor, default or explicit target)
+    // are replies only: each needs one outstanding request from that ancestor.
+    // Downward messages are unrestricted and each grants the recipient one reply.
+    let upward = is_ancestor(state, target_id, &source).await?;
+    let downward = !upward && is_ancestor(state, session_id, &target).await?;
     let queued = state.inner.store.list_queued_prompt_entries(target_id).await.map_err(|e| e.to_string())?;
     if let Some((prior, _)) = queued.iter().find(|(r, _)| r.message_id.as_ref() == Some(&id)) {
         if prior.no_reply != !wake || !matches!(prior.parts.as_slice(), [PromptPart::Text { text }] if text == &body) { return Err("idempotency_key already used with different content".into()); }
+        if downward { grant_reply(state, target_id, session_id, id.as_str()).await?; }
         return result("Message already queued", json!({"message_id":id,"target":target_id,"status":"queued"}));
     }
     if let Some(prior) = state.inner.store.get_message(target_id, id.as_str()).await.map_err(|e| e.to_string())? {
         if !matches!(prior.parts.as_slice(), [Part::Text(text)] if text.text == body) { return Err("idempotency_key already used with different content".into()); }
+        if downward { grant_reply(state, target_id, session_id, id.as_str()).await?; }
         return result("Message already delivered", json!({"message_id":id,"target":target_id,"status":"delivered"}));
     }
     let now = Instant::now();
     while traffic.recent.front().is_some_and(|(at, _, _)| now.duration_since(*at) >= Duration::from_secs(60)) { traffic.recent.pop_front(); }
     if traffic.recent.len() >= 4096 || traffic.recent.iter().filter(|(_, sender, _)| sender == session_id).count() >= 8 || traffic.recent.iter().filter(|(_, _, recipient)| recipient == target_id).count() >= 32 { return Err("Agent message rate limit reached; combine updates and try later".into()); }
     if queued.len() >= 50 { return Err("Recipient inbox queue is full".into()); }
+    if upward && !state.inner.store.consume_session_message_reply(session_id, target_id, id.as_str()).await.map_err(|e| e.to_string())? {
+        return Err("No outstanding request from this parent: session_message to a parent is only for answering its follow-up. Do not send routine progress; put results in your final task output.".into());
+    }
     let request = PromptRequest { message_id: Some(id.clone()), model: None, agent: None, no_reply: !wake, system: Some(SYSTEM.into()), tools: None, author: None, parts: vec![PromptPart::Text { text: body }] };
-    crate::session_queue::enqueue_prompt_request_with_delivery(state, target_id, request.clone(), "steer").await.map_err(|e| e.to_string())?;
+    if let Err(error) = crate::session_queue::enqueue_prompt_request_with_delivery(state, target_id, request.clone(), "steer").await {
+        if upward { let _ = state.inner.store.release_session_message_reply(session_id, id.as_str()).await; }
+        return Err(error.to_string());
+    }
+    if downward { grant_reply(state, target_id, session_id, id.as_str()).await?; }
     traffic.recent.push_back((now, session_id.into(), target_id.into()));
     crate::session_queue::publish_prompt_queue_changed(state, target_id, "enqueue", Some(&request), Some("steer"), 0).await;
     result("Agent message sent", json!({"message_id":id,"target":target_id,"status":"queued","wake":wake,"sender_continues":true}))
@@ -187,6 +218,7 @@ mod tests {
         let child = session(&state, directory, Some(&parent)).await;
         running(&state, &parent).await;
         running(&state, &child).await;
+        grant_reply(&state, child.id.as_str(), parent.id.as_str(), "test-request").await.unwrap();
         let input = json!({"action":"send","message":"Found the cause; implementing now","idempotency_key":"progress-1"});
         let first = execute(&state, child.id.as_str(), &input, &grants()).await.unwrap();
         let second = execute(&state, child.id.as_str(), &input, &grants()).await.unwrap();
@@ -208,6 +240,47 @@ mod tests {
         assert_eq!(read.metadata.unwrap()["messages"].as_array().unwrap().len(), 1);
         crate::finish_session_run(&state, parent.id.as_str(), "messaging-test-run").await;
         crate::finish_session_run(&state, child.id.as_str(), "messaging-test-run").await;
+        state.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn child_replies_only_once_per_parent_request_and_grants_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("agent.db");
+        let state = AppState::open_database(db.clone()).await.unwrap();
+        let directory = dir.path().to_str().unwrap();
+        let parent = session(&state, directory, None).await;
+        let child = session(&state, directory, Some(&parent)).await;
+        let grandchild = session(&state, directory, Some(&child)).await;
+        for s in [&parent, &child, &grandchild] { running(&state, s).await; }
+        let send = |key: &str| json!({"action":"send","message":"Answer","idempotency_key":key});
+        let denied = |r: Result<ToolExecutionResult, String>| assert!(r.unwrap_err().contains("No outstanding request"));
+        // Unsolicited progress is refused, including with an explicit parent target
+        // or an ancestor further up the tree.
+        denied(execute(&state, child.id.as_str(), &send("early"), &grants()).await);
+        denied(execute(&state, child.id.as_str(), &json!({"action":"send","target":parent.id,"message":"x"}), &grants()).await);
+        denied(execute(&state, grandchild.id.as_str(), &json!({"action":"send","target":parent.id,"message":"x"}), &grants()).await);
+        // A parent request (retried with its own key) authorizes exactly one reply.
+        let ask = json!({"action":"send","target":child.id,"message":"Did the cancel case pass?","idempotency_key":"ask-1"});
+        execute(&state, parent.id.as_str(), &ask, &grants()).await.unwrap();
+        execute(&state, parent.id.as_str(), &ask, &grants()).await.unwrap();
+        let first = execute(&state, child.id.as_str(), &send("reply-1"), &grants()).await.unwrap().metadata.unwrap();
+        let retry = execute(&state, child.id.as_str(), &send("reply-1"), &grants()).await.unwrap().metadata.unwrap();
+        assert_eq!(first["message_id"], retry["message_id"]);
+        denied(execute(&state, child.id.as_str(), &send("reply-2"), &grants()).await);
+        // The parent's request does not let the grandchild reach the parent.
+        denied(execute(&state, grandchild.id.as_str(), &json!({"action":"send","target":parent.id,"message":"x"}), &grants()).await);
+        execute(&state, parent.id.as_str(), &json!({"action":"send","target":child.id,"message":"One more?","idempotency_key":"ask-2"}), &grants()).await.unwrap();
+        for s in [&parent, &child, &grandchild] { crate::finish_session_run(&state, s.id.as_str(), "messaging-test-run").await; }
+        state.shutdown().await.unwrap();
+        drop(state);
+        let state = AppState::open_database(db).await.unwrap();
+        for s in [&parent, &child] { running(&state, s).await; }
+        let after = execute(&state, child.id.as_str(), &send("reply-1"), &grants()).await.unwrap().metadata.unwrap();
+        assert_eq!(after["message_id"], first["message_id"]);
+        execute(&state, child.id.as_str(), &send("reply-3"), &grants()).await.unwrap();
+        denied(execute(&state, child.id.as_str(), &send("reply-4"), &grants()).await);
+        for s in [&parent, &child] { crate::finish_session_run(&state, s.id.as_str(), "messaging-test-run").await; }
         state.shutdown().await.unwrap();
     }
 
@@ -262,6 +335,7 @@ mod tests {
         running(&state, &parent).await;
         assert!(execute(&state, child.id.as_str(), &json!({"action":"send","message":"wake","wake":true}), &grants()).await.is_err());
         assert!(execute(&state, child.id.as_str(), &json!({"action":"send","message":"x".repeat(4001)}), &grants()).await.is_err());
+        for i in 0..9 { grant_reply(&state, child.id.as_str(), parent.id.as_str(), &format!("request-{i}")).await.unwrap(); }
         for i in 0..8 {
             execute(&state, child.id.as_str(), &json!({"action":"send","message":format!("progress {i}")}), &grants()).await.unwrap();
         }
@@ -283,6 +357,7 @@ mod tests {
         let directory = dir.path().to_str().unwrap();
         let parent = session(&state, directory, None).await;
         let child = session(&state, directory, Some(&parent)).await;
+        grant_reply(&state, child.id.as_str(), parent.id.as_str(), "test-request").await.unwrap();
         let sent = execute(&state, child.id.as_str(), &json!({"action":"send","message":"Progress, not completion"}), &grants()).await.unwrap().metadata.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -312,6 +387,7 @@ mod tests {
         state.inner.store.update_session(&parent).await.unwrap();
         let child = session(&state, dir.path().to_str().unwrap(), Some(&parent)).await;
         running(&state, &parent).await;
+        grant_reply(&state, child.id.as_str(), parent.id.as_str(), "test-request").await.unwrap();
         execute(&state, child.id.as_str(), &json!({"action":"send","message":"Please check this when ready"}), &grants()).await.unwrap();
         assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(&state, parent.id.as_str()).await, 1);
         let updated = state.inner.store.get_session(parent.id.as_str()).await.unwrap().unwrap();

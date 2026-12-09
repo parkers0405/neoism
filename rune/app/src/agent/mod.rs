@@ -300,6 +300,10 @@ impl Session {
     /// Find the live turn again after rows were added or moved. With no anchor yet (the turn
     /// began before its prompt arrived), the first prompt at or after the old index becomes it.
     fn rebase_live(&mut self) {
+        if self.live_anchor.as_deref().is_some_and(|id| id.starts_with("msg_peer_")) {
+            self.live_anchor = None;
+            self.live_from = self.live_from.map(|_| self.messages.iter().rposition(|m| m.kind == HistoryMessageKind::User).unwrap_or(0));
+        }
         let Some(from) = self.live_from else { return };
         let found = match self.live_anchor.clone() {
             Some(id) => self.message_position(&id),
@@ -865,7 +869,17 @@ impl App {
 
     /// Conservatively request views, except for events explicitly ignored by this dispatch.
     /// Content deltas are paced separately by the inbox drain.
-    pub(crate) fn apply_agent(&mut self, message: AgentServerMessage) -> bool {
+    pub(crate) fn apply_agent(&mut self, mut message: AgentServerMessage) -> bool {
+        // Older daemons sent these reserved internal notes as user messages.
+        // Correct them before turn boundaries, question rails, or bubbles see them.
+        match &mut message {
+            AgentServerMessage::HistoryChunk { messages, .. }
+            | AgentServerMessage::SessionHistoryEdited { messages: Some(messages), .. } => {
+                for message in messages { normalize_peer_message(message); }
+            }
+            AgentServerMessage::MessageUpdated { message, .. } => normalize_peer_message(message),
+            _ => {}
+        }
         if self.apply_prompt_event(&message) { return true; }
         match &message {
             AgentServerMessage::HistoryChunk { messages, .. } => for m in messages { self.mcp_icons.prepare_message(m); },
@@ -1296,6 +1310,31 @@ fn message_bytes(message: &HistoryMessage) -> usize {
 
 /// A reply's text part before any of it has arrived. The daemon creates it when the turn
 /// starts, ahead of the thinking and tool rows it then lists before it.
+pub(crate) fn peer_message_scene(app: &mut App) {
+    app.focused_view = true;
+    app.load_fixture("fixture-peer", "Subagent follow-up", r#"[
+        {"id":"ask","kind":"User","role":"User","text":"Ask the subagent whether the directional sprite tests passed."},
+        {"id":"reply","kind":"Assistant","role":"Assistant","text":"The subagent confirmed that all seven directional sprite tests passed."}
+    ]"#);
+    // Replay the old daemon's user-role envelopes: no bubbles or extra turns.
+    for id in ["msg_peer_stored", "msg_peer_live"] {
+        app.apply_agent(AgentServerMessage::MessageUpdated { session_id: "fixture-peer".into(), parent_message_id: None,
+            message: serde_json::from_value(json!({"id":id,"kind":"User","role":"User",
+                "text":r#"{"message":"Requested sprite checks: 7 passed, 0 failed.","sender_session_id":"ses_child","recipient_session_id":"ses_parent","wake":false}"#})).unwrap() });
+    }
+}
+
+fn normalize_peer_message(message: &mut HistoryMessage) {
+    if message.kind != HistoryMessageKind::User || !message.id.starts_with("msg_peer_") { return; }
+    message.kind = HistoryMessageKind::System;
+    message.role = Role::System;
+    message.title = "Agent message".into();
+    message.author = None;
+    message.text = serde_json::from_str::<Value>(&message.text).ok()
+        .and_then(|envelope| envelope.get("message").and_then(|body| body.as_str()).map(str::to_owned))
+        .unwrap_or_else(|| "Internal agent message".into());
+}
+
 fn placeholder(message: &HistoryMessage) -> bool {
     matches!(message.role, Role::Assistant) && matches!(message.kind, HistoryMessageKind::Assistant) && message.text.is_empty() && message.tool.is_empty()
 }

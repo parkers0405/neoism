@@ -174,12 +174,19 @@ fn run(
     });
     let start = Instant::now();
     let status = loop {
-        if start.elapsed() > Duration::from_secs(30) || overflow.load(Ordering::Relaxed) {
+        let exceeded_output = overflow.load(Ordering::Relaxed);
+        if start.elapsed() > Duration::from_secs(30) || exceeded_output {
             terminate(&mut child);
             let _ = writer.join();
             let _ = out.join();
             let _ = err.join();
-            return Err(error(PullRequestErrorKind::Unavailable, "Host operation timed out or exceeded the output limit; refresh before retrying a mutation"));
+            // Do not log arguments or stderr: both can contain credentials or review text.
+            tracing::warn!(program, elapsed_ms = start.elapsed().as_millis() as u64,
+                reason = if exceeded_output { "output_limit" } else { "timeout" },
+                "Hosted Git subprocess failed");
+            let host = if program == "gh" { "GitHub CLI" } else { "Git" };
+            let reason = if exceeded_output { "exceeded the 8 MiB output limit" } else { "timed out after 30 seconds" };
+            return Err(error(PullRequestErrorKind::Unavailable, &format!("{host} {reason} on the workspace host. If this was a write, refresh before retrying it.")));
         }
         match child.try_wait() {
             Ok(Some(status))
@@ -1021,6 +1028,38 @@ mod tests {
             Some(call.result)
         })
     }
+    #[test]
+    fn host_runner_completes_real_local_commands() {
+        let root = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let result = run(root.path(), "git", &["--version".into()], None);
+        assert!(result.as_ref().is_ok_and(|s| s.starts_with("git version")), "{result:?}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    #[ignore = "read-only GitHub integration check; requires host gh authentication"]
+    fn live_host_pr_list() {
+        let root = std::env::var("NEOISM_TEST_PR_ROOT").expect("set NEOISM_TEST_PR_ROOT");
+        let started = Instant::now();
+        let reply = handle_at(Path::new(&root), PullRequestRequest::List {
+            query: String::new(), sort: PullRequestSort::Updated,
+            filter: PullRequestFilter::Open, cursor: None, generation: 1,
+        });
+        match reply {
+            PullRequestReply::Listed { page } => {
+                eprintln!("Loaded {} PRs in {:?}", page.items.len(), started.elapsed());
+                if let Some(item) = page.items.first() {
+                    let started = Instant::now();
+                    let detail = handle_at(Path::new(&root), PullRequestRequest::Read { number: item.summary.number });
+                    assert!(matches!(detail, PullRequestReply::Detail { .. }), "PR detail failed: {detail:?}");
+                    eprintln!("Loaded PR detail in {:?}", started.elapsed());
+                }
+            },
+            other => panic!("PR list failed after {:?}: {other:?}", started.elapsed()),
+        }
+    }
+
     #[test]
     fn identity_is_not_an_arbitrary_url() {
         for url in [

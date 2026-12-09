@@ -1098,6 +1098,7 @@ fn app_spec() -> AppSpec<App> {
                 s.focused_view = true;
                 s.load_fixture("fixture-work", "Conversation work transcript", include_str!("../fixtures/work-transcript.json"));
             }),
+            ("agent-messages", agent::peer_message_scene),
             ("work-focused-open", |s| {
                 s.focused_view = true;
                 s.load_fixture("fixture-work", "Conversation work transcript", include_str!("../fixtures/work-transcript.json"));

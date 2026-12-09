@@ -22,6 +22,18 @@ pub(crate) fn message_info(message: &Value) -> Option<MessageInfo> {
 const SUBTASK_COMPLETION_SYSTEM_MARKER: &str =
     "Neoism runtime notification: background subagent completion.";
 const SUBTASK_COMPLETION_MESSAGE_PREFIX: &str = "msg_subtask_completion_";
+const PEER_MESSAGE_SYSTEM_MARKER: &str = "runtime notification: inter-session message.";
+
+fn is_peer_message(system: &str, message_id: &str) -> bool {
+    system.contains(PEER_MESSAGE_SYSTEM_MARKER) || message_id.starts_with("msg_peer_")
+}
+
+fn peer_message_notice(text: &str) -> NeoismAgentMessage {
+    let envelope = serde_json::from_str::<Value>(text).ok();
+    let body = envelope.as_ref().and_then(|value| value.get("message")).and_then(Value::as_str)
+        .unwrap_or("Internal agent message");
+    agent_message_system("Agent message", body)
+}
 /// Marker the agent-server stamps on a background-job completion prompt's
 /// `info.system` (see `background_job.rs`). The prompt is injected with
 /// `role: "user"` so the model sees the captured output, but the human did
@@ -945,7 +957,9 @@ fn message_blocks_with_start(
             return std::iter::once(background_completion_card(&id, &text))
                 .chain(goal_notices()).collect();
         }
-        let message = if is_subtask_completion_text(system, &id, &text) {
+        let message = if is_peer_message(system, &id) {
+            peer_message_notice(&text)
+        } else if is_subtask_completion_text(system, &id, &text) {
             agent_message_system("Subagent", text)
         } else {
             agent_message_user(text)
@@ -2424,6 +2438,27 @@ mod tests {
     }
 
     #[test]
+    fn peer_messages_are_internal_in_live_and_saved_history_not_user_bubbles() {
+        let text = json!({"message":"The requested check passed.","sender_session_id":"ses_child","recipient_session_id":"ses_parent","wake":false}).to_string();
+        for (id, system) in [
+            ("msg_peer_stored", ""),
+            ("msg_other", "Agent runtime notification: inter-session message. Context only."),
+        ] {
+            let live = part_block(&json!({"id":"prt_peer","messageID":id,"role":"user","type":"text","system":system,"text":text})).unwrap();
+            let saved = message_blocks(&json!({"info":canonical_user_info(json!({"id":id,"system":system})),"parts":[{"id":"prt_peer","type":"text","text":text}]}));
+            assert_eq!(live.kind, NeoismAgentMessageKind::System);
+            assert_eq!(saved[0].kind, live.kind);
+            assert_eq!(live.id, saved[0].id);
+            assert_eq!(saved[0].title, "Agent message");
+            assert_eq!(live.text, "The requested check passed.");
+            assert_eq!(saved[0].text, live.text);
+        }
+        let human = part_block(&json!({"id":"prt_user","messageID":"msg_human","role":"user","type":"text","text":text})).unwrap();
+        assert_eq!(human.kind, NeoismAgentMessageKind::User);
+        assert_eq!(human.text, text);
+    }
+
+    #[test]
     fn background_completion_reserved_id_never_renders_as_a_user_message() {
         let message = json!({
             "info": canonical_user_info(json!({
@@ -2959,7 +2994,9 @@ pub fn part_block(part: &Value) -> Option<NeoismAgentMessage> {
                 }
             }
             part.get("text").and_then(Value::as_str).map(|text| {
-                if is_subtask_completion_text(system, message_id, text) {
+                if is_peer_message(system, message_id) {
+                    peer_message_notice(text)
+                } else if is_subtask_completion_text(system, message_id, text) {
                     // Hidden system notice, same as `message_blocks`. It must
                     // be classified this way on the FIRST frame; anything
                     // visible here gets torn away by the next refresh.

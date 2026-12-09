@@ -233,6 +233,31 @@ mod tests {
     }
 
     #[test]
+    fn peer_messages_from_old_daemons_never_create_user_bubbles_or_turns() {
+        use neoism_protocol::agent::{AgentServerMessage as M, HistoryMessageKind};
+        let mut app = App::new();
+        let envelope = r#"{"message":"Requested check passed","sender_session_id":"ses_child","recipient_session_id":"ses_parent","wake":false}"#;
+        app.load_fixture("peer-test", "Agent messages", r#"[{"id":"ask","kind":"User","role":"User","text":"Check the tests"}]"#);
+        app.set_streaming("peer-test", true);
+        app.apply_agent(M::MessageUpdated { session_id: "peer-test".into(),
+            message: message("msg_peer_live", "User", envelope), parent_message_id: None });
+        let session = &app.sessions["peer-test"];
+        assert_eq!(session.messages[1].kind, HistoryMessageKind::System);
+        assert_eq!(session.messages[1].text, "Requested check passed");
+        assert!(!super::super::tools::visible(&session.messages[1], 1, 0));
+        app.apply_agent(M::HistoryChunk { session_id: "peer-test".into(), next_cursor: None, messages: vec![
+            message("ask", "User", "Check the tests"), message("msg_peer_live", "User", envelope),
+            message("msg_peer_saved", "User", envelope), message("answer", "Assistant", "The tests passed."),
+        ] });
+        let session = &app.sessions["peer-test"];
+        assert_eq!(session.messages.iter().filter(|m| m.kind == HistoryMessageKind::User).count(), 1);
+        for open in [HashSet::new(), HashSet::from(["ask".into()])] {
+            let rows = row_items(&session.messages, 0, true, true, &open);
+            assert!(!rows.iter().any(|row| matches!(row, Message(1 | 2) | Work(1 | 2, _))));
+        }
+    }
+
+    #[test]
     fn an_open_turn_is_the_whole_trace() {
         let rows = row_items(&turn(), usize::MAX, false, false, &HashSet::from(["ask".to_owned()]));
         assert_eq!(rows, [Message(0), Work(0, 7), Message(1), Message(2), Message(3), Message(4), Message(5), Message(6)]);

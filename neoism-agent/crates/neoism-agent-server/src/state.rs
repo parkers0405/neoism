@@ -2780,6 +2780,16 @@ impl SessionStore {
             "CREATE TABLE IF NOT EXISTS session_messaging_settings (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, enabled INTEGER NOT NULL DEFAULT 0)",
             Vec::new(),
         ).await?;
+        // One row per ancestor request (session_message send or explicit task
+        // follow-up). Each row authorizes exactly one upward reply from the child.
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS session_message_reply_grants (grant_id TEXT PRIMARY KEY, child_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, requester_id TEXT NOT NULL, reply_message_id TEXT)",
+            Vec::new(),
+        ).await?;
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS session_message_reply_grants_child ON session_message_reply_grants(child_id, requester_id, reply_message_id)",
+            Vec::new(),
+        ).await?;
         self.db
             .execute(
                 r#"
@@ -3794,6 +3804,40 @@ impl SessionStore {
     pub(crate) async fn session_messaging_enabled(&self, id: &str) -> anyhow::Result<bool> {
         Ok(self.db.fetch_optional("SELECT enabled FROM session_messaging_settings WHERE session_id = ?", vec![text(id)]).await?
             .is_some_and(|row| row.get_i64("enabled").ok() == Some(1)))
+    }
+
+    /// Records that `requester_id` asked `child_id` something. Re-granting the
+    /// same `grant_id` (an idempotent retry) is a no-op.
+    pub(crate) async fn grant_session_message_reply(&self, child_id: &str, requester_id: &str, grant_id: &str) -> anyhow::Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO session_message_reply_grants(grant_id, child_id, requester_id) VALUES (?, ?, ?)",
+            vec![text(grant_id), text(child_id), text(requester_id)],
+        ).await?;
+        Ok(())
+    }
+
+    /// Spends one outstanding request for this reply. A grant already spent by
+    /// the same `reply_message_id` still authorizes it, so retries stay safe.
+    pub(crate) async fn consume_session_message_reply(&self, child_id: &str, requester_id: &str, reply_message_id: &str) -> anyhow::Result<bool> {
+        if self.db.fetch_optional(
+            "SELECT 1 FROM session_message_reply_grants WHERE child_id = ? AND requester_id = ? AND reply_message_id = ?",
+            vec![text(child_id), text(requester_id), text(reply_message_id)],
+        ).await?.is_some() {
+            return Ok(true);
+        }
+        Ok(self.db.execute(
+            "UPDATE session_message_reply_grants SET reply_message_id = ?1 WHERE grant_id = (SELECT grant_id FROM session_message_reply_grants WHERE child_id = ?2 AND requester_id = ?3 AND reply_message_id IS NULL ORDER BY rowid LIMIT 1)",
+            vec![text(reply_message_id), text(child_id), text(requester_id)],
+        ).await? == 1)
+    }
+
+    /// Returns a grant spent by a reply that was never enqueued.
+    pub(crate) async fn release_session_message_reply(&self, child_id: &str, reply_message_id: &str) -> anyhow::Result<()> {
+        self.db.execute(
+            "UPDATE session_message_reply_grants SET reply_message_id = NULL WHERE child_id = ? AND reply_message_id = ?",
+            vec![text(child_id), text(reply_message_id)],
+        ).await?;
+        Ok(())
     }
 
     pub(crate) async fn messaging_inbox(&self, id: &str, limit: usize) -> anyhow::Result<Vec<MessageWithParts>> {

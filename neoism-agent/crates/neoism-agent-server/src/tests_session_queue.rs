@@ -2437,3 +2437,117 @@ async fn two_user_prompts_run_while_background_child_is_still_active() {
     state.inner.store.close().await;
     cleanup_sqlite_files(&path);
 }
+
+/// Internal session_message notes stay durable steering input but never show
+/// as human Queued rows, and visible pop/clear only target human prompts.
+#[tokio::test]
+async fn internal_peer_notes_are_hidden_from_visible_queue_and_operations() {
+    let path = std::env::temp_dir().join(format!(
+        "neoism-peer-note-queue-{}.db", Id::ascending(IdKind::Event)
+    ));
+    let state = AppState::open_database(path.clone()).await.unwrap();
+    let app = app(state.clone());
+    let session: SessionInfo = response_json(
+        app.clone().oneshot(request(Method::POST, "/v2/sessions", Some(json!({}))))
+            .await.unwrap(),
+    ).await;
+    let session_id = session.id.as_str();
+    // Active task; rows are inserted without waking a worker so nothing drains.
+    let _run = crate::session_run::start_session_run(&state, &session.id).await.unwrap();
+    let peer = |id: String, system: bool| -> PromptRequest {
+        let mut value = json!({"messageId": id, "noReply": true,
+            "parts": [{"type": "text", "text": "{\"message\":\"peer note\"}"}]});
+        if system { value["system"] = json!(crate::session_messaging::SYSTEM); }
+        serde_json::from_value(value).unwrap()
+    };
+    let human = |text: &str| -> PromptRequest {
+        serde_json::from_value(json!({"messageId": Id::ascending(IdKind::Message),
+            "parts": [{"type": "text", "text": text}]})).unwrap()
+    };
+    let enqueue = |request: PromptRequest| {
+        let state = state.clone();
+        async move {
+            state.inner.store.enqueue_prompt_with_delivery(session_id, &request, "steer").await.unwrap();
+        }
+    };
+    let visible = |expected: usize, preview: Value| {
+        let state = state.clone();
+        let app = app.clone();
+        async move {
+            let queue: Value = response_json(app.clone().oneshot(request(Method::GET,
+                &format!("/v2/sessions/{session_id}/queue"), None)).await.unwrap()).await;
+            assert_eq!(queue["running"], true);
+            assert_eq!(queue["count"], expected);
+            assert_eq!(queue["preview"], preview);
+            let snapshot = crate::session_queue::queue_status_snapshot(&state, session_id).await;
+            assert_eq!(snapshot["count"], expected);
+            assert_eq!(snapshot["preview"], preview);
+            assert_eq!(crate::session_queue::visible_prompt_queue(&state, session_id).await.0, expected);
+            assert_eq!(state.inner.store.user_queued_prompt_count(session_id).await.unwrap(), expected);
+            assert_eq!(crate::session_queue::queued_prompt_count(&state, session_id).await, expected);
+            // Reconnect hydration and live status events agree with the snapshot.
+            let statuses: Value = response_json(app.oneshot(request(Method::GET,
+                "/v2/sessions/status", None)).await.unwrap()).await;
+            assert_eq!(statuses[session_id]["type"], "busy");
+            assert_eq!(statuses[session_id]["queue"], snapshot);
+            let mut events = state.subscribe();
+            crate::session_queue::publish_prompt_queue_status(&state, session_id, 0).await;
+            crate::session_queue::publish_prompt_queue_changed(&state, session_id, "enqueue", None, None, 0).await;
+            let (mut saw_status, mut saw_changed) = (false, false);
+            while let Ok(event) = events.try_recv() {
+                if event.kind == event_type::SESSION_STATUS {
+                    assert_eq!(event.properties["status"]["type"], "busy");
+                    assert_eq!(event.properties["status"]["queue"], snapshot);
+                    assert_eq!(event.properties["queue"], expected);
+                    saw_status = true;
+                } else if event.kind == event_type::SESSION_QUEUE_UPDATED {
+                    assert_eq!(event.properties["queue"], queue);
+                    saw_changed = true;
+                }
+            }
+            assert!(saw_status && saw_changed);
+            queue
+        }
+    };
+
+    // Reserved peer ID with marker, and marker alone: both internal.
+    enqueue(peer(format!("msg_peer_{}", "a".repeat(64)), true)).await;
+    enqueue(peer(Id::ascending(IdKind::Message).to_string(), true)).await;
+    // Reserved persisted ID alone is also internal.
+    enqueue(peer(format!("msg_peer_{}", "b".repeat(64)), false)).await;
+    let queue = visible(0, Value::Null).await;
+    assert!(queue["items"].as_array().unwrap().is_empty());
+    assert_eq!(crate::session_queue::queued_prompt_preview(&state, session_id).await, None);
+
+    enqueue(human("human first")).await;
+    let queue = visible(1, json!("human first")).await;
+    assert_eq!(queue["items"][0]["index"], 0);
+    assert_eq!(queue["items"][0]["text"], "human first");
+
+    enqueue(peer(format!("msg_peer_{}", "c".repeat(64)), true)).await;
+    enqueue(human("human second")).await;
+    let queue = visible(2, json!("human first")).await;
+    assert_eq!(queue["items"][1]["index"], 1);
+    assert_eq!(queue["items"][1]["text"], "human second");
+
+    let popped: Value = response_json(app.clone().oneshot(request(Method::POST,
+        &format!("/v2/sessions/{session_id}/queue/pop"), None)).await.unwrap()).await;
+    assert_eq!(popped["removed"], 1);
+    assert_eq!(popped["queue"]["count"], 1);
+    assert_eq!(popped["queue"]["items"][0]["text"], "human second");
+    assert_eq!(state.inner.store.queued_prompt_count(session_id).await.unwrap(), 5);
+
+    let cleared: Value = response_json(app.clone().oneshot(request(Method::DELETE,
+        &format!("/v2/sessions/{session_id}/queue"), None)).await.unwrap()).await;
+    assert_eq!(cleared["removed"], 1);
+    assert_eq!(cleared["queue"]["count"], 0);
+    visible(0, Value::Null).await;
+    // Durable delivery is untouched: every internal note is still scheduled.
+    let remaining = state.inner.store.list_queued_prompt_entries(session_id).await.unwrap();
+    assert_eq!(remaining.len(), 4);
+    assert!(remaining.iter().all(|(request, delivery)| {
+        delivery == "steer" && crate::session_queue::is_internal_peer_note(request)
+    }));
+    state.inner.store.close().await;
+    cleanup_sqlite_files(&path);
+}

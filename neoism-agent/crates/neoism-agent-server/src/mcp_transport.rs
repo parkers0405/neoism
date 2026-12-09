@@ -27,6 +27,34 @@ use credential_free::MAX_MCP_RESPONSE_BYTES;
 
 pub(crate) type NotificationHandler = Arc<dyn Fn(McpNotification) + Send + Sync>;
 
+#[derive(Debug)]
+pub(super) struct OAuthRequired;
+
+impl std::fmt::Display for OAuthRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("MCP server needs OAuth authentication")
+    }
+}
+
+impl std::error::Error for OAuthRequired {}
+
+struct RemoteOAuth {
+    name: String,
+    config: neoism_agent_core::McpOAuthConfig,
+    store: crate::mcp_auth::McpAuthStore,
+}
+
+#[derive(Debug)]
+pub(super) struct HttpStatusError(pub(super) StatusCode);
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "MCP HTTP request failed with {}", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct McpNotification {
     pub(crate) method: String,
@@ -193,6 +221,7 @@ pub(crate) struct HttpJsonRpcClient {
     client: reqwest::Client,
     url: String,
     headers: HeaderMap,
+    oauth: Option<RemoteOAuth>,
     next_id: Mutex<u64>,
     session_id: Mutex<Option<HeaderValue>>,
     notifications: Option<NotificationHandler>,
@@ -200,6 +229,52 @@ pub(crate) struct HttpJsonRpcClient {
 }
 
 impl HttpJsonRpcClient {
+    pub(super) fn with_oauth(
+        mut self,
+        name: &str,
+        config: &neoism_agent_core::McpOAuthConfig,
+        store: &crate::mcp_auth::McpAuthStore,
+    ) -> Self {
+        self.oauth = Some(RemoteOAuth {
+            name: name.to_string(),
+            config: config.clone(),
+            store: store.clone(),
+        });
+        // OAuth headers are resolved per request, never cached in a live client.
+        self.headers.remove(AUTHORIZATION);
+        self
+    }
+
+    async fn send_authenticated(&self, mut request: reqwest::Request) -> anyhow::Result<reqwest::Response> {
+        use super::mcp_oauth::{bearer_token_for_url, refresh_oauth_tokens};
+
+        let Some(oauth) = &self.oauth else {
+            return Ok(self.client.execute(request).await?);
+        };
+        if !refresh_oauth_tokens(&oauth.name, &self.url, &oauth.config, &oauth.store, None).await? {
+            return Err(OAuthRequired.into());
+        }
+        for attempt in 0..2 {
+            let token = bearer_token_for_url(&oauth.name, &self.url, &oauth.store).await?
+                .ok_or(OAuthRequired)?;
+            let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
+                .context("invalid MCP OAuth access token for Authorization header")?;
+            authorization.set_sensitive(true);
+            request.headers_mut().insert(AUTHORIZATION, authorization);
+            let response = self.client.execute(request.try_clone()
+                .context("MCP OAuth request body cannot be replayed")?).await?;
+            // Retry only a transport-level 401, never a tool error, 403, or uncertain send.
+            if response.status() != StatusCode::UNAUTHORIZED || attempt == 1 {
+                return Ok(response);
+            }
+            drop(response);
+            if !refresh_oauth_tokens(&oauth.name, &self.url, &oauth.config, &oauth.store, Some(&token)).await? {
+                return Err(OAuthRequired.into());
+            }
+        }
+        unreachable!("MCP OAuth retry loop always returns")
+    }
+
     pub(crate) fn new(
         url: &str,
         configured_headers: Option<&BTreeMap<String, String>>,
@@ -258,6 +333,7 @@ impl HttpJsonRpcClient {
             client,
             url: url.to_string(),
             headers,
+            oauth: None,
             next_id: Mutex::new(1),
             session_id: Mutex::new(None),
             notifications,
@@ -333,12 +409,13 @@ impl HttpJsonRpcClient {
             if let Some(session_id) = session_header.clone() {
                 headers.insert(HeaderName::from_static("mcp-session-id"), session_id);
             }
-            let response = self
+            let request = self
                 .client
                 .post(&self.url)
                 .headers(headers)
                 .json(request)
-                .send()
+                .build()?;
+            let response = self.send_authenticated(request)
                 .await
                 .with_context(|| format!("MCP HTTP request {method} failed to send"))?;
             let status = response.status();
@@ -390,9 +467,8 @@ impl HttpJsonRpcClient {
                 continue;
             }
             if !status.is_success() {
-                return Err(anyhow!(
-                    "MCP HTTP request {method} failed with {status}: {body}"
-                ));
+                return Err(anyhow::Error::new(HttpStatusError(status))
+                    .context(format!("MCP HTTP request {method} failed with {status}: {body}")));
             }
             let events = parse_http_rpc_events(method, content_type.as_deref(), &body)?;
             for notification in events.notifications {
@@ -479,7 +555,7 @@ impl HttpJsonRpcClient {
         if let Some(session_id) = self.session_id.lock().await.clone() {
             headers.insert(HeaderName::from_static("mcp-session-id"), session_id);
         }
-        let response = self.client.get(&self.url).headers(headers).send().await?;
+        let response = self.send_authenticated(self.client.get(&self.url).headers(headers).build()?).await?;
         let status = response.status();
         if matches!(
             status,
@@ -488,12 +564,7 @@ impl HttpJsonRpcClient {
             return Ok(false);
         }
         if !status.is_success() {
-            tracing::debug!(
-                url = %self.url,
-                %status,
-                "MCP HTTP server does not expose a usable SSE listener endpoint"
-            );
-            return Ok(false);
+            return Err(HttpStatusError(status).into());
         }
         let mut current = Vec::<String>::new();
         let mut line_buffer = String::new();

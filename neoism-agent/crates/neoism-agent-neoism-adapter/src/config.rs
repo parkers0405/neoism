@@ -644,6 +644,33 @@ mod tests {
     }
 
     #[test]
+    fn project_and_global_mcp_files_preserve_oauth_configuration() {
+        let fixture = MigrationFixture::new("mcp-oauth-scopes");
+        let global = fixture.0.join("user");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(fixture.0.join(".neoism")).unwrap();
+        let remote = json!({
+            "type": "remote",
+            "url": "https://mcp.example.com/mcp",
+            "oauth": {
+                "clientId": "registered-client",
+                "tokenUrl": "https://auth.example.com/token",
+                "scope": "tools offline_access"
+            }
+        });
+        for document in [json!({"remote": remote}), json!({"mcp": {"remote": remote}})] {
+            let text = serde_json::to_vec(&document).unwrap();
+            std::fs::write(global.join("mcp.json"), &text).unwrap();
+            std::fs::write(fixture.0.join(".neoism/mcp.json"), &text).unwrap();
+            let snapshot = fixture.service().snapshot(&ConfigSnapshotRequest::new(&fixture.0)).unwrap();
+            for source in [MCP_SOURCE, PROJECT_MCP_SOURCE] {
+                let layer = snapshot.layers.iter().find(|layer| layer.source_id == source).unwrap();
+                assert_eq!(layer.document["mcp"]["remote"], remote);
+            }
+        }
+    }
+
+    #[test]
     fn disabled_project_config_skips_reads_migration_and_workspace_discovery() {
         let fixture = MigrationFixture::new("disabled-project");
         let global = fixture.0.join("user");

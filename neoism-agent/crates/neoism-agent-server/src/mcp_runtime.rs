@@ -76,6 +76,7 @@ struct LocalMcpRuntimeSpec {
 struct RemoteMcpRuntimeSpec {
     url: String,
     headers: Option<BTreeMap<String, String>>,
+    oauth: Option<Value>,
     request_timeout: Duration,
 }
 
@@ -177,6 +178,7 @@ impl McpRuntimeManager {
         url: &str,
         headers: Option<&BTreeMap<String, String>>,
         auth_store: &McpAuthStore,
+        oauth: Option<&neoism_agent_core::McpOAuthConfig>,
         request_timeout: Duration,
         state: AppState,
     ) -> anyhow::Result<McpStatus> {
@@ -186,6 +188,7 @@ impl McpRuntimeManager {
         let spec = RemoteMcpRuntimeSpec {
             url: url.to_string(),
             headers: headers.cloned(),
+            oauth: oauth.map(serde_json::to_value).transpose()?,
             request_timeout,
         };
         if let Some(runtime) = self.runtime(directory, name) {
@@ -199,13 +202,17 @@ impl McpRuntimeManager {
             self.disconnect(directory, name).await?;
         }
 
-        let client = Arc::new(HttpJsonRpcClient::new(
+        let mut client = HttpJsonRpcClient::new(
             url,
             headers,
             bearer_token_for_url(name, url, auth_store).await?,
             request_timeout,
             notification_handler(directory, name, state, Arc::downgrade(self)),
-        )?);
+        )?;
+        if let Some(oauth) = oauth {
+            client = client.with_oauth(name, oauth, auth_store);
+        }
+        let client = Arc::new(client);
         let (capabilities, server_info, (tools, resources, prompts)) =
             load_snapshot(name, &client, true).await?;
 

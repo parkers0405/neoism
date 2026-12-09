@@ -394,14 +394,6 @@ pub(crate) async fn start_task_tool(
                     "task_id {task_id} belongs to an external agent; continue it with its original external subagent_type, not {agent_name}"
                 ));
             }
-            // An explicit follow-up is a parent request: allow one reply.
-            crate::session_messaging::grant_reply(
-                state,
-                child.id.as_str(),
-                parent.id.as_str(),
-                Id::ascending(IdKind::Message).as_str(),
-            )
-            .await?;
             // Do not reselect a workspace default on continuation. Keep the
             // existing model when continuing the same role.
             let model = if child.agent.as_deref() == Some(agent.name.as_str()) {

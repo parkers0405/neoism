@@ -526,6 +526,9 @@ async fn mark_subtask_completion_pending(
     if owed_completion_generation(&child) != Some(generation.clone()) {
         return Ok(None);
     }
+    // The final task result answers outstanding questions; do not carry spare
+    // reply permissions into a later task continuation.
+    state.inner.store.expire_session_message_replies(child_id).await?;
     let repaired = if child
         .extra
         .get(SUBTASK_COMPLETIONS_EXTRA_KEY)
@@ -1681,6 +1684,24 @@ mod tests {
             .await
             .unwrap();
         generation
+    }
+
+    #[tokio::test]
+    async fn task_completion_expires_unused_message_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::open_database(dir.path().join("agent.db")).await.unwrap();
+        let child = test_child_session();
+        state.inner.store.insert_session(&child).await.unwrap();
+        let parent = child.parent_id.as_ref().unwrap().as_str();
+        let generation = owe_completion(&state, child.id.as_str()).await;
+        crate::session_messaging::grant_reply(&state, child.id.as_str(), parent, "question").await.unwrap();
+        let stale = Id::ascending(IdKind::Message);
+        assert!(mark_subtask_completion_pending(&state, child.id.as_str(), &stale, "completed", "stale").await.unwrap().is_none());
+        assert!(state.inner.store.consume_session_message_reply(child.id.as_str(), parent, "answer").await.unwrap());
+        crate::session_messaging::grant_reply(&state, child.id.as_str(), parent, "next-question").await.unwrap();
+        assert!(mark_subtask_completion_pending(&state, child.id.as_str(), &generation, "completed", "done").await.unwrap().is_some());
+        assert!(!state.inner.store.consume_session_message_reply(child.id.as_str(), parent, "extra-update").await.unwrap());
+        state.shutdown().await.unwrap();
     }
 
     async fn store_completed_reply(state: &AppState, child: &SessionInfo, generation: &MessageId) {

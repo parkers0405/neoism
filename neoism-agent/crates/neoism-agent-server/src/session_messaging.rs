@@ -14,6 +14,9 @@ pub(crate) struct Traffic {
     recent: VecDeque<(Instant, String, String)>,
 }
 
+// Temporary pause: retain the explicit-reply machinery for re-enabling later.
+const CHILD_TO_PARENT_MESSAGES_ENABLED: bool = false;
+
 async fn root(state: &AppState, source: &SessionInfo) -> Result<SessionInfo, String> {
     let mut current = source.clone();
     let mut seen = HashSet::new();
@@ -38,10 +41,10 @@ async fn is_ancestor(state: &AppState, ancestor: &str, session: &SessionInfo) ->
     Err("Invalid messaging ancestry".into())
 }
 
-/// Lets `child` send one reply to `requester` (an ancestor that just asked it
-/// something). Idempotent per `grant_id`.
+/// Only an explicit request_reply message opens a reply slot. Prefix the grant
+/// to exclude old implicit permissions issued by ordinary messages/task starts.
 pub(crate) async fn grant_reply(state: &AppState, child: &str, requester: &str, grant_id: &str) -> Result<(), String> {
-    state.inner.store.grant_session_message_reply(child, requester, grant_id).await.map_err(|e| e.to_string())
+    state.inner.store.grant_session_message_reply(child, requester, &format!("reply_request_{grant_id}")).await.map_err(|e| e.to_string())
 }
 
 async fn enabled(state: &AppState, session: &SessionInfo) -> Result<bool, String> {
@@ -53,6 +56,10 @@ fn result(title: &str, value: Value) -> Result<ToolExecutionResult, String> {
 }
 
 pub(crate) async fn execute(state: &AppState, session_id: &str, input: &Value, permissions: &[PermissionRule]) -> Result<ToolExecutionResult, String> {
+    execute_with_reply_policy(state, session_id, input, permissions, CHILD_TO_PARENT_MESSAGES_ENABLED).await
+}
+
+async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &Value, permissions: &[PermissionRule], child_replies_enabled: bool) -> Result<ToolExecutionResult, String> {
     let action = input.get("action").and_then(Value::as_str).ok_or("action is required")?;
     let source = state.inner.store.get_session(session_id).await.map_err(|e| e.to_string())?.ok_or("Sender unavailable")?;
     let snapshot = state.plugin_snapshot(&source.directory).await;
@@ -131,6 +138,11 @@ pub(crate) async fn execute(state: &AppState, session_id: &str, input: &Value, p
     let message = input.get("message").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("message is required")?;
     if message.len() > 4000 { return Err("message must be at most 4000 UTF-8 bytes".into()); }
     let wake = input.get("wake").and_then(Value::as_bool).unwrap_or(false);
+    let request_reply = match input.get("request_reply") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err("request_reply must be a boolean".into()),
+    };
     if wake { ensure_tool_permission(permissions, "session_message_wake", target_id).map_err(|e| e.to_string())?; }
     let mut traffic = state.inner.session_messaging.lock().await;
     let target = state.inner.store.get_session(target_id).await.map_err(|e| e.to_string())?.ok_or("Recipient unavailable")?;
@@ -148,22 +160,34 @@ pub(crate) async fn execute(state: &AppState, session_id: &str, input: &Value, p
     let key = input.get("idempotency_key").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| Id::ascending(IdKind::Message).to_string());
     if key.is_empty() || key.len() > 128 { return Err("idempotency_key must be 1..128 bytes".into()); }
     let id = Id::parse(IdKind::Message, format!("msg_peer_{:x}", Sha256::digest(format!("{session_id}\0{target_id}\0{key}")))).map_err(|e| e.to_string())?;
-    let body = serde_json::to_string(&json!({"sender_session_id":session_id,"recipient_session_id":target_id,"message":message,"wake":wake})).map_err(|e| e.to_string())?;
+    let mut envelope = json!({"sender_session_id":session_id,"recipient_session_id":target_id,"message":message,"wake":wake});
+    if request_reply { envelope["request_reply"] = json!(true); }
+    let body = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
     if body.len() > 8000 { return Err("Message is too large after JSON escaping; shorten it".into()); }
     // Upward messages (to a parent or any ancestor, default or explicit target)
     // are replies only: each needs one outstanding request from that ancestor.
-    // Downward messages are unrestricted and each grants the recipient one reply.
+    // Only an explicitly requested answer grants a reply, not an acknowledgement
+    // or a task assignment. New requests replace rather than bank reply slots.
     let upward = is_ancestor(state, target_id, &source).await?;
     let downward = !upward && is_ancestor(state, session_id, &target).await?;
+    if !child_replies_enabled {
+        if upward {
+            return Err("Child-to-parent messaging is temporarily disabled. Do not retry or wait for a messaging reply. Continue within your assigned scope; report results and any unresolved blockers in your final task output.".into());
+        }
+        if request_reply {
+            return Err("Child-to-parent messaging is temporarily disabled; do not request a mid-task reply. Send instructions without request_reply and receive results through normal task completion.".into());
+        }
+    }
+    if request_reply && !downward { return Err("request_reply is only for a parent explicitly asking its child a question".into()); }
     let queued = state.inner.store.list_queued_prompt_entries(target_id).await.map_err(|e| e.to_string())?;
     if let Some((prior, _)) = queued.iter().find(|(r, _)| r.message_id.as_ref() == Some(&id)) {
         if prior.no_reply != !wake || !matches!(prior.parts.as_slice(), [PromptPart::Text { text }] if text == &body) { return Err("idempotency_key already used with different content".into()); }
-        if downward { grant_reply(state, target_id, session_id, id.as_str()).await?; }
+        if request_reply { grant_reply(state, target_id, session_id, id.as_str()).await?; }
         return result("Message already queued", json!({"message_id":id,"target":target_id,"status":"queued"}));
     }
     if let Some(prior) = state.inner.store.get_message(target_id, id.as_str()).await.map_err(|e| e.to_string())? {
         if !matches!(prior.parts.as_slice(), [Part::Text(text)] if text.text == body) { return Err("idempotency_key already used with different content".into()); }
-        if downward { grant_reply(state, target_id, session_id, id.as_str()).await?; }
+        if request_reply { grant_reply(state, target_id, session_id, id.as_str()).await?; }
         return result("Message already delivered", json!({"message_id":id,"target":target_id,"status":"delivered"}));
     }
     let now = Instant::now();
@@ -171,14 +195,14 @@ pub(crate) async fn execute(state: &AppState, session_id: &str, input: &Value, p
     if traffic.recent.len() >= 4096 || traffic.recent.iter().filter(|(_, sender, _)| sender == session_id).count() >= 8 || traffic.recent.iter().filter(|(_, _, recipient)| recipient == target_id).count() >= 32 { return Err("Agent message rate limit reached; combine updates and try later".into()); }
     if queued.len() >= 50 { return Err("Recipient inbox queue is full".into()); }
     if upward && !state.inner.store.consume_session_message_reply(session_id, target_id, id.as_str()).await.map_err(|e| e.to_string())? {
-        return Err("No outstanding request from this parent: session_message to a parent is only for answering its follow-up. Do not send routine progress; put results in your final task output.".into());
+        return Err("No outstanding request from this parent with request_reply:true. Do not retry or send routine progress; put results in your final task output. Only an explicit reply request allows one consolidated reply.".into());
     }
     let request = PromptRequest { message_id: Some(id.clone()), model: None, agent: None, no_reply: !wake, system: Some(SYSTEM.into()), tools: None, author: None, parts: vec![PromptPart::Text { text: body }] };
     if let Err(error) = crate::session_queue::enqueue_prompt_request_with_delivery(state, target_id, request.clone(), "steer").await {
         if upward { let _ = state.inner.store.release_session_message_reply(session_id, id.as_str()).await; }
         return Err(error.to_string());
     }
-    if downward { grant_reply(state, target_id, session_id, id.as_str()).await?; }
+    if request_reply { grant_reply(state, target_id, session_id, id.as_str()).await?; }
     traffic.recent.push_back((now, session_id.into(), target_id.into()));
     crate::session_queue::publish_prompt_queue_changed(state, target_id, "enqueue", Some(&request), Some("steer"), 0).await;
     result("Agent message sent", json!({"message_id":id,"target":target_id,"status":"queued","wake":wake,"sender_continues":true}))
@@ -188,6 +212,45 @@ pub(crate) async fn execute(state: &AppState, session_id: &str, input: &Value, p
 mod tests {
     use super::*;
     use std::sync::{Arc, atomic::AtomicBool};
+
+    // Keep exercising the dormant reply protocol so it remains safe to restore.
+    async fn execute(state: &AppState, session_id: &str, input: &Value, permissions: &[PermissionRule]) -> Result<ToolExecutionResult, String> {
+        execute_with_reply_policy(state, session_id, input, permissions, true).await
+    }
+
+    #[tokio::test]
+    async fn temporary_pause_blocks_upward_messages_but_preserves_parent_channels() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::open_database(dir.path().join("agent.db")).await.unwrap();
+        let directory = dir.path().to_str().unwrap();
+        let parent = session(&state, directory, None).await;
+        let other = session(&state, directory, None).await;
+        let child = session(&state, directory, Some(&parent)).await;
+        let grandchild = session(&state, directory, Some(&child)).await;
+        for s in [&parent, &other, &child] { running(&state, s).await; }
+        grant_reply(&state, child.id.as_str(), parent.id.as_str(), "prior-request").await.unwrap();
+        grant_reply(&state, grandchild.id.as_str(), parent.id.as_str(), "prior-ancestor-request").await.unwrap();
+        for (sender, input) in [
+            (&child, json!({"action":"send","message":"Question"})),
+            (&child, json!({"action":"send","target":parent.id,"message":"Answer","idempotency_key":"retry"})),
+            (&grandchild, json!({"action":"send","target":parent.id,"message":"Question"})),
+            (&parent, json!({"action":"send","target":child.id,"message":"Status?","request_reply":true})),
+        ] {
+            assert!(super::execute(&state, sender.id.as_str(), &input, &grants()).await.unwrap_err().contains("temporarily disabled"));
+        }
+        assert_eq!(state.inner.store.queued_prompt_count(parent.id.as_str()).await.unwrap(), 0);
+        super::execute(&state, parent.id.as_str(), &json!({"action":"send","target":child.id,"message":"Continue the assigned work"}), &grants()).await.unwrap();
+        let input = json!({"action":"send","target":other.id,"message":"Coordinate root chats"});
+        assert!(super::execute(&state, parent.id.as_str(), &input, &grants()).await.unwrap_err().contains("Both root chats"));
+        for s in [&parent, &other] { state.inner.store.configure_session_messaging(s.id.as_str(), true).await.unwrap(); }
+        super::execute(&state, parent.id.as_str(), &input, &grants()).await.unwrap();
+        super::execute(&state, other.id.as_str(), &json!({"action":"send","target":parent.id,"message":"Root reply"}), &grants()).await.unwrap();
+        assert_eq!(state.inner.store.queued_prompt_count(parent.id.as_str()).await.unwrap(), 1);
+        assert_eq!(state.inner.store.queued_prompt_count(other.id.as_str()).await.unwrap(), 1);
+        assert_eq!(state.inner.store.queued_prompt_count(child.id.as_str()).await.unwrap(), 1);
+        for s in [&parent, &other, &child] { crate::finish_session_run(&state, s.id.as_str(), "messaging-test-run").await; }
+        state.shutdown().await.unwrap();
+    }
 
     fn grants() -> Vec<PermissionRule> {
         vec![PermissionRule { permission: "session_message".into(), pattern: "*".into(), action: PermissionAction::Allow }]
@@ -261,7 +324,11 @@ mod tests {
         denied(execute(&state, child.id.as_str(), &json!({"action":"send","target":parent.id,"message":"x"}), &grants()).await);
         denied(execute(&state, grandchild.id.as_str(), &json!({"action":"send","target":parent.id,"message":"x"}), &grants()).await);
         // A parent request (retried with its own key) authorizes exactly one reply.
-        let ask = json!({"action":"send","target":child.id,"message":"Did the cancel case pass?","idempotency_key":"ask-1"});
+        // Ordinary parent instructions and old implicit permissions are not questions.
+        state.inner.store.grant_session_message_reply(child.id.as_str(), parent.id.as_str(), "old-task-follow-up").await.unwrap();
+        execute(&state, parent.id.as_str(), &json!({"action":"send","target":child.id,"message":"Keep working"}), &grants()).await.unwrap();
+        denied(execute(&state, child.id.as_str(), &send("routine"), &grants()).await);
+        let ask = json!({"action":"send","target":child.id,"message":"Did the cancel case pass?","request_reply":true,"idempotency_key":"ask-1"});
         execute(&state, parent.id.as_str(), &ask, &grants()).await.unwrap();
         execute(&state, parent.id.as_str(), &ask, &grants()).await.unwrap();
         let first = execute(&state, child.id.as_str(), &send("reply-1"), &grants()).await.unwrap().metadata.unwrap();
@@ -270,7 +337,10 @@ mod tests {
         denied(execute(&state, child.id.as_str(), &send("reply-2"), &grants()).await);
         // The parent's request does not let the grandchild reach the parent.
         denied(execute(&state, grandchild.id.as_str(), &json!({"action":"send","target":parent.id,"message":"x"}), &grants()).await);
-        execute(&state, parent.id.as_str(), &json!({"action":"send","target":child.id,"message":"One more?","idempotency_key":"ask-2"}), &grants()).await.unwrap();
+        execute(&state, parent.id.as_str(), &json!({"action":"send","target":child.id,"message":"One more?","request_reply":true,"idempotency_key":"ask-2"}), &grants()).await.unwrap();
+        execute(&state, parent.id.as_str(), &json!({"action":"send","target":child.id,"message":"Include the timeout case in that answer","request_reply":true,"idempotency_key":"ask-3"}), &grants()).await.unwrap();
+        // Retrying an older request must not resurrect its superseded reply slot.
+        execute(&state, parent.id.as_str(), &ask, &grants()).await.unwrap();
         for s in [&parent, &child, &grandchild] { crate::finish_session_run(&state, s.id.as_str(), "messaging-test-run").await; }
         state.shutdown().await.unwrap();
         drop(state);
@@ -335,8 +405,8 @@ mod tests {
         running(&state, &parent).await;
         assert!(execute(&state, child.id.as_str(), &json!({"action":"send","message":"wake","wake":true}), &grants()).await.is_err());
         assert!(execute(&state, child.id.as_str(), &json!({"action":"send","message":"x".repeat(4001)}), &grants()).await.is_err());
-        for i in 0..9 { grant_reply(&state, child.id.as_str(), parent.id.as_str(), &format!("request-{i}")).await.unwrap(); }
         for i in 0..8 {
+            grant_reply(&state, child.id.as_str(), parent.id.as_str(), &format!("request-{i}")).await.unwrap();
             execute(&state, child.id.as_str(), &json!({"action":"send","message":format!("progress {i}")}), &grants()).await.unwrap();
         }
         assert!(execute(&state, child.id.as_str(), &json!({"action":"send","message":"flood"}), &grants()).await.unwrap_err().contains("rate limit"));

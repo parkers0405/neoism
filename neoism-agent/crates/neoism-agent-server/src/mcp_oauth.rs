@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::mcp_auth::{McpAuthClientInfo, McpAuthStore, McpAuthTokens};
-use neoism_agent_service_api::McpOAuthAttempt;
+use neoism_agent_service_api::{CredentialScope, McpConnectionRef, McpOAuthAttempt};
 
 #[path = "mcp_oauth_discovery.rs"]
 mod mcp_oauth_discovery;
@@ -36,17 +36,9 @@ pub(super) async fn remote_auth_status_async(
     let Some(oauth) = usable_oauth_config(oauth) else {
         return McpStatus::Connected;
     };
-    match valid_tokens_for_url(name, url, auth_store).await {
-        Ok(Some(true)) => McpStatus::Connected,
-        Ok(Some(false)) => match refresh_oauth_tokens(name, url, oauth, auth_store).await
-        {
-            Ok(true) => McpStatus::Connected,
-            Ok(false) => McpStatus::NeedsAuth,
-            Err(error) => McpStatus::Failed {
-                error: error.to_string(),
-            },
-        },
-        Ok(None) => McpStatus::NeedsAuth,
+    match refresh_oauth_tokens(name, url, oauth, auth_store, None).await {
+        Ok(true) => McpStatus::Connected,
+        Ok(false) => McpStatus::NeedsAuth,
         Err(error) => McpStatus::Failed {
             error: error.to_string(),
         },
@@ -134,6 +126,7 @@ pub(crate) async fn auth_start_with_config(
         params.push(("scope", scope.clone()));
     }
 
+    let _guard = auth_store.token_guard(name, url).await;
     let mut entry = auth_store.get_for_url(name, url).await?.unwrap_or_default();
     entry.tokens = None;
     entry.client_registration = client.client_info;
@@ -233,6 +226,7 @@ pub(crate) async fn auth_callback_with_attempt(
     }
     let tokens: OAuthTokenResponse = serde_json::from_str(&body)
         .context("failed to parse MCP OAuth token response")?;
+    let _guard = auth_store.token_guard(name, url).await;
     let mut entry = auth_store.get_for_url(name, url).await?.unwrap_or_default();
     entry.tokens = Some(McpAuthTokens {
         access_token: tokens.access_token,
@@ -274,7 +268,7 @@ fn configured_client_id(oauth: &McpOAuthConfig) -> Option<&str> {
     oauth.client_id.as_deref().filter(|value| !value.is_empty())
 }
 
-pub(super) async fn valid_tokens_for_url(
+pub(super) async fn usable_tokens_for_url(
     name: &str,
     url: &str,
     auth_store: &McpAuthStore,
@@ -285,7 +279,8 @@ pub(super) async fn valid_tokens_for_url(
     let Some(tokens) = entry.tokens else {
         return Ok(None);
     };
-    Ok(Some(!tokens_expired(&tokens)))
+    Ok(Some(!tokens_expired(&tokens)
+        || tokens.refresh_token.as_ref().is_some_and(|token| !token.is_empty())))
 }
 
 pub(super) async fn refresh_oauth_tokens(
@@ -293,33 +288,83 @@ pub(super) async fn refresh_oauth_tokens(
     url: &str,
     oauth: &McpOAuthConfig,
     auth_store: &McpAuthStore,
+    rejected_access_token: Option<&str>,
 ) -> anyhow::Result<bool> {
+    let _guard = auth_store.token_guard(name, url).await;
+    type RetryTimes = BTreeMap<(CredentialScope, McpConnectionRef), std::time::Instant>;
+    static RETRY_AFTER: std::sync::OnceLock<std::sync::Mutex<RetryTimes>> = std::sync::OnceLock::new();
     let Some(entry) = auth_store.get_for_url(name, url).await? else {
         return Ok(false);
     };
     let Some(existing_tokens) = entry.tokens else {
         return Ok(false);
     };
-    let Some(refresh_token) = existing_tokens.refresh_token.clone() else {
+    // Re-read under the lock: another request may already have rotated this grant.
+    let refresh_due = existing_tokens.expires_at.is_some_and(|expiry| {
+        expiry <= unix_timestamp().saturating_add(30)
+    });
+    if match rejected_access_token {
+        Some(rejected) => existing_tokens.access_token != rejected && !tokens_expired(&existing_tokens),
+        None => !refresh_due,
+    } {
+        return Ok(true);
+    }
+    let retry_key = (auth_store.scope().clone(), McpAuthStore::connection(name, url));
+    {
+        let mut retries = RETRY_AFTER.get_or_init(Default::default).lock().expect("MCP refresh retries poisoned");
+        retries.retain(|_, deadline| *deadline > std::time::Instant::now());
+        if rejected_access_token.is_none() && !tokens_expired(&existing_tokens) && retries.contains_key(&retry_key) {
+            return Ok(true);
+        }
+    }
+    let Some(refresh_token) = existing_tokens.refresh_token.clone().filter(|token| !token.is_empty()) else {
+        if rejected_access_token.is_none() && !tokens_expired(&existing_tokens) {
+            return Ok(true);
+        }
+        if rejected_access_token.is_some() {
+            auth_store.clear_tokens(name, url).await?;
+        }
         return Ok(false);
     };
+    let (name, url, oauth, auth_store) = (name.to_owned(), url.to_owned(), oauth.clone(), auth_store.clone());
+    let proactive = rejected_access_token.is_none();
+    // A cancelled tool call or SSE listener must not abandon a rotating grant
+    // after the provider accepts it but before its replacement is persisted.
+    tokio::spawn(async move {
+        let _guard = _guard;
+        let result = exchange_refresh_token(&name, &url, &oauth, &auth_store, refresh_token).await;
+        if result.is_err() && proactive && !tokens_expired(&existing_tokens) {
+            RETRY_AFTER.get().unwrap().lock().expect("MCP refresh retries poisoned")
+                .insert(retry_key, std::time::Instant::now() + std::time::Duration::from_secs(5));
+            tracing::warn!(mcp = name, "MCP OAuth proactive refresh failed; retaining the still-valid access token");
+            return Ok(true);
+        }
+        RETRY_AFTER.get().unwrap().lock().expect("MCP refresh retries poisoned").remove(&retry_key);
+        result
+    }).await.context("MCP OAuth refresh task failed")?
+}
+
+async fn exchange_refresh_token(
+    name: &str,
+    url: &str,
+    oauth: &McpOAuthConfig,
+    auth_store: &McpAuthStore,
+    refresh_token: String,
+) -> anyhow::Result<bool> {
     let endpoints = oauth_endpoints(url, oauth, false, true, false).await;
     let client =
         oauth_client_credentials(name, url, oauth, &endpoints, auth_store, false).await?;
     let mut params = vec![
         ("grant_type", "refresh_token".to_string()),
-        ("refresh_token", refresh_token),
+        ("refresh_token", refresh_token.clone()),
         ("client_id", client.client_id),
     ];
     if let Some(secret) = client.client_secret.filter(|secret| !secret.is_empty()) {
         params.push(("client_secret", secret));
     }
-    if let Some(scope) = oauth.scope.as_ref().filter(|scope| !scope.is_empty()) {
-        params.push(("scope", scope.clone()));
-    }
-
     let response = reqwest::Client::new()
         .post(&endpoints.token_url)
+        .timeout(std::time::Duration::from_secs(30))
         .header("accept", "application/json")
         .form(&params)
         .send()
@@ -333,8 +378,12 @@ pub(super) async fn refresh_oauth_tokens(
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     if !status.is_success() {
-        if oauth_token_invalid_status(status) {
-            let cleared = auth_store.clear_tokens(name, url).await.unwrap_or(false);
+        let invalid_grant = matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED)
+            && serde_json::from_str::<Value>(&body).ok()
+                .and_then(|body| body.get("error").and_then(Value::as_str).map(str::to_owned))
+                .as_deref() == Some("invalid_grant");
+        if invalid_grant {
+            let cleared = auth_store.clear_tokens(name, url).await?;
             tracing::warn!(
                 mcp = name,
                 url,
@@ -348,14 +397,17 @@ pub(super) async fn refresh_oauth_tokens(
     }
     let tokens: OAuthTokenResponse = serde_json::from_str(&body)
         .context("failed to parse MCP OAuth refresh response")?;
+    if tokens.access_token.is_empty() {
+        return Err(anyhow!("MCP OAuth refresh response contains an empty access token"));
+    }
     let mut entry = auth_store.get_for_url(name, url).await?.unwrap_or_default();
     entry.tokens = Some(McpAuthTokens {
         access_token: tokens.access_token,
-        refresh_token: tokens.refresh_token.or(existing_tokens.refresh_token),
+        refresh_token: tokens.refresh_token.filter(|token| !token.is_empty()).or(Some(refresh_token)),
         expires_at: tokens.expires_at.or_else(|| {
             tokens
                 .expires_in
-                .map(|expires_in| unix_timestamp() + expires_in)
+                .map(|expires_in| unix_timestamp().saturating_add(expires_in))
         }),
     });
     if let Some(scope) = tokens.scope {
@@ -365,14 +417,10 @@ pub(super) async fn refresh_oauth_tokens(
     Ok(true)
 }
 
-fn oauth_token_invalid_status(status: StatusCode) -> bool {
-    matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED)
-}
-
 fn tokens_expired(tokens: &McpAuthTokens) -> bool {
     tokens
         .expires_at
-        .map(|expires_at| expires_at < unix_timestamp())
+        .map(|expires_at| expires_at <= unix_timestamp())
         .unwrap_or(false)
 }
 

@@ -61,17 +61,18 @@ test('calls route only through the single bound turn; configure and extra fields
   // A full backend inbox read (~30 KB of JSON) must come back intact.
   const inbox = JSON.stringify({ messages: Array.from({ length: 30 }, (_, i) => ({ message_id: `m${i}`, content: 'é'.repeat(500) })), has_more: false });
   const release = bridge.bind(async (method, params) => { seen.push([method, params]); return { title: 'Agent inbox', output: params.input.action === 'read' ? inbox : 'delivered' }; });
-  const sent = await post(url, call({ action: 'send', message: 'é'.repeat(2000), idempotency_key: 'progress-1' }), headers);
+  const sent = await post(url, call({ action: 'send', message: 'é'.repeat(2000), request_reply: true, idempotency_key: 'question-1' }), headers);
   assert.deepEqual(sent.body.result, { content: [{ type: 'text', text: 'delivered' }], isError: false });
   const read = await post(url, call({ action: 'read', after: 'm0', limit: 30 }), headers);
   assert.equal(read.body.result.content[0].text, inbox);
   for (const args of [{ action: 'configure', enabled: true }, { action: 'send', message: 'x', enabled: true }, { action: 'list', target: 'p' },
     { action: 'list', after: 'm' }, { action: 'read', message: 'x' }, { action: 'send', message: 'é'.repeat(2001) },
-    { action: 'send', message: 'x', idempotency_key: 'k'.repeat(129) }, { action: 'read', limit: 51 }]) {
+    { action: 'send', message: 'x', idempotency_key: 'k'.repeat(129) }, { action: 'read', limit: 51 },
+    { action: 'send', message: 'x', request_reply: 'yes' }, { action: 'read', request_reply: true }]) {
     const refused = await post(url, call(args), headers);
     assert.equal(refused.body.result.isError, true, JSON.stringify(args));
   }
-  assert.deepEqual(seen, [['session.message', { input: { action: 'send', message: 'é'.repeat(2000), idempotency_key: 'progress-1' } }],
+  assert.deepEqual(seen, [['session.message', { input: { action: 'send', message: 'é'.repeat(2000), request_reply: true, idempotency_key: 'question-1' } }],
     ['session.message', { input: { action: 'read', after: 'm0', limit: 30 } }]]);
 
   const second = bridge.bind(async () => ({ output: 'wrong turn' }));

@@ -337,6 +337,9 @@ fn int(value: i64) -> SqlValue {
     SqlValue::Integer(value)
 }
 
+/// Visible human queue mutations must not touch internal session_message notes
+/// (bind `session_messaging::SYSTEM` for the `?`). Mirrors `is_internal_peer_note`.
+const NOT_PEER_NOTE: &str = "COALESCE(json_extract(request_json, '$.system'), '') != ? AND COALESCE(json_extract(request_json, '$.messageId'), '') NOT GLOB 'msg_peer_*'";
 const NEOISM_ROOT_INDEX_CONDITION: &str = "((json_extract(i.summary_json, '$.externalAgent') IS NULL AND json_extract(i.summary_json, '$.extra.externalAgent') IS NULL) OR COALESCE(json_extract(i.summary_json, '$.externalAgent.historyState'), json_extract(i.summary_json, '$.extra.externalAgent.historyState')) = 'neoism_only')";
 
 fn session_list_index_statement(
@@ -3809,10 +3812,10 @@ impl SessionStore {
     /// Records that `requester_id` asked `child_id` something. Re-granting the
     /// same `grant_id` (an idempotent retry) is a no-op.
     pub(crate) async fn grant_session_message_reply(&self, child_id: &str, requester_id: &str, grant_id: &str) -> anyhow::Result<()> {
-        self.db.execute(
-            "INSERT OR IGNORE INTO session_message_reply_grants(grant_id, child_id, requester_id) VALUES (?, ?, ?)",
-            vec![text(grant_id), text(child_id), text(requester_id)],
-        ).await?;
+        self.db.execute_transaction(vec![
+            ("UPDATE session_message_reply_grants SET reply_message_id = 'superseded' WHERE child_id = ?1 AND requester_id = ?2 AND reply_message_id IS NULL AND NOT EXISTS (SELECT 1 FROM session_message_reply_grants WHERE grant_id = ?3)".into(), vec![text(child_id), text(requester_id), text(grant_id)]),
+            ("INSERT OR IGNORE INTO session_message_reply_grants(grant_id, child_id, requester_id) VALUES (?, ?, ?)".into(), vec![text(grant_id), text(child_id), text(requester_id)]),
+        ]).await?;
         Ok(())
     }
 
@@ -3826,9 +3829,9 @@ impl SessionStore {
             return Ok(true);
         }
         Ok(self.db.execute(
-            "UPDATE session_message_reply_grants SET reply_message_id = ?1 WHERE grant_id = (SELECT grant_id FROM session_message_reply_grants WHERE child_id = ?2 AND requester_id = ?3 AND reply_message_id IS NULL ORDER BY rowid LIMIT 1)",
+            "UPDATE session_message_reply_grants SET reply_message_id = ?1 WHERE child_id = ?2 AND requester_id = ?3 AND reply_message_id IS NULL AND grant_id GLOB 'reply_request_*'",
             vec![text(reply_message_id), text(child_id), text(requester_id)],
-        ).await? == 1)
+        ).await? > 0)
     }
 
     /// Returns a grant spent by a reply that was never enqueued.
@@ -3837,6 +3840,11 @@ impl SessionStore {
             "UPDATE session_message_reply_grants SET reply_message_id = NULL WHERE child_id = ? AND reply_message_id = ?",
             vec![text(child_id), text(reply_message_id)],
         ).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn expire_session_message_replies(&self, child_id: &str) -> anyhow::Result<()> {
+        self.db.execute("UPDATE session_message_reply_grants SET reply_message_id = 'completed' WHERE child_id = ? AND reply_message_id IS NULL", vec![text(child_id)]).await?;
         Ok(())
     }
 
@@ -6143,8 +6151,8 @@ impl SessionStore {
         let count = self
             .db
             .fetch_scalar_i64(
-                "SELECT COUNT(*) FROM prompt_queue WHERE session_id = ? AND delivery != 'continue'",
-                vec![text(session_id)],
+                &format!("SELECT COUNT(*) FROM prompt_queue WHERE session_id = ? AND delivery != 'continue' AND {NOT_PEER_NOTE}"),
+                vec![text(session_id), text(crate::session_messaging::SYSTEM)],
             )
             .await?;
         Ok(count.max(0) as usize)
@@ -6157,8 +6165,8 @@ impl SessionStore {
         let Some(row) = self
             .db
             .fetch_optional(
-                "SELECT id, request_json FROM prompt_queue WHERE session_id = ? AND kind = 'prompt' AND delivery != 'continue' ORDER BY position ASC, created ASC LIMIT 1",
-                vec![text(session_id)],
+                &format!("SELECT id, request_json FROM prompt_queue WHERE session_id = ? AND kind = 'prompt' AND delivery != 'continue' AND {NOT_PEER_NOTE} ORDER BY position ASC, created ASC, id ASC LIMIT 1"),
+                vec![text(session_id), text(crate::session_messaging::SYSTEM)],
             )
             .await?
         else {
@@ -6258,8 +6266,8 @@ impl SessionStore {
         let affected = self
             .db
             .execute(
-                "DELETE FROM prompt_queue WHERE session_id = ? AND delivery != 'continue'",
-                vec![text(session_id)],
+                &format!("DELETE FROM prompt_queue WHERE session_id = ? AND delivery != 'continue' AND {NOT_PEER_NOTE}"),
+                vec![text(session_id), text(crate::session_messaging::SYSTEM)],
             )
             .await?;
         Ok(affected as usize)

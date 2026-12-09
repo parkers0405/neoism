@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::anyhow;
 #[cfg(test)]
@@ -20,6 +21,30 @@ pub(crate) struct McpAuthStore {
 }
 
 impl McpAuthStore {
+    /// Facades are recreated per request, so refresh coordination must outlive them.
+    /// Scope and endpoint remain part of the key to preserve tenant isolation.
+    pub(crate) async fn token_guard(
+        &self,
+        name: &str,
+        server_url: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        type Locks = BTreeMap<(CredentialScope, McpConnectionRef), Weak<tokio::sync::Mutex<()>>>;
+        static LOCKS: OnceLock<Mutex<Locks>> = OnceLock::new();
+        let lock = {
+            let mut locks = LOCKS.get_or_init(Mutex::default).lock().expect("MCP token locks poisoned");
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            let key = (self.scope.clone(), Self::connection(name, server_url));
+            if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(key, Arc::downgrade(&lock));
+                lock
+            }
+        };
+        lock.lock_owned().await
+    }
+
     pub(crate) fn for_session(
         services: &neoism_agent_service_api::AgentServices,
         session: &neoism_agent_core::SessionInfo,
@@ -104,6 +129,7 @@ impl McpAuthStore {
         name: &str,
         server_url: &str,
     ) -> anyhow::Result<bool> {
+        let _guard = self.token_guard(name, server_url).await;
         Ok(self
             .store
             .delete(&self.scope, &Self::connection(name, server_url))

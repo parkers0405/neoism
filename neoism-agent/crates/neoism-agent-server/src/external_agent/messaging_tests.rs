@@ -52,11 +52,12 @@ fn input_allowlist_blocks_configure_owner_ids_and_oversized_fields() {
     assert!(input(&json!({"action":"send","message":" "})).is_err());
     assert!(input(&json!({"action":"send","message":"hi","idempotency_key":"k".repeat(MAX_KEY_BYTES + 1)})).is_err());
     assert!(input(&json!({"action":"send","message":"hi","wake":"yes"})).is_err());
+    assert!(input(&json!({"action":"send","message":"hi","request_reply":"yes"})).is_err());
     assert!(input(&json!({"action":"read","limit":51})).is_err());
     assert!(input(&json!({"action":"read","after":7})).is_err());
     assert_eq!(
-        input(&json!({"action":"send","message":"hi","target":"ses_1","wake":false,"idempotency_key":"k"})).unwrap(),
-        json!({"action":"send","message":"hi","target":"ses_1","wake":false,"idempotency_key":"k"})
+        input(&json!({"action":"send","message":"hi","target":"ses_1","wake":false,"request_reply":true,"idempotency_key":"k"})).unwrap(),
+        json!({"action":"send","message":"hi","target":"ses_1","wake":false,"request_reply":true,"idempotency_key":"k"})
     );
     assert_eq!(input(&json!({"action":"read","after":"msg_1","limit":5})).unwrap(), json!({"action":"read","after":"msg_1","limit":5}));
     assert_eq!(input(&json!({"action":"list"})).unwrap(), json!({"action":"list"}));

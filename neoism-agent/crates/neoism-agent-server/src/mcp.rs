@@ -29,8 +29,8 @@ pub(crate) use mcp_oauth::{
     authenticate_status_with_config,
 };
 use mcp_oauth::{
-    refresh_oauth_tokens, remote_auth_status_async, usable_oauth_config,
-    valid_tokens_for_url,
+    remote_auth_status_async, usable_oauth_config,
+    usable_tokens_for_url,
 };
 pub(crate) use mcp_runtime::McpRuntimeManager;
 pub(crate) use mcp_transport::credential_free::{DetachedBinding, DetachedRemote, ProviderPin};
@@ -326,7 +326,7 @@ async fn status_for_entry_with_directory(
             if usable_oauth_config(oauth).is_none() {
                 return McpStatus::Disconnected;
             }
-            match valid_tokens_for_url(name, url, auth_store).await {
+            match usable_tokens_for_url(name, url, auth_store).await {
                 Ok(Some(true)) => McpStatus::Disconnected,
                 Ok(Some(false)) | Ok(None) => McpStatus::NeedsAuth,
                 Err(error) => McpStatus::Failed {
@@ -485,45 +485,31 @@ async fn connect_config_inner(
             match auth_status {
                 McpStatus::Connected => {
                     let headers = expand_env_map(headers.as_ref());
-                    match runtime
+                    let result = runtime
                         .connect_remote(
                             directory,
                             name,
                             url,
                             headers.as_ref(),
                             auth_store,
+                            usable_oauth_config(oauth),
                             duration_from_config(*timeout),
                             state.clone(),
                         )
-                        .await
-                    {
+                        .await;
+                    match result {
                         Ok(status) => Ok(status),
                         Err(error) => {
-                            let status = if usable_oauth_config(oauth).is_some()
-                                && looks_like_http_auth_error(&error)
-                            {
-                                let cleared = auth_store
-                                    .clear_tokens(name, url)
-                                    .await
-                                    .unwrap_or(false);
-                                tracing::warn!(
-                                    mcp = name,
-                                    url,
-                                    cleared,
-                                    error = ?error,
-                                    "remote MCP rejected stored credentials; credentials invalidated"
-                                );
+                            tracing::warn!(
+                                mcp = name,
+                                url,
+                                error = ?error,
+                                "remote MCP connection failed"
+                            );
+                            let status = if error.downcast_ref::<mcp_transport::OAuthRequired>().is_some() {
                                 McpStatus::NeedsAuth
                             } else {
-                                tracing::warn!(
-                                    mcp = name,
-                                    url,
-                                    error = ?error,
-                                    "remote MCP connection failed"
-                                );
-                                McpStatus::Failed {
-                                    error: format!("{error:#}"),
-                                }
+                                McpStatus::Failed { error: format!("{error:#}") }
                             };
                             runtime.connect_remote_status(
                                 directory,
@@ -950,26 +936,12 @@ pub(crate) async fn call_tool_in_session(
             ensure_connected_with_snapshot(directory, client, auth_store, state.clone(), snapshot).await?;
             return runtime.call_tool(directory, client, tool, retry_arguments).await;
         }
-        if refresh_remote_credentials_after_auth_error(
-            client,
-            auth_store,
-            error,
-            &config.mcp,
-        )
-        .await?
-        {
-            let _ = runtime.disconnect(directory, client).await;
-            ensure_connected_with_snapshot(
-                directory,
-                client,
-                auth_store,
-                state.clone(),
-                snapshot,
-            )
-            .await?;
-            return runtime
-                .call_tool(directory, client, tool, retry_arguments)
-                .await;
+        if error.downcast_ref::<mcp_transport::OAuthRequired>().is_some() {
+            runtime.disconnect(directory, client).await?;
+            if let Some(McpConfig::Remote { url, .. }) = config.mcp.get(client) {
+                runtime.connect_remote_status(directory, client, url, McpStatus::NeedsAuth);
+                publish_catalog_changed(&state, directory, client);
+            }
         }
     }
     result
@@ -1068,45 +1040,6 @@ pub(crate) async fn reconcile_configured_servers(
     if let Ok(runtime) = snapshot.mcp() {
         runtime.disconnect_except(directory, &configured).await;
     }
-}
-
-async fn refresh_remote_credentials_after_auth_error(
-    name: &str,
-    auth_store: &McpAuthStore,
-    error: &anyhow::Error,
-    config: &BTreeMap<String, McpConfig>,
-) -> anyhow::Result<bool> {
-    if !looks_like_http_auth_error(error) {
-        return Ok(false);
-    }
-    let Some(McpConfig::Remote { url, oauth, .. }) = config.get(name) else {
-        return Ok(false);
-    };
-    let Some(oauth) = usable_oauth_config(oauth) else {
-        return Ok(false);
-    };
-    let refreshed = refresh_oauth_tokens(name, url, oauth, auth_store).await?;
-    if !refreshed {
-        let _ = auth_store.clear_tokens(name, url).await;
-    }
-    tracing::info!(
-        mcp = name,
-        url,
-        refreshed,
-        error = %error,
-        "remote MCP tool call rejected its access token; attempted OAuth refresh"
-    );
-    Ok(refreshed)
-}
-
-fn looks_like_http_auth_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        let message = cause.to_string();
-        message.contains(" 401 ")
-            || message.contains(" 403 ")
-            || message.contains("401 Unauthorized")
-            || message.contains("403 Forbidden")
-    })
 }
 
 pub(crate) fn is_enabled(config: &McpConfig) -> bool {

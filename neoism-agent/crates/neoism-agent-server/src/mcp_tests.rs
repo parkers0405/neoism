@@ -18,6 +18,9 @@ use crate::mcp_auth::McpAuthTokens;
 use super::mcp_runtime::MCP_PROTOCOL_VERSION;
 use super::*;
 
+#[path = "mcp_refresh_tests.rs"]
+mod refresh_tests;
+
 #[test]
 fn service_brand_uses_exact_aliases_and_hostname_boundaries() {
     let remote = |url: &str| serde_json::from_value::<McpConfig>(json!({"type":"remote", "url":url})).unwrap();

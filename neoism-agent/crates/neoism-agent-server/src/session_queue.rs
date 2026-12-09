@@ -361,7 +361,10 @@ async fn session_queue_info(state: &AppState, session_id: &str) -> SessionQueueI
             let is_primary = primary_message_id.as_deref().is_some_and(|primary| {
                 request.message_id.as_ref().is_some_and(|id| id.as_str() == primary)
             });
-            (delivery != "continue" && !is_primary && !(starting && index == 0))
+            (delivery != "continue"
+                && !is_internal_peer_note(&request)
+                && !is_primary
+                && !(starting && index == 0))
                 .then_some(request)
         })
         .collect::<Vec<_>>();
@@ -393,6 +396,16 @@ async fn session_queue_info(state: &AppState, session_id: &str) -> SessionQueueI
         preview,
         items,
     }
+}
+
+/// Inter-session notes are durable steering input, not human queued prompts.
+/// They still drain normally but never appear in visible queue projections.
+pub(crate) fn is_internal_peer_note(request: &PromptRequest) -> bool {
+    request.system.as_deref() == Some(crate::session_messaging::SYSTEM)
+        || request
+            .message_id
+            .as_ref()
+            .is_some_and(|id| id.as_str().starts_with("msg_peer_"))
 }
 
 fn queued_prompt_item(index: usize, request: PromptRequest) -> SessionQueueItem {
@@ -497,7 +510,8 @@ pub(crate) async fn queued_prompt_preview(
         .ok()
         .and_then(|queue| {
             queue.into_iter().find_map(|(request, delivery)| {
-                (delivery != "continue").then_some(request)
+                (delivery != "continue" && !is_internal_peer_note(&request))
+                    .then_some(request)
             })
         })
         .as_ref()

@@ -107,16 +107,6 @@ pub(crate) async fn execute_external_task_with_options(
             child.id
         ));
     }
-    if continuing {
-        // An explicit follow-up is a parent request: allow one reply.
-        crate::session_messaging::grant_reply(
-            state,
-            child.id.as_str(),
-            parent.id.as_str(),
-            Id::ascending(IdKind::Message).as_str(),
-        )
-        .await?;
-    }
 
     if let Some(choices) = external_options {
         if runtime.is_legacy_session(&child) && !runtime.acp_only() {

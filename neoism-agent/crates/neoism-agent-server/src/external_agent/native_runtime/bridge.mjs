@@ -17,11 +17,12 @@ const MAX_ID_CHARS = 256;
 const MAX_IN_FLIGHT = 4;
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
-export const TOOL_DESCRIPTION = 'Exchange short messages with related Neoism sessions (your parent by default). ' +
+export const TOOL_DESCRIPTION = 'Exchange short messages with related Neoism sessions. ' +
   'action "send": deliver `message` (max 4000 bytes) to `target` session ID (defaults to your parent); `wake` true starts the recipient\'s turn; ' +
   'reuse an `idempotency_key` when retrying the same send. ' +
-  'As a child, send to your parent only to answer an outstanding parent request (each parent message or task follow-up allows one reply); ' +
-  'never send unsolicited routine progress, and put results in your final task output. ' +
+  'Child-to-parent/ancestor sends are temporarily disabled, even when requested. Do not ask for approval, send progress, retry, or wait for parent replies through this channel. ' +
+  'Continue within your assigned scope; report results and unresolved blockers in final task output. ' +
+  'Parents may send instructions to children without request_reply; parent-to-parent cross-chat messaging remains available. Use an explicit target. ' +
   'action "read": check your inbox for messages sent to you; pass the last seen message_id as `after` to get only newer ones. ' +
   'Read at relevant checkpoints (before starting a major step, before finishing, or when told a reply is coming) rather than polling repeatedly. ' +
   'action "list": sessions you can message. Messaging may be disabled by the user.';
@@ -32,6 +33,7 @@ export const TOOL_SCHEMA = Object.freeze({
     target: { type: 'string', maxLength: MAX_ID_CHARS, description: 'send: recipient session ID; defaults to the parent session' },
     message: { type: 'string', description: 'send: message text, at most 4000 UTF-8 bytes' },
     wake: { type: 'boolean', description: 'send: wake the recipient (default false)' },
+    request_reply: { type: 'boolean', description: 'Temporarily disabled. Leave false or omit; receive child results through normal task completion.' },
     idempotency_key: { type: 'string', description: 'send: optional 1-128 byte key; repeat it when retrying the same message' },
     after: { type: 'string', maxLength: MAX_ID_CHARS, description: 'read: only messages after this message_id' },
     limit: { type: 'integer', minimum: 1, maximum: 50, description: 'read/list: maximum rows' },
@@ -53,7 +55,7 @@ export const BASIC_TOOL_SCHEMA = Object.freeze({
 const fail = (message, code = -32602) => Object.assign(new Error(message), { code });
 const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const bytes = text => Buffer.byteLength(text, 'utf8');
-const FIELDS = { send: ['action', 'target', 'message', 'wake', 'idempotency_key'], read: ['action', 'after', 'limit'], list: ['action', 'limit'] };
+const FIELDS = { send: ['action', 'target', 'message', 'wake', 'request_reply', 'idempotency_key'], read: ['action', 'after', 'limit'], list: ['action', 'limit'] };
 const present = value => value !== undefined && value !== null;
 
 function identifier(value, name) {
@@ -84,6 +86,10 @@ export function sanitizeInput(input) {
   if (present(input.wake)) {
     if (typeof input.wake !== 'boolean') throw fail('session_message wake must be a boolean');
     output.wake = input.wake;
+  }
+  if (present(input.request_reply)) {
+    if (typeof input.request_reply !== 'boolean') throw fail('session_message request_reply must be a boolean');
+    output.request_reply = input.request_reply;
   }
   if (present(input.idempotency_key)) {
     const key = input.idempotency_key;

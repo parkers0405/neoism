@@ -5,7 +5,7 @@
 
 use super::effects::{self, Op};
 use super::logos;
-use super::model_rail::{self, Tab};
+use super::model_rail;
 use super::picker::{Icon, Kind, MAX_ROWS, Picker, Status};
 use crate::app::App;
 use crate::ui::ChildIf;
@@ -133,7 +133,6 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
     if picker.kind == Kind::Model && picker.activity.is_none() { return model_card(app, picker, anchored, safe_area); }
     if matches!(picker.kind, Kind::AgentConnections | Kind::SubagentModels) { return super::agent_connections::view(app, picker, anchored, safe_area); }
     let rail_w = if show_rail { model_rail::width(s) } else { 0.0 };
-    let panel_w = if show_rail { model_rail::panel_width(app, card_w, s) } else { card_w };
     let cw = (card_w - rail_w).max(1.0);
     // As many rows as fit between the agent pane's top (8 pt under its tab row, never over the
     // chrome) and 6 pt above the composer.
@@ -147,7 +146,7 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
 
     // The window's own background, set off by its border and shadow.
     let panel = rgb(p.bg);
-    let mut card = el().key("prompt-picker").w(panel_w).h(height).fill(panel).radius(RADIUS * s).border(1.0, rgb(p.fg).alpha(0.1))
+    let mut card = el().key("prompt-picker").w(card_w).h(height).fill(panel).radius(RADIUS * s).border(1.0, rgb(p.fg).alpha(0.1))
         .shadow(8.0 * s, 28.0 * s, Color::BLACK.alpha(0.45))
         // The menu grows up out of the composer when it first appears, and shrinks back.
         .transition(composer_transition(s))
@@ -302,7 +301,7 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
         }
     }
 
-    if show_rail { card = model_rail::attach(app, card, Tab::Connect, cw, height); }
+    card = card.child_if(show_rail, || model_rail::view(app, true, height).absolute(cw, 0.0));
     let scrim = el().key("prompt-picker-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .transition(rune::Transition::none())
         .fill(if modal { Color::BLACK.alpha(0.4) } else { Color::TRANSPARENT })
@@ -526,7 +525,7 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
     let side = side.child(rune::col().key("model-thinking-scroll").w_full().grow(1.0).min_h(0.0)
         .scroll(rune::ScrollSpec { stick_bottom: false }).child(options));
 
-    let card = rune::row().key("prompt-picker").w(model_rail::panel_width(app, card_w, s)).h(height).fill(rgb(p.bg)).radius(RADIUS * s).border(1.0, rgb(p.fg).alpha(0.1))
+    let card = rune::row().key("prompt-picker").w(card_w).h(height).fill(rgb(p.bg)).radius(RADIUS * s).border(1.0, rgb(p.fg).alpha(0.1))
         .shadow(8.0 * s, 28.0 * s, Color::BLACK.alpha(0.45)).transition(composer_transition(s)).clip_rounded(RADIUS * s)
         .on_press(|_: &mut App| {})
         // The native viewports handle gestures before they reach the card. Block gestures
@@ -536,8 +535,8 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
         .child(rune::col().w(cw).h(height)
             .child(rune::row().w(cw).h(body_h).child(strip).child(rune::col().w(list_w).h(body_h).child(search).child(list))
                 .child_if(!app.chat_first, || side))
-            .children(footer));
-    let card = model_rail::attach(app, card, Tab::Model, cw, height);
+            .children(footer))
+        .child(model_rail::view(app, false, height));
     if app.chat_first { return chat_picker_layer().child(chat_picker_scrim(app, modal)).child(card.absolute(cx, y)); }
     let scrim = el().key("prompt-picker-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(if modal { Color::BLACK.alpha(0.4) } else { Color::TRANSPARENT })

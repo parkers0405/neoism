@@ -132,7 +132,6 @@ impl App {
     }
 
     pub(super) fn reset_subagent_setup_return(&mut self) { self.composer.subagent_models.returning = false; }
-    pub(super) fn connecting_from_subagent_models(&self) -> bool { self.composer.subagent_models.returning }
 
     pub(crate) fn fixture_subagent_models(&mut self) {
         self.open_subagent_models(None);

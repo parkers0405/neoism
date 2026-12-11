@@ -73,7 +73,11 @@ pub(crate) async fn terminate_child(
 ) {
     terminate_process_group(child_id);
     tokio::time::sleep(Duration::from_millis(100)).await;
+    // On Unix, the group can still contain live descendants after its leader exits.
+    #[cfg(unix)]
+    kill_process_group(child_id);
     if child.try_wait().ok().flatten().is_none() {
+        #[cfg(not(unix))]
         kill_process_group(child_id);
         let _ = child.start_kill();
     }

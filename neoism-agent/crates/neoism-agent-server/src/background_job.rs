@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::Context;
 use axum::extract::{Path as AxumPath, State};
 use axum::Json;
+use futures::future::{FusedFuture, FutureExt};
 use neoism_agent_core::{
     create, event_type, EventPayload, Id, IdDirection, IdKind, PermissionRule,
     PromptPart, PromptRequest,
@@ -194,6 +195,7 @@ struct JobFinish {
     error: Option<String>,
 }
 
+#[derive(Default)]
 struct LimitedOutput {
     bytes: Vec<u8>,
     truncated: bool,
@@ -490,37 +492,48 @@ async fn wait_for_background_job(
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> JobFinish {
     let child_id = child.id();
-    let stdout_task =
-        read_limited_child_output(child.stdout.take(), job.output_limit_bytes);
-    let stderr_task =
-        read_limited_child_output(child.stderr.take(), job.output_limit_bytes);
-    let timeout = tokio::time::sleep(Duration::from_millis(job.timeout_ms));
-    tokio::pin!(timeout);
-
     let mut timed_out = false;
     let mut cancelled = false;
-    let wait_result: anyhow::Result<ExitStatus> = tokio::select! {
-        biased;
-        _ = &mut cancel_rx => {
-            cancelled = true;
+    let mut stdout = LimitedOutput::default();
+    let mut stderr = LimitedOutput::default();
+    let wait_result = {
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let output = async {
+            tokio::join!(
+                read_limited_child_output(stdout_pipe, job.output_limit_bytes, &mut stdout),
+                read_limited_child_output(stderr_pipe, job.output_limit_bytes, &mut stderr),
+            );
+        }
+        .fuse();
+        tokio::pin!(output);
+
+        // A descendant can keep the pipes open after the shell exits.
+        let result = tokio::select! {
+            biased;
+            _ = &mut cancel_rx => {
+                cancelled = true;
+                Err(anyhow::anyhow!("background task cancelled"))
+            }
+            result = async {
+                let (status, ()) = tokio::join!(child.wait(), &mut output);
+                status.with_context(|| format!("failed to wait for shell {}", job.shell))
+            } => result,
+            _ = tokio::time::sleep(Duration::from_millis(job.timeout_ms)) => {
+                timed_out = true;
+                Err(anyhow::anyhow!("background task timed out after {}ms", job.timeout_ms))
+            }
+        };
+        if cancelled || timed_out {
             process::terminate_child(child, child_id).await;
-            Err(anyhow::anyhow!("background task cancelled"))
+            // Preserve captured output without waiting forever for an escaped pipe holder.
+            if !output.is_terminated() {
+                let _ = tokio::time::timeout(Duration::from_millis(250), &mut output).await;
+            }
         }
-        status = child.wait() => {
-            status.with_context(|| format!("failed to wait for shell {}", job.shell))
-        }
-        _ = &mut timeout => {
-            timed_out = true;
-            process::terminate_child(child, child_id).await;
-            Err(anyhow::anyhow!(
-                "background task timed out after {}ms",
-                job.timeout_ms
-            ))
-        }
+        result
     };
 
-    let stdout = join_limited_output(stdout_task).await;
-    let stderr = join_limited_output(stderr_task).await;
     let output_truncated = stdout.truncated || stderr.truncated;
     let mut error = None;
     let mut exit_code = None;
@@ -980,53 +993,30 @@ fn render_job_output(stdout: Vec<u8>, stderr: Vec<u8>) -> String {
     }
 }
 
-fn read_limited_child_output<T>(
+async fn read_limited_child_output<T>(
     pipe: Option<T>,
     limit: usize,
-) -> tokio::task::JoinHandle<anyhow::Result<LimitedOutput>>
-where
-    T: tokio::io::AsyncRead + Unpin + Send + 'static,
+    output: &mut LimitedOutput,
+) where
+    T: tokio::io::AsyncRead + Unpin,
 {
-    tokio::spawn(async move {
-        let mut bytes = Vec::new();
-        let mut truncated = false;
-        let Some(mut pipe) = pipe else {
-            return Ok(LimitedOutput { bytes, truncated });
-        };
-        let mut buffer = [0_u8; 8192];
-        loop {
-            let count = pipe.read(&mut buffer).await?;
-            if count == 0 {
+    let Some(mut pipe) = pipe else {
+        return;
+    };
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let count = match pipe.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) => {
+                output.bytes = format!("failed to read process output: {error}").into_bytes();
+                output.truncated = false;
                 break;
             }
-            let remaining = limit.saturating_sub(bytes.len());
-            if remaining == 0 {
-                truncated = true;
-                continue;
-            }
-            let keep = remaining.min(count);
-            bytes.extend_from_slice(&buffer[..keep]);
-            if keep < count {
-                truncated = true;
-            }
-        }
-        Ok(LimitedOutput { bytes, truncated })
-    })
-}
-
-async fn join_limited_output(
-    task: tokio::task::JoinHandle<anyhow::Result<LimitedOutput>>,
-) -> LimitedOutput {
-    match task.await {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => LimitedOutput {
-            bytes: format!("failed to read process output: {error}").into_bytes(),
-            truncated: false,
-        },
-        Err(error) => LimitedOutput {
-            bytes: format!("failed to join process output reader: {error}").into_bytes(),
-            truncated: false,
-        },
+        };
+        let keep = count.min(limit.saturating_sub(output.bytes.len()));
+        output.bytes.extend_from_slice(&buffer[..keep]);
+        output.truncated |= keep < count;
     }
 }
 
@@ -1068,6 +1058,100 @@ mod tests {
             always_patterns: vec!["cargo *".to_string()],
             external_dirs: Vec::new(),
         }
+    }
+
+    #[cfg(unix)]
+    async fn run_descendant_cleanup_case(cancel: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", r#"
+                trap 'exit 0' TERM
+                sh -c 'trap "" TERM; echo descendant-ready; echo $$ > "$READY"; sleep 30' &
+                if [ "$CANCEL" = yes ]; then wait; fi
+            "#])
+            .env("READY", &ready)
+            .env("CANCEL", if cancel { "yes" } else { "no" })
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        process::set_new_process_group(&mut command);
+        let mut child = command.spawn().unwrap();
+        let group = child.id();
+        struct Cleanup(Option<u32>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if self.0.is_some() {
+                    process::kill_process_group(self.0);
+                }
+            }
+        }
+        let mut cleanup = Cleanup(group);
+        let pid = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&ready) {
+                    if let Ok(pid) = pid.trim().parse::<u32>() {
+                        break pid.to_string();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("descendant did not start");
+
+        let (tx, rx) = oneshot::channel();
+        let mut job = test_job(BackgroundJobStatus::Running, "");
+        job.timeout_ms = 200;
+        if cancel {
+            tx.send(()).unwrap();
+        }
+        let finish = tokio::time::timeout(
+            Duration::from_secs(3),
+            wait_for_background_job(&mut child, &job, rx),
+        )
+        .await
+        .expect("job hung waiting for inherited output pipes");
+        assert_eq!(
+            finish.status,
+            if cancel {
+                BackgroundJobStatus::Cancelled
+            } else {
+                BackgroundJobStatus::TimedOut
+            }
+        );
+        assert!(finish.output.contains("descendant-ready"));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                // A killed orphan may still be visible as a zombie while awaiting reaping.
+                let status = std::process::Command::new("ps")
+                    .args(["-o", "stat=", "-p", &pid])
+                    .output()
+                    .unwrap();
+                let state = String::from_utf8_lossy(&status.stdout);
+                if state.trim().is_empty() || state.trim_start().starts_with('Z') {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("TERM-ignoring descendant survived cleanup");
+        cleanup.0 = None;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_kills_descendant_when_shell_exits_on_term() {
+        run_descendant_cleanup_case(true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_descendant_holding_pipes_after_shell_exits() {
+        run_descendant_cleanup_case(false).await;
     }
 
     #[tokio::test]

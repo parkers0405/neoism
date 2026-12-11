@@ -288,8 +288,9 @@ fn agent_connections_skips_install_and_sign_in_for_an_existing_login() {
 }
 
 #[test]
-fn model_section_tabs_open_both_connection_flows_without_changing_chat_model() {
+fn chat_model_tabs_open_provider_setup_and_return_to_models() {
     let mut app = App::new();
+    app.chat_first = true;
     app.window = [900.0, 674.0];
     let tab = app.active_tab().id;
     app.rects.insert(format!("composer-card:{tab}"), [100.0, 600.0, 700.0, 60.0]);
@@ -304,17 +305,10 @@ fn model_section_tabs_open_both_connection_flows_without_changing_chat_model() {
         rt.pointer_up(x, y);
         settle(rt);
     };
-    click(&mut rt, "model-section:subagent");
-    assert_eq!(rt.state.composer.picker.as_ref().unwrap().kind, Kind::SubagentModels);
-    click(&mut rt, "model-section:connect");
-    assert_eq!(rt.state.composer.picker.as_ref().unwrap().kind, Kind::AgentConnections);
-    assert!(rt.state.composer.card_modal);
-    click(&mut rt, "connect-agent-close");
-    assert_eq!(rt.state.composer.picker.as_ref().unwrap().kind, Kind::SubagentModels);
-    click(&mut rt, "model-section:model");
-    assert_eq!(rt.state.composer.picker.as_ref().unwrap().kind, Kind::Model);
+    assert!(rt.find("model-section:subagent").is_none());
     click(&mut rt, "model-section:connect");
     assert_eq!(rt.state.composer.picker.as_ref().unwrap().kind, Kind::Connect);
+    assert!(rt.find("connect-agent-close").is_none());
     assert!(rt.state.composer.card_modal);
     click(&mut rt, "model-section:model");
     assert_eq!(rt.state.composer.picker.as_ref().unwrap().kind, Kind::Model);

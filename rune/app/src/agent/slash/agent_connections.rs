@@ -195,32 +195,26 @@ fn step(app: &App, number: &str, label: &str, done: bool, enabled: bool, action:
 }
 
 pub(super) fn view(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_right, safe_bottom, safe_left]: [f32; 4]) -> El {
-    use super::model_rail::{self, Tab};
     let (p, s) = (app.pal, app.ty.scale());
     let modal = app.composer.card_modal;
     let subagents = picker.kind == Kind::SubagentModels;
-    let show_rail = subagents || app.connecting_from_subagent_models();
-    let [cx, cy, cw, _] = if show_rail { model_rail::chat_anchor(app, composer, safe_left, safe_right) } else { composer };
+    let [cx, cy, cw, _] = composer;
     let top = app.rects.get(&format!("agent-area:{}", app.active_tab().id)).map_or(safe_top, |r| r[1].max(safe_top)) + 8.0 * s;
     let gap = 6.0 * s;
-    let (x, y, card_w, height) = if modal {
+    let (x, y, width, height) = if modal {
         let usable_w = app.window[0] - safe_left - safe_right;
         let usable_h = app.window[1] - safe_top - safe_bottom;
-        let width = ((if show_rail { 820.0 } else { 760.0 }) * s).min((usable_w - 48.0).max(1.0));
+        let width = (760.0 * s).min((usable_w - 48.0).max(1.0));
         let height = (412.0 * s).min((usable_h - 48.0).max(1.0));
         (safe_left + (usable_w - width) * 0.5, safe_top + (usable_h - height) * 0.5, width, height)
     } else {
         let usable_bottom = app.window[1] - safe_bottom - 12.0;
-        let anchored = (cy - gap).min(usable_bottom);
-        let bottom = if show_rail && app.chat_first && anchored - top < 210.0 * s { usable_bottom } else { anchored };
+        let bottom = (cy - gap).min(usable_bottom);
         let space = bottom - top;
         if space < 48.0 * s { return el(); }
         let height = (320.0 * s).min(space);
         (cx, bottom - height, cw, height)
     };
-    let tab_w = if show_rail { model_rail::width(s) } else { 0.0 };
-    let panel_w = if show_rail { model_rail::panel_width(app, card_w, s) } else { card_w };
-    let width = (card_w - tab_w).max(1.0);
     let side = if subagents { super::subagent_models::RAIL_WIDTH * s } else { (214.0 * s).min(width * 0.41) };
     let header = (if subagents { 36.0 } else { 48.0 }) * s;
     let body = (height - header).max(1.0);
@@ -237,6 +231,10 @@ pub(super) fn view(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, sa
         .border_sides([0.0, 0.0, 1.0, 0.0], rgb(p.fg).alpha(0.1))
         .child(text(if subagents { "Subagents" } else { "Connect an agent" })
             .font(sans(15.0 * s, 600.0)).color(rgb(p.fg)).grow(1.0))
+        .child_if(subagents, || el().key("subagent-connect").role("button").label("Connect an agent")
+            .help("Connect an agent").w(24.0 * s).h(24.0 * s).center().radius(6.0 * s).hover(rgb(p.fg).alpha(0.1))
+            .child(text("+").font(sans(17.0 * s, 600.0)).color(rgb(p.dim)))
+            .on_press(|a: &mut App| a.connect_from_subagent_models(None)))
         .child(el().key("connect-agent-expand").w(24.0 * s).h(24.0 * s).center().radius(6.0 * s).hover(rgb(p.fg).alpha(0.1))
             .child(text(if modal { "\u{f0615}" } else { "\u{f0616}" }).font(rune::tok::TextStyle::new(14.0 * s, 400.0).family(NERD)).color(rgb(p.dim)))
             .on_press_tx(App::toggle_picker_modal))
@@ -322,13 +320,12 @@ pub(super) fn view(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, sa
             .child(step(app, "2", "Sign in", signed_in, !blocked, sign_in));
     }
 
-    let card = rune::row().key("prompt-picker").w(panel_w).h(height).fill(rgb(p.bg)).radius(12.0 * s)
+    let card = rune::row().key("prompt-picker").w(width).h(height).fill(rgb(p.bg)).radius(12.0 * s)
         .border(1.0, rgb(p.fg).alpha(0.12)).shadow(8.0 * s, 28.0 * s, Color::BLACK.alpha(0.45)).clip_rounded(12.0 * s)
         .transition(rune::Transition::scale(0.94).combined(rune::Transition::offset(0.0, 14.0 * s)))
         .on_press(|_: &mut App| {})
         .child(rune::col().w(width).h(height).child(title).child(rune::row().w_full().h(body).child(rail).child(details)
             .child_if(subagents, || super::subagent_models::reasoning(app, picker.selected_row().map_or("neoism", |row| row.value.as_str()), reasoning_w, body))));
-    let card = if show_rail { model_rail::attach(app, card, if subagents { Tab::Subagent } else { Tab::Connect }, width, height) } else { card };
     el().key("prompt-picker-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .child(el().key("prompt-picker-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(if modal { Color::BLACK.alpha(0.4) } else { Color::TRANSPARENT })
             .on_press(|a: &mut App| a.dismiss_prompt_picker()))

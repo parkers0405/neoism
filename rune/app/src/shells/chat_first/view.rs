@@ -101,7 +101,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(has_title, || text(app.tab_title(app.active_tab())).key("mobile-chat-title")
             .max_w(f32::INFINITY).font(app.ty.sans(15.0, 600.0)).color(rgb(header_colors.fg)).truncate())
         .child_if(show_link, || text(link).font(app.ty.sans(11.0, 550.0)).color(rgb(header_colors.dim)));
-    let sidebar_switch = (desktop_chrome && side_open) || (!desktop_chrome && app.paired_chat_device() && app.tree.paired_root.is_some());
+    let sidebar_switch = desktop_chrome && side_open;
     let switch_gap = 6.0;
     let switch_width = if sidebar_switch { HEADER_BUTTON + switch_gap } else { 0.0 };
     let show_new_chat = !side_open && !glass;

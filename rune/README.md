@@ -193,7 +193,7 @@ video so agents can read the motion without playing it. Extract any frame with
   `project-add-github`.
 - **Model picker**: typing on its first screen searches every model of every provider (grouped under the
   provider's name), not only the recents and providers listed (`Picker::search_all`).
-- **`/models` tabs**: the right edge switches between **Model**, **Sub agent**, and **Connect**. Only the selected tab projects beyond the picker. Connect opens provider accounts from Model and agent setup from Sub agent. Scenes: `model-menu`, `agent-subagent-models`, and `models` (chat-first).
+- **`/models` tabs**: **Models** and **Connect** stay inside the picker. Connect opens model provider setup, not agent setup. Use the `models` headless scene in the chat-first shell.
 - **Settings rows**: Vim mode sits on General; `appearance.mashup-pack` and `appearance.palette` are hidden
   (`settings::HIDDEN`). Backgrounds has a blur slider beside opacity; the window blurs the picture off the UI
   thread at a reduced size (`backgrounds::decode_blurred`) and shows it sharp until that is ready.

@@ -164,9 +164,6 @@ async fn run_inner(
     };
     if result.is_err() {
         process::terminate_child(&mut child, child_id).await;
-        // terminate_child may reap an already-exited parent before escalating.
-        // Its descendants can still ignore SIGTERM and keep the pipes open.
-        process::kill_process_group(child_id);
     }
     drop(cleanup);
     result

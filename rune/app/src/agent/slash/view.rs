@@ -5,6 +5,7 @@
 
 use super::effects::{self, Op};
 use super::logos;
+use super::model_rail::{self, Tab};
 use super::picker::{Icon, Kind, MAX_ROWS, Picker, Status};
 use crate::app::App;
 use crate::ui::ChildIf;
@@ -116,29 +117,37 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
     let can_modal = picker.kind != Kind::Slash && picker.mention.is_none();
     let modal = can_modal && app.composer.card_modal;
     let anchored = composer;
+    let show_rail = app.composer.connect_from_model && matches!(picker.kind, Kind::Connect | Kind::ConnectAccount |
+        Kind::ConnectAccountActions | Kind::ConnectAuth | Kind::ConnectSecret | Kind::ConnectLabel | Kind::ConnectConfirm);
+    let [safe_top, safe_right, safe_bottom, safe_left] = safe_area;
     let composer = if modal {
-        let w = (760.0 * s).min((app.window[0] - 48.0).max(1.0));
-        [(app.window[0] - w) / 2.0, (app.window[1] * 0.78).max(200.0), w, 0.0]
-    } else { composer };
-    let [cx, cy, cw, _] = composer;
+        let usable_w = app.window[0] - safe_left - safe_right;
+        let w = ((if show_rail { 820.0 } else { 760.0 }) * s).min((usable_w - 48.0).max(1.0));
+        [safe_left + (usable_w - w) / 2.0, (app.window[1] - safe_bottom).min((app.window[1] * 0.78).max(200.0)), w, 0.0]
+    } else if show_rail { model_rail::chat_anchor(app, composer, safe_left, safe_right) } else { composer };
+    let [cx, cy, card_w, _] = composer;
     if picker.kind == Kind::Usage { return super::usage::view(app, anchored); }
     if picker.kind == Kind::Tasks { return super::tasks::view(app, anchored); }
     if picker.kind == Kind::Context { return super::context::view(app, anchored); }
     if picker.kind == Kind::Goals { return super::goals::view(app, anchored); }
     if picker.kind == Kind::Model && picker.activity.is_none() { return model_card(app, picker, anchored, safe_area); }
-    if matches!(picker.kind, Kind::AgentConnections | Kind::SubagentModels) { return super::agent_connections::view(app, picker, anchored); }
+    if matches!(picker.kind, Kind::AgentConnections | Kind::SubagentModels) { return super::agent_connections::view(app, picker, anchored, safe_area); }
+    let rail_w = if show_rail { model_rail::width(s) } else { 0.0 };
+    let panel_w = if show_rail { model_rail::panel_width(app, card_w, s) } else { card_w };
+    let cw = (card_w - rail_w).max(1.0);
     // As many rows as fit between the agent pane's top (8 pt under its tab row, never over the
     // chrome) and 6 pt above the composer.
-    let top = if modal { 24.0 } else { app.rects.get(&format!("agent-area:{}", app.active_tab().id)).map_or(0.0, |r| r[1]) + 8.0 * s };
+    let top = if modal { safe_top + 24.0 } else { app.rects.get(&format!("agent-area:{}", app.active_tab().id)).map_or(safe_top, |r| r[1].max(safe_top)) + 8.0 * s };
+    let cy = if show_rail && app.chat_first && !modal && cy - top < 175.0 * s { app.window[1] - safe_bottom - 6.0 } else { cy };
     let fit = (((cy - top - 6.0 * s - TITLE_H * s) / (ROW_H * s)).floor().max(1.0) as usize).min(MAX_ROWS);
     picker.limit.set(fit);
     let Layout { header_h, activity, visible } = layout(picker, cw, s);
-    let height = header_h + visible as f32 * ROW_H * s;
-    let y = if modal { ((app.window[1] - height) / 2.0).max(top) } else { (cy - height - 6.0 * s).max(top) };
+    let height = (header_h + visible as f32 * ROW_H * s).max(if show_rail { (cy - top - 6.0 * s).clamp(92.0 * s, 170.0 * s) } else { 0.0 });
+    let y = if modal { ((app.window[1] + safe_top - safe_bottom - height) / 2.0).max(top) } else { (cy - height - 6.0 * s).max(top) };
 
     // The window's own background, set off by its border and shadow.
     let panel = rgb(p.bg);
-    let mut card = el().key("prompt-picker").w(cw).h(height).fill(panel).radius(RADIUS * s).border(1.0, rgb(p.fg).alpha(0.1))
+    let mut card = el().key("prompt-picker").w(panel_w).h(height).fill(panel).radius(RADIUS * s).border(1.0, rgb(p.fg).alpha(0.1))
         .shadow(8.0 * s, 28.0 * s, Color::BLACK.alpha(0.45))
         // The menu grows up out of the composer when it first appears, and shrinks back.
         .transition(composer_transition(s))
@@ -293,6 +302,7 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
         }
     }
 
+    if show_rail { card = model_rail::attach(app, card, Tab::Connect, cw, height); }
     let scrim = el().key("prompt-picker-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .transition(rune::Transition::none())
         .fill(if modal { Color::BLACK.alpha(0.4) } else { Color::TRANSPARENT })
@@ -329,9 +339,8 @@ fn tapped(a: &mut App) -> bool {
 /// A scrim swallows drags, so a pan over the dimmed window does not scroll what is under it.
 fn swallow_drag(_: &mut App, _: &mut rune::Drag, _: &mut Tx) {}
 
-/// The model card: providers down the left as their marks (an add button under them opens the
-/// connect flow), a Favourites tab above them, a search field over the shown provider's models
-/// (each with a star), and the thinking levels in a column on the right.
+/// Providers and favourites on the left, searchable models and reasoning in the middle, and
+/// section tabs on the right.
 fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_right, safe_bottom, safe_left]: [f32; 4]) -> El {
     const STRIP: f32 = super::subagent_models::RAIL_WIDTH;
     const SEARCH_H: f32 = 46.0;
@@ -340,11 +349,13 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
     // Opened out, the card is a modal in the middle of the window with room for more models.
     let modal = app.composer.card_modal;
     let footer_h = if app.chat_first { (66.0 * s).max(50.0) } else { 0.0 };
-    let [cx, cy, cw, _] = if modal {
+    let [cx, cy, card_w, _] = if modal {
         let width = app.window[0] - safe_left - safe_right;
         let w = (820.0 * s).min((width - 48.0).max(1.0));
         [safe_left + (width - w) / 2.0, app.window[1] - safe_bottom, w, 0.0]
-    } else { composer };
+    } else { model_rail::chat_anchor(app, composer, safe_left, safe_right) };
+    let rail_w = model_rail::width(s);
+    let cw = (card_w - rail_w).max(1.0);
     let top = if modal { safe_top + 24.0 } else { app.rects.get(&format!("agent-area:{}", app.active_tab().id)).map_or(safe_top, |r| r[1].max(safe_top)) + 8.0 * s };
     let usable_bottom = app.window[1] - safe_bottom - 12.0;
     let anchored_bottom = (cy - 6.0 * s).min(usable_bottom);
@@ -353,11 +364,11 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
         usable_bottom
     } else { anchored_bottom };
     let list_space = bottom - top - SEARCH_H * s - footer_h;
-    let fit = ((if app.chat_first { list_space - 8.0 * s } else { cy - top - 6.0 * s - SEARCH_H * s }) / (MODEL_H * s)).floor().max(2.0) as usize;
+    let fit = ((list_space - 8.0 * s) / (MODEL_H * s)).floor().max(2.0) as usize;
     let visible = fit.min(if modal { 11 } else { 7 });
     let list_h = visible as f32 * MODEL_H * s + 8.0 * s;
-    let list_h = if app.chat_first { list_h.min(list_space.max(0.0)) } else { list_h };
-    picker.limit.set(if app.chat_first { ((list_h - 8.0 * s) / (MODEL_H * s)).floor().max(1.0) as usize } else { visible });
+    let list_h = list_h.min(list_space.max(0.0));
+    picker.limit.set(((list_h - 8.0 * s) / (MODEL_H * s)).floor().max(1.0) as usize);
     let body_h = SEARCH_H * s + list_h;
     let height = body_h + footer_h;
     let favorites = app.favorite_models();
@@ -367,7 +378,7 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
         else { (cy - height - 6.0 * s).max(top) };
     let glyph = |g: &'static str, size: f32, color: u32| text(g).font(TextStyle::new(size * s, 400.0).family(NERD)).color(rgb(color));
 
-    // Providers: a mark each, the shown one filled with an accent bar; add at the foot.
+    // Providers: a mark each, the shown one filled with an accent bar.
     let searching = !picker.query.text.trim().is_empty();
     let shown = picker.provider.as_deref().filter(|_| !searching);
     let mut strip = rune::col().w_full().gap(4.0 * s).items_center();
@@ -394,8 +405,7 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
     let strip = rune::col().key("model-providers").w(STRIP * s).h(body_h).py(8.0 * s).gap(4.0 * s).items_center()
         .border_sides([0.0, 1.0, 0.0, 0.0], rgb(p.fg).alpha(0.08))
         .child(rune::col().key("model-provider-scroll").w_full().grow(1.0).min_h(0.0)
-            .scroll(rune::ScrollSpec { stick_bottom: false }).blur_after_touch_scroll().child(strip))
-        .child(super::subagent_models::rail_actions(app, false));
+            .scroll(rune::ScrollSpec { stick_bottom: false }).blur_after_touch_scroll().child(strip));
 
     let side_w = if app.chat_first { 0.0 } else { (SIDE * s).min(cw * 0.34) };
     let list_w = (cw - STRIP * s - side_w).max(1.0);
@@ -432,8 +442,8 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
                 |_: &App, index| format!("picker-row:{index}").into(),
                 move |a: &App, index| model_row(a, index, list_w, &favorites)));
     if picker.rows().is_empty() {
-        let note = if picker.loading { "Loading models\u{2026}" } else if starred { "No favourites yet. Star a model to keep it here." } else if app.composer.providers.is_empty() { "No providers yet. Use + to connect one." } else { "No models found" };
-        list = list.child(text(note).font(sans(13.0 * s, 400.0)).color(rgb(p.muted)).absolute(18.0 * s, 16.0 * s));
+        let note = if picker.loading { "Loading models\u{2026}" } else if starred { "No favourites yet. Star a model to keep it here." } else if app.composer.providers.is_empty() { "No providers yet. Open Connect to add one." } else { "No models found" };
+        list = list.child(text(note).font(sans(13.0 * s, 400.0)).color(rgb(p.muted)).w((list_w - 36.0 * s).max(1.0)).wrap().absolute(18.0 * s, 16.0 * s));
     }
 
     // Reasoning: its own column on the right, a row a level, the one in use ticked.
@@ -516,16 +526,18 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
     let side = side.child(rune::col().key("model-thinking-scroll").w_full().grow(1.0).min_h(0.0)
         .scroll(rune::ScrollSpec { stick_bottom: false }).child(options));
 
-    let card = rune::col().key("prompt-picker").w(cw).h(height).fill(rgb(p.bg)).radius(RADIUS * s).border(1.0, rgb(p.fg).alpha(0.1))
+    let card = rune::row().key("prompt-picker").w(model_rail::panel_width(app, card_w, s)).h(height).fill(rgb(p.bg)).radius(RADIUS * s).border(1.0, rgb(p.fg).alpha(0.1))
         .shadow(8.0 * s, 28.0 * s, Color::BLACK.alpha(0.45)).transition(composer_transition(s)).clip_rounded(RADIUS * s)
         .on_press(|_: &mut App| {})
         // The native viewports handle gestures before they reach the card. Block gestures
         // over the other columns from reaching the conversation behind it.
         .on_drag(swallow_drag)
         .on_wheel(|_: &mut App, _, tx: &mut Tx| { tx.live_only(); true })
-        .child(rune::row().w(cw).h(body_h).child(strip).child(rune::col().w(list_w).h(body_h).child(search).child(list))
-            .child_if(!app.chat_first, || side))
-        .children(footer);
+        .child(rune::col().w(cw).h(height)
+            .child(rune::row().w(cw).h(body_h).child(strip).child(rune::col().w(list_w).h(body_h).child(search).child(list))
+                .child_if(!app.chat_first, || side))
+            .children(footer));
+    let card = model_rail::attach(app, card, Tab::Model, cw, height);
     if app.chat_first { return chat_picker_layer().child(chat_picker_scrim(app, modal)).child(card.absolute(cx, y)); }
     let scrim = el().key("prompt-picker-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(if modal { Color::BLACK.alpha(0.4) } else { Color::TRANSPARENT })

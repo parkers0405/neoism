@@ -54,6 +54,7 @@ pub struct State {
     branches: Vec<String>,
     branch_menu: bool,
     branch_query: TextEdit,
+    field_focused: bool,
     action_menu: bool,
     /// The steps still to run of the action in progress, and what the running one says.
     plan: std::collections::VecDeque<Step>,
@@ -140,12 +141,37 @@ impl App {
     pub fn toggle_git_panel(&mut self) {
         self.git_panel.open = !self.git_panel.open;
         if self.git_panel.open {
-            self.focus = Focus::Details;
             self.refresh_git_panel();
         } else {
-            self.git_panel.message.focused = false;
+            self.git_panel.branch_menu = false;
+            self.git_panel.action_menu = false;
             if self.focus == Focus::Details { self.focus = Focus::Content; }
         }
+    }
+
+    pub(crate) fn sync_git_field_focus(&mut self) -> bool {
+        // Rune reads all mounted editors when moving focus. Only an editor that actually
+        // gained focus should move the window's focus zone to Details.
+        let state = &mut self.git_panel;
+        let active = state.open && match state.tab {
+            Tab::Changes => state.message.focused || (state.branch_menu && state.branch_query.focused),
+            Tab::Pulls => state.pulls.query.focused,
+            Tab::Issues => state.issues.query.focused,
+        };
+        let enter = active && !state.field_focused && self.focus != Focus::Details;
+        if enter { self.focus = Focus::Details; }
+        let details = state.open && self.focus == Focus::Details;
+        let mut changed = enter;
+        for (field, keep) in [
+            (&mut state.message, details && state.tab == Tab::Changes),
+            (&mut state.branch_query, details && state.tab == Tab::Changes && state.branch_menu),
+            (&mut state.pulls.query, details && state.tab == Tab::Pulls),
+            (&mut state.issues.query, details && state.tab == Tab::Issues),
+        ] {
+            if !keep && field.focused { field.focused = false; changed = true; }
+        }
+        state.field_focused = active && details;
+        changed
     }
 
     pub fn git_disconnected(&mut self) {
@@ -431,7 +457,7 @@ fn changes(app: &App, card: El) -> El {
     let input = rune::text_input(&state.message, app.ty.sans(13.0, 400.0).lh(18.0 * s)).key("git-commit-message")
         .w_full().px(10.0 * s).py(8.0 * s)
         .color(rgb(p.fg)).placeholder("Message", rgb(p.muted)).caret(rune::Color::TRANSPARENT, crate::ui::cursor::selection(app))
-        .on_edit(|a: &mut App| { a.focus = Focus::Details; &mut a.git_panel.message })
+        .on_edit(|a: &mut App| &mut a.git_panel.message)
         .on_input_key(|a: &mut App, e: &KeyEvent, tx: &mut Tx| {
             if crate::keys::shortcut(a, e, tx) { return true; }
             if e.key == Key::Escape { a.git_panel.message.focused = false; return true; }
@@ -708,6 +734,7 @@ mod tests {
         app.daemon = None;
         let mut rt = rune::Runtime::new(app, |a: &App, _: &mut rune::Cx<App>| view(a), (400.0, 674.0), rune::Env::new(true, 1.0));
         rt.on_key = Some(crate::keys::on_key);
+        rt.poll = Some(|a, _, _| a.sync_git_field_focus());
         rt.frame(1.0 / 120.0);
         let [x, y, _, _] = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("git-pulls-query")).unwrap().rect;
         rt.pointer_down(x + 12.0, y + 14.0);
@@ -730,6 +757,7 @@ mod tests {
         let mut app = App::new();
         fixture(&mut app, false);
         let mut rt = rune::Runtime::new(app, |a: &App, _: &mut rune::Cx<App>| view(a), (400.0, 674.0), rune::Env::new(true, 1.0));
+        rt.poll = Some(|a, _, _| a.sync_git_field_focus());
         let bounds = |rt: &rune::Runtime<App>, key| rt.elements().into_iter()
             .find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
         for _ in 0..3 { rt.frame(1.0 / 120.0); }

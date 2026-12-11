@@ -2892,7 +2892,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-agent-service-api"
-version = "0.7.179-nightly.chat-first.20261208.5"
+version = "0.7.179-nightly.chat-first.20261210.1"
 dependencies = [
  "base64 0.22.1",
  "dirs",
@@ -2912,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-protocol"
-version = "0.7.179-nightly.chat-first.20261208.5"
+version = "0.7.179-nightly.chat-first.20261210.1"
 dependencies = [
  "serde",
  "serde_json",

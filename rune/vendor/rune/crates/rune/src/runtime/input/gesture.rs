@@ -87,6 +87,16 @@ impl<S: 'static> Runtime<S> {
         self.offer_gesture(ev.x, ev.y, |g| g.magnify.is_some(), Gesture::Magnify(ev));
     }
 
+    pub(super) fn touch_magnify_chain(&self, a: [f32; 2], b: [f32; 2]) -> Vec<String> {
+        let other = self.gesture_chain(b[0], b[1], |g| g.magnify.is_some(), false);
+        self.gesture_chain(a[0], a[1], |g| g.magnify.is_some(), false)
+            .into_iter().filter(|path| other.contains(path)).collect()
+    }
+
+    pub(super) fn queue_touch_magnify(&mut self, chain: Vec<String>, event: MagnifyEvent) {
+        self.queue.push(Action::Gesture(chain, Gesture::Magnify(event)));
+    }
+
     /// A two-finger rotation at window point (`ev.x`, `ev.y`) for the [`El::on_rotate`]
     /// handlers there, innermost first.
     pub fn rotate_event(&mut self, ev: RotateEvent) {

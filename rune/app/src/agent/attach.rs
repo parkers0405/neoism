@@ -64,8 +64,38 @@ pub struct Attachments {
     remote_retry: RefCell<HashMap<String, std::time::Instant>>,
     pub preview: Option<Preview>,
     preview_gallery: Vec<Preview>,
+    photo_zoom: PhotoZoom,
     stacks: HashMap<String, usize>,
     swipe: HashMap<String, Swipe>,
+}
+
+struct PhotoZoom {
+    scale: rune::Live<f32>,
+    offset: rune::Live<[f32; 2]>,
+    pinch_at: Option<[f32; 2]>,
+    drag_from: [f32; 2],
+}
+
+impl Default for PhotoZoom {
+    fn default() -> Self {
+        Self { scale: rune::Live::new(1.0), offset: rune::Live::new([0.0; 2]), pinch_at: None, drag_from: [0.0; 2] }
+    }
+}
+
+impl PhotoZoom {
+    fn reset(&mut self) {
+        self.scale.set(1.0);
+        self.offset.set([0.0; 2]);
+        self.pinch_at = None;
+    }
+
+    fn place(&self, scale: f32, offset: [f32; 2], photo: [f32; 2], view: [f32; 2]) {
+        self.scale.set(scale);
+        self.offset.set(std::array::from_fn(|i| {
+            let edge = ((photo[i] * scale - view[i]) * 0.5).max(0.0);
+            offset[i].clamp(-edge, edge)
+        }));
+    }
 }
 
 #[derive(Default)]
@@ -153,8 +183,7 @@ impl App {
     pub(crate) fn preview_rendered_diagram(&mut self, image: rune::Image) {
         let key = "mermaid-preview".to_owned();
         self.attach.images.borrow_mut().insert(key.clone(), Some(image));
-        self.attach.preview_gallery.clear();
-        self.attach.preview = Some(Preview { key, name: "Mermaid diagram".into() });
+        self.open_image_gallery(vec![Preview { key, name: "Mermaid diagram".into() }], 0);
     }
 
     /// A decode changes Markdown's placeholder into an image, including inside memoized rows.
@@ -279,8 +308,7 @@ impl App {
 
     pub fn preview_inline_image(&mut self, src: &str, name: &str) {
         let Some(preview) = self.inline_preview(src, name) else { return };
-        self.attach.preview_gallery.clear();
-        self.attach.preview = Some(preview);
+        self.open_image_gallery(vec![preview], 0);
     }
 
     pub(super) fn inline_preview(&self, src: &str, name: &str) -> Option<Preview> {
@@ -478,12 +506,15 @@ impl App {
         let Some(current) = &self.attach.preview else { return };
         let gallery = &self.attach.preview_gallery;
         let Some(index) = gallery.iter().position(|p| p.key == current.key) else { return };
+        if gallery.len() < 2 { return; }
         self.attach.preview = Some(gallery[(index as isize + step).rem_euclid(gallery.len() as isize) as usize].clone());
+        self.attach.photo_zoom.reset();
     }
 
     fn open_image_gallery(&mut self, gallery: Vec<Preview>, selected: usize) {
         self.attach.preview = gallery.get(selected).cloned();
-        self.attach.preview_gallery = gallery;
+        self.attach.preview_gallery = if gallery.len() > 1 { gallery } else { Vec::new() };
+        self.attach.photo_zoom.reset();
     }
 
     pub(super) fn gallery_preview(&self, key: String, name: String, image: Option<rune::Image>) -> Preview {
@@ -555,8 +586,7 @@ pub fn composer_strip(app: &App, tab: u64) -> Option<El> {
             let (key, name) = (a.key(tab), a.name.clone());
             thumb(app, app.draft_image(tab, a), COMPOSER_THUMB * s)
                 .on_press(move |s: &mut App| {
-                    s.attach.preview_gallery.clear();
-                    s.attach.preview = Some(Preview { key: key.clone(), name: name.clone() });
+                    s.open_image_gallery(vec![Preview { key: key.clone(), name: name.clone() }], 0);
                 })
         } else {
             text(a.name.clone()).font(app.ty.sized(11.0)).color(rgb(p.fg)).truncate().max_w(160.0 * s)
@@ -642,19 +672,57 @@ pub(super) fn photo_stack(app: &App, message_id: &str, gallery: Vec<Preview>, de
     photos
 }
 
-/// The full-window preview (`ImagePreviewModal`): a dark backdrop, the image fitted 32 pt in
-/// from the sides, 64 pt from the top and 32 from the bottom, its name, and a ×.
+/// The full-window preview. The phone keeps just the photo and controls over the backdrop.
 pub fn preview(app: &App, [top, right, bottom, left]: [f32; 4]) -> El {
+    let phone_fixture = app.chat_first && rune::tooling::headless_run().is_some()
+        && std::env::var_os("NEOISM_RUNE_PREVIEW").is_some();
+    preview_for_platform(app, [top, right, bottom, left], cfg!(target_os = "ios") || phone_fixture)
+}
+
+fn preview_for_platform(app: &App, [top, right, bottom, left]: [f32; 4], phone: bool) -> El {
     let Some(preview) = &app.attach.preview else { return el() };
     let p = app.pal;
     let [w, h] = app.window;
     let safe_w = (w - left - right).max(0.0);
     let safe_h = (h - top - bottom).max(0.0);
     let image = app.attach.images.borrow().get(&preview.key).cloned().flatten();
+    let center = [left + safe_w * 0.5, top + safe_h * 0.5];
+    let view = [(safe_w - 24.0).max(1.0), (safe_h - 112.0).max(1.0)];
+    let mut photo_size = None;
     let body = match image {
-        Some(image) => el().w((safe_w - 64.0).max(1.0)).h((safe_h - 96.0).max(1.0)).absolute(left + 32.0, top + 64.0)
-            .pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
-        None => text("Image unavailable").font(app.ty.sized(14.0)).color(rgb(p.fg)).absolute(left + 32.0, top + 64.0),
+        Some(image) if phone && image.size().is_some() => {
+            let [iw, ih] = image.size().unwrap();
+            let (iw, ih) = (iw.max(1) as f32, ih.max(1) as f32);
+            let fit = (view[0] / iw).min(view[1] / ih);
+            let photo = [iw * fit, ih * fit];
+            photo_size = Some(photo);
+            // Size the hit target to the actual pixels rather than the letterboxed fit area.
+            el().w(photo[0]).h(photo[1]).absolute(center[0] - photo[0] * 0.5, center[1] - photo[1] * 0.5)
+                .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
+                .live_scale(&app.attach.photo_zoom.scale).live_offset(&app.attach.photo_zoom.offset)
+                .on_press(|_: &mut App| {})
+                .on_drag(move |a: &mut App, drag: &mut rune::Drag, tx: &mut Tx| {
+                    let zoom = &mut a.attach.photo_zoom;
+                    let scale = zoom.scale.get();
+                    match drag.phase {
+                        rune::Phase::Down => zoom.drag_from = zoom.offset.get(),
+                        rune::Phase::Move if scale > 1.0 => {
+                            let [x, y] = zoom.drag_from;
+                            zoom.place(scale, [x + drag.dx, y + drag.dy], photo, view);
+                        }
+                        rune::Phase::Up if !drag.cancelled() && scale == 1.0 && drag.dx.abs() > 48.0 && drag.dx.abs() > drag.dy.abs() => {
+                            a.step_image_preview(if drag.dx < 0.0 { 1 } else { -1 });
+                            return;
+                        }
+                        _ => {}
+                    }
+                    tx.live_only();
+                })
+        }
+        Some(image) if !phone => el().w((safe_w - 64.0).max(1.0)).h((safe_h - 96.0).max(1.0)).absolute(left + 32.0, top + 64.0)
+            .pixels_fit(image.pixels(), rune::SurfaceFit::Fit).on_press(|_: &mut App| {}),
+        Some(image) if image.error().is_none() => el(),
+        _ => text("Image unavailable").font(app.ty.sized(14.0)).color(rgb(p.fg)).absolute(left + 32.0, top + 64.0),
     };
     let gallery_index = app.attach.preview_gallery.iter().position(|p| p.key == preview.key);
     let count = app.attach.preview_gallery.len();
@@ -665,12 +733,35 @@ pub fn preview(app: &App, [top, right, bottom, left]: [f32; 4]) -> El {
                 if e.momentum { return true; }
                 let delta = -if e.dx.abs() > e.dy.abs() { e.dx } else { e.dy };
                 let step = a.attach.swipe.entry("image-preview".into()).or_default().step(if e.precise { delta } else { delta * 48.0 }, std::time::Instant::now());
-                if step != 0 { a.step_image_preview(step); }
+                if step != 0 && a.attach.photo_zoom.scale.get() == 1.0 { a.step_image_preview(step); }
             }
             true
         })
-        .child(body.on_press(|_: &mut App| {}))
-        .child(text(preview.name.clone()).font(app.ty.sized(14.0)).color(rgb(p.fg)).truncate().max_w((safe_w - 112.0).max(1.0)).absolute(left + 32.0, top + 20.0))
+        .child(body);
+    if let Some(photo) = photo_size {
+        modal = modal.on_magnify(move |a: &mut App, e: rune::MagnifyEvent, tx: &mut Tx| {
+            let zoom = &mut a.attach.photo_zoom;
+            let at = [e.x, e.y];
+            match e.phase {
+                rune::GesturePhase::Began => zoom.pinch_at = Some(at),
+                rune::GesturePhase::Ended => zoom.pinch_at = None,
+                rune::GesturePhase::Moved => {
+                    let last = zoom.pinch_at.replace(at).unwrap_or(at);
+                    let old = zoom.scale.get();
+                    let scale = (old * (1.0 + e.delta)).clamp(1.0, 5.0);
+                    let offset = zoom.offset.get();
+                    // Keep the point beneath the pinch midpoint under the fingers as it moves.
+                    zoom.place(scale, std::array::from_fn(|i| at[i] - center[i] + (offset[i] + center[i] - last[i]) * scale / old), photo, view);
+                }
+            }
+            tx.live_only();
+            true
+        });
+    }
+    if !phone {
+        modal = modal.child(text(preview.name.clone()).font(app.ty.sized(14.0)).color(rgb(p.fg)).truncate().max_w((safe_w - 112.0).max(1.0)).absolute(left + 32.0, top + 20.0));
+    }
+    modal = modal
         .child(el().key("image-preview-close").label("Close image preview").w(44.0).h(44.0).absolute(w - right - 56.0, top + 12.0).radius(6.0).fill(rgb(p.surface)).center()
             .child(text("\u{d7}").font(app.ty.sized(24.0)).color(rgb(p.fg)))
             .on_press(|s: &mut App| s.attach.preview = None));
@@ -690,6 +781,51 @@ pub fn preview(app: &App, [top, right, bottom, left]: [f32; 4]) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_photo_has_no_title_and_handles_pinch_pan_and_backdrop_taps() {
+        use rune::TouchPhase::{Ended, Moved, Started};
+        let mut app = App::new();
+        let cache = rune::ImageCache::new(Arc::new(|| {}));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(400, 100).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let image = cache.load(png.into_inner());
+        image.wait().unwrap();
+        app.window = [390.0, 620.0];
+        let photo = app.gallery_preview("wide".into(), "Hidden filename.png".into(), Some(image));
+        app.open_image_gallery(vec![photo.clone()], 0);
+        let mut rt = rune::Runtime::new(app, |app, _| {
+            el().w_full().h_full().child(preview_for_platform(app, [0.0; 4], true))
+        }, (390.0, 620.0), rune::Env::default());
+        rt.frame(1.0 / 120.0);
+        assert!(!rt.elements().iter().any(|e| e.text.as_deref() == Some("Hidden filename.png")));
+        let tap = |rt: &mut rune::Runtime<App>, x, y, time| {
+            rt.touch(1, Started, x, y, time);
+            rt.touch(1, Ended, x, y, time + 0.05);
+            rt.frame(1.0 / 120.0);
+        };
+        tap(&mut rt, 195.0, 310.0, 1.0);
+        assert!(rt.state.attach.preview.is_some());
+        rt.touch(1, Started, 145.0, 310.0, 2.0);
+        rt.touch(2, Started, 245.0, 310.0, 2.01);
+        rt.touch(1, Moved, 95.0, 310.0, 2.1);
+        rt.touch(2, Moved, 295.0, 310.0, 2.11);
+        rt.touch(1, Ended, 95.0, 310.0, 2.2);
+        rt.touch(2, Ended, 295.0, 310.0, 2.21);
+        rt.frame(1.0 / 120.0);
+        assert!((rt.state.attach.photo_zoom.scale.get() - 2.0).abs() < 0.01);
+        assert!(rt.state.attach.preview.is_some());
+        rt.touch(1, Started, 195.0, 310.0, 3.0);
+        rt.touch(1, Moved, 245.0, 310.0, 3.1);
+        rt.touch(1, Ended, 245.0, 310.0, 3.2);
+        rt.frame(1.0 / 120.0);
+        assert!(rt.state.attach.photo_zoom.offset.get()[0] > 40.0);
+        tap(&mut rt, 195.0, 140.0, 4.0);
+        assert!(rt.state.attach.preview.is_none());
+        rt.state.open_image_gallery(vec![photo], 0);
+        assert_eq!(rt.state.attach.photo_zoom.scale.get(), 1.0);
+        assert_eq!(rt.state.attach.photo_zoom.offset.get(), [0.0; 2]);
+    }
 
     #[test]
     fn paired_new_chat_keeps_photo_until_thread_created() {

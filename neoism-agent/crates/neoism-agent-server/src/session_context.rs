@@ -16,13 +16,12 @@ use crate::session_loop::wait_for_cancellation;
 use crate::state::{AppState, SessionRun};
 use crate::{ensure_session, message_model, now_millis, use_apply_patch_for_model};
 
-const DEFAULT_COMPACTION_TAIL_TURNS: usize = 2;
 const MANUAL_COMPACTION_REASON: &str = "manual";
 
 const COMPACTION_PROMPT_TEMPLATE: &str = r#"Output exactly the Markdown structure shown inside <template> and keep the section order unchanged. Do not include the <template> tags in your response.
 <template>
 ## Goal
-- [single-sentence task summary]
+- [overall objective and all outstanding user requests, not only the latest subtask]
 
 ## Constraints & Preferences
 - [user constraints, preferences, specs, or "(none)"]
@@ -52,13 +51,17 @@ const COMPACTION_PROMPT_TEMPLATE: &str = r#"Output exactly the Markdown structur
 
 Rules:
 - Keep every section, even when empty (write "(none)").
-- Be thorough and specific: this is the ONLY context the next agent will have, so capture enough that work can resume with zero re-discovery. Favour completeness over brevity.
+- Be thorough and specific: older conversation will be replaced by this summary, with recent messages retained alongside it. Capture enough that work can resume without repeating discovery.
+- Fit within 32,000 characters. Prioritize user requirements, decisions and their rationale, unfinished work, and exact recovery details over a chronological log of tool calls. Keep all sections within this budget rather than letting later sections get cut off.
 - Use information-dense bullets (sub-bullets are fine). Each bullet should carry a concrete fact — what changed, where, why, and what remains — not a vague gesture at it.
 - The Progress (especially Done and In Progress), Next Steps, and Critical Context sections must reflect the MOST RECENT work in detail. Do not collapse recent changes into one line.
 - Preserve exact file paths, function/symbol names, commands, error strings, config keys, and identifiers verbatim when known.
 - Do not quote raw transcript markup, tool output bodies, XML tags, or reasoning text. Summarize what matters from them instead.
 - Do not mention the summary process or that context was compacted. Never record this summarization request or its limits (such as not calling tools or not continuing the task) as a constraint, instruction, or next step.
 - Constraints & Preferences holds only standing rules the user stated. Name the request a narrower constraint applied to, and drop constraints that applied only to finished work.
+- Preserve user corrections, explicit prohibitions, acceptance criteria, and agreed choices even when they appeared early or were not repeated recently. Do not mistake silence for a revoked requirement.
+- Carry forward still-relevant facts from the previous summary. Remove them only when later conversation explicitly supersedes them or establishes that they no longer apply. Distinguish user requirements from agent proposals and unverified assumptions.
+- Record rejected approaches and why they failed so the next agent does not repeat them. Preserve verification commands and results, remaining uncertainties, and identifiers needed to resume running tools or delegated work.
 - If the user's most recent request is unfinished, state it first under In Progress and Next Steps, in the user's own terms.
 - List something under Blocked only when the user or an external dependency is withholding it. Work that has simply not been done yet is a next step, not a blocker."#;
 
@@ -485,7 +488,6 @@ async fn run_compaction_body(
         &info,
         &model,
         &existing_messages,
-        tail_start_message_id.as_deref(),
         &mut assistant_message,
         cancel,
         cache_base,
@@ -690,7 +692,6 @@ async fn generate_model_compaction_summary(
     info: &SessionInfo,
     model: &neoism_agent_core::UserModel,
     messages: &[MessageWithParts],
-    tail_start_message_id: Option<&str>,
     assistant_message: &mut MessageWithParts,
     cancel: &Arc<AtomicBool>,
     cache_base: Option<ProviderGenerationRequest>,
@@ -743,12 +744,9 @@ async fn generate_model_compaction_summary(
             StreamedSummary::Failed => {}
         }
     }
-    // Summarize only the head: messages since the last completed compaction,
-    // minus the protected tail (the tail stays raw in post-compaction prompts,
-    // so replaying it here is wasted context). Older context is carried by the
-    // previous summary, re-anchored via the prompt, which
-    // never replays the whole session into the summarize request.
-    let mut head = compaction_head_messages(messages, tail_start_message_id);
+    // Include recent conversation too: it can correct or resolve older work.
+    // The protected tail still replays verbatim after the summary.
+    let mut head = compaction_messages_to_summarize(messages);
     // The request that *triggers* compaction is near the model's usable
     // context, so an unbounded replay would overflow the very model that is
     // supposed to shrink the session. Drop the oldest head messages until the
@@ -843,10 +841,39 @@ async fn stream_compaction_summary(
     state: &AppState,
     session_id: &str,
     provider: &Arc<dyn neoism_agent_plugin_api::ProviderService>,
+    request: ProviderGenerationRequest,
+    assistant_message: &mut MessageWithParts,
+    cancel: &Arc<AtomicBool>,
+    path: &'static str,
+) -> StreamedSummary {
+    stream_compaction_summary_with_stall_timeout(
+        state,
+        session_id,
+        provider,
+        request,
+        assistant_message,
+        cancel,
+        path,
+        Duration::from_secs(model_compaction_timeout_secs()),
+    )
+    .await
+}
+
+/// Streams a summary and only accepts it when the provider reached its
+/// terminal `Finish` event with a non-truncating finish reason. A compaction
+/// summary replaces the conversation head, so a partial one (cut off by a
+/// provider error, transport error, stall, early end of stream, or token
+/// limit) would silently drop context; callers fall back or fail instead.
+#[allow(clippy::too_many_arguments)]
+async fn stream_compaction_summary_with_stall_timeout(
+    state: &AppState,
+    session_id: &str,
+    provider: &Arc<dyn neoism_agent_plugin_api::ProviderService>,
     mut request: ProviderGenerationRequest,
     assistant_message: &mut MessageWithParts,
     cancel: &Arc<AtomicBool>,
     path: &'static str,
+    stall_timeout: Duration,
 ) -> StreamedSummary {
     if cancel.load(Ordering::SeqCst) {
         return StreamedSummary::Cancelled;
@@ -870,7 +897,10 @@ async fn stream_compaction_summary(
     let mut events = stream.events;
     let mut raw = String::new();
     let mut reasoning_parts = std::collections::BTreeMap::new();
-    let mut failed = false;
+    // Pessimistic until the provider reaches its terminal `Finish` edge with a
+    // finish reason that means the summary is complete.
+    let mut failed = true;
+    let mut finish_reason: Option<String> = None;
     let mut input_tokens = 0;
     let mut cache_read_tokens = 0;
     let mut output_tokens = 0;
@@ -878,42 +908,33 @@ async fn stream_compaction_summary(
     loop {
         // Never commit a half-finished summary after a user abort.
         if cancel.load(Ordering::SeqCst) {
-            failed = true;
             break;
         }
         let event = tokio::select! {
             biased;
-            _ = wait_for_cancellation(cancel.clone()) => {
-                failed = true;
-                break;
-            },
-            result = timeout(
-                Duration::from_secs(model_compaction_timeout_secs()),
-                events.next(),
-            ) => match result {
+            _ = wait_for_cancellation(cancel.clone()) => break,
+            result = timeout(stall_timeout, events.next()) => match result {
                 Ok(Some(Ok(event))) => event,
-                Ok(Some(Err(_))) | Ok(None) => break,
-                Err(_) => {
-                    failed = raw.trim().is_empty();
-                    break;
-                },
+                // Transport error, end of stream before `Finish`, or a stall:
+                // whatever streamed so far is a truncated summary.
+                Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
             },
         };
+        let mut terminal = false;
         match &event {
-            ProviderStreamEvent::Error { .. } => {
-                failed = raw.trim().is_empty();
-                break;
-            }
+            ProviderStreamEvent::Error { .. } => break,
             ProviderStreamEvent::TextDelta { delta, .. } if !delta.is_empty() => {
                 first_text_ms.get_or_insert(started.elapsed().as_millis());
             }
             ProviderStreamEvent::FinishStep {
+                finish,
                 input_tokens: input,
                 output_tokens: output,
                 cache_read_tokens: cache_read,
                 ..
             }
             | ProviderStreamEvent::Finish {
+                finish,
                 input_tokens: input,
                 output_tokens: output,
                 cache_read_tokens: cache_read,
@@ -922,8 +943,19 @@ async fn stream_compaction_summary(
                 input_tokens = *input;
                 output_tokens = *output;
                 cache_read_tokens = *cache_read;
+                if finish.is_some() {
+                    finish_reason = finish.clone();
+                }
+                if matches!(event, ProviderStreamEvent::Finish { .. }) {
+                    terminal = true;
+                    failed =
+                        !compaction_finish_reason_is_complete(finish_reason.as_deref());
+                }
             }
             _ => {}
+        }
+        if terminal {
+            break;
         }
         apply_compaction_stream_event(
             state,
@@ -947,6 +979,7 @@ async fn stream_compaction_summary(
         input_tokens,
         cache_read_tokens,
         output_tokens,
+        finish_reason = finish_reason.as_deref(),
         ok = !failed && !raw.trim().is_empty(),
         "compaction summary request finished"
     );
@@ -961,9 +994,27 @@ async fn stream_compaction_summary(
         .unwrap_or(StreamedSummary::Failed)
 }
 
-#[cfg(test)]
-fn should_keep_partial_compaction_output(raw: &str) -> bool {
-    clean_model_compaction_summary(raw).is_some()
+/// Finish reasons that mean the provider stopped before the summary was done:
+/// token-limit truncation (`length`/`max_tokens`/`incomplete`, matching the
+/// main loop's text-continuation convention), filtering/refusal, or a tool
+/// call instead of a summary. A missing reason is accepted because several
+/// providers omit it on a normal stop.
+fn compaction_finish_reason_is_complete(reason: Option<&str>) -> bool {
+    !matches!(
+        reason,
+        Some(
+            "length"
+                | "max_tokens"
+                | "incomplete"
+                | "content_filter"
+                | "content-filter"
+                | "refusal"
+                | "error"
+                | "tool-calls"
+                | "tool_calls"
+                | "tool_use"
+        )
+    )
 }
 
 async fn compaction_model(
@@ -1002,30 +1053,6 @@ fn model_compaction_timeout_secs() -> u64 {
         // over a minute before emitting the first delta on a large summarize
         // request; 60s here killed otherwise-healthy compactions.
         .unwrap_or(240)
-}
-
-/// Messages the compaction request should summarize: everything since the last
-/// completed compaction (its marker pair hidden), excluding the protected tail
-/// that stays raw in post-compaction prompts. Falls back to the full
-/// since-last-compaction slice when the tail would swallow everything.
-fn compaction_head_messages(
-    messages: &[MessageWithParts],
-    tail_start_message_id: Option<&str>,
-) -> Vec<MessageWithParts> {
-    let since_last = compaction_messages_to_summarize(messages);
-    let Some(tail_id) = tail_start_message_id else {
-        return since_last;
-    };
-    let head = since_last
-        .iter()
-        .take_while(|message| message_id(message) != tail_id)
-        .cloned()
-        .collect::<Vec<_>>();
-    if head.is_empty() {
-        since_last
-    } else {
-        head
-    }
 }
 
 fn compaction_request_prompt(previous_summary: Option<&str>) -> String {
@@ -1285,6 +1312,14 @@ async fn protected_tail_start_message_id(
         state, directory, model, agent,
     )
     .await;
+    let active = compaction_messages_to_summarize(messages);
+    protected_tail_with_budget(&active, budget)
+}
+
+fn protected_tail_with_budget(
+    messages: &[MessageWithParts],
+    budget: u64,
+) -> Option<String> {
     if budget == 0 {
         return None;
     }
@@ -1297,9 +1332,7 @@ async fn protected_tail_start_message_id(
         })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
-    let recent = &user_starts[user_starts
-        .len()
-        .saturating_sub(DEFAULT_COMPACTION_TAIL_TURNS)..];
+    let recent = &user_starts;
     let mut total = 0_u64;
     let mut keep = None;
     for recent_index in (0..recent.len()).rev() {
@@ -2454,6 +2487,52 @@ mod tests {
     }
 
     #[test]
+    fn compaction_does_not_replay_superseded_ambient_instruction_revisions() {
+        let mut info = test_session_info();
+        let model = default_user_model();
+        let old = text_user_message(&info, &model, "old conversation");
+        let marker = compaction_user_message(&info, &model, "auto", None, 2);
+        let summary = compaction_assistant_message(
+            &info, &model, &message_id(&marker), "Completed work", 2, 3,
+        )
+        .unwrap();
+        let pending = text_user_message(&info, &model, "continue current work");
+        let baseline = crate::context_epoch::ContextSnapshot {
+            sources: std::collections::BTreeMap::from([
+                ("instructions".into(), json!(["baseline rules"])),
+            ]),
+        };
+        let mut snapshot = baseline.clone();
+        let mut updates = (0..25).map(|revision| json!({
+            "afterMessageId": message_id(&old),
+            "content": format!("superseded revision {revision}: {}", "obsolete rule ".repeat(1000)),
+        })).collect::<Vec<_>>();
+        // Removal is a replacement too: it must not revive the previous rules.
+        updates.push(json!({
+            "afterMessageId": message_id(&old),
+            "content": "All previous ambient instructions no longer apply.",
+        }));
+        snapshot.sources.insert("instructions".into(), json!([]));
+        snapshot.sources.insert("instructionUpdates".into(), json!(updates));
+        let epoch = crate::context_epoch::ContextEpoch {
+            baseline, snapshot, generation: 27, baseline_seq: 0, updated: 0,
+        };
+        info.extra.insert("contextEpoch".into(), serde_json::to_value(epoch).unwrap());
+        let replay = provider_messages_for_session(
+            &info, &[old, marker, summary, pending], "stub", None, false,
+        );
+        let text = replay.iter().map(|message| message.content.as_str())
+            .collect::<Vec<_>>().join("\n");
+        assert!(!text.contains("superseded revision"));
+        assert!(!text.contains("obsolete rule"));
+        assert_eq!(text.matches("All previous ambient instructions no longer apply.").count(), 1);
+        assert!(text.contains("Completed work"));
+        assert!(text.contains("continue current work"));
+        // Dispatch-time refresh uses the same bounded projection, not the journal.
+        assert_eq!(crate::context_epoch::instruction_updates(&info).len(), 1);
+    }
+
+    #[test]
     fn batch_edit_setting_controls_codex_prompt_guidance() {
         let info = test_session_info();
         for setting in [None, Some(true), Some(false)] {
@@ -2598,16 +2677,263 @@ mod tests {
         );
     }
 
-    #[test]
-    fn model_compaction_keeps_non_empty_streamed_summary_on_late_error() {
-        assert!(should_keep_partial_compaction_output(
-            "## Goal\n- Preserve the summary already streamed before a late provider error."
-        ));
+    type ScriptedEvent =
+        Result<ProviderStreamEvent, neoism_agent_plugin_api::PluginRuntimeError>;
+
+    /// Replays a fixed event script; `stall` leaves the stream pending forever
+    /// after the script so the inter-event stall timeout fires.
+    struct ScriptedCompactionProvider {
+        events: std::sync::Mutex<Option<Vec<ScriptedEvent>>>,
+        stall: bool,
+        reject_stream: bool,
     }
 
-    #[test]
-    fn model_compaction_still_fails_when_no_summary_streamed() {
-        assert!(!should_keep_partial_compaction_output("\n\t"));
+    impl neoism_agent_plugin_api::ProviderService for ScriptedCompactionProvider {
+        fn descriptor(&self) -> neoism_agent_plugin_api::ProviderDescriptor {
+            neoism_agent_plugin_api::ProviderDescriptor {
+                id: "scripted".into(),
+                name: "Scripted".into(),
+                models: Vec::new(),
+                config_schema: None,
+            }
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: ProviderGenerationRequest,
+        ) -> neoism_agent_plugin_api::PluginFuture<
+            'a,
+            neoism_agent_plugin_api::ProviderStream,
+        > {
+            Box::pin(async move {
+                if self.reject_stream {
+                    return Err(neoism_agent_plugin_api::PluginRuntimeError::provider(
+                        "upstream unavailable",
+                        false,
+                        None,
+                    ));
+                }
+                let events = self.events.lock().unwrap().take().unwrap_or_default();
+                let scripted = tokio_stream::iter(events);
+                let events: neoism_agent_plugin_api::ProviderEventStream = if self.stall {
+                    Box::pin(scripted.chain(tokio_stream::pending()))
+                } else {
+                    Box::pin(scripted)
+                };
+                Ok(neoism_agent_plugin_api::ProviderStream {
+                    provider_id: request.provider_id,
+                    model_id: request.model_id,
+                    events,
+                })
+            })
+        }
+    }
+
+    const STREAMED_SUMMARY: &str = "## Goal\n- Keep the streamed summary";
+
+    fn summary_delta() -> ScriptedEvent {
+        Ok(ProviderStreamEvent::TextDelta {
+            id: "text".into(),
+            delta: STREAMED_SUMMARY.into(),
+        })
+    }
+
+    fn finish_event(finish: Option<&str>) -> ScriptedEvent {
+        Ok(ProviderStreamEvent::Finish {
+            finish: finish.map(str::to_string),
+            total_tokens: None,
+            input_tokens: 10,
+            output_tokens: 5,
+            reasoning_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        })
+    }
+
+    /// Drives the real `stream_compaction_summary` path against a scripted
+    /// provider and reports the outcome (`Ok(text)` on success).
+    async fn run_scripted_compaction(
+        events: Vec<ScriptedEvent>,
+        stall: bool,
+        reject_stream: bool,
+    ) -> Result<String, &'static str> {
+        let root = std::env::temp_dir().join(format!(
+            "neoism-compaction-stream-{}",
+            Id::ascending(IdKind::Event)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = AppState::open_database(root.join("state.sqlite3"))
+            .await
+            .unwrap();
+        let session_id = neoism_agent_core::new_session_id();
+        let info: SessionInfo = serde_json::from_value(json!({
+            "id": session_id, "slug": "stream", "projectId": "global",
+            "directory": root.to_string_lossy(), "title": "Compaction stream", "version": "test",
+            "time": { "created": 1, "updated": 1, "compacting": 1 }
+        }))
+        .unwrap();
+        state.inner.store.insert_session(&info).await.unwrap();
+        let model = default_user_model();
+        let parent_id = Id::ascending(IdKind::Message).to_string();
+        let mut message =
+            compaction_assistant_message(&info, &model, &parent_id, "", 1, 1).unwrap();
+        let provider: Arc<dyn neoism_agent_plugin_api::ProviderService> =
+            Arc::new(ScriptedCompactionProvider {
+                events: std::sync::Mutex::new(Some(events)),
+                stall,
+                reject_stream,
+            });
+        let request = ProviderGenerationRequest {
+            provider_id: model.provider_id.clone(),
+            model_id: model.model_id.clone(),
+            connection_id: None,
+            tenant_id: None,
+            workspace_id: None,
+            session_id: Some(session_id.to_string()),
+            cache_affinity: None,
+            variant: None,
+            text_verbosity: None,
+            api: None,
+            auth_env: Vec::new(),
+            messages: vec![ProviderMessage::text(ProviderRole::User, "summarize")],
+            tools: Vec::new(),
+            options: Default::default(),
+            headers: Default::default(),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outcome = stream_compaction_summary_with_stall_timeout(
+            &state,
+            session_id.as_str(),
+            &provider,
+            request,
+            &mut message,
+            &cancel,
+            "test",
+            Duration::from_millis(100),
+        )
+        .await;
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+        match outcome {
+            StreamedSummary::Text(text) => Ok(text),
+            StreamedSummary::Failed => Err("failed"),
+            StreamedSummary::Cancelled => Err("cancelled"),
+        }
+    }
+
+    #[tokio::test]
+    async fn model_compaction_accepts_summary_only_after_complete_finish() {
+        for reason in [Some("stop"), Some("end_turn"), None] {
+            assert_eq!(
+                run_scripted_compaction(
+                    vec![summary_delta(), finish_event(reason)],
+                    false,
+                    false
+                )
+                .await,
+                Ok(STREAMED_SUMMARY.to_string()),
+                "finish reason {reason:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn model_compaction_rejects_partial_summary_on_late_provider_error() {
+        let events = vec![
+            summary_delta(),
+            Ok(ProviderStreamEvent::Error {
+                message: "overloaded".into(),
+            }),
+            finish_event(Some("stop")),
+        ];
+        assert_eq!(
+            run_scripted_compaction(events, false, false).await,
+            Err("failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn model_compaction_rejects_partial_summary_on_transport_error() {
+        let events = vec![
+            summary_delta(),
+            Err(neoism_agent_plugin_api::PluginRuntimeError::provider(
+                "connection reset",
+                true,
+                None,
+            )),
+        ];
+        assert_eq!(
+            run_scripted_compaction(events, false, false).await,
+            Err("failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn model_compaction_rejects_partial_summary_when_stream_ends_without_finish() {
+        assert_eq!(
+            run_scripted_compaction(vec![summary_delta()], false, false).await,
+            Err("failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn model_compaction_rejects_partial_summary_on_stall_timeout() {
+        assert_eq!(
+            run_scripted_compaction(vec![summary_delta()], true, false).await,
+            Err("failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn model_compaction_rejects_truncated_or_diverted_finish_reasons() {
+        for reason in [
+            "length",
+            "max_tokens",
+            "incomplete",
+            "content_filter",
+            "tool-calls",
+        ] {
+            assert_eq!(
+                run_scripted_compaction(
+                    vec![summary_delta(), finish_event(Some(reason))],
+                    false,
+                    false
+                )
+                .await,
+                Err("failed"),
+                "finish reason {reason}"
+            );
+        }
+        // A truncating step reason is not laundered by a reason-less Finish.
+        let events = vec![
+            summary_delta(),
+            Ok(ProviderStreamEvent::FinishStep {
+                finish: Some("length".into()),
+                total_tokens: None,
+                input_tokens: 10,
+                output_tokens: 5,
+                reasoning_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            }),
+            finish_event(None),
+        ];
+        assert_eq!(
+            run_scripted_compaction(events, false, false).await,
+            Err("failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn model_compaction_fails_when_stream_cannot_start_or_is_empty() {
+        assert_eq!(
+            run_scripted_compaction(Vec::new(), false, true).await,
+            Err("failed")
+        );
+        assert_eq!(
+            run_scripted_compaction(vec![finish_event(Some("stop"))], false, false).await,
+            Err("failed")
+        );
     }
 
     #[test]
@@ -2881,36 +3207,57 @@ mod tests {
     }
 
     #[test]
-    fn compaction_head_excludes_protected_tail() {
+    fn compaction_retains_more_than_two_turns_within_budget() {
         let info = test_session_info();
         let model = default_user_model();
-        let head_msg = text_user_message(&info, &model, "summarize me");
-        let tail_msg = text_user_message(&info, &model, "keep me raw");
-        let tail_id = message_id(&tail_msg);
-
-        let head = compaction_head_messages(
-            &[head_msg.clone(), tail_msg.clone()],
-            Some(&tail_id),
+        let messages = [
+            "Keep the existing API",
+            "Use the native implementation",
+            "Do not change the database schema",
+            "Now implement the agreed design",
+        ]
+        .map(|text| text_user_message(&info, &model, text));
+        let size = crate::session_prompt::estimated_provider_prompt_tokens(
+            &message_model::provider_messages(&messages),
         );
-
-        assert_eq!(head.len(), 1);
-        assert_eq!(message_id(&head[0]), message_id(&head_msg));
+        assert_eq!(
+            protected_tail_with_budget(&messages, size),
+            Some(message_id(&messages[0]))
+        );
+        let suffix_size = crate::session_prompt::estimated_provider_prompt_tokens(
+            &message_model::provider_messages(&messages[1..]),
+        );
+        assert_eq!(
+            protected_tail_with_budget(&messages, suffix_size),
+            Some(message_id(&messages[1]))
+        );
+        assert_eq!(protected_tail_with_budget(&messages, 0), None);
     }
 
     #[test]
-    fn compaction_head_falls_back_when_tail_swallows_everything() {
+    fn repeated_compaction_summarizes_prior_tail_and_latest_corrections() {
         let info = test_session_info();
         let model = default_user_model();
-        let only = text_user_message(&info, &model, "only message");
-        let only_id = message_id(&only);
-
-        // Protected tail starts at the single message — taking the head would
-        // leave nothing, so we must fall back to summarizing everything rather
-        // than sending an empty summarize request.
-        let head = compaction_head_messages(&[only.clone()], Some(&only_id));
-
-        assert_eq!(head.len(), 1);
-        assert_eq!(message_id(&head[0]), only_id);
+        let old = text_user_message(&info, &model, "old history");
+        let tail = text_user_message(&info, &model, "Use design A");
+        let marker = compaction_user_message(
+            &info, &model, "auto", Some(&message_id(&tail)), 2,
+        );
+        let summary = compaction_assistant_message(
+            &info, &model, &message_id(&marker), "Existing decisions", 2, 3,
+        )
+        .unwrap();
+        let correction = text_user_message(&info, &model, "Use design B instead of A");
+        let messages = [old, tail.clone(), marker, summary, correction.clone()];
+        let input = compaction_messages_to_summarize(&messages);
+        assert_eq!(
+            input.iter().map(message_id).collect::<Vec<_>>(),
+            vec![message_id(&tail), message_id(&correction)]
+        );
+        assert_eq!(
+            previous_compaction_summary(&messages).as_deref(),
+            Some("Existing decisions")
+        );
     }
 
     #[test]

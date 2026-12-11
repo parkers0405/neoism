@@ -41,6 +41,8 @@ type Digest32 = [u8; 32];
 
 #[derive(Clone)]
 struct MobileState {
+    // Host-selected workspace, never a path supplied by a paired client.
+    workspace_root: PathBuf,
     ca: Option<String>,
     origin: Url,
     name: String,
@@ -363,10 +365,15 @@ async fn invite(State(state): State<MobileState>, peer: Option<ConnectInfo<Socke
     if !valid_password(&body.password) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    mint_invite(&state, &body.password, None)
+    mint_invite(&state, &body.password, None).await
 }
 
-fn mint_invite(state: &MobileState, password: &str, file_scope: Option<FileScope>) -> Result<Response, StatusCode> {
+async fn mint_invite(state: &MobileState, password: &str, file_scope: Option<FileScope>) -> Result<Response, StatusCode> {
+    let root = state.workspace_root.clone();
+    let file_scope = Some(tokio::task::spawn_blocking(move || {
+        file_scope.or_else(|| FileScope::workspace_default(&root))
+    }).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?);
     let file_scope_granted = file_scope.as_ref().map(|_| true);
     let code = state.credentials.lock().mint(password, Instant::now(), file_scope)?;
     let mut uri = Url::parse("neoism://device").expect("static invite URI");
@@ -414,6 +421,14 @@ async fn upgrade(State(state): State<MobileState>, uri: Uri, headers: HeaderMap,
         .and_then(|token| state.credentials.lock().authenticate(&token))
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let permit = state.sessions.clone().try_acquire_owned().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    // Unified pairing policy: old scope-less credentials inherit this host's
+    // workspace read-only. Keep explicit grants unchanged, including wider roots.
+    // Resolve only after authentication and off the async executor. This is a
+    // session policy, not a destructive rewrite of the backward-compatible store.
+    let root = state.workspace_root.clone();
+    let file_scope = tokio::task::spawn_blocking(move || {
+        file_scope.or_else(|| FileScope::workspace_default(&root))
+    }).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(ws.max_frame_size(MOBILE_CHAT_MAX_MESSAGE_BYTES).max_message_size(MOBILE_CHAT_MAX_MESSAGE_BYTES).on_upgrade(move |socket| async move {
         let _permit = permit;
         tokio::select! {
@@ -646,6 +661,7 @@ async fn listen(addr: SocketAddr, origin: Url, operator_key: Digest32, cert: &st
     };
     let addr = listener.local_addr()?;
     let state = MobileState {
+        workspace_root: crate::files::workspace_root(),
         ca,
         origin, name: gethostname::gethostname().to_string_lossy().into_owned(),
         operator_key, agent_endpoint: endpoint,
@@ -744,6 +760,7 @@ mod tests {
 
     pub(super) fn state() -> MobileState {
         MobileState {
+            workspace_root: std::env::current_dir().unwrap(),
             ca: None,
             origin: https_origin("https://desk.example.ts.net:8443").unwrap(),
             name: "My desktop".into(), operator_key: digest("operator-test-key"),
@@ -959,8 +976,9 @@ mod tests {
         let hello: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(hello["WorkspaceReply"]["message"]["HelloAck"]["accepted"], true);
         assert_eq!(hello["WorkspaceReply"]["message"]["HelloAck"]["workspace_lifecycle"], false);
+        let locations: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert!(locations["FilesReply"]["message"]["BrowserLocations"].is_object());
         for denied in [
-            json!({"Files":{"request_id":2,"message":{"ListDir":{"path":""}}}}),
             json!({"Pty":{"request_id":2,"message":"ListSessions"}}),
             json!({"Workspace":{"request_id":2,"message":{"CreateWorkspace":{}}}}),
             json!({"Agent":{"request_id":2,"message":{"ConnectDisconnect":{"provider_id":"a"}}}}),
@@ -1039,6 +1057,7 @@ mod tests {
         let (mut socket, _) = connect_async(request).await.unwrap();
         socket.send(Frame::Text(json!({"Workspace":{"request_id":1,"message":{"Hello":{}}}}).to_string().into())).await.unwrap();
         let _ = socket.next().await.unwrap().unwrap();
+        let _ = socket.next().await.unwrap().unwrap(); // read-only workspace locations
         for (source, allowed) in [
             ("evidence/latest-walkthrough/town%20view.png".to_owned(), true),
             (path.to_string_lossy().into_owned(), true),
@@ -1067,7 +1086,8 @@ mod tests {
         assert_eq!(reply["AgentReply"]["message"]["ChatImage"]["bytes"], json!([]));
         socket.send(Frame::Text(json!({"Files":{"request_id":3,"message":{"ReadFile":{"path":path}}}}).to_string().into())).await.unwrap();
         let denied = socket.next().await.unwrap().unwrap();
-        assert!(denied.to_text().unwrap().contains("Not allowed on mobile chat"));
+        let denied: Value = serde_json::from_str(denied.to_text().unwrap()).unwrap();
+        assert!(denied["FilesReply"]["message"]["Error"].is_object());
         phone_task.abort();
         upstream_task.abort();
     }
@@ -1100,6 +1120,7 @@ mod tests {
         socket.send(Frame::Text(json!({"Workspace":{"request_id":1,"message":{"Hello":{}}}}).to_string().into())).await.unwrap();
         let hello = timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
         assert!(hello.to_text().unwrap().contains("HelloAck"));
+        let _ = socket.next().await.unwrap().unwrap(); // read-only workspace locations
 
         // A valid PNG whose JSON byte array exceeds the original 1 MiB socket cap.
         let mut pixels = vec![0u8; 512 * 256 * 4];

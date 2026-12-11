@@ -5,8 +5,18 @@ use serde_json::json;
 fn compaction_defaults_and_safety_ceiling() {
     let policy = CompactionConfig::default();
     assert!(policy.enabled());
-    assert_eq!(policy.threshold(200_000, 168_000), 130_000);
+    assert_eq!(policy.threshold(200_000, 168_000), 168_000);
     assert_eq!(policy.threshold(200_000, 100_000), 100_000);
+    assert_eq!(policy.threshold(272_000, 272_000), 231_200);
+    assert_eq!(policy.threshold(500_000, 500_000), 425_000);
+    assert_eq!(policy.threshold(64_000, 64_000), 48_000);
+    assert_eq!(policy.threshold(16_000, 16_000), 13_600);
+    let buffered: CompactionConfig =
+        serde_json::from_value(json!({"buffer": 10_000})).unwrap();
+    assert_eq!(buffered.threshold(200_000, 200_000), 190_000);
+    let explicit: CompactionConfig =
+        serde_json::from_value(json!({"threshold-percent": 65})).unwrap();
+    assert_eq!(explicit.threshold(200_000, 168_000), 130_000);
     let policy: CompactionConfig =
         serde_json::from_value(json!({"threshold-percent": 100})).unwrap();
     assert_eq!(policy.threshold(200_000, 190_000), 180_000);

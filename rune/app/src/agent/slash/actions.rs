@@ -404,11 +404,10 @@ impl App {
         if self.composer.picker.as_ref().is_some_and(|p| p.kind == Kind::Model && p.provider.as_deref() == Some(FAVORITES)) { self.select_model_provider(FAVORITES); }
     }
 
-    /// The model card's add button: the connect flow, with Escape leading back to the card.
+    /// The model card's Connect tab: Escape leads back to the model card.
     pub(super) fn connect_from_model_card(&mut self) {
         self.open_connect();
         self.composer.connect_from_model = true;
-        self.composer.card_modal = false;
     }
 
     /// Show one provider's models in the open model card.
@@ -458,6 +457,7 @@ impl App {
         self.composer.picker = None;
         self.composer.card_modal = false;
         self.composer.connect_from_model = false;
+        self.reset_subagent_setup_return();
         self.composer.pending_model = None;
         self.composer.connect = None;
         self.composer.mcp_server = None;
@@ -600,7 +600,7 @@ impl App {
                 }
             }
             Kind::Model => {
-                if row.value == ADD_PROVIDER { return self.open_connect(); }
+                if row.value == ADD_PROVIDER { return self.connect_from_model_card(); }
                 // A thinking level: set it and stay, with the list showing the new choice.
                 if let Some(level) = row.value.strip_prefix(catalog::THINK) {
                     self.set_thinking(level.to_owned());

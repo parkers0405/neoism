@@ -117,9 +117,6 @@ pub struct App {
     pub activity_pinned: bool,
     /// The field-focus sync has run once (a composer is focused before it does).
     pub field_synced: bool,
-    /// The next commit lands every track (`Tx::settle`): a conversation's first page opens at
-    /// its end instead of growing its rows in and gliding down to them.
-    pub settle_pending: bool,
     /// Keeps Rune drawing every vblank while the app steps a motion itself (a wheel glide, a
     /// trackpad coast, the cursor trail), so `poll` steps it once a frame.
     pub heartbeat: crate::shells::full_workspace::Heartbeat,
@@ -421,7 +418,7 @@ impl App {
             goal_celebration: Default::default(),
             connection_celebration: Default::default(),
             table_gesture: Default::default(),
-            marquee: Default::default(), workspaces: Vec::new(), workspace_active: 0, workspace_id: crate::workspace::new_id(), workspace_ready: false, agent_resync_due: false, workspace_closing: None, quit_requested: false, selection: Default::default(), copied_selection: None, rail_hover: None, scrollers: Default::default(), activity_pinned: false, field_synced: false, settle_pending: false, heartbeat: Default::default(), question_hover: None, mode_pill: Default::default(), chip_scramble: Default::default(), chip_scramble_moving: false, star_twinkle: std::array::from_fn(|_| rune::Live::new(0.5)), table_offsets: Default::default(), table_hover: None, table_active: None, table_seen: None, catalog_asked: None, esc_at: None, palette_category_hover: None, session_writer: Default::default(), session_closed: false, resources_closed: false, closing_connections: Vec::new(), tab_hover: None, workspace_hover: None, chrome_reveal: Vec::new(), strip_target: None, chrome_scroll: Default::default(), tab_drag: None, suppress_tab_press: false,
+            marquee: Default::default(), workspaces: Vec::new(), workspace_active: 0, workspace_id: crate::workspace::new_id(), workspace_ready: false, agent_resync_due: false, workspace_closing: None, quit_requested: false, selection: Default::default(), copied_selection: None, rail_hover: None, scrollers: Default::default(), activity_pinned: false, field_synced: false, heartbeat: Default::default(), question_hover: None, mode_pill: Default::default(), chip_scramble: Default::default(), chip_scramble_moving: false, star_twinkle: std::array::from_fn(|_| rune::Live::new(0.5)), table_offsets: Default::default(), table_hover: None, table_active: None, table_seen: None, catalog_asked: None, esc_at: None, palette_category_hover: None, session_writer: Default::default(), session_closed: false, resources_closed: false, closing_connections: Vec::new(), tab_hover: None, workspace_hover: None, chrome_reveal: Vec::new(), strip_target: None, chrome_scroll: Default::default(), tab_drag: None, suppress_tab_press: false,
             diag_popup: None,
             copy_feedback: Vec::new(),
             stream_pace: Default::default(),

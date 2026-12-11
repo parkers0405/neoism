@@ -181,7 +181,12 @@ fn compacted_summary_is_added_to_provider_context() {
     assert!(provider_messages
         .iter()
         .any(|message| message.content.contains("summarize this context")));
-    assert_eq!(provider_messages.len(), 2);
+    let history: Vec<_> = provider_messages.iter()
+        .filter(|message| !matches!(message.role, ProviderRole::System))
+        .collect();
+    assert_eq!(history.len(), 1);
+    assert!(matches!(history[0].role, ProviderRole::User));
+    assert!(history[0].content.contains("Conversation summary from prior compacted context"));
 }
 
 #[test]
@@ -351,10 +356,12 @@ fn compacted_summary_trims_messages_already_covered_by_summary() {
     assert!(provider_messages
         .iter()
         .any(|message| message.content.contains("new tail request")));
-    assert!(!provider_messages
-        .iter()
-        .skip(2)
-        .any(|message| message.content.contains("old compacted request")));
+    let summary_index = provider_messages.iter().position(|message|
+        message.content.contains("Summary covers old compacted request")).unwrap();
+    assert!(matches!(provider_messages[summary_index].role, ProviderRole::User));
+    let tail = &provider_messages[summary_index + 1..];
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].content, "new tail request");
 }
 
 fn test_compaction_pair(
@@ -3953,13 +3960,16 @@ async fn instruction_epochs_refresh_at_dispatch_preserve_failures_and_reset_afte
     );
     assert_eq!(left_epoch.unwrap().generation, right_epoch.unwrap().generation);
     context_epoch::reconcile(&state, &mut info).await.unwrap();
-    assert_eq!(context_epoch::instruction_updates(&info).len(), 2);
+    let updates = context_epoch::instruction_updates(&info);
+    assert_eq!(updates.len(), 1);
+    assert!(updates[0].1.contains("updated private guidance concurrently"));
+    assert_eq!(context_epoch::from_session(&info).unwrap().snapshot.sources["instructionUpdates"].as_array().unwrap().len(), 2);
 
     // Invalid UTF-8 is a failed read, not a deletion.
     std::fs::write(&rules, [0xff]).unwrap();
     let failed = context_epoch::reconcile(&state, &mut info).await.unwrap();
     assert!(failed.snapshot.sources["instructions"].to_string().contains("updated private guidance"));
-    assert_eq!(context_epoch::instruction_updates(&info).len(), 2);
+    assert_eq!(context_epoch::instruction_updates(&info), updates);
     assert!(!context_epoch::public_epoch(&failed).to_string().contains("private guidance"));
 
     std::fs::remove_file(&rules).unwrap();
@@ -6076,7 +6086,7 @@ async fn session_artifacts_reach_provider_as_media_bytes() {
         (
             "application/pdf",
             "scan.pdf",
-            b"%PDF-1.7\nphone document".to_vec(),
+            [b"%PDF-1.7\nphone document".as_slice(), &vec![7; 3 * 1024 * 1024]].concat(),
         ),
     ] {
         let response = router
@@ -6109,6 +6119,7 @@ async fn session_artifacts_reach_provider_as_media_bytes() {
             url: artifact.download_url.clone(),
             filename: Some(filename.to_string()),
         });
+        let reference = messages[0].clone();
         crate::artifact_routes::hydrate_provider_attachments(
             &state,
             &session.id.to_string(),
@@ -6126,6 +6137,17 @@ async fn session_artifacts_reach_provider_as_media_bytes() {
                 .unwrap(),
             bytes
         );
+        // Stored URLs are tiny, but seven hydrated 4 MiB payloads cross the
+        // 25 MiB trigger and drop the oldest four to reach the 15 MiB target.
+        let mut replay = vec![reference; 7];
+        replay[0].content = "[Tool read returned media attachments]".into();
+        crate::artifact_routes::hydrate_provider_attachments(
+            &state, session.id.as_str(), &mut replay,
+        ).await.unwrap();
+        assert!(replay[..4].iter().all(|message| message.attachments.is_empty()));
+        assert!(replay[4..].iter().all(|message| message.attachments.len() == 1));
+        assert!(replay[0].content.contains("no longer visible"));
+        assert!(replay[4].attachments[0].url.starts_with("data:"));
         assert!(crate::artifact_routes::hydrate_provider_attachments(
             &state,
             "other-session",

@@ -17,6 +17,7 @@ mod lifecycle;
 pub mod effects;
 mod logos;
 mod picker;
+mod model_rail;
 mod plan;
 mod view;
 

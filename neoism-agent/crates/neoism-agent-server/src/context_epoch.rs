@@ -91,12 +91,18 @@ pub(crate) fn instruction_updates(info: &SessionInfo) -> Vec<(Option<String>, St
         .and_then(|value| value.as_array().cloned())
         .unwrap_or_default()
         .into_iter()
+        .rev()
         .filter_map(|value| {
             Some((
                 value.get("afterMessageId").and_then(Value::as_str).map(str::to_owned),
                 value.get("content")?.as_str()?.to_owned(),
             ))
         })
+        // Each update replaces the entire ambient instruction set. Replaying
+        // superseded revisions resurrects old rules and survives compaction
+        // outside its history budget. Keep the stored journal, not its replay.
+        .next()
+        .into_iter()
         .collect()
 }
 

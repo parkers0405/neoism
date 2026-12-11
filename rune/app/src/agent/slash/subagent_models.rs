@@ -132,6 +132,7 @@ impl App {
     }
 
     pub(super) fn reset_subagent_setup_return(&mut self) { self.composer.subagent_models.returning = false; }
+    pub(super) fn connecting_from_subagent_models(&self) -> bool { self.composer.subagent_models.returning }
 
     pub(crate) fn fixture_subagent_models(&mut self) {
         self.open_subagent_models(None);
@@ -153,36 +154,6 @@ impl App {
 }
 
 pub(super) const RAIL_WIDTH: f32 = 56.0;
-const RAIL_BUTTON_SIZE: f32 = 34.0;
-const RAIL_ACTION_GAP: f32 = 4.0;
-pub(super) const RAIL_ACTION_HEIGHT: f32 = 2.0 * RAIL_BUTTON_SIZE + RAIL_ACTION_GAP;
-
-pub(super) fn rail_actions(app: &App, subagents: bool) -> El {
-    use crate::ui::feather::{self, Icon};
-    let (p, s) = (app.pal, app.ty.scale());
-    let button = |key| el().key(key).w(RAIL_BUTTON_SIZE * s).h(RAIL_BUTTON_SIZE * s).center().radius(8.0 * s)
-        .hover(rgb(p.fg).alpha(0.12));
-    rune::col().w_full().h(RAIL_ACTION_HEIGHT * s).items_center().gap(RAIL_ACTION_GAP * s)
-        .child(button("model-subagents-toggle")
-            .role("button").label("Subagents").checked(subagents)
-            .help(if subagents { "Back to Main Agent models" } else { "Subagents" }).help_above()
-            .fill(rgb(p.blue).alpha(if subagents { 0.18 } else { 0.0 }))
-            .child(feather::view(app, Icon::Hierarchy, 16.0 * s, if subagents { p.blue } else { p.dim }))
-            .on_press(move |a: &mut App| {
-                if subagents {
-                    let modal = a.composer.card_modal;
-                    a.open_selection(Kind::Model);
-                    a.composer.card_modal = modal;
-                } else { a.open_subagent_models(None); }
-            }))
-        .child(button(if subagents { "subagent-connect" } else { "model-connect" })
-            .role("button").label(if subagents { "Connect an agent" } else { "Connect a provider" })
-            .border(1.0, rgb(p.fg).alpha(0.12))
-            .child(text("\u{f0415}").font(rune::tok::TextStyle::new(16.0 * s, 400.0).family(NERD)).color(rgb(p.dim)))
-            .on_press(move |a: &mut App| {
-                if subagents { a.connect_from_subagent_models(None); } else { a.connect_from_model_card(); }
-            }))
-}
 
 pub(super) fn is_current_harness(app: &App, provider: &str) -> bool {
     app.composer.subagent_models.current.as_ref().is_some_and(|(active, _, _)| active == provider)

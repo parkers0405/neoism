@@ -1104,7 +1104,7 @@ impl App {
                         session.live_from = Some(session.messages.iter().rposition(|m| m.kind == HistoryMessageKind::User).unwrap_or(0));
                     }
                     session.rebase_live();
-                    if !session.loaded { session.older_cursor = next_cursor; self.settle_pending = true; }
+                    if !session.loaded { session.older_cursor = next_cursor; }
                     session.loaded = true;
                 }
                 // A refresh that waited for this older page (the two answers look alike).

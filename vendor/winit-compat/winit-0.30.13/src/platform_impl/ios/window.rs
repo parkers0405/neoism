@@ -383,10 +383,10 @@ impl Inner {
             unsafe {
                 self.view.becomeFirstResponder();
             }
-        } else {
-            unsafe {
-                self.view.resignFirstResponder();
-            }
+        } else if unsafe { self.view.isFirstResponder() && self.view.resignFirstResponder() } {
+            // UIKit may send will-hide asynchronously. Start on this frame instead of
+            // keeping the full keyboard inset until a later UIKit layout pass.
+            self.view.begin_keyboard_dismissal(0.25, 7);
         }
     }
 
@@ -693,9 +693,14 @@ impl Inner {
     }
 
     pub(crate) fn safe_area_insets(&self) -> [f32; 4] {
-        if !app_state::os_capabilities().safe_area { return [0.0; 4]; }
+        self.safe_area_insets_at(std::time::Instant::now()).0
+    }
+
+    pub(crate) fn safe_area_insets_at(&self, at: std::time::Instant) -> ([f32; 4], bool) {
+        if !app_state::os_capabilities().safe_area { return ([0.0; 4], false); }
         let insets = self.view.safeAreaInsets();
-        [insets.top as f32, insets.right as f32, (insets.bottom as f32).max(self.view.keyboard_bottom_inset()), insets.left as f32]
+        let (keyboard, dismissing) = self.view.keyboard_bottom_inset(at);
+        ([insets.top as f32, insets.right as f32, (insets.bottom as f32).max(keyboard), insets.left as f32], dismissing)
     }
 
     fn safe_area_screen_space(&self) -> CGRect {

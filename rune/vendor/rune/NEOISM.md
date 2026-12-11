@@ -4,6 +4,8 @@ These packages are imported unchanged from `anomalyco/rune` at `e970367bd7d2a51e
 
 Local changes separate touch panning from mouse selection/dragging and cancel read-only selection tracking when a finger starts panning. File-tree rows opt into hold-to-drag; editor text opts into touch scrolling. Ordinary sliders and scrollbars retain their existing touch-drag behavior. Regression tests live in `rune/app/src/touch_tests.rs`.
 
+Two direct touches over a shared `on_magnify` surface cancel the primary press and deliver a pinch from the fingers' midpoint and change in distance. The surface retains the gesture until the first lift, and neither contact becomes a new tap on release. Surfaces without a magnify handler retain their single-finger behavior.
+
 The phone composer opts into touch word selection and the UIKit edit menu. Double tap selects the word; a stationary hold selects on lift, and holding before dragging extends by word. A short drag still pans when a scroller is available. Selection and edits stay in `TextEdit`; iOS presents Cut, Copy, Paste, and Select All as available. The bridge is in `runtime/input/touch/edit_menu.rs` and the vendored winit iOS view.
 
 The macOS host also needs actual touch events. `vendor/winit-compat/winit-0.30.13/MACOS-DIRECT-TOUCH.md` documents the AppKit bridge, which admits direct-screen contacts without intercepting indirect trackpad touches. A mouse-only display driver cannot be distinguished from a real mouse by this layer.

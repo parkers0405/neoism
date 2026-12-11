@@ -29,10 +29,6 @@ pub enum Action {
     ForgetDevice,
     CopyServerInvite,
     CopyDeviceInvite,
-    PairAdvanced,
-    PairChatOnly,
-    PairFolder,
-    PairSystem,
     ClosePairedFile,
     Workflow(crate::workflows::Operation),
 }
@@ -114,10 +110,6 @@ impl App {
             Action::ConfirmRemove => self.confirm_remove(),
             Action::ForgetDevice => crate::shells::chat_first::forget_device(self),
             Action::CopyServerInvite | Action::CopyDeviceInvite => {},
-            Action::PairChatOnly => super::phone_share::open_chat_only(self),
-            Action::PairAdvanced => super::phone_share::advanced(self),
-            Action::PairFolder => super::phone_share::open_scoped(self, false),
-            Action::PairSystem => super::phone_share::open_scoped(self, true),
             Action::ClosePairedFile => {},
             Action::Workflow(operation) => self.confirm_workflow_operation(operation),
         }

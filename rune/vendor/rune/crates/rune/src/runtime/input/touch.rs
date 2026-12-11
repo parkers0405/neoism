@@ -3,9 +3,10 @@
 //! (`El::on_drag`: a slider, a scroll bar) drags it unless its touch policy opts into panning
 //! or hold-to-drag; any other drag pans the scroll viewport
 //! under the finger (`runtime/scroll/touch.rs`), flinging it on with momentum, and cancels
-//! the press. Further fingers are ignored while one is down.
+//! the press. Two fingers on a shared magnify surface instead take over as a pinch.
 use super::*;
 use crate::el::TouchPolicy;
+use crate::{GesturePhase, MagnifyEvent};
 
 #[cfg(target_os = "ios")]
 #[path = "touch/edit_menu.rs"]
@@ -37,6 +38,7 @@ pub enum TouchPhase {
 pub(super) struct Touch {
     pub(super) scroll: Option<scroll_touch::TouchScroll>,
     finger: Option<Finger>,
+    pinch: Option<Pinch>,
     /// Field path and pending anchor; after presentation the path guards the action target.
     #[cfg(target_os = "ios")]
     edit_menu: Option<(String, Option<(f32, f32)>)>,
@@ -45,6 +47,7 @@ pub(super) struct Touch {
 struct Finger {
     id: u64,
     origin: (f32, f32),
+    point: [f32; 2],
     last: f32,
     at: f64,
     down_at: f64,
@@ -57,6 +60,25 @@ struct Finger {
     horizontal: bool,
     edit: Option<(String, bool)>,
     context: Option<ContextHold>,
+}
+
+struct Pinch {
+    ids: [u64; 2],
+    points: [[f32; 2]; 2],
+    down: [bool; 2],
+    chain: Vec<String>,
+}
+
+impl Pinch {
+    fn distance(&self) -> f32 {
+        let [a, b] = self.points;
+        (a[0] - b[0]).hypot(a[1] - b[1]).max(1.0)
+    }
+
+    fn event(&self, delta: f32, phase: GesturePhase) -> MagnifyEvent {
+        let [a, b] = self.points;
+        MagnifyEvent::new(delta).at((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5).phase(phase)
+    }
 }
 
 struct ContextHold {
@@ -83,6 +105,26 @@ impl<S: 'static> Runtime<S> {
     /// One touch event at (x, y) in window points, `time` in seconds on any steady clock. A
     /// host with touches calls this for every one; `id` tells fingers apart.
     pub fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time: f64) {
+        if let Some(pinch) = &mut self.touch.pinch {
+            let Some(i) = pinch.ids.iter().position(|&finger| finger == id && phase != TouchPhase::Started) else { return };
+            let event = match phase {
+                TouchPhase::Moved if pinch.down == [true, true] => {
+                    let distance = pinch.distance();
+                    pinch.points[i] = [x, y];
+                    Some(pinch.event(pinch.distance() / distance - 1.0, GesturePhase::Moved))
+                }
+                TouchPhase::Ended | TouchPhase::Cancelled => {
+                    let was_active = pinch.down == [true, true];
+                    pinch.down[i] = false;
+                    was_active.then(|| pinch.event(0.0, GesturePhase::Ended))
+                }
+                _ => None,
+            };
+            let notify = event.map(|event| (pinch.chain.clone(), event));
+            if pinch.down == [false, false] { self.touch.pinch = None; }
+            if let Some((chain, event)) = notify { self.queue_touch_magnify(chain, event); }
+            return;
+        }
         match phase {
             TouchPhase::Started => self.touch_down(id, x, y, time),
             TouchPhase::Moved => self.touch_move(id, x, y, time),
@@ -92,11 +134,23 @@ impl<S: 'static> Runtime<S> {
 
     /// Whether a finger is down: a host ignores the mouse events its system makes up from it.
     pub fn touching(&self) -> bool {
-        self.touch.finger.is_some()
+        self.touch.finger.is_some() || self.touch.pinch.is_some()
     }
 
     fn touch_down(&mut self, id: u64, x: f32, y: f32, time: f64) {
-        if self.touch.finger.is_some() { return; }
+        if let Some(f) = &self.touch.finger {
+            if f.id == id { return; }
+            let chain = self.touch_magnify_chain(f.point, [x, y]);
+            if chain.is_empty() { return; }
+            let pinch = Pinch { ids: [f.id, id], points: [f.point, [x, y]], down: [true; 2], chain };
+            let scroll = f.scroll;
+            self.touch.finger = None;
+            self.touch_scroll_end(scroll, 0.0);
+            self.cancel_pointer();
+            self.queue_touch_magnify(pinch.chain.clone(), pinch.event(0.0, GesturePhase::Began));
+            self.touch.pinch = Some(pinch);
+            return;
+        }
         let scroll = self.touch_scroll_start(x, y);
         self.pointer_move(x, y);
         self.pointer_down_source(x, y, Some(time));
@@ -113,7 +167,7 @@ impl<S: 'static> Runtime<S> {
             deadline: self.now_clock() + CONTEXT_HOLD,
             queued: false,
         });
-        self.touch.finger = Some(Finger { id, origin: (x, y), last: 0.0, at: time, down_at: time, policy, velocity: 0.0, mode: Mode::Pending, scroll, horizontal: false, edit, context });
+        self.touch.finger = Some(Finger { id, origin: (x, y), point: [x, y], last: 0.0, at: time, down_at: time, policy, velocity: 0.0, mode: Mode::Pending, scroll, horizontal: false, edit, context });
     }
 
     /// Only the opted-in secondary target itself may consume a primary press. Never steal
@@ -168,6 +222,7 @@ impl<S: 'static> Runtime<S> {
 
     fn touch_move(&mut self, id: u64, x: f32, y: f32, time: f64) {
         let Some(f) = self.touch.finger.as_mut().filter(|f| f.id == id) else { return };
+        f.point = [x, y];
         let (dx, dy) = (x - f.origin.0, y - f.origin.1);
         if dx.hypot(dy) > TOUCH_SLOP { f.context = None; }
         if f.mode == Mode::Pending && dx.hypot(dy) > TOUCH_SLOP {

@@ -102,7 +102,8 @@ pub(crate) fn view_with_header(app: &App, header: Option<El>) -> El {
         list = list.child(line);
     }
     if rows.is_empty() {
-        let status = if app.paired_chat_device() && (notes || tree.paired_root.is_none()) { "No files shared. Ask the host to pair this device again with file access." }
+        let status = if app.paired_chat_device() && notes { "Notes are not available on paired connections." }
+            else if app.paired_chat_device() && tree.paired_root.is_none() { "Waiting for host files. If unavailable, update the host daemon and reconnect; no new pairing is needed." }
             else if let Some(error) = &tree.listing_error { error }
             else if !tree.loaded() { if notes { "Waiting for notes..." } else { "Waiting for the workspace files..." } }
             else if searching { if notes { "No matching notes" } else { "No matching files" } }

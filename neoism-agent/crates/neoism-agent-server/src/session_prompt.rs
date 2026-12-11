@@ -1666,7 +1666,7 @@ pub(crate) async fn compaction_preserve_recent_token_budget(
     };
     let threshold = compaction_trigger_tokens(&policy, limit.as_ref());
     // A user-selected small trigger must still leave space for the summary.
-    policy.keep.tokens.unwrap_or(8_000).min(threshold / 4)
+    policy.keep.tokens.unwrap_or(15_000).min(threshold / 4)
 }
 
 pub(crate) fn estimated_provider_prompt_tokens(messages: &[ProviderMessage]) -> u64 {
@@ -1715,10 +1715,12 @@ pub(crate) fn estimated_provider_prompt_tokens(messages: &[ProviderMessage]) -> 
                         .attachments
                         .iter()
                         .map(|attachment| {
-                            // Images are modality input, not base64 text tokens. Keep a
-                            // conservative image allowance independent of encoding size.
+                            // OpenCode V2's modality estimates, not transport base64
+                            // tokens. Provider-reported usage remains authoritative.
                             if attachment.mime.starts_with("image/") {
-                                4_096
+                                1_500
+                            } else if attachment.mime == "application/pdf" {
+                                2_000
                             } else {
                                 256
                             }
@@ -1808,10 +1810,10 @@ fn usable_context_tokens_with(
         return 0;
     }
     let max_output = max_output_tokens(limit, output_cap);
-    if let Some(input_limit) = limit.input {
+    if let Some(input_limit) = limit.input.filter(|input| *input > 0) {
         let reserved =
             reserved_override.unwrap_or_else(|| COMPACTION_BUFFER_TOKENS.min(max_output));
-        return input_limit.saturating_sub(reserved);
+        return input_limit.min(limit.context).saturating_sub(reserved);
     }
     limit.context.saturating_sub(max_output)
 }
@@ -1894,7 +1896,7 @@ async fn generate_model_title(
     };
     let request = build_provider_generation_request(
         &state,
-        provider,
+        provider.model_metadata(&model).await.unwrap_or_default(),
         &model,
         Some(&session_id),
         vec![
@@ -2742,7 +2744,17 @@ fn compaction_trigger_tokens(
 ) -> u64 {
     limit
         .filter(|limit| limit.context > 0)
-        .map(|limit| policy.threshold(limit.context, usable_context_tokens(limit)))
+        .map(|limit| {
+            // Preserve explicit percentages of total context. The default and
+            // explicit buffer instead apply to the provider's actual input window.
+            let window = if policy.threshold_percent.is_some() {
+                limit.context
+            } else {
+                limit.input.filter(|input| *input > 0)
+                    .map_or(limit.context, |input| input.min(limit.context))
+            };
+            policy.threshold(window, usable_context_tokens(limit))
+        })
         .unwrap_or_else(|| {
             policy.threshold(
                 FALLBACK_AUTO_COMPACTION_THRESHOLD,
@@ -2929,11 +2941,15 @@ async fn run_assistant_step(
         reply_model,
         Some(&agent_info.name),
     );
-    let limit = provider
-        .model_metadata(reply_model)
-        .await
-        .ok()
-        .and_then(|metadata| metadata.limit);
+    let metadata = match provider.model_metadata(reply_model).await {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            tracing::warn!(%error, model = %reply_model.model_id,
+                "model metadata unavailable; using fallback compaction budget");
+            Default::default()
+        }
+    };
+    let limit = metadata.limit.clone();
     let threshold = compaction_trigger_tokens(&policy, limit.as_ref());
     let override_tokens = auto_compaction_threshold_override();
     let threshold = compaction_threshold_with_override(
@@ -2950,7 +2966,7 @@ async fn run_assistant_step(
         && override_tokens != Some(0);
     let mut request = build_provider_generation_request(
         state,
-        provider,
+        metadata,
         reply_model,
         Some(session_id_text),
         provider_messages,
@@ -2973,6 +2989,17 @@ async fn run_assistant_step(
     };
     let mut compacted = false;
     if let Some(tokens) = compact_at_tokens {
+        tracing::info!(
+            session_id = session_id_text,
+            provider = %reply_model.provider_id,
+            model = %reply_model.model_id,
+            connection = ?reply_model.connection_id,
+            context_limit = ?limit.as_ref().map(|limit| limit.context),
+            input_limit = ?limit.as_ref().and_then(|limit| limit.input),
+            tokens,
+            threshold,
+            "automatic compaction threshold reached"
+        );
         let cache_base = compaction_cache_base(
             state,
             session_id_text,
@@ -3121,7 +3148,7 @@ async fn run_assistant_step(
 
 async fn build_provider_generation_request(
     state: &AppState,
-    provider: &Arc<dyn neoism_agent_plugin_api::ProviderService>,
+    metadata: neoism_agent_plugin_api::ProviderModelMetadata,
     model: &UserModel,
     scope_session_id: Option<&str>,
     messages: Vec<ProviderMessage>,
@@ -3139,7 +3166,6 @@ async fn build_provider_generation_request(
             .flatten(),
         None => None,
     };
-    let metadata = provider.model_metadata(model).await.unwrap_or_default();
     let mut options = metadata.options;
     let mut headers = metadata.headers;
     if let Some(hook_ctx) = hook_ctx {

@@ -1,5 +1,6 @@
 #![allow(clippy::unnecessary_cast)]
 use std::cell::{Cell, RefCell};
+use std::time::Instant;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
@@ -7,7 +8,8 @@ use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, De
 use objc2_foundation::{CGFloat, CGPoint, CGRect, MainThreadMarker, NSObject, NSSet, NSString};
 use objc2_foundation::{NSNotification, NSNotificationCenter};
 use objc2_ui_kit::{
-    UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification,
+    UIKeyboardAnimationCurveUserInfoKey, UIKeyboardAnimationDurationUserInfoKey,
+    UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification,
     UICoordinateSpace, UIEvent, UIForceTouchCapability, UIGestureRecognizer,
     UIGestureRecognizerDelegate, UIGestureRecognizerState, UIKeyInput, UIPanGestureRecognizer,
     UIPinchGestureRecognizer, UIResponder, UIRotationGestureRecognizer, UITapGestureRecognizer,
@@ -24,11 +26,13 @@ use crate::platform_impl::KeyEventExtra;
 use crate::window::{WindowAttributes, WindowId as RootWindowId};
 
 mod edit_menu;
+mod keyboard;
 
 pub struct WinitViewState {
     edit_menu: edit_menu::EditMenu,
     secure_text_entry: Cell<bool>,
     keyboard_frame: Cell<Option<CGRect>>,
+    keyboard_dismissal: Cell<keyboard::Dismissal>,
     pinch_gesture_recognizer: RefCell<Option<Retained<UIPinchGestureRecognizer>>>,
     doubletap_gesture_recognizer: RefCell<Option<Retained<UITapGestureRecognizer>>>,
     rotation_gesture_recognizer: RefCell<Option<Retained<UIRotationGestureRecognizer>>>,
@@ -79,17 +83,28 @@ declare_class!(
         #[method(winitKeyboardFrameChanged:)]
         fn keyboard_frame_changed(&self, notification: &NSNotification) {
             let Some(window) = self.window() else { return };
-            let frame = if window.isKeyWindow() {
-                // UIKit supplies an NSValue containing a CGRect in screen coordinates.
-                unsafe {
-                    notification.userInfo()
-                        .and_then(|info| info.objectForKey(UIKeyboardFrameEndUserInfoKey))
-                        .map(|value| msg_send![&*value, CGRectValue])
-                }
-            } else { None };
-            if self.ivars().keyboard_frame.replace(frame) != frame {
+            if !window.isKeyWindow() { return; }
+            // UIKit supplies an NSValue containing a CGRect in screen coordinates.
+            let frame = unsafe {
+                notification.userInfo()
+                    .and_then(|info| info.objectForKey(UIKeyboardFrameEndUserInfoKey))
+                    .map(|value| msg_send![&*value, CGRectValue])
+            };
+            let Some(frame) = frame else { return };
+            if self.docked_keyboard_inset(frame, &window) <= 0.0 {
+                self.begin_notified_keyboard_dismissal(notification);
+            } else if unsafe { self.isFirstResponder() }
+                && self.ivars().keyboard_frame.replace(Some(frame)) != Some(frame)
+            {
+                self.ivars().keyboard_dismissal.set(keyboard::Dismissal::default());
                 unsafe { self.setNeedsLayout() };
             }
+        }
+
+        #[method(winitKeyboardWillHide:)]
+        fn keyboard_will_hide(&self, notification: &NSNotification) {
+            if !self.window().is_some_and(|window| window.isKeyWindow()) { return; }
+            self.begin_notified_keyboard_dismissal(notification);
         }
 
         #[method(layoutSubviews)]
@@ -420,6 +435,7 @@ impl WinitView {
             edit_menu: edit_menu::EditMenu::default(),
             secure_text_entry: Cell::new(false),
             keyboard_frame: Cell::new(None),
+            keyboard_dismissal: Cell::new(keyboard::Dismissal::default()),
             pinch_gesture_recognizer: RefCell::new(None),
             doubletap_gesture_recognizer: RefCell::new(None),
             rotation_gesture_recognizer: RefCell::new(None),
@@ -435,6 +451,9 @@ impl WinitView {
         unsafe {
             NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
                 &this, sel!(winitKeyboardFrameChanged:), Some(UIKeyboardWillChangeFrameNotification), None,
+            );
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                &this, sel!(winitKeyboardWillHide:), Some(UIKeyboardWillHideNotification), None,
             );
         }
 
@@ -452,9 +471,40 @@ impl WinitView {
         (**self).window().map(|window| unsafe { Retained::cast(window) })
     }
 
-    pub(crate) fn keyboard_bottom_inset(&self) -> f32 {
-        let (Some(frame), Some(window)) = (self.ivars().keyboard_frame.get(), self.window()) else { return 0.0 };
-        if !window.isKeyWindow() { return 0.0; }
+    fn begin_notified_keyboard_dismissal(&self, notification: &NSNotification) {
+        let info = unsafe { notification.userInfo() };
+        let duration = unsafe {
+            info.as_ref().and_then(|info| info.objectForKey(UIKeyboardAnimationDurationUserInfoKey))
+                .map_or(0.25, |value| msg_send![&*value, doubleValue])
+        };
+        let curve = unsafe {
+            info.as_ref().and_then(|info| info.objectForKey(UIKeyboardAnimationCurveUserInfoKey))
+                .map_or(7, |value| msg_send![&*value, longLongValue])
+        };
+        self.begin_keyboard_dismissal(duration, curve);
+    }
+
+    pub(crate) fn begin_keyboard_dismissal(&self, duration: f64, curve: i64) {
+        // Clear the target frame now, while retaining its current overlap for the animation.
+        // Whichever arrives first (UIKit's will-hide or a successful resign) starts the slide.
+        let Some(frame) = self.ivars().keyboard_frame.take() else { return };
+        let Some(window) = self.window() else { return };
+        let mut dismissal = self.ivars().keyboard_dismissal.get();
+        dismissal.start(self.docked_keyboard_inset(frame, &window), Instant::now(), duration, curve);
+        self.ivars().keyboard_dismissal.set(dismissal);
+        unsafe { self.setNeedsLayout() };
+    }
+
+    pub(crate) fn keyboard_bottom_inset(&self, at: Instant) -> (f32, bool) {
+        let Some(window) = self.window().filter(|window| window.isKeyWindow()) else { return (0.0, false) };
+        if let Some(frame) = self.ivars().keyboard_frame.get() {
+            (self.docked_keyboard_inset(frame, &window), false)
+        } else {
+            self.ivars().keyboard_dismissal.get().sample(at)
+        }
+    }
+
+    fn docked_keyboard_inset(&self, frame: CGRect, window: &WinitUIWindow) -> f32 {
         let frame = self.convertRect_fromCoordinateSpace(frame, &window.screen().coordinateSpace());
         let bounds = self.bounds();
         let bottom = bounds.origin.y + bounds.size.height;

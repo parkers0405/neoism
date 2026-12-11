@@ -1,12 +1,12 @@
 # Agent instructions
 
-## Frontend: read `rune/` first
+## Frontend: use Rune chat-first by default
 
-The desktop frontend is a native Rust app built on [Rune](https://github.com/anomalyco/rune). Both chat-first and full-workspace ship in `neoism-rune`. Before working on UI:
+The app we use is the native **Rune chat-first** desktop shell (`rune/app/src/shells/chat_first/`). Target it for UI requests unless the user explicitly asks for the full-workspace IDE shell. Both ship in `neoism-rune`, but the full-workspace shell and GPUiX are not the default UI or screenshot references.
 
 1. Read [`rune/README.md`](rune/README.md): the plan, the look (theme, fonts, chrome) and the exact scroll and
    animation behavior to reproduce.
-2. Use [`rune/reference/`](rune/reference/) for full-workspace parity and the chat-first headless scenes for the responsive desktop and phone layouts.
+2. Launch and render with `NEOISM_CHAT_FIRST=1` and without `NEOISM_WORKSPACE_UI`. Use the chat-first scene names (for `/models`, use `--scene models`, not `model-menu`). Capture desktop chat at desktop dimensions; check the phone layout separately when relevant.
 3. Put layout-specific composition under `rune/app/src/shells/`. Keep reusable widgets in `ui/` and feature logic in its feature module. Do not add new rendering to `neoism-ui`/Sugarloaf or new GPUiX features.
 4. Check your work headlessly: render the affected Rune layouts to PNG and compare against the matching reference or a before-change capture.
 

@@ -6,12 +6,12 @@ fn codex_upstream_allowance_keeps_additional_conservative_server_reserve() {
     // Input already includes the upstream 95% allowance. Without authoritative
     // overlap provenance, retain the server's additional conservative reserve.
     // The output value below is a fixture, not verified Codex output metadata.
-    for (context, input, expected_safe) in [
-        (872_000, 828_400, 808_400),
-        (800_000, 760_000, 740_000),
-        (400_000, 380_000, 360_000),
-        (272_000, 258_400, 238_400),
-        (872_000, 100_000, 80_000),
+    for (context, input, expected_safe, expected_trigger) in [
+        (872_000, 828_400, 808_400, 704_140),
+        (800_000, 760_000, 740_000, 646_000),
+        (400_000, 380_000, 360_000, 323_000),
+        (272_000, 258_400, 238_400, 219_640),
+        (872_000, 100_000, 80_000, 80_000),
     ] {
         let limit = ModelLimit {
             context,
@@ -42,8 +42,8 @@ fn codex_upstream_allowance_keeps_additional_conservative_server_reserve() {
         );
         let policy = neoism_agent_core::CompactionConfig::default();
         assert_eq!(
-            policy.threshold(context, safe),
-            ((context as f64 * 0.65) as u64).min(safe)
+            policy.threshold(input, safe),
+            expected_trigger
         );
         assert_eq!(
             usable_context_tokens_with(&limit, 32_000, Some(0)),
@@ -247,15 +247,31 @@ fn compaction_policy_resolves_each_field_and_agent_display_names() {
 #[test]
 fn compaction_trigger_handles_unknown_limits_and_reserved_headroom() {
     let policy = neoism_agent_core::CompactionConfig::default();
-    assert_eq!(compaction_trigger_tokens(&policy, None), 78_000);
+    assert_eq!(compaction_trigger_tokens(&policy, None), 102_000);
     let limit = ModelLimit {
         context: 200_000,
         input: None,
         output: 32_000,
     };
-    assert_eq!(compaction_trigger_tokens(&policy, Some(&limit)), 130_000);
+    assert_eq!(compaction_trigger_tokens(&policy, Some(&limit)), 168_000);
     let policy = serde_json::from_value(json!({"buffer": 199_000})).unwrap();
     assert_eq!(compaction_trigger_tokens(&policy, Some(&limit)), 1_000);
+}
+
+#[test]
+fn compaction_defaults_follow_subscription_input_window_not_api_context() {
+    let policy = neoism_agent_core::CompactionConfig::default();
+    for (input, expected) in [(272_000, 231_200), (500_000, 425_000), (828_400, 704_140)] {
+        let limit = ModelLimit { context: 872_000, input: Some(input), output: 128_000 };
+        assert_eq!(compaction_trigger_tokens(&policy, Some(&limit)), expected);
+    }
+    let limit = ModelLimit { context: 872_000, input: Some(828_400), output: 128_000 };
+    let explicit = serde_json::from_value(json!({"threshold-percent": 65})).unwrap();
+    assert_eq!(compaction_trigger_tokens(&explicit, Some(&limit)), 566_800);
+    let input_above_context = ModelLimit { context: 200_000, input: Some(500_000), output: 32_000 };
+    assert_eq!(compaction_trigger_tokens(&policy, Some(&input_above_context)), 170_000);
+    let unknown_input = ModelLimit { input: Some(0), ..input_above_context };
+    assert_eq!(compaction_trigger_tokens(&policy, Some(&unknown_input)), 168_000);
 }
 
 #[test]
@@ -298,7 +314,17 @@ fn screenshots_do_not_turn_transport_base64_into_context_tokens() {
         "image encoding length must not affect context budget"
     );
     request.messages[0].attachments.clear();
-    assert_eq!(estimated - estimated_request_tokens(&request), 2 * 4096);
+    assert_eq!(estimated - estimated_request_tokens(&request), 2 * 1500);
+    let without_media = estimated_request_tokens(&request);
+    request.messages[0].attachments.push(neoism_agent_core::ProviderAttachment {
+        mime: "application/pdf".into(),
+        url: "/v2/artifacts/document/content".into(),
+        filename: Some("document.pdf".into()),
+    });
+    assert_eq!(estimated_request_tokens(&request) - without_media, 2000);
+    request.messages[0].attachments[0].url =
+        format!("data:application/pdf;base64,{}", "A".repeat(1_000_000));
+    assert_eq!(estimated_request_tokens(&request) - without_media, 2000);
     request.messages[0].content = "large genuine text tool output".repeat(60_000);
     assert!(
         estimated_request_tokens(&request) > threshold,
@@ -444,7 +470,7 @@ async fn compaction_default_trigger_and_bypass_run_end_to_end() {
         // this new paste, not wait until the provider has already received it.
         let request: PromptRequest = serde_json::from_value(json!({
             "model": {"providerId": "neoism", "modelId": "stub"},
-            "parts": [{"type": "text", "text": "x".repeat(400_000)}]
+            "parts": [{"type": "text", "text": "x".repeat(480_000)}]
         }))
         .unwrap();
         tokio::time::timeout(

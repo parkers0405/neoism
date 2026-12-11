@@ -136,7 +136,8 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     // A transcript coming on screen (opened, or come back to from another tab, a sub-agent or
     // another workspace) is as it stands, at once. Its rows otherwise open on the stack's
     // spring at a limited speed, which is how a reply streams in: everything that arrived
-    // while it was away would play back, the view scrolling down after it for seconds.
+    // while it was away would play back, the view scrolling down after it for seconds. Do this
+    // locally: a window-wide settle would repin already visible transcripts to their ends.
     let rows = if session.is_none_or(|s| s.arriving()) { rows.instant_changes() } else { rows };
     let scroll_key = format!("conversation:{session_id}");
     let mirror = session.map(|s| s.scroll.clone()).unwrap_or_default();
@@ -1314,6 +1315,63 @@ mod reasoning_tests {
             else { assert!(body.rect[3] > wide_height, "narrow panes must reflow reasoning onto more lines"); }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn older_page_and_background_history_keep_the_transcript_in_place() {
+    use neoism_protocol::agent::AgentServerMessage::HistoryChunk;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut app = App::new_at(workspace.path().to_string_lossy().into_owned());
+    let page = |prefix: &str, count: usize| serde_json::Value::Array((0..count).map(|i| serde_json::json!({
+        "id": format!("{prefix}-{i}"), "role": "User", "kind": "User",
+        "text": format!("Message {i}: {}", "some text ".repeat(i % 7 + 1)),
+    })).collect());
+    app.load_fixture("reader", "History", &page("recent", 40).to_string());
+    let mut rt = rune::Runtime::with_text(app, crate::shells::full_workspace::root, (1000.0, 600.0), rune::Env::new(true, 1.0),
+        rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO)));
+    rt.poll = Some(crate::poll);
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    rt.update(|_, tx| tx.scroll_to_instant("conversation:reader", 0.0, 100.0));
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    let visible = |rt: &rune::Runtime<App>| rt.elements().into_iter().filter(|e| {
+        e.key.as_deref().is_some_and(|key| key.starts_with("msg:recent-")) && e.visible[3] > 0.0
+    }).map(|e| (e.key.unwrap(), e.rect[1])).collect::<Vec<_>>();
+    let (anchor, top) = visible(&rt).into_iter().find(|(_, top)| *top > 100.0).expect("visible recent message");
+    let capture = |rt: &mut rune::Runtime<App>, suffix: &str| {
+        let Some(prefix) = std::env::var_os("NEOISM_RUNE_PAGINATION_PNG") else { return };
+        use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
+        let gpu = Gpu::headless();
+        let target = Offscreen::with_format(&gpu.device, 1000, 600, OFFSCREEN_FORMAT);
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (1000, 600));
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        target.copy(&mut enc);
+        renderer.submit(&gpu.queue, enc);
+        let path = format!("{}-{suffix}.png", prefix.to_string_lossy());
+        write_png(std::path::Path::new(&path), 1000, 600, &target.read(&gpu.device)).unwrap();
+    };
+    capture(&mut rt, "before");
+
+    rt.state.sessions.get_mut("reader").unwrap().loading_older = true;
+    rt.state.apply_agent(HistoryChunk { session_id: "reader".into(),
+        messages: serde_json::from_value(page("older", 24)).unwrap(), next_cursor: None });
+    // An older page can discover a sub-agent whose first history page arrives in the background.
+    rt.state.sessions.entry("background".into()).or_default();
+    rt.state.apply_agent(HistoryChunk { session_id: "background".into(),
+        messages: serde_json::from_value(page("child", 1)).unwrap(), next_cursor: None });
+    rt.invalidate();
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+        let y = visible(&rt).into_iter().find(|(key, _)| key == &anchor).map(|(_, y)| y);
+        assert!(y.is_some_and(|y| (y - top).abs() < 1.0), "{anchor} moved from {top} to {y:?}");
+    }
+    assert_eq!(rt.state.sessions["reader"].messages.len(), 64);
+    assert!(!rt.state.sessions["reader"].following_bottom.get());
+    capture(&mut rt, "after");
 }
 
 #[cfg(test)]

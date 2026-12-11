@@ -165,7 +165,7 @@ pub(super) fn list(app: &App, card: El) -> El {
         .on_press(|a: &mut App| { a.git_panel.issues.mine = true; a.git_panel.issues.filter = IssueFilter::Open; a.git_issues_load(); }));
     let search = rune::text_input(&issues.query, app.ty.sans(12.5, 400.0)).key("git-issues-query").w_full().h(30.0 * s).px(10.0 * s).py(7.0 * s).single_line()
         .radius(8.0 * s).fill(rgb(p.surface)).border(s, rgb(p.border)).color(rgb(p.fg)).placeholder("Search", rgb(p.muted)).caret(rune::Color::TRANSPARENT, crate::ui::cursor::selection(app))
-        .on_edit(|a: &mut App| { a.focus = Focus::Details; &mut a.git_panel.issues.query })
+        .on_edit(|a: &mut App| &mut a.git_panel.issues.query)
         .on_input_key(|a: &mut App, e: &KeyEvent, tx: &mut Tx| {
             if e.key == Key::Enter { a.git_issues_load(); return true; }
             if e.key == Key::Escape { a.git_panel.issues.query.focused = false; return true; }

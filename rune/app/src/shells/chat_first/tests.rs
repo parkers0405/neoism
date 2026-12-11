@@ -530,3 +530,40 @@ fn rename_chat_keeps_keyboard_focus_while_typing() {
     assert_eq!(rt.state.threads.iter().find(|t| t.session_id == "preview-history-3").unwrap().title, "New title");
     assert!(rt.state.agent_sent.borrow().iter().any(|m| m.contains("SetTitle") && m.contains("New title")));
 }
+
+#[cfg(not(target_os = "ios"))]
+#[test]
+fn git_panel_stays_open_while_typing_in_chat() {
+    let mut app = App::new_surface("/test".into(), true);
+    fixture(&mut app);
+    app.git_panel.open = false;
+    app.focus = Focus::Content;
+    let composer = format!("composer:{}", app.active_tab().id);
+    let mut rt = rune::Runtime::new(app, root, (1252.0, 674.0), rune::Env::default());
+    rt.poll = Some(|a, _, _| a.sync_field_focus());
+    rt.on_key = Some(super::navigation::on_key);
+    let frame = |rt: &mut rune::Runtime<App>| { for _ in 0..12 { rt.frame(1.0 / 60.0); } };
+    let key = |rt: &mut rune::Runtime<App>, key: rune::Key| { rt.key(key.into()); frame(rt); };
+    frame(&mut rt);
+    rt.update(|a, _| a.toggle_git_panel());
+    frame(&mut rt);
+    key(&mut rt, rune::Key::Text("First".into()));
+    assert_eq!(rt.state.active_tab().draft.text, "First");
+
+    let click = |rt: &mut rune::Runtime<App>, key| {
+        let [x, y, w, h] = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        frame(rt);
+    };
+    click(&mut rt, "git-commit-message");
+    key(&mut rt, rune::Key::Text("Commit".into()));
+    assert_eq!(rt.state.focus, Focus::Details);
+    assert_eq!(rt.state.active_tab().draft.text, "First");
+
+    click(&mut rt, &composer);
+    key(&mut rt, rune::Key::Text(" again".into()));
+    assert_eq!(rt.state.focus, Focus::Content);
+    assert_eq!(rt.state.active_tab().draft.text, "First again");
+    assert!(rt.state.git_panel.open);
+}

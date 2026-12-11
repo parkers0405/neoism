@@ -26,6 +26,12 @@ pub(super) enum FileScope {
 }
 
 impl FileScope {
+    pub(super) fn workspace_default(root: &Path) -> Option<Self> {
+        let scope = Self::Directory { path: root.to_str()?.to_owned() }.validate()?;
+        // A daemon launched at a volume root must not silently share the system.
+        if Path::new(scope.path()).parent().is_none() { return None; }
+        Some(scope)
+    }
     fn path(&self) -> &str {
         match self { Self::Directory { path } | Self::System { path } => path }
     }
@@ -322,6 +328,13 @@ mod platform {
 
 #[cfg(all(test, any(unix, windows)))]
 mod tests {
+    #[test]
+    fn implicit_workspace_never_grants_a_volume_root() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(super::FileScope::workspace_default(dir.path()).is_some());
+        assert!(super::FileScope::workspace_default(dir.path().ancestors().last().unwrap()).is_none());
+        assert!(super::FileScope::workspace_default(std::path::Path::new("relative")).is_none());
+    }
     use super::*;
 
     fn directory(path: &Path) -> FileScope {

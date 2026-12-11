@@ -18,12 +18,6 @@ const COMPACTION_TOOL_OUTPUT_MAX_CHARS: usize = 2_000;
 // malformed tool result cannot expand every later provider request without
 // limit.
 const NORMAL_TOOL_OUTPUT_MAX_CHARS: usize = 51_200;
-// Tool-driven image reads are persisted as base64 data URLs. Keep enough room
-// for one large screenshot, but never replay an unbounded collection of old
-// images into every later provider request.
-const NORMAL_TOOL_MEDIA_MAX_BYTES: usize = 20 * 1024 * 1024;
-const TOOL_MEDIA_MESSAGE_PREFIX: &str = "[Tool ";
-const TOOL_MEDIA_MESSAGE_SUFFIX: &str = " returned media attachments]";
 
 pub(crate) fn is_runtime_system_notification(system: &str) -> bool {
     system.contains(SUBTASK_COMPLETION_NOTIFICATION_KIND)
@@ -238,9 +232,6 @@ fn provider_messages_with_options(
         .collect::<Vec<_>>();
     prelude.append(&mut provider_messages);
     provider_messages = prelude;
-    if options.include_attachments {
-        bound_tool_media_replay(&mut provider_messages, NORMAL_TOOL_MEDIA_MAX_BYTES);
-    }
     provider_messages
 }
 
@@ -320,36 +311,53 @@ pub(crate) fn admit_instruction_context(
     }
 }
 
-fn bound_tool_media_replay(messages: &mut [ProviderMessage], max_bytes: usize) {
-    let mut remaining = max_bytes;
-    let mut kept_data_attachment = false;
-    for message in messages.iter_mut().rev() {
-        if !matches!(message.role, ProviderRole::User)
-            || !message.content.starts_with(TOOL_MEDIA_MESSAGE_PREFIX)
-            || !message.content.ends_with(TOOL_MEDIA_MESSAGE_SUFFIX)
-        {
-            continue;
-        }
-        message.attachments.retain(|attachment| {
-            let bytes = attachment
-                .url
-                .starts_with("data:")
-                .then_some(attachment.url.len())
-                .unwrap_or(0);
-            if bytes > remaining && kept_data_attachment {
-                return false;
+/// Apply after artifact hydration so stored URLs cannot bypass the byte budget.
+/// Like OpenCode V2, cut the oldest media down to a lower target only when the
+/// trigger is crossed, keeping the prompt prefix stable between cuts.
+pub(crate) fn bound_media_replay(
+    messages: &mut [ProviderMessage],
+    trigger: usize,
+    target: usize,
+) {
+    let supported = |mime: &str| mime.starts_with("image/") || mime == "application/pdf";
+    let sizes = messages.iter().flat_map(|message| &message.attachments)
+        .filter(|attachment| supported(&attachment.mime))
+        .map(|attachment| {
+            attachment.url.strip_prefix("data:")
+                .and_then(|url| url.split_once(','))
+                .map_or(0, |(_, data)| data.len())
+        })
+        .collect::<Vec<_>>();
+    let mut cut = 0;
+    let mut kept = 0;
+    for size in &sizes {
+        kept += size;
+        if kept > trigger {
+            while kept > target {
+                kept -= sizes[cut];
+                cut += 1;
             }
-            kept_data_attachment |= bytes > 0;
-            remaining = remaining.saturating_sub(bytes);
-            true
-        });
-        if message.attachments.is_empty() {
-            message.content = message
-                .content
-                .strip_suffix(']')
-                .map(|content| format!("{content} omitted from replay budget]"))
-                .unwrap_or_else(|| "[Tool media omitted from replay budget]".to_string());
         }
+    }
+    if cut == 0 {
+        return;
+    }
+    let mut index = 0;
+    for message in messages {
+        message.attachments.retain(|attachment| {
+            if !supported(&attachment.mime) {
+                return true;
+            }
+            index += 1;
+            if index > cut {
+                return true;
+            }
+            let name = attachment.filename.as_deref().unwrap_or("the attachment");
+            message.content.push_str(&format!(
+                "\n[Attachment {name} was removed to reduce the request size and is no longer visible. Do not make claims about its contents from memory. If needed, retrieve it again with an available tool or ask the user to attach it again.]"
+            ));
+            false
+        });
     }
 }
 
@@ -1138,36 +1146,49 @@ mod tests {
     }
 
     #[test]
-    fn tool_media_replay_keeps_newest_attachments_within_aggregate_budget() {
+    fn media_replay_cuts_oldest_to_target_and_keeps_prefix_between_cuts() {
         let mut old = ProviderMessage::text(
             ProviderRole::User,
             "[Tool read returned media attachments]",
         );
         old.attachments.push(ProviderAttachment {
             mime: "image/png".to_string(),
-            url: "data:old".to_string(),
+            url: "data:image/png;base64,AAAAAAAA".to_string(),
             filename: Some("old.png".to_string()),
         });
         let mut recent = ProviderMessage::text(
             ProviderRole::User,
-            "[Tool read returned media attachments]",
+            "Inspect this upload",
         );
         recent.attachments.push(ProviderAttachment {
             mime: "image/png".to_string(),
-            url: "data:new".to_string(),
+            url: "data:image/png;base64,BBBBBBBB".to_string(),
             filename: Some("new.png".to_string()),
         });
-        let mut messages = vec![old, recent];
+        let mut messages = vec![old.clone(), old.clone(), recent.clone()];
 
-        bound_tool_media_replay(&mut messages, 8);
+        bound_media_replay(&mut messages, 20, 10);
 
         assert!(messages[0].attachments.is_empty());
-        assert!(messages[0].content.contains("omitted from replay budget"));
-        assert_eq!(messages[1].attachments.len(), 1);
+        assert!(messages[1].attachments.is_empty());
+        assert!(messages[0].content.contains("no longer visible"));
+        assert_eq!(messages[2].attachments.len(), 1);
         assert_eq!(
-            messages[1].attachments[0].filename.as_deref(),
+            messages[2].attachments[0].filename.as_deref(),
             Some("new.png")
         );
+        let prefix = messages[0].content.clone();
+        // Rebuilding from durable history with one more image keeps the same cut.
+        let mut extended = vec![old.clone(), old, recent.clone(), recent.clone()];
+        bound_media_replay(&mut extended, 20, 10);
+        assert_eq!(extended[0].content, prefix);
+        assert!(extended[1].attachments.is_empty());
+        assert_eq!(extended[2].attachments.len(), 1);
+        assert_eq!(extended[3].attachments.len(), 1);
+        // One oversized item must not bypass the cap, even when it is newest.
+        let mut oversized = vec![recent];
+        bound_media_replay(&mut oversized, 7, 5);
+        assert!(oversized[0].attachments.is_empty());
     }
 
     fn assistant_info(message_id: Id, session_id: Id) -> MessageInfo {

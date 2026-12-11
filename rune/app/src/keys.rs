@@ -453,6 +453,7 @@ impl App {
     /// holds it only while content has focus and no picker, finder or menu is open (the
     /// original moves the one cursor out of the field rather than leaving it typing).
     pub fn sync_field_focus(&mut self) -> bool {
+        let git_changed = self.sync_git_field_focus();
         // A click into another pane's composer focused its field: that pane takes focus. (A
         // field left focused from the last sync is just a tab `active` moved away from.)
         let clicked = self.tabs.iter().enumerate()
@@ -480,9 +481,6 @@ impl App {
             self.conv_query.focused = false;
         }
         self.conv_query_seen = self.conv_query.focused;
-        if self.focus != Focus::Details || !self.git_panel.open {
-            self.git_panel.message.focused = false;
-        }
         // `/model`, `/skills`, etc. own a query row; `/` and `$` use the composer instead.
         let picker_owns_focus = !self.has_prompt() && self.composer.picker.as_ref().is_some_and(|p| {
             p.kind != crate::agent::slash::Kind::Slash && p.mention.is_none()
@@ -508,7 +506,7 @@ impl App {
         let want = self.focus == Focus::Content && !overlay && !self.question_prompt() && !matches!(self.active_tab().kind, TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Database { .. } | TabKind::GitDiff)
             && (!cfg!(target_os = "ios") || self.active_tab().draft.focused);
         let active = self.active;
-        let mut changed = prompt_changed | refocused;
+        let mut changed = prompt_changed | refocused | git_changed;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             let focused = want && index == active;
             if tab.draft.focused != focused { tab.draft.focused = focused; changed = true; }

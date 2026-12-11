@@ -105,6 +105,9 @@ pub trait WindowExtIOS {
     /// The UIKit view's usable-area insets in points, ordered top/right/bottom/left.
     /// The bottom inset includes a docked software keyboard when visible.
     fn safe_area_insets(&self) -> [f32; 4];
+    /// Samples the usable area for the given presentation time. The boolean requests display
+    /// ticks while the docked keyboard is dismissing, without resizing the backing surface.
+    fn safe_area_insets_at(&self, at: std::time::Instant) -> ([f32; 4], bool);
     /// Sets the [`contentScaleFactor`] of the underlying [`UIWindow`] to `scale_factor`.
     ///
     /// The default value is device dependent, and it's recommended GLES or Metal applications set
@@ -212,6 +215,10 @@ impl WindowExtIOS for Window {
     }
     fn safe_area_insets(&self) -> [f32; 4] {
         self.window.maybe_wait_on_main(|w| w.safe_area_insets())
+    }
+
+    fn safe_area_insets_at(&self, at: std::time::Instant) -> ([f32; 4], bool) {
+        self.window.maybe_wait_on_main(move |w| w.safe_area_insets_at(at))
     }
     #[inline]
     fn set_scale_factor(&self, scale_factor: f64) {

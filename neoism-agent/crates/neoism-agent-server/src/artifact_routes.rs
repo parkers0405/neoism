@@ -297,7 +297,7 @@ pub(crate) async fn hydrate_provider_attachments(
     session_id: &str,
     messages: &mut [ProviderMessage],
 ) -> Result<(), ApiError> {
-    for message in messages {
+    for message in messages.iter_mut() {
         for attachment in &mut message.attachments {
             let Some(id) = attachment
                 .url
@@ -379,6 +379,9 @@ pub(crate) async fn hydrate_provider_attachments(
             );
         }
     }
+    // Resolve artifact references before measuring encoded payloads. Use V2's
+    // trigger/target policy for both supported media types, not only tool images.
+    crate::message_model::bound_media_replay(messages, 25 * 1024 * 1024, 15 * 1024 * 1024);
     Ok(())
 }
 

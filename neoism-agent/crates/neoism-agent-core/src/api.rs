@@ -211,9 +211,18 @@ impl CompactionConfig {
     }
 
     pub fn threshold(&self, context: u64, safe_input: u64) -> u64 {
-        ((context as f64 * self.threshold_percent.unwrap_or(65.0) / 100.0) as u64)
-            .min(safe_input)
-            .min(context.saturating_sub(self.buffer.unwrap_or(20_000)))
+        if let Some(percent) = self.threshold_percent {
+            return ((context as f64 * percent / 100.0) as u64)
+                .min(safe_input)
+                .min(context.saturating_sub(self.buffer.unwrap_or(20_000)));
+        }
+        // OpenCode V2 reserves 15% of the input window, with room for a 16k
+        // summary when the window can accommodate it. Explicit buffers win.
+        let reserve = self.buffer.unwrap_or_else(|| {
+            ((context as u128 * 15 / 100) as u64)
+                .max(if context >= 32_000 { 16_000 } else { 0 })
+        });
+        context.saturating_sub(reserve).min(safe_input)
     }
 }
 

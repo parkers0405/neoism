@@ -34,3 +34,7 @@ pinned revision; `WindowExtMacOS::set_option_as_alt` still changes it per window
 ## iOS: standard edit menu for Rune text fields
 
 `WindowExtIOS::present_edit_menu` presents `UIEditMenuInteraction` (iOS 16+) on the existing keyboard responder. UIKit supplies the localized standard actions; Rune owns the draft, selection, and edit history. The responder reads plain text from `UIPasteboard` only inside the Paste action and sends it back to Rune's normal paste path. This is not a `UITextInput` implementation: UIKit selection handles, the loupe, and rich pasteboard items are not provided by this bridge.
+
+## iOS: keyboard dismissal safe area
+
+`WindowExtIOS::safe_area_insets_at` samples the departing docked keyboard in points at Rune's display-link presentation time. The transition starts on UIKit's will-hide notification or successful first-responder resignation, whichever comes first. This keeps a send from waiting for UIKit's next layout callback to begin reclaiming the space. The hardware safe area stays in effect, and backing surface dimensions do not change during the transition.

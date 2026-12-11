@@ -60,6 +60,10 @@ pub enum OpenAiModelAccess {
     #[default]
     Api,
     Codex(BTreeMap<String, CodexModelMetadata>),
+    /// "Sign in with ChatGPT" (shared-plan token): a fixed model list with no
+    /// account metadata. Limits follow the plan's per-model input windows, not
+    /// Codex's fallback context and effective-percent allowance.
+    ChatGpt(BTreeSet<String>),
     /// Optional discovery is pending or failed, not a successful empty catalog.
     CodexPending,
 }
@@ -1056,7 +1060,9 @@ fn effective_catalog_with_config(
     restrict_to_listed: bool,
 ) -> Vec<ProviderInfo> {
     let mut output = providers.to_vec();
-    if matches!(access, OpenAiModelAccess::Codex(_)) && !output.iter().any(|p| p.id == "openai") {
+    if matches!(access, OpenAiModelAccess::Codex(_) | OpenAiModelAccess::ChatGpt(_))
+        && !output.iter().any(|p| p.id == "openai")
+    {
         output.push(ProviderInfo {
             id: "openai".into(), name: "OpenAI".into(), source: ProviderSource::Custom,
             env: vec!["OPENAI_API_KEY".into()], key: None,
@@ -1068,16 +1074,19 @@ fn effective_catalog_with_config(
             continue;
         }
         let unavailable = BTreeMap::new();
-        let models = match access {
+        // `codex` is None only for ChatGPT shared-plan access, whose limits are
+        // resolved by model family instead of (absent) account metadata.
+        let (listed, codex): (BTreeSet<&String>, _) = match access {
             OpenAiModelAccess::Api => continue,
-            OpenAiModelAccess::Codex(models) => models,
-            OpenAiModelAccess::CodexPending => &unavailable,
+            OpenAiModelAccess::Codex(models) => (models.keys().collect(), Some(models)),
+            OpenAiModelAccess::ChatGpt(ids) => (ids.iter().collect(), None),
+            OpenAiModelAccess::CodexPending => (BTreeSet::new(), Some(&unavailable)),
         };
         {
             // Discovery authorizes wire IDs, not just the intersection with a
             // possibly old models.dev snapshot. Never clone another model's
             // capabilities, pricing or API limits to fill missing account IDs.
-            for id in models.keys() {
+            for id in listed.iter().copied() {
                 if !provider.models.values().any(|model| model.api.id == *id) {
                     let config = configured.get("openai");
                     let model_config = config.and_then(|c| c.models.get(id));
@@ -1100,7 +1109,7 @@ fn effective_catalog_with_config(
                 // generation metadata (restrict_to_listed = false).
                 provider
                     .models
-                    .retain(|_, model| models.contains_key(&model.api.id));
+                    .retain(|_, model| listed.contains(&model.api.id));
             }
             for (key, model) in &mut provider.models {
                 let explicit = configured
@@ -1116,9 +1125,15 @@ fn effective_catalog_with_config(
                         })
                     })
                     .and_then(|config| config.limit.as_ref());
-                apply_codex_limit(&mut model.limit, models.get(&model.api.id), explicit);
+                // Output first: the ChatGPT window derives context from it.
                 if let Some(explicit) = explicit {
                     model.limit.output = model.limit.output.min(explicit.output);
+                }
+                match codex {
+                    Some(models) => {
+                        apply_codex_limit(&mut model.limit, models.get(&model.api.id), explicit)
+                    }
+                    None => apply_chatgpt_limit(&mut model.limit, &model.api.id, explicit),
                 }
                 model.cost = ModelCost::default();
             }
@@ -1323,6 +1338,47 @@ fn apply_codex_limit(
     // provenance field exists to prove these policies overlap; do not remove it.
     // /models advertises no output maximum. Preserve the real catalog/config
     // value (including unknown=0); never invent an output cap to fake headroom.
+}
+
+/// Default input window "Sign in with ChatGPT" plans serve per model, matching
+/// OpenCode V2's openai-context-caps: 272k for any Astra or GPT below 6.1,
+/// 500k from GPT-6.1 on (later and non-`gpt-N` IDs are assumed to keep 500k).
+fn chatgpt_input_cap(api_id: &str) -> u64 {
+    const LEGACY: u64 = 272_000;
+    const CURRENT: u64 = 500_000;
+    // Leading decimal digits (like JS Number on /\d+/; overflow saturates).
+    fn leading(s: &str) -> Option<(u64, &str)> {
+        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        (end > 0).then(|| (s[..end].parse::<u64>().unwrap_or(u64::MAX), &s[end..]))
+    }
+    let Some((major, rest)) = api_id.strip_prefix("gpt-").and_then(leading) else {
+        return CURRENT;
+    };
+    if api_id.contains("-astra") {
+        return LEGACY;
+    }
+    let minor = rest.strip_prefix('.').and_then(leading).map_or(0, |(minor, _)| minor);
+    if major > 6 || (major == 6 && minor >= 1) { CURRENT } else { LEGACY }
+}
+
+/// ChatGPT shared-plan limits only ever lower a model's known capacity. The
+/// plan window is an input window used as-is: no Codex effective-percent
+/// haircut (the server applies its own compaction reserve on top).
+fn apply_chatgpt_limit(limit: &mut ModelLimit, api_id: &str, explicit: Option<&ModelLimit>) {
+    let cap = chatgpt_input_cap(api_id);
+    let known = limit.input.filter(|n| *n > 0).unwrap_or(limit.context);
+    // Unknown capacity (0) is bounded by the plan window rather than left open.
+    if known == 0 || known > cap {
+        limit.input = Some(cap);
+        limit.context = cap.saturating_add(limit.output);
+    }
+    // A mode entry (<wire-id>-<mode>) must not bypass its base model's lower override.
+    if let Some(explicit) = explicit {
+        limit.context = limit.context.min(explicit.context);
+        if let Some(input) = explicit.input {
+            limit.input = Some(limit.input.map_or(input, |current| current.min(input)));
+        }
+    }
 }
 
 fn apply_default_headers(api: &ProviderApiInfo, headers: &mut BTreeMap<String, String>) {
@@ -1783,8 +1839,12 @@ mod tests {
             );
             assert_eq!(limit.input, selected.limit.input);
             let threshold = neoism_agent_core::CompactionConfig::default()
-                .threshold(limit.context, limit.context);
-            assert_eq!(threshold, (expected as f64 * 0.65) as u64);
+                .threshold(limit.input.unwrap(), limit.input.unwrap());
+            assert_eq!(threshold, if requested == Some(128_000) {
+                84_000
+            } else {
+                (expected as u128 * 95 / 100 * 85 / 100) as u64
+            });
         }
         let api = effective_catalog_with_config(
             &raw,
@@ -1853,10 +1913,11 @@ mod tests {
                 assert_eq!(selected.limit.input, limit.input);
                 assert_eq!(
                     neoism_agent_core::CompactionConfig::default().threshold(
-                        limit.context,
+                        limit.input.unwrap(),
                         limit.input.unwrap().saturating_sub(20_000)
                     ),
-                    (expected as f64 * 0.65) as u64
+                    (limit.input.unwrap() * 85 / 100)
+                        .min(limit.input.unwrap().saturating_sub(20_000))
                 );
             }
         }
@@ -2257,12 +2318,12 @@ mod tests {
                 assert_eq!(limit.input, Some(if oauth { 258_400 } else { 922_000 }));
                 assert_eq!(metadata.cost.unwrap().input == 0.0, oauth);
                 let trigger = neoism_agent_core::CompactionConfig::default().threshold(
-                    limit.context,
+                    limit.input.unwrap(),
                     limit.input.unwrap().saturating_sub(20_000),
                 );
-                // Default 65% compaction follows Codex's 272k context,
+                // Default headroom follows Codex's account input window,
                 // never the API's million-token context.
-                assert_eq!(trigger, if oauth { 176_800 } else { 682_500 });
+                assert_eq!(trigger, if oauth { 219_640 } else { 783_700 });
             }
         }
     }
@@ -2578,6 +2639,162 @@ mod tests {
         }
         let empty = effective_provider_catalog(&raw, &OpenAiModelAccess::Codex(BTreeMap::new()));
         assert!(empty.iter().find(|p| p.id == "openai").unwrap().models.is_empty());
+    }
+
+    #[test]
+    fn chatgpt_plan_input_window_follows_model_family() {
+        for (id, expected) in [
+            ("gpt-4o", 272_000),
+            ("gpt-5.5", 272_000),
+            ("gpt-5.6-sol", 272_000),
+            ("gpt-6", 272_000),
+            ("gpt-6.", 272_000),
+            ("gpt-6-sol", 272_000),
+            ("gpt-6-astra", 272_000),
+            ("gpt-6.1-sol", 500_000),
+            ("gpt-6.1-terra", 500_000),
+            ("gpt-6.2-sol", 500_000),
+            ("gpt-6.2-astra", 272_000),
+            ("gpt-7", 500_000),
+            ("gpt-7-astra", 272_000),
+            ("gpt-42.7-next", 500_000),
+            ("gpt-99999999999999999999", 500_000),
+            // Unmatched/new names (V2 matches the raw ID, so prefixed IDs too).
+            ("future-reasoner", 500_000),
+            ("astra-next", 500_000),
+            ("openai/gpt-5.5", 500_000),
+            ("gpt-", 500_000),
+        ] {
+            assert_eq!(chatgpt_input_cap(id), expected, "{id}");
+        }
+    }
+
+    fn chatgpt_fixture() -> Vec<ProviderInfo> {
+        let mut providers = parse_codex_limit_fixture();
+        let openai = providers.iter_mut().find(|p| p.id == "openai").unwrap();
+        let base = openai.models["gpt-5.6-sol"].clone();
+        for (key, wire) in [
+            ("gpt-6.1-sol", "gpt-6.1-sol"),
+            ("gpt-6.1-sol-fast", "gpt-6.1-sol"),
+            ("gpt-6.2-astra", "gpt-6.2-astra"),
+            ("gpt-6.1-terra", "gpt-6.1-terra"),
+        ] {
+            let mut model = base.clone();
+            model.id = key.into();
+            model.api.id = wire.into();
+            openai.models.insert(key.into(), model);
+        }
+        // A model whose own capacity is already below the plan window.
+        openai.models.get_mut("gpt-6.1-terra").unwrap().limit =
+            ModelLimit { context: 200_000, input: None, output: 32_000 };
+        providers
+    }
+
+    fn chatgpt_access() -> OpenAiModelAccess {
+        OpenAiModelAccess::ChatGpt(
+            ["gpt-5.5", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.2-sol"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn chatgpt_sign_in_uses_plan_windows_without_codex_haircut() {
+        let raw = chatgpt_fixture();
+        let effective = effective_provider_catalog(&raw, &chatgpt_access());
+        let openai = effective.iter().find(|p| p.id == "openai").unwrap();
+        for (key, context, input, output) in [
+            // (context, input) = (plan input + output, plan input): no 95% here.
+            ("gpt-5.5", 400_000, Some(272_000), 128_000),
+            ("gpt-6.1-sol", 628_000, Some(500_000), 128_000),
+            ("gpt-6.1-sol-fast", 628_000, Some(500_000), 128_000),
+            ("gpt-6.2-astra", 400_000, Some(272_000), 128_000),
+            // Known lower capacity is kept as-is (input stays unset).
+            ("gpt-6.1-terra", 200_000, None, 32_000),
+            // Listed but absent from the catalog: unknown output stays 0.
+            ("gpt-6.2-sol", 500_000, Some(500_000), 0),
+        ] {
+            let model = &openai.models[key];
+            assert_eq!(
+                (model.limit.context, model.limit.input, model.limit.output),
+                (context, input, output),
+                "{key}"
+            );
+            assert_eq!(model.cost.input, 0.0, "{key}");
+            let generation = generation_metadata(
+                &effective,
+                &UserModel {
+                    provider_id: "openai".into(),
+                    model_id: key.into(),
+                    connection_id: None,
+                    variant: None,
+                },
+            );
+            assert_eq!(generation.limit.unwrap().input, input, "{key} picker/generation agree");
+        }
+        // Unlisted catalog entries stay hidden, exactly as for Codex.
+        assert!(!openai.models.contains_key("gpt-5.6-sol"));
+
+        // Same models under Codex auth keep the legacy fallback + 95% allowance.
+        let codex = effective_provider_catalog(&raw, &codex_access(&raw));
+        let codex = codex.iter().find(|p| p.id == "openai").unwrap();
+        for key in ["gpt-5.5", "gpt-6.1-sol", "gpt-6.2-astra"] {
+            assert_eq!(codex.models[key].limit.context, 272_000, "{key}");
+            assert_eq!(codex.models[key].limit.input, Some(258_400), "{key}");
+        }
+        // And API-key access keeps the platform windows and pricing.
+        let api = effective_provider_catalog(&raw, &OpenAiModelAccess::Api);
+        let api = &api.iter().find(|p| p.id == "openai").unwrap().models["gpt-6.1-sol"];
+        assert_eq!((api.limit.context, api.limit.input), (1_050_000, Some(922_000)));
+        assert_eq!(api.cost.input, 5.0);
+    }
+
+    #[test]
+    fn chatgpt_overrides_only_lower_and_bind_mode_entries() {
+        for (context, input, expected_context, expected_input) in [
+            // Lower override survives (and binds the -fast mode entry).
+            (300_000, Some(200_000), 300_000, Some(200_000)),
+            // A larger override cannot raise past the plan window.
+            (2_000_000, Some(1_500_000), 504_096, Some(500_000)),
+        ] {
+            let mut raw = chatgpt_fixture();
+            let config: ProviderConfig = serde_json::from_value(serde_json::json!({
+                "models": {"gpt-6.1-sol": {"id": "gpt-6.1-sol",
+                    "limit": {"context": context, "input": input, "output": 4096}}}
+            }))
+            .unwrap();
+            // Mirror apply_configured: the exact key's limit is replaced.
+            let openai = raw.iter_mut().find(|p| p.id == "openai").unwrap();
+            openai.models.get_mut("gpt-6.1-sol").unwrap().limit =
+                config.models["gpt-6.1-sol"].limit.clone().unwrap();
+            let configured = BTreeMap::from([("openai".to_string(), config)]);
+            let effective =
+                effective_catalog_with_config(&raw, &chatgpt_access(), &configured, false);
+            let openai = effective.iter().find(|p| p.id == "openai").unwrap();
+            let base = &openai.models["gpt-6.1-sol"].limit;
+            let fast = &openai.models["gpt-6.1-sol-fast"].limit;
+            assert_eq!(base.output, 4096);
+            assert_eq!(fast.output, 4096, "explicit output max is preserved");
+            assert_eq!(base.input, expected_input);
+            assert_eq!(fast.input, expected_input);
+            assert_eq!(base.context, expected_context);
+            assert_eq!(fast.context, expected_context);
+        }
+    }
+
+    #[test]
+    fn chatgpt_limit_handles_unknown_and_small_capacity() {
+        let mut unknown = ModelLimit { context: 0, input: None, output: 0 };
+        apply_chatgpt_limit(&mut unknown, "gpt-6.1-sol", None);
+        assert_eq!((unknown.context, unknown.input), (500_000, Some(500_000)));
+        // Input 0 falls back to context like V2's `input || context`.
+        let mut zero_input = ModelLimit { context: 128_000, input: Some(0), output: 4096 };
+        apply_chatgpt_limit(&mut zero_input, "gpt-5.5", None);
+        assert_eq!((zero_input.context, zero_input.input), (128_000, Some(0)));
+        let mut big_input = ModelLimit { context: 900_000, input: Some(300_000), output: 4096 };
+        apply_chatgpt_limit(&mut big_input, "gpt-5.5", None);
+        assert_eq!((big_input.context, big_input.input), (276_096, Some(272_000)));
     }
 
     fn codex_access(providers: &[ProviderInfo]) -> OpenAiModelAccess {

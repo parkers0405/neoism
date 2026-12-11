@@ -288,12 +288,13 @@ fn agent_connections_skips_install_and_sign_in_for_an_existing_login() {
 }
 
 #[test]
-fn subagent_models_toggle_opens_setup_and_returns_without_changing_chat_model() {
+fn model_section_tabs_open_both_connection_flows_without_changing_chat_model() {
     let mut app = App::new();
     app.window = [900.0, 674.0];
     let tab = app.active_tab().id;
     app.rects.insert(format!("composer-card:{tab}"), [100.0, 600.0, 700.0, 60.0]);
     app.open_selection(Kind::Model);
+    app.composer.card_modal = true;
     let original = app.composer.selection.model.clone();
     let mut rt = Runtime::new(app, |a: &App, _: &mut Cx<App>| el().w_full().h_full().child(picker_card(a)), (900.0, 674.0), Env::new(true, 1.0));
     settle(&mut rt);
@@ -303,14 +304,21 @@ fn subagent_models_toggle_opens_setup_and_returns_without_changing_chat_model() 
         rt.pointer_up(x, y);
         settle(rt);
     };
-    click(&mut rt, "model-subagents-toggle");
+    click(&mut rt, "model-section:subagent");
     assert_eq!(rt.state.composer.picker.as_ref().unwrap().kind, Kind::SubagentModels);
-    click(&mut rt, "subagent-connect");
+    click(&mut rt, "model-section:connect");
     assert_eq!(rt.state.composer.picker.as_ref().unwrap().kind, Kind::AgentConnections);
+    assert!(rt.state.composer.card_modal);
     click(&mut rt, "connect-agent-close");
     assert_eq!(rt.state.composer.picker.as_ref().unwrap().kind, Kind::SubagentModels);
-    click(&mut rt, "model-subagents-toggle");
+    click(&mut rt, "model-section:model");
     assert_eq!(rt.state.composer.picker.as_ref().unwrap().kind, Kind::Model);
+    click(&mut rt, "model-section:connect");
+    assert_eq!(rt.state.composer.picker.as_ref().unwrap().kind, Kind::Connect);
+    assert!(rt.state.composer.card_modal);
+    click(&mut rt, "model-section:model");
+    assert_eq!(rt.state.composer.picker.as_ref().unwrap().kind, Kind::Model);
+    assert!(!rt.state.composer.connect_from_model);
     assert_eq!(rt.state.composer.selection.model, original);
 }
 

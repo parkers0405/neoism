@@ -111,12 +111,10 @@ impl ProviderRegistry {
         };
         if let AuthInfo::OAuth { client_id: Some(client_id), .. } = &auth {
             // "Sign in with ChatGPT" has no account catalog to discover: offer the models the
-            // shared plan serves, billed to the plan rather than per token.
-            let models = provider_openai::CHATGPT_SHARED_MODELS
-                .iter()
-                .map(|id| (id.to_string(), Default::default()))
-                .collect();
-            return Ok((OpenAiModelAccess::Codex(models), Some(format!("chatgpt:{client_id}"))));
+            // shared plan serves, billed to the plan rather than per token. A distinct access
+            // kind, not Codex with empty metadata: plan windows differ from Codex fallbacks.
+            let models = provider_openai::CHATGPT_SHARED_MODELS.iter().map(|id| id.to_string()).collect();
+            return Ok((OpenAiModelAccess::ChatGpt(models), Some(format!("chatgpt:{client_id}"))));
         }
         // Use the exact discovery auth snapshot; a second read can race rotation.
         let identity = provider_openai::codex_discovery_identity(&auth);

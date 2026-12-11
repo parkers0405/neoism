@@ -203,7 +203,6 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // A streaming reply's text shows at most thirty times a second, however fast it arrives.
     let (stream_due, stream_wait) = app.stream_pace.due(std::time::Instant::now());
     if let Some(wait) = stream_wait { wake!("stream", wait); }
-    if std::mem::take(&mut app.settle_pending) { tx.settle(); }
     app.poll_closing_connections(tx);
     if app.picker.as_ref().is_some_and(|p| p.mode == palette::Mode::Servers) {
         wake!("server-list", std::time::Duration::from_secs(1));
@@ -540,8 +539,12 @@ fn app_spec() -> AppSpec<App> {
             ("model-menu", |s| {
                 use neoism_protocol::agent::{AgentServerMessage as M, ModelInfo, ProviderInfo};
                 s.load_fixture("model-menu", "Model menu", "[]");
-                s.apply_agent(M::ProviderCatalog { providers: [("openai", "OpenAI", "gpt-6.2-sol", "GPT-6.2 Sol"), ("anthropic", "Anthropic", "claude-sonnet-5", "Claude Sonnet 5")].iter().map(|(id, name, model, title)| ProviderInfo { id: (*id).into(), name: (*name).into(),
-                    models: vec![ModelInfo { id: (*model).into(), name: (*title).into(), context_limit: None }] }).collect(), catalog_status: None, request_id: None });
+                let providers: [(&str, &str, &[(&str, &str)]); 2] = [
+                    ("openai", "OpenAI", &[("gpt-6.2-sol", "GPT-6.2 Sol")]),
+                    ("anthropic", "Anthropic", &[("claude-sonnet-5", "Claude Sonnet 5"), ("claude-opus-4-6", "Claude Opus 4.6"), ("claude-haiku-4-5", "Claude Haiku 4.5")]),
+                ];
+                s.apply_agent(M::ProviderCatalog { providers: providers.into_iter().map(|(id, name, models)| ProviderInfo { id: id.into(), name: name.into(),
+                    models: models.iter().map(|&(id, name)| ModelInfo { id: id.into(), name: name.into(), context_limit: None }).collect() }).collect(), catalog_status: None, request_id: None });
                 s.composer.selection.model = "anthropic/claude-sonnet-5".into();
                 s.composer.selection.thinking = "high".into();
                 s.sync_chips();

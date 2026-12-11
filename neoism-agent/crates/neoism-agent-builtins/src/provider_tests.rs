@@ -217,3 +217,47 @@ fn parses_openai_tool_call_deltas() {
     assert_eq!(name, "read");
     assert_eq!(input["path"], "src/lib.rs");
 }
+
+#[tokio::test]
+async fn chatgpt_sign_in_is_distinct_access_and_api_key_stays_api() {
+    use crate::provider_catalog::OpenAiModelAccess;
+    let path = std::env::temp_dir().join(format!(
+        "neoism-agent-chatgpt-access-{}-{}.json",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let auth_store = crate::auth_store::AuthStore::new(path.clone());
+    let registry = super::ProviderRegistry::from_env(auth_store.clone());
+
+    auth_store
+        .set("openai", AuthInfo::Api { key: "sk-test".into(), metadata: None })
+        .await
+        .unwrap();
+    let (access, identity) = registry.openai_model_access_with_identity(&auth_store).await.unwrap();
+    assert!(matches!(access, OpenAiModelAccess::Api));
+    assert!(identity.is_none());
+
+    auth_store
+        .set("openai", AuthInfo::OAuth {
+            access: "access".into(),
+            refresh: "refresh".into(),
+            expires: 0,
+            account_id: None,
+            enterprise_url: None,
+            client_id: Some("plan-client".into()),
+        })
+        .await
+        .unwrap();
+    let (access, identity) = registry.openai_model_access_with_identity(&auth_store).await.unwrap();
+    // Never Codex with fabricated empty metadata (which would yield 272k x 95%).
+    let OpenAiModelAccess::ChatGpt(ids) = &access else {
+        panic!("expected ChatGPT shared-plan access, got {access:?}")
+    };
+    let expected = super::provider_openai::CHATGPT_SHARED_MODELS
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids, &expected);
+    assert_eq!(identity.as_deref(), Some("chatgpt:plan-client"));
+    let _ = std::fs::remove_file(path);
+}

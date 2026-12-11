@@ -197,7 +197,22 @@ pub fn run() {
                     "id": "inline-image", "role": "Assistant", "kind": "Assistant", "text": source,
                 }]).to_string());
             }),
-            ("models", |app| app.open_selection(crate::agent::slash::Kind::Model)),
+            ("models", |app| {
+                use neoism_protocol::agent::{AgentServerMessage, ModelInfo, ProviderInfo};
+                fixture(app);
+                app.load_fixture("mobile-preview", "Models", "[]");
+                app.apply_agent(AgentServerMessage::ProviderCatalog {
+                    providers: vec![ProviderInfo { id: "anthropic".into(), name: "Anthropic".into(), models: [
+                        ("claude-haiku-4-5", "Claude Haiku 4.5"), ("claude-opus-4-6", "Claude Opus 4.6"),
+                        ("claude-sonnet-5", "Claude Sonnet 5"),
+                    ].into_iter().map(|(id, name)| ModelInfo { id: id.into(), name: name.into(), context_limit: None }).collect() }],
+                    catalog_status: None, request_id: None,
+                });
+                app.composer.selection.model = "anthropic/claude-sonnet-5".into();
+                app.composer.selection.thinking = "high".into();
+                app.sync_chips();
+                app.open_selection(crate::agent::slash::Kind::Model);
+            }),
             ("systems", |app| { fixture(app); open_history(app); preview_system(app); }),
             ("crafting", |app| {
                 fixture(app);

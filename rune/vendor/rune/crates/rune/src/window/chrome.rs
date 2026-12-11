@@ -38,7 +38,8 @@ pub(super) fn sync_chrome<S: 'static>(rt: &mut Runtime<S>, w: &Win, chrome: Chro
     #[cfg(target_os = "ios")]
     {
         use winit::platform::ios::WindowExtIOS;
-        if rt.set_safe_area(w.window.safe_area_insets()) { w.request_redraw(); }
+        let (insets, dismissing) = w.window.safe_area_insets_at(Instant::now());
+        if rt.set_safe_area(insets) || dismissing { w.request_redraw(); }
     }
     let leading = place_chrome(&w.window, frame_chrome(chrome, titlebar, rt.titlebar_set()));
     rt.set_titlebar_inset(leading);

@@ -122,6 +122,14 @@ impl<S: 'static> Host<S> {
         } else { None };
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let target: Option<Instant> = None;
+        #[cfg(target_os = "ios")]
+        use winit::platform::ios::WindowExtIOS;
+        #[cfg(target_os = "ios")]
+        let keyboard_dismissing = {
+            let (insets, dismissing) = l.window.safe_area_insets_at(target.unwrap_or_else(Instant::now));
+            self.rt.set_safe_area(insets);
+            dismissing
+        };
         if !hidden { self.meter.redraw(l.paced_for_stats() || deferred); }
         #[cfg(target_os = "macos")]
         let live_resize = !hidden && (resizing || crate::platform::macos::in_live_resize(&l.window));
@@ -148,6 +156,8 @@ impl<S: 'static> Host<S> {
             && self.rt.window_frame.is_none() && self.frame_anim.is_none();
         #[cfg(target_os = "macos")]
         let quiet = quiet && shown.is_none() && !l.native.materials.native();
+        #[cfg(target_os = "ios")]
+        let quiet = quiet && !keyboard_dismissing;
         let built = if quiet {
             let now = Instant::now();
             self.rt.window_resting = true;
@@ -163,6 +173,8 @@ impl<S: 'static> Host<S> {
                 #[cfg(target_os = "ios")]
                 rt.sync_touch_edit_menu(&l.window);
                 l.stop_pacing();
+                #[cfg(target_os = "ios")]
+                if l.window.safe_area_insets_at(Instant::now()).1 { l.request_redraw(); }
                 self.meter.set_pacing(l.pacing_state(false));
                 self.frame_reports.unchanged(target);
                 return;
@@ -342,6 +354,12 @@ impl<S: 'static> Host<S> {
         // link going; without one its timer waits a frame in `wake_deadline`.
         let next_tick = l.next_tick(now).filter(|_| !hidden);
         let rests = !hidden && !(self.trace.is_some() && self.args.frames.is_some());
+        #[cfg(target_os = "ios")]
+        // sync_platform above can resign the responder during this draw, even if there was
+        // no dismissal when we sampled the inset. Keep the link running from this frame.
+        let keyboard_dismissing = keyboard_dismissing || l.window.safe_area_insets_at(Instant::now()).1;
+        #[cfg(target_os = "ios")]
+        let animating = animating || keyboard_dismissing;
         #[cfg(target_os = "windows")]
         {
             // A frame the run alone asked for changes nothing unless it draws something new.
@@ -368,7 +386,7 @@ impl<S: 'static> Host<S> {
             if !l.native.pacing.as_mut().is_some_and(|p| p.start()) { l.retry = Some(now + TIMER_FRAME); }
             #[cfg(target_os = "ios")]
             {
-                if let Some(pacing) = &mut l.native.pacing { pacing.set_running(rt.scrolling()); }
+                if let Some(pacing) = &mut l.native.pacing { pacing.set_running(rt.scrolling() || keyboard_dismissing); }
                 if !l.paced() { l.request_redraw(); }
             }
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]

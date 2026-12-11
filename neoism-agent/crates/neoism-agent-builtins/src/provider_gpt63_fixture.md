@@ -1,0 +1,11 @@
+# GPT-6.3 catalog evidence (2026-12-11)
+
+`provider_gpt63_fixture.json` preserves the public provider records from `https://models.dev/api.json`, filtering each provider's models to keys beginning with `gpt-6.3` and dropping providers with no matches. Only JSON formatting/key order changed. The complete matching set was OpenAI `gpt-6.3-astra` (including its `fast` mode) and OpenCode `gpt-6.3-astra`. There were no Sol, Luna, Terra, Pro, or dated GPT-6.3 wire IDs in this catalog.
+
+`provider_gpt63_subscriptions_fixture.json` preserves the matching model records of `openai-chatgpt` and `openai-codex` from `https://models.opencode.ai/experimental/v2.0/api.json?include=openai-chatgpt,openai-codex`. Both advertise `gpt-6.3-astra`, the Responses API, and the `fast` mode requesting the `priority` service tier. Fast is a picker alias over the base wire ID, not a separate model. Both advertise reasoning efforts `low`, `medium`, `high`, `xhigh`, and `max`; `max` is distinct from `xhigh`.
+
+OpenCode's `packages/core/src/plugin/provider/openai-context-caps.ts` at commit `f4768fb1f3ccb1f4ceb53da780f68d17964da4e2` retains a default 272,000-token input window for every Astra version under ChatGPT subscription access. Neoism therefore retains 272,000 input and 400,000 total context (including the catalog's 128,000 output) for shared-plan access, without Codex's 95% allowance. API-key access retains the public 922,000 input / 1,050,000 context / 128,000 output metadata and separate base/Fast pricing.
+
+The same upstream revision's `chatgpt.ts` and `openai-subscription-models.ts` use these hidden subscription catalogs as a fallback to authenticated account discovery. These fixtures establish advertised model support, not entitlement for every account or successful live generation. No credentials or generation responses are captured. Existing Codex account discovery remains authoritative; shared-plan eligibility, priority access, and usage quotas remain provider/account dependent.
+
+These are focused test fixtures, not a replacement for the whole bundled catalog. Runtime metadata continues to hydrate from the configured models.dev source/cache; an old/offline catalog cannot supply unadvertised capabilities or modes. Do not clone another model's metadata or add guessed GPT-6.3 siblings.

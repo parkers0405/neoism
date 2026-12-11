@@ -258,6 +258,16 @@ async fn chatgpt_sign_in_is_distinct_access_and_api_key_stays_api() {
         .map(|id| id.to_string())
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(ids, &expected);
+    // Compare the complete 6.3 wire-ID set to the upstream subscription catalog,
+    // not to the implementation's own allowlist. Fast is a mode, not a wire ID.
+    let subscriptions: serde_json::Value = serde_json::from_str(include_str!(
+        "provider_gpt63_subscriptions_fixture.json"
+    )).unwrap();
+    let advertised = subscriptions["openai-chatgpt"].as_object().unwrap()
+        .keys().cloned().collect::<std::collections::BTreeSet<_>>();
+    let actual = ids.iter().filter(|id| id.starts_with("gpt-6.3"))
+        .cloned().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(actual, advertised);
     assert_eq!(identity.as_deref(), Some("chatgpt:plan-client"));
     let _ = std::fs::remove_file(path);
 }

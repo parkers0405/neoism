@@ -605,7 +605,7 @@ async fn parse_models_async(raw: String) -> anyhow::Result<Vec<ProviderInfo>> {
         .context("model catalog parser task failed")?
 }
 
-fn parse_models(raw: &str) -> anyhow::Result<Vec<ProviderInfo>> {
+pub(crate) fn parse_models(raw: &str) -> anyhow::Result<Vec<ProviderInfo>> {
     let providers: BTreeMap<String, ModelsDevProvider> =
         serde_json::from_str(raw).context("failed to parse models.dev catalog")?;
     let mut providers = providers
@@ -2642,6 +2642,70 @@ mod tests {
     }
 
     #[test]
+    fn gpt63_catalog_preserves_every_advertised_model_mode_and_plan_limit() {
+        let raw = parse_models(include_str!("provider_gpt63_fixture.json")).unwrap();
+        let subscriptions: Value = serde_json::from_str(include_str!(
+            "provider_gpt63_subscriptions_fixture.json"
+        )).unwrap();
+        let listed = subscriptions["openai-chatgpt"].as_object().unwrap();
+        assert_eq!(listed.keys().map(String::as_str).collect::<Vec<_>>(), ["gpt-6.3-astra"]);
+        let access = OpenAiModelAccess::ChatGpt(listed.keys().cloned().collect());
+        let connected = vec!["openai".into()];
+        let shared = usable_provider_catalog(&raw, &connected, &access);
+        let openai = shared.iter().find(|p| p.id == "openai").unwrap();
+        let mut expected = BTreeSet::new();
+        for (wire, metadata) in listed {
+            expected.insert(wire.clone());
+            for mode in metadata["experimental"]["modes"].as_object().unwrap().keys() {
+                expected.insert(format!("{wire}-{mode}"));
+            }
+        }
+        assert_eq!(openai.models.keys().cloned().collect::<BTreeSet<_>>(), expected);
+        assert_eq!(expected.len(), 2, "base Astra and its advertised Fast mode only");
+        for (id, model) in &openai.models {
+            assert_eq!(model.api.id, "gpt-6.3-astra");
+            assert_eq!(model.api.url, "https://api.openai.com/v1");
+            assert_eq!(model.api.npm, "@ai-sdk/openai");
+            assert!(model.capabilities.tool_call && model.capabilities.reasoning);
+            assert!(model.capabilities.input.image && model.capabilities.input.pdf);
+            assert!(!model.capabilities.temperature);
+            assert_eq!((model.limit.context, model.limit.input, model.limit.output),
+                (400_000, Some(272_000), 128_000));
+            assert_eq!((model.cost.input, model.cost.output), (0.0, 0.0));
+            let generation = generation_metadata(&shared, &UserModel {
+                provider_id: "openai".into(), model_id: id.clone(),
+                connection_id: None, variant: None,
+            });
+            assert_eq!(generation.api.unwrap().id, "gpt-6.3-astra");
+            assert_eq!(generation.limit.unwrap().input, Some(272_000));
+            assert_eq!(generation.options.get("service_tier"),
+                id.ends_with("-fast").then_some(&serde_json::json!("priority")));
+        }
+        // The saved base + fast variant form resolves identically to the picker alias.
+        let fast = generation_metadata(&shared, &UserModel {
+            provider_id: "openai".into(), model_id: "gpt-6.3-astra".into(),
+            connection_id: None, variant: Some("fast".into()),
+        });
+        assert_eq!(fast.api.unwrap().id, "gpt-6.3-astra");
+        assert_eq!(fast.options["service_tier"], "priority");
+        assert!(usable_provider_catalog(&raw, &[], &access).is_empty());
+        // A successful account discovery that does not authorize 6.3 hides it.
+        assert!(usable_provider_catalog(&raw, &connected,
+            &OpenAiModelAccess::Codex(BTreeMap::new())).is_empty());
+        let api = usable_provider_catalog(&raw, &connected, &OpenAiModelAccess::Api);
+        let openai = api.iter().find(|p| p.id == "openai").unwrap();
+        assert_eq!(openai.models.keys().cloned().collect::<BTreeSet<_>>(), expected);
+        for (id, input_price, output_price) in [
+            ("gpt-6.3-astra", 8.0, 40.0), ("gpt-6.3-astra-fast", 16.0, 80.0),
+        ] {
+            let model = &openai.models[id];
+            assert_eq!((model.limit.context, model.limit.input, model.limit.output),
+                (1_050_000, Some(922_000), 128_000));
+            assert_eq!((model.cost.input, model.cost.output), (input_price, output_price));
+        }
+    }
+
+    #[test]
     fn chatgpt_plan_input_window_follows_model_family() {
         for (id, expected) in [
             ("gpt-4o", 272_000),
@@ -2655,6 +2719,8 @@ mod tests {
             ("gpt-6.1-terra", 500_000),
             ("gpt-6.2-sol", 500_000),
             ("gpt-6.2-astra", 272_000),
+            ("gpt-6.3-astra", 272_000),
+            ("gpt-6.3-astra-fast", 272_000),
             ("gpt-7", 500_000),
             ("gpt-7-astra", 272_000),
             ("gpt-42.7-next", 500_000),

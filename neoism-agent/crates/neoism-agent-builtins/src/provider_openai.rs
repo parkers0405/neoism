@@ -345,10 +345,9 @@ impl ProviderRuntime for OpenAiRuntime {
         if self.use_oauth_responses && matches!(auth, Some(AuthInfo::OAuth { .. })) {
             return openai_oauth_responses_stream(client, auth_store, auth, request);
         }
-        // API-key path for the gpt-5.6 family: chat completions rejects
-        // reasoning_effort together with function tools for these models, so
-        // route them through the platform Responses API instead.
-        if self.use_oauth_responses && request.model_id.contains("gpt-5.6") {
+        // Keep GPT-5.6's existing route and use the catalog-recommended Responses
+        // API for GPT-6.3 Astra, including aliases/Fast and native OpenAI adapters.
+        if api_key_uses_responses(&request, self.use_oauth_responses) {
             if let Some(api_key) =
                 openai_key_with_fallback(auth.as_ref(), allow_openai_env_fallback)
             {
@@ -754,6 +753,29 @@ fn responses_body(request: &ProviderGenerationRequest) -> Value {
     body
 }
 
+fn api_key_uses_responses(request: &ProviderGenerationRequest, native_openai: bool) -> bool {
+    let wire = request.api.as_ref().map(|api| api.id.as_str()).unwrap_or(&request.model_id);
+    (native_openai && request.model_id.contains("gpt-5.6"))
+        || (wire == "gpt-6.3-astra"
+            && (native_openai || request.api.as_ref().is_some_and(|api| api.npm == "@ai-sdk/openai")))
+}
+
+fn api_key_responses_endpoint(client: &OpenAiClient, request: &ProviderGenerationRequest) -> String {
+    let wire = request.api.as_ref().map(|api| api.id.as_str()).unwrap_or(&request.model_id);
+    if wire == "gpt-6.3-astra" {
+        // Never send a different provider's key to the platform endpoint. The
+        // native adapter's configured base URL remains authoritative.
+        if request.provider_id == "openai" {
+            if let Ok(endpoint) = std::env::var("NEOISM_AGENT_OPENAI_RESPONSES_URL") {
+                return endpoint;
+            }
+        }
+        return format!("{}/responses", client.base_url);
+    }
+    std::env::var("NEOISM_AGENT_OPENAI_RESPONSES_URL")
+        .unwrap_or_else(|_| "https://api.openai.com/v1/responses".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,6 +1067,117 @@ mod tests {
         assert_eq!(access, "synthetic-access");
         tokio::fs::remove_file(path).await.unwrap();
         server.abort();
+    }
+
+    #[test]
+    fn gpt63_base_and_fast_requests_keep_wire_id_tier_and_all_advertised_efforts() {
+        use crate::provider_catalog::{generation_metadata, parse_models};
+        use neoism_agent_core::UserModel;
+        let catalog = parse_models(include_str!("provider_gpt63_fixture.json")).unwrap();
+        for id in ["gpt-6.3-astra", "gpt-6.3-astra-fast"] {
+            let metadata = generation_metadata(&catalog, &UserModel {
+                provider_id: "openai".into(), model_id: id.into(),
+                connection_id: None, variant: None,
+            });
+            for effort in ["low", "medium", "high", "xhigh", "max"] {
+                let mut request: ProviderGenerationRequest = serde_json::from_value(json!({
+                    "providerId": "openai", "modelId": id, "variant": effort, "messages": [],
+                })).unwrap();
+                request.api = metadata.api.clone();
+                request.options = metadata.options.clone();
+                assert!(api_key_uses_responses(&request, true));
+                let http = chatgpt_shared_request(&reqwest::Client::new(),
+                    "https://api.openai.com/v1/responses", "synthetic-token", &request)
+                    .unwrap().build().unwrap();
+                assert_eq!(http.url().as_str(), "https://api.openai.com/v1/responses");
+                assert_eq!(http.headers()["content-encoding"], "zstd");
+                let bytes = zstd::decode_all(http.body().unwrap().as_bytes().unwrap()).unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["model"], "gpt-6.3-astra");
+                assert_eq!(body["reasoning"]["effort"], effort, "{id}/{effort}");
+                assert_eq!(body["service_tier"], if id.ends_with("-fast") {
+                    json!("priority")
+                } else { Value::Null });
+            }
+        }
+    }
+
+    #[test]
+    fn gpt63_api_key_routing_uses_wire_id_and_preserves_provider_host() {
+        let catalog = crate::provider_catalog::parse_models(include_str!("provider_gpt63_fixture.json")).unwrap();
+        let metadata = crate::provider_catalog::generation_metadata(&catalog, &neoism_agent_core::UserModel {
+            provider_id: "opencode".into(), model_id: "gpt-6.3-astra".into(),
+            connection_id: None, variant: None,
+        });
+        let mut request: ProviderGenerationRequest = serde_json::from_value(json!({
+            "providerId": "opencode", "modelId": "saved-alias", "messages": [],
+        })).unwrap();
+        request.api = metadata.api;
+        assert!(api_key_uses_responses(&request, false));
+        let client = OpenAiClient::with_base_url(request.api.as_ref().unwrap().url.clone()).unwrap();
+        assert_eq!(api_key_responses_endpoint(&client, &request),
+            "https://opencode.ai/inference/openai/v1/responses");
+        request.api.as_mut().unwrap().npm = "@ai-sdk/openai-compatible".into();
+        assert!(!api_key_uses_responses(&request, false));
+        request.api.as_mut().unwrap().id = "gpt-6.2-sol".into();
+        assert!(!api_key_uses_responses(&request, true), "unrelated models keep their route");
+    }
+
+    #[tokio::test]
+    async fn gpt63_runtime_sends_responses_not_chat_completions() {
+        use futures::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let (header_end, length) = loop {
+                let mut chunk = [0; 4096];
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert!(count > 0);
+                bytes.extend_from_slice(&chunk[..count]);
+                if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+                    assert!(headers.starts_with("POST /v1/responses HTTP/1.1"));
+                    let length: usize = headers.lines().find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
+                    }).unwrap();
+                    break (end + 4, length);
+                }
+            };
+            while bytes.len() < header_end + length {
+                let mut chunk = [0; 4096];
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert!(count > 0);
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+            let body: Value = serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
+            assert_eq!(body["model"], "gpt-6.3-astra");
+            assert_eq!(body["reasoning"]["effort"], "max");
+            assert_eq!(body["service_tier"], "priority");
+            let response = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n";
+            socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
+        });
+        let auth_path = std::env::temp_dir().join(format!("neoism-gpt63-{}.json",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let runtime = OpenAiRuntime {
+            client: OpenAiClient::with_base_url(&base).unwrap(),
+            auth: Some(AuthInfo::Api { key: "synthetic-only".into(), metadata: None }),
+            auth_store: AuthStore::new(auth_path),
+            use_oauth_responses: false, allow_openai_env_fallback: false,
+            auth_mode: ProviderAuthMode::Required,
+        };
+        let request: ProviderGenerationRequest = serde_json::from_value(json!({
+            "providerId": "fixture-provider", "modelId": "gpt-6.3-astra-fast", "variant": "max",
+            "api": {"id": "gpt-6.3-astra", "url": base, "npm": "@ai-sdk/openai", "reasoning": true},
+            "options": {"service_tier": "priority"}, "messages": [],
+        })).unwrap();
+        let results = tokio::time::timeout(Duration::from_secs(3), runtime.stream(request).collect::<Vec<_>>())
+            .await.unwrap();
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        tokio::time::timeout(Duration::from_secs(1), server).await.unwrap().unwrap();
     }
 
     #[test]
@@ -1421,8 +1554,7 @@ fn openai_api_key_responses_stream(
         yield ProviderStreamEvent::Start;
         yield ProviderStreamEvent::StartStep;
 
-        let endpoint = std::env::var("NEOISM_AGENT_OPENAI_RESPONSES_URL")
-            .unwrap_or_else(|_| "https://api.openai.com/v1/responses".to_string());
+        let endpoint = api_key_responses_endpoint(&client, &request);
         let body = responses_body(&request);
         let mut request_builder = client
             .client
@@ -1534,9 +1666,9 @@ fn codex_request(
     http
 }
 
-/// Models a "Sign in with ChatGPT" plan serves through the platform API (opencode's list of
-/// the same; fast tiers are modes of these wire IDs).
-pub(super) const CHATGPT_SHARED_MODELS: [&str; 11] = [
+/// Verified "Sign in with ChatGPT" wire IDs served through the platform API
+/// (OpenCode's openai-chatgpt subscription catalog); Fast tiers are catalog modes.
+pub(super) const CHATGPT_SHARED_MODELS: [&str; 12] = [
     "gpt-5.5",
     "gpt-5.6-luna",
     "gpt-5.6-sol",
@@ -1548,6 +1680,9 @@ pub(super) const CHATGPT_SHARED_MODELS: [&str; 11] = [
     "gpt-6.1-terra",
     "gpt-6.2-astra",
     "gpt-6.2-sol",
+    // Verified in models.opencode.ai's openai-chatgpt subscription catalog.
+    // Its advertised Fast mode uses this same wire ID with priority service.
+    "gpt-6.3-astra",
 ];
 
 /// A "Sign in with ChatGPT" request: the platform Responses API with the shared-plan token.

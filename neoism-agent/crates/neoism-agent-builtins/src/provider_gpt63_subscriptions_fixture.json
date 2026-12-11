@@ -1,0 +1,233 @@
+{
+  "openai-chatgpt": {
+    "gpt-6.3-astra": {
+      "api": {
+        "responses": {
+          "base_url": "https://api.openai.com/v1",
+          "capabilities": {
+            "tools": {
+              "async": true,
+              "choice": [
+                "auto",
+                "none",
+                "required",
+                "tool"
+              ],
+              "freeform": [
+                "text",
+                "lark",
+                "regex"
+              ],
+              "strict": true,
+              "updates": [
+                "add",
+                "remove",
+                "replace"
+              ]
+            }
+          },
+          "sdk": {
+            "aisdk": "@ai-sdk/openai",
+            "opencodeai": "@opencode/ai/providers/openai/responses"
+          }
+        }
+      },
+      "canonical_id": "openai/gpt-6.3-astra",
+      "capabilities": {
+        "cache": {
+          "implicit": true
+        },
+        "effort_updates": true,
+        "prompt_cache_key": true,
+        "reasoning": {
+          "effort": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "supported": true
+        },
+        "service_tier": [
+          "priority"
+        ],
+        "structured_output": true,
+        "system_updates": true,
+        "temperature": false,
+        "tools": {
+          "supported": true
+        },
+        "top_k": false,
+        "top_p": false
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "cache": {
+              "read": 0
+            },
+            "price": 0
+          },
+          "output": {
+            "price": 0
+          }
+        }
+      },
+      "description": "OpenAI's flagship reasoning model for complex coding, visual design, research and professional work, with native audio understanding.",
+      "experimental": {
+        "modes": {
+          "fast": {
+            "body": {
+              "service_tier": "priority"
+            },
+            "service_tier": "priority"
+          }
+        }
+      },
+      "family": "gpt-astra",
+      "id": "gpt-6.3-astra",
+      "knowledge": "2026-05-18",
+      "last_updated": "2026-12-11",
+      "limit": {
+        "context": 1050000,
+        "input": 922000,
+        "output": 128000
+      },
+      "modalities": {
+        "input": [
+          "text",
+          "image/jpeg",
+          "image/png",
+          "image/gif",
+          "image/webp",
+          "application/pdf",
+          "audio/wav",
+          "audio/mpeg",
+          "audio/mp4",
+          "audio/webm",
+          "audio/ogg",
+          "audio/pcm"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "name": "GPT-6.3 Astra",
+      "open_weights": false,
+      "recommended_api": "responses",
+      "release_date": "2026-12-11",
+      "type": "chat"
+    }
+  },
+  "openai-codex": {
+    "gpt-6.3-astra": {
+      "api": {
+        "responses": {
+          "base_url": "https://chatgpt.com/backend-api/codex",
+          "capabilities": {
+            "tools": {
+              "async": true,
+              "freeform": [
+                "text",
+                "lark",
+                "regex"
+              ],
+              "updates": []
+            }
+          },
+          "sdk": {
+            "aisdk": "@ai-sdk/openai",
+            "opencodeai": "@opencode/ai/providers/openai/responses"
+          }
+        }
+      },
+      "canonical_id": "openai/gpt-6.3-astra",
+      "capabilities": {
+        "cache": {
+          "implicit": true
+        },
+        "effort_updates": false,
+        "prompt_cache_key": true,
+        "reasoning": {
+          "effort": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "supported": true
+        },
+        "service_tier": [
+          "priority"
+        ],
+        "structured_output": true,
+        "system_updates": false,
+        "temperature": false,
+        "tools": {
+          "supported": true
+        },
+        "top_k": false,
+        "top_p": false
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "cache": {
+              "read": 0
+            },
+            "price": 0
+          },
+          "output": {
+            "price": 0
+          }
+        }
+      },
+      "description": "OpenAI's flagship reasoning model for complex coding, visual design, research and professional work, with native audio understanding.",
+      "experimental": {
+        "modes": {
+          "fast": {
+            "body": {
+              "service_tier": "priority"
+            },
+            "service_tier": "priority"
+          }
+        }
+      },
+      "family": "gpt-astra",
+      "id": "gpt-6.3-astra",
+      "knowledge": "2026-05-18",
+      "last_updated": "2026-12-11",
+      "limit": {
+        "context": 1050000,
+        "input": 922000,
+        "output": 128000
+      },
+      "modalities": {
+        "input": [
+          "text",
+          "image/jpeg",
+          "image/png",
+          "image/gif",
+          "image/webp",
+          "application/pdf",
+          "audio/wav",
+          "audio/mpeg",
+          "audio/mp4",
+          "audio/webm",
+          "audio/ogg",
+          "audio/pcm"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "name": "GPT-6.3 Astra",
+      "open_weights": false,
+      "recommended_api": "responses",
+      "release_date": "2026-12-11",
+      "type": "chat"
+    }
+  }
+}

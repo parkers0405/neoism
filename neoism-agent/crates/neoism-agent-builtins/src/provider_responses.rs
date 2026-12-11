@@ -844,7 +844,12 @@ fn responses_reasoning_options(model_id: &str, variant: Option<&str>) -> Option<
     // "ultra" maps to the deepest wire effort, exactly as Codex sends it
     // (ReasoningEffortConfig::Ultra => Max); the orchestration half of ultra
     // is client-side delegation instructions, not a request parameter.
-    if variant_is_ultra(variant) && model_is_gpt_5_6(model_id) {
+    if (variant_is_ultra(variant) && model_is_gpt_5_6(model_id))
+        // GPT-6.3 Astra advertises max separately from xhigh. Keep the legacy
+        // max alias on other models rather than changing their wire behavior.
+        || (model_id.eq_ignore_ascii_case("gpt-6.3-astra")
+            && variant.is_some_and(|value| value.trim().eq_ignore_ascii_case("max")))
+    {
         reasoning.insert("effort".to_string(), Value::String("max".to_string()));
     } else if let Some(effort) = crate::provider::reasoning_effort(variant) {
         reasoning.insert("effort".to_string(), Value::String(effort.to_string()));

@@ -214,6 +214,14 @@ pub fn run() {
                 app.open_selection(crate::agent::slash::Kind::Model);
             }),
             ("systems", |app| { fixture(app); open_history(app); preview_system(app); }),
+            ("think-gpt63", |app| {
+                fixture(app);
+                app.load_fixture("gpt63-preview", "GPT-6.3 Astra reasoning", "[]");
+                app.composer.selection.model = "openai/gpt-6.3-astra".into();
+                app.composer.selection.thinking = "max".into();
+                app.sync_chips();
+                app.open_selection(crate::agent::slash::Kind::Thinking);
+            }),
             ("crafting", |app| {
                 fixture(app);
                 app.apply_agent(neoism_protocol::agent::AgentServerMessage::CatalogActivity { session_id: "mobile-preview".into(), activity: "running".into() });

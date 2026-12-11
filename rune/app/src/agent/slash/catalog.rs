@@ -139,6 +139,10 @@ pub fn thinking(model: &str, current: &str) -> Vec<Row> {
             Row::new("xhigh", "Maximum reasoning", "think", "xhigh"),
         ];
         if id.contains("gpt-5.6") { rows.push(Row::new("ultra", "Multi-agent reasoning (GPT-5.6)", "think", "ultra")); }
+        if matches!(id, "gpt-6.3-astra" | "gpt-6.3-astra-fast") {
+            rows.last_mut().unwrap().description = "Extra-high reasoning".into();
+            rows.push(Row::new("max", "Maximum reasoning", "think", "max"));
+        }
         rows
     };
     rows.into_iter().map(|r| { let current = r.value == current; r.current(current) }).collect()
@@ -299,6 +303,10 @@ mod tests {
         let values = |model: &str| thinking(model, "high").into_iter().map(|r| r.value).collect::<Vec<_>>();
         assert_eq!(values("openai/gpt-5.2"), ["", "low", "medium", "high", "xhigh"]);
         assert_eq!(values("openai/gpt-5.6").last().unwrap(), "ultra");
+        for model in ["openai/gpt-6.3-astra", "openai/gpt-6.3-astra-fast", "opencode/gpt-6.3-astra"] {
+            assert_eq!(values(model), ["", "low", "medium", "high", "xhigh", "max"]);
+            assert!(thinking(model, "max").iter().any(|r| r.current && r.value == "max"));
+        }
         assert_eq!(values("anthropic/claude-sonnet-4-5"), ["", "low", "medium", "high", "xhigh"]);
         assert_eq!(thinking("anthropic/claude-sonnet-4-5", "xhigh").last().unwrap().title, "max");
         assert_eq!(values("xai/grok-3-mini"), ["", "low", "high"]);

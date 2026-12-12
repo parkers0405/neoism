@@ -327,12 +327,26 @@ impl App {
             _ => Picker::new(Kind::Thinking, if selection.model.to_lowercase().contains("claude") { "Extended thinking" } else { "Reasoning effort" }, catalog::thinking(&selection.model, &selection.thinking)).select_value(&selection.thinking),
         };
         self.focus_picker(picker);
-        // The model card opens on the provider of the model in use.
         if kind == Kind::Model && let Some(provider) = self.default_model_provider() { self.select_model_provider(&provider); }
     }
 
-    /// The provider the model card shows first: the current model's, else the first listed.
+    pub(crate) fn configured_model(&self) -> Option<&str> { self.composer.configured_default.as_deref() }
+
+    pub(crate) fn update_default_model(&mut self, model: Option<&str>) -> bool {
+        let model = model.filter(|id| !id.is_empty());
+        if self.configured_model() == model { return false; }
+        self.composer.configured_default = model.map(str::to_owned);
+        self.composer.defaults.model = model.unwrap_or_default().to_owned();
+        self.composer.defaults.connection_id = None;
+        if model.is_none() { self.composer.first_model_choice = None; }
+        if self.composer.picker.as_ref().is_some_and(|p| p.kind == Kind::Model && p.provider.as_deref() == Some(FAVORITES)) {
+            self.select_model_provider(FAVORITES);
+        }
+        true
+    }
+
     fn default_model_provider(&self) -> Option<String> {
+        if self.chat_first && self.configured_model().is_some() { return Some(FAVORITES.into()); }
         let listed = |id: &str| self.composer.providers.iter().any(|p| p.id == id && !p.models.is_empty());
         self.composer.selection.model.split_once('/').map(|(p, _)| p.to_owned()).filter(|p| listed(p))
             .or_else(|| self.composer.providers.iter().find(|p| !p.models.is_empty()).map(|p| p.id.clone()))
@@ -405,19 +419,30 @@ impl App {
     }
 
     /// The model card's Connect tab: Escape leads back to the model card.
-    pub(super) fn connect_from_model_card(&mut self) {
+    pub(crate) fn connect_from_model_card(&mut self) {
         self.open_connect();
         self.composer.connect_from_model = true;
+    }
+
+    fn model_rows(&self, models: &[Row], provider: &str) -> Vec<Row> {
+        let current = &self.composer.selection.model;
+        if provider != FAVORITES { return catalog::provider_models(models, provider, current); }
+        let favorites = self.favorite_models();
+        let default = self.configured_model();
+        let mut rows: Vec<_> = mark_current(models, current).into_iter().filter(|row| !row.header &&
+            (Some(row.value.as_str()) == default || favorites.contains(&row.value))).collect();
+        rows.sort_by_key(|row| Some(row.value.as_str()) != default);
+        if let Some(id) = default && self.composer.catalog_ready && !rows.iter().any(|row| row.value == id) {
+            rows.insert(0, Row::header(format!("Default unavailable: {id}")));
+        }
+        rows
     }
 
     /// Show one provider's models in the open model card.
     pub(super) fn select_model_provider(&mut self, provider: &str) {
         let models = catalog::models(&self.composer.providers);
         let current = self.composer.selection.model.clone();
-        let rows = if provider == FAVORITES {
-            let favorites = self.favorite_models();
-            mark_current(&models, &current).into_iter().filter(|row| !row.header && favorites.contains(&row.value)).collect()
-        } else { catalog::provider_models(&models, provider, &current) };
+        let rows = self.model_rows(&models, provider);
         let Some(picker) = self.composer.picker.as_mut().filter(|p| p.kind == Kind::Model) else { return };
         picker.provider = Some(provider.to_owned());
         picker.replace(rows);
@@ -465,7 +490,7 @@ impl App {
         self.composer.mcp_refresh_requested = false;
         self.composer.mcp_oauth_check = None;
         let i = self.active;
-        self.tabs[i].draft.focused = !cfg!(target_os = "ios");
+        self.tabs[i].draft.focused = self.settings.is_none() && !cfg!(target_os = "ios");
     }
 
     fn choose_model(&mut self, model: String) {
@@ -614,7 +639,10 @@ impl App {
                 if on_providers && !row.value.is_empty() && !row.value.contains('/') {
                     return self.open_provider_models(&row.value, &row.title);
                 }
-                self.choose_model(row.value);
+                if self.chat_first && self.settings.is_some() {
+                    self.write_setting("agent.model", serde_json::json!(row.value));
+                    self.close_prompt_picker();
+                } else { self.choose_model(row.value); }
             }
             Kind::ModelAccount => {
                 let Some((model, tab, session)) = self.composer.pending_model.clone() else { return };
@@ -847,7 +875,7 @@ impl App {
 
     pub(crate) fn open_connect(&mut self) {
         self.composer.connect = Some(ConnectFlow { waiting: true, ..ConnectFlow::default() });
-        self.focus_picker(Picker::loading(Kind::Connect, if self.paired_chat_device() { "Host providers" } else { "Connect a provider" }));
+        self.focus_picker(Picker::loading(Kind::Connect, if self.paired_chat_device() { "Host providers" } else { "Model providers" }).placeholder("Search model providers"));
         let request_id = Some(self.composer.request_id("connect"));
         self.agent_send(Client::ConnectListProviders { directory: Some(self.cwd.clone()), request_id });
     }
@@ -1072,13 +1100,14 @@ impl App {
                 // A not-ready reply never throws away models already known.
                 if !self.composer.catalog_ready && providers.is_empty() && !self.composer.providers.is_empty() { return true; }
                 self.composer.providers = providers.clone();
-                if let Some(picker) = self.composer.picker.as_mut().filter(|p| p.kind == Kind::Model) {
+                if let Some(picker) = self.composer.picker.as_ref().filter(|p| p.kind == Kind::Model) {
                     let catalog = catalog::models(providers);
                     let selection = &self.composer.selection;
                     let rows = match picker.provider.clone() {
-                        Some(provider) => catalog::provider_models(&catalog, &provider, &selection.model),
+                        Some(provider) => self.model_rows(&catalog, &provider),
                         None => catalog::model_root(&catalog, &selection.model, &self.composer.recent_models, &selection.thinking),
                     };
+                    let picker = self.composer.picker.as_mut().unwrap();
                     picker.replace(rows);
                     picker.set_search(Some(mark_current(&catalog, &selection.model)));
                     picker.activity = None;
@@ -1186,7 +1215,13 @@ impl App {
                 flow.methods = methods;
                 flow.waiting = false;
                 if let Some(picker) = self.composer.picker.as_mut().filter(|p| p.kind == Kind::Connect) {
-                    picker.replace(catalog::connect_providers(&flow.providers));
+                    let mut rows = catalog::connect_providers(&flow.providers);
+                    for row in &mut rows {
+                        if let Some(methods) = flow.methods.get(&row.value) {
+                            row.description = methods.iter().map(|m| if m.api { "API key" } else { m.label.as_str() }).collect::<Vec<_>>().join(" · ");
+                        }
+                    }
+                    picker.replace(rows);
                 }
                 true
             }
@@ -1497,6 +1532,47 @@ mod selection_tests {
         app.composer.selection.model = "local/one".into();
         assert!(!app.gate_agent_send(), "local models need no OAuth account");
     }
+    #[test]
+    fn reloaded_default_applies_to_new_tabs_and_survives_picker_refresh() {
+        let mut app = onboarding_app();
+        app.chat_first = true;
+        onboarding_catalog(&mut app, "ready", &["one", "two"]);
+        app.set_model("local/one".into());
+        app.apply_config_reply(0, &serde_json::json!({"Config":{"value":{"agent":{"model":"local/two"}}}}));
+        assert_eq!(app.composer.selection.model, "local/one");
+        app.open_tab(TabKind::Agent { session: None });
+        assert_eq!(app.composer.selection.model, "local/two");
+        app.composer.favorite_models = Some(vec!["local/one".into()]);
+        app.open_selection(Kind::Model);
+        onboarding_catalog(&mut app, "ready", &["one", "two"]);
+        let picker = app.composer.picker.as_ref().unwrap();
+        assert_eq!(picker.provider.as_deref(), Some(FAVORITES));
+        assert_eq!(picker.rows()[0].value, "local/two");
+    }
+
+    #[test]
+    fn settings_model_choice_changes_only_the_new_chat_default() {
+        let mut app = onboarding_app();
+        app.chat_first = true;
+        let (daemon, _requests) = crate::daemon::Daemon::capture_requests();
+        app.daemon = Some(daemon);
+        onboarding_catalog(&mut app, "ready", &["one", "two"]);
+        app.set_model("local/one".into());
+        app.settings = Some(crate::settings::Settings::default());
+        app.open_selection(Kind::Model);
+        app.select_model_provider("local");
+        let index = app.composer.picker.as_ref().unwrap().rows().iter().position(|row| row.value == "local/two").unwrap();
+        app.accept_picker_row(Some(index), &mut Tx::default());
+        assert_eq!(app.configured_model(), Some("local/two"));
+        assert_eq!(app.composer.selection.model, "local/one");
+        assert!(app.settings.is_some());
+        assert!(app.composer.picker.is_none());
+        assert!(!app.active_tab().draft.focused);
+        app.settings = None;
+        app.open_tab(TabKind::Agent { session: None });
+        assert_eq!(app.composer.selection.model, "local/two");
+    }
+
     #[test]
     fn onboarding_first_usable_explicit_choice_is_default_not_later_choices() {
         let mut app = onboarding_app();

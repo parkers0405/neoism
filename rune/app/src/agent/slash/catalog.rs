@@ -264,16 +264,14 @@ pub fn parse_connect(providers: &Value, auth: &Value) -> (Vec<ConnectProvider>, 
     (list, methods)
 }
 
-/// Stage 1: "Popular" in a fixed order, then the rest by name; connected ones get a check.
+/// Stage 1: show existing connections before providers available to add.
 pub fn connect_providers(providers: &[ConnectProvider]) -> Vec<Row> {
-    let row = |p: &ConnectProvider| Row::new(if p.connected { format!("\u{2713} {}", p.name) } else { p.name.clone() }, "", if p.connected { "connected" } else { "" }, p.id.clone())
+    let row = |p: &ConnectProvider| Row::new(p.name.clone(), "", if p.connected { "Manage" } else { "Connect" }, p.id.clone())
         .icon(provider_logo(&p.id).map(Icon::Provider));
-    let popular: Vec<&ConnectProvider> = POPULAR.iter().filter_map(|id| providers.iter().find(|p| p.id == *id)).collect();
-    let mut rest: Vec<&ConnectProvider> = providers.iter().filter(|p| !POPULAR.contains(&p.id.as_str())).collect();
+    let popular: Vec<&ConnectProvider> = POPULAR.iter().filter_map(|id| providers.iter().find(|p| !p.connected && p.id == *id)).collect();
+    let mut rest: Vec<&ConnectProvider> = providers.iter().filter(|p| !p.connected && !POPULAR.contains(&p.id.as_str())).collect();
     rest.sort_by_key(|p| p.name.to_lowercase());
-    let mut rows = Vec::new();
-    if !popular.is_empty() { rows.push(Row::header("Popular")); rows.extend(popular.into_iter().map(row)); }
-    if !rest.is_empty() { rows.push(Row::header("Providers")); rows.extend(rest.into_iter().map(row)); }
+    let mut rows: Vec<_> = providers.iter().filter(|p| p.connected).chain(popular).chain(rest).map(row).collect();
     if rows.is_empty() { rows.push(Row::new("No providers available", "The agent server returned no providers", "empty", "")); }
     rows
 }
@@ -379,7 +377,7 @@ mod tests {
         );
         let rows = connect_providers(&providers);
         let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
-        assert_eq!(titles, ["Popular", "\u{2713} OpenAI", "Providers", "Z.ai"]);
+        assert_eq!(titles, ["OpenAI", "Z.ai"]);
         let auth = connect_methods(&providers[1], &methods["openai"]);
         assert_eq!(auth.iter().map(|r| r.footer.as_str()).collect::<Vec<_>>(), ["remove auth", "oauth", "api key"]);
     }

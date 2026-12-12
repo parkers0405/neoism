@@ -337,6 +337,7 @@ pub struct Settings {
     pub values: Value,
     pub category: Category,
     pub search: TextEdit,
+    pub category_search: TextEdit,
     /// The keyboard row among the visible ones.
     pub focused: usize,
     /// The row whose dropdown is open, and its highlighted option.
@@ -366,7 +367,7 @@ impl Default for Settings {
     fn default() -> Settings {
         let mut search = TextEdit::new("");
         search.focused = true;
-        Settings { rows: Vec::new(), values: Value::Null, category: Category::General, search, focused: 0, dropdown: None, chrome_dropdown: None, editing: None, loading: true, rebinding: None, binding_error: None, scroll: Default::default(), reveal: false, theme_hover: None, theme_search: TextEdit::new(""), backgrounds: Vec::new(), background_hover: None, background_choice: None, background_dragging: false }
+        Settings { rows: Vec::new(), values: Value::Null, category: Category::General, search, category_search: TextEdit::new(""), focused: 0, dropdown: None, chrome_dropdown: None, editing: None, loading: true, rebinding: None, binding_error: None, scroll: Default::default(), reveal: false, theme_hover: None, theme_search: TextEdit::new(""), backgrounds: Vec::new(), background_hover: None, background_choice: None, background_dragging: false }
     }
 }
 
@@ -603,6 +604,7 @@ impl App {
             let mut changed = false;
             if shared { changed |= self.set_editor_vi(crate::config::vim_mode(&value)); }
             if shared && !remote {
+                changed |= self.update_default_model(value["agent"]["model"].as_str());
                 changed |= self.show_theme(crate::config::theme_id(&value));
                 let (size, weight) = crate::config::font_metrics(&value);
                 changed |= (self.ty.size, self.ty.weight) != (size, weight);
@@ -659,6 +661,7 @@ impl App {
         if path == "keybinds.keys" { self.keybindings = value.clone(); }
         if let Some(settings) = &mut self.settings { settings.set_local(path, value.clone()); }
         match path {
+            "agent.model" => { self.update_default_model(value.as_str()); }
             "appearance.theme" => if let Some(name) = value.as_str() { self.apply_theme(name); return },
             "appearance.fonts.weight" => if let Some(weight) = value.as_f64() { self.ty.weight = (weight as f32).clamp(100.0, 900.0); },
             "appearance.chat-font-family" | "appearance.fonts.family" => {

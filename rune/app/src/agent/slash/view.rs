@@ -107,7 +107,9 @@ pub(super) fn chat_picker_scrim(app: &App, modal: bool) -> El {
 }
 
 pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
-    let (Some(picker), Some(&composer)) = (app.composer.picker.as_ref(), app.rects.get(&format!("composer-card:{}", app.active_tab().id))) else {
+    let settings = app.chat_first && app.settings.is_some();
+    let anchor = app.rects.get(&format!("composer-card:{}", app.active_tab().id)).copied().or_else(|| settings.then_some([0.0; 4]));
+    let (Some(picker), Some(composer)) = (app.composer.picker.as_ref(), anchor) else {
         return if app.chat_first { chat_picker_layer() } else { el() };
     };
     let p = app.pal;
@@ -115,16 +117,18 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
     // Opened out (the corner arrows in its header), a menu is a modal in the middle of the
     // window. The `/` list and `$` completion follow the composer's own text and stay put.
     let can_modal = picker.kind != Kind::Slash && picker.mention.is_none();
-    let modal = can_modal && app.composer.card_modal;
+    let directory = picker.kind == Kind::Connect && picker.activity.is_none() && app.composer.connect.is_some();
+    let palette = app.chat_first && directory;
+    let modal = settings || (can_modal && app.composer.card_modal);
     let anchored = composer;
     let show_rail = app.composer.connect_from_model && matches!(picker.kind, Kind::Connect | Kind::ConnectAccount |
         Kind::ConnectAccountActions | Kind::ConnectAuth | Kind::ConnectSecret | Kind::ConnectLabel | Kind::ConnectConfirm);
     let [safe_top, safe_right, safe_bottom, safe_left] = safe_area;
     let composer = if modal {
         let usable_w = app.window[0] - safe_left - safe_right;
-        let w = ((if show_rail { 820.0 } else { 760.0 }) * s).min((usable_w - 48.0).max(1.0));
+        let w = ((if palette { 460.0 } else if show_rail { 820.0 } else { 760.0 }) * s).min((usable_w - if palette { 24.0 } else { 48.0 }).max(1.0));
         [safe_left + (usable_w - w) / 2.0, (app.window[1] - safe_bottom).min((app.window[1] * 0.78).max(200.0)), w, 0.0]
-    } else if show_rail { model_rail::chat_anchor(app, composer, safe_left, safe_right) } else { composer };
+    } else if show_rail && !directory { model_rail::chat_anchor(app, composer, safe_left, safe_right) } else { composer };
     let [cx, cy, card_w, _] = composer;
     if picker.kind == Kind::Usage { return super::usage::view(app, anchored); }
     if picker.kind == Kind::Tasks { return super::tasks::view(app, anchored); }
@@ -132,16 +136,20 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
     if picker.kind == Kind::Goals { return super::goals::view(app, anchored); }
     if picker.kind == Kind::Model && picker.activity.is_none() { return model_card(app, picker, anchored, safe_area); }
     if matches!(picker.kind, Kind::AgentConnections | Kind::SubagentModels) { return super::agent_connections::view(app, picker, anchored, safe_area); }
-    let rail_w = if show_rail { model_rail::width(s) } else { 0.0 };
+    let rail_w = if show_rail && !directory { model_rail::width(s) } else { 0.0 };
     let cw = (card_w - rail_w).max(1.0);
     // As many rows as fit between the agent pane's top (8 pt under its tab row, never over the
     // chrome) and 6 pt above the composer.
     let top = if modal { safe_top + 24.0 } else { app.rects.get(&format!("agent-area:{}", app.active_tab().id)).map_or(safe_top, |r| r[1].max(safe_top)) + 8.0 * s };
-    let cy = if show_rail && app.chat_first && !modal && cy - top < 175.0 * s { app.window[1] - safe_bottom - 6.0 } else { cy };
-    let fit = (((cy - top - 6.0 * s - TITLE_H * s) / (ROW_H * s)).floor().max(1.0) as usize).min(MAX_ROWS);
-    picker.limit.set(fit);
+    let cy = if show_rail && !directory && app.chat_first && !modal && cy - top < 175.0 * s { app.window[1] - safe_bottom - 6.0 } else { cy };
+    let inset = if directory { 36.0 * s } else { 0.0 };
+    let bottom_pad = if directory { 6.0 * s } else { 0.0 };
+    let fit = (((cy - top - 6.0 * s - TITLE_H * s - inset - bottom_pad) / (ROW_H * s)).floor().max(1.0) as usize).min(MAX_ROWS);
+    picker.limit.set(if palette { fit.min(8) } else { fit });
     let Layout { header_h, activity, visible } = layout(picker, cw, s);
-    let height = (header_h + visible as f32 * ROW_H * s).max(if show_rail { (cy - top - 6.0 * s).clamp(92.0 * s, 170.0 * s) } else { 0.0 });
+    let header_h = header_h + inset;
+    let height = if directory { header_h + visible as f32 * ROW_H * s + bottom_pad }
+        else { (header_h + visible as f32 * ROW_H * s).max(if show_rail { (cy - top - 6.0 * s).clamp(92.0 * s, 170.0 * s) } else { 0.0 }) };
     let y = if modal { ((app.window[1] + safe_top - safe_bottom - height) / 2.0).max(top) } else { (cy - height - 6.0 * s).max(top) };
 
     // The window's own background, set off by its border and shadow.
@@ -179,13 +187,35 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
     }
     let title_x = if header_icon { 40.0 } else { 14.0 } * s;
     // Header: title and esc; then the query row, or the activity in its place.
+    if directory {
+        let header_w = cw;
+        let back = show_rail && header_w > 320.0 * s;
+        let x = if back { 104.0 } else { 16.0 } * s;
+        header = header
+            .child_if(show_rail, || rune::row().key("model-section:model").label("Back to Models").center_y().gap(5.0 * s)
+                .h(30.0 * s).px(6.0 * s).radius(6.0 * s).hover(rgb(p.hover)).absolute(8.0 * s, 7.0 * s)
+                .child(crate::ui::feather::view(app, crate::ui::feather::Icon::Left, 15.0, p.dim))
+                .child_if(back, || text("Models").font(sans(13.0 * s, 500.0)).color(rgb(p.dim)))
+                .on_press(|a: &mut App| {
+                    a.composer.connect = None;
+                    a.composer.connect_from_model = false;
+                    a.open_selection(Kind::Model);
+                }))
+            .child(text(if cw < 250.0 * s { "Providers".to_owned() } else { picker.title.clone() }).font(sans(16.0 * s, 650.0)).color(rgb(p.fg)).truncate()
+                .w((header_w - x - 60.0 * s).max(1.0)).absolute(if show_rail && !back { 42.0 * s } else { x }, 11.0 * s))
+            .child(el().key("picker-close").label("Close providers").center().w(30.0 * s).h(30.0 * s).radius(7.0 * s).hover(rgb(p.hover))
+                .absolute(header_w - 40.0 * s, 7.0 * s).child(crate::ui::feather::view(app, crate::ui::feather::Icon::Close, 16.0, p.dim))
+                .on_press(|a: &mut App| a.close_prompt_picker()))
+            .child(el().w(cw - 24.0 * s).h(36.0 * s).radius(9.0 * s).fill(rgb(p.surface)).border(1.0, rgb(p.border)).absolute(12.0 * s, 44.0 * s));
+    } else {
     header = header
         .child(text(picker.title.clone()).font(sans(13.0 * s, 600.0)).color(rgb(p.fg)).truncate().w(cw - title_x - 84.0 * s).absolute(title_x, 9.0 * s))
         .child(el().w(22.0 * s).h(22.0 * s).radius(6.0 * s).center().hover(rgb(p.red).alpha(0.15)).child(text("\u{f0156}").font(rune::tok::TextStyle::new(14.0 * s, 400.0).family(crate::ui::theme::NERD)).color(rgb(p.red))).key("picker-close").absolute(cw - 34.0 * s, 5.0 * s)
             .on_press(|a: &mut App| { if !a.picker_back() { a.close_prompt_picker(); } }));
-    if can_modal {
+    }
+    if can_modal && !settings && !palette {
         header = header.child(el().key("picker-expand").w(22.0 * s).h(22.0 * s).radius(6.0 * s).center().hover(rgb(p.fg).alpha(0.1))
-            .absolute(cw - 62.0 * s, 5.0 * s)
+            .absolute(cw - 62.0 * s, if directory { 11.0 } else { 5.0 } * s)
             .child(text(if modal { "\u{f0615}" } else { "\u{f0616}" }).font(TextStyle::new(13.0 * s, 400.0).family(NERD)).color(rgb(p.dim)))
             .on_press_tx(App::toggle_picker_modal));
     }
@@ -204,11 +234,12 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
         }
     }
     if picker.activity.as_ref().is_none_or(|a| a.show_input) {
-        let query_y = if picker.activity.is_some() { header_h - 22.0 * s } else { 31.0 * s };
+        let query_y = if directory { 53.0 * s } else if picker.activity.is_some() { header_h - 22.0 * s } else { 31.0 * s };
+        let pad = if directory { 10.0 * s } else { 0.0 };
         // A search glass leads the query, as in the other pickers.
         header = header
-            .child(text(crate::ui::theme::glyph::SEARCH_LINE).font(TextStyle::new(14.0 * s, 400.0).family(NERD)).color(rgb(p.muted)).absolute(14.0 * s, query_y + 1.0 * s))
-            .child(query_row(app, picker, cw - 50.0 * s).absolute(36.0 * s, query_y));
+            .child(text(crate::ui::theme::glyph::SEARCH_LINE).font(TextStyle::new(14.0 * s, 400.0).family(NERD)).color(rgb(p.dim)).absolute(14.0 * s + pad, query_y + 1.0 * s))
+            .child(query_row(app, picker, cw - 50.0 * s - 2.0 * pad).absolute(36.0 * s + pad, query_y));
     }
     card = card.child(header);
 
@@ -250,26 +281,39 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
             item = item.child(el().w(15.0 * s).h(15.0 * s).radius(7.5 * s).fill(rgb(p.blue)).center().absolute(cw - 34.0 * s, (ROW_H - 15.0) * 0.5 * s)
                 .child(text(crate::ui::theme::glyph::CHECK).font(TextStyle::new(8.0 * s, 400.0).family(NERD)).color(rgb(p.bg))));
         }
-        if let Some(icon) = row.icon.clone() {
+        let provider = picker.kind == Kind::Connect && matches!(row.footer.as_str(), "Manage" | "Connect");
+        if provider {
+            item = item.label(format!("{} {}", row.footer, row.title)).cursor(rune::Cursor::Pointer)
+                .child(model_mark(app, &row.value, &row.title, 20.0).absolute(22.0 * s, (ROW_H - 20.0) * 0.5 * s));
+        } else if let Some(icon) = row.icon.clone() {
             item = item.child(row_icon(app, icon, 18.0 * s).key(format!("picker-row-icon:{index}")).absolute(22.0 * s, (ROW_H - 18.0) * 0.5 * s));
         }
-        let title_x = if row.icon.is_some() || grouped { 48.0 } else { 22.0 } * s;
-        let footer_w = if row.footer.is_empty() { 0.0 } else { width_of(&row.footer, 11.0 * s) + 22.0 * s + if row.status.is_some() { 12.0 * s } else { 0.0 } };
+        let title_x = if provider { 56.0 } else if row.icon.is_some() || grouped { 48.0 } else { 22.0 } * s;
+        let footer_w = if provider {
+            if cw < 250.0 * s { 32.0 * s } else if row.footer == "Manage" { 108.0 * s } else { (cw * 0.44).min(180.0 * s) }
+        } else if row.footer.is_empty() { 0.0 } else { width_of(&row.footer, 11.0 * s) + 22.0 * s + if row.status.is_some() { 12.0 * s } else { 0.0 } };
         let footer_x = cw - footer_w - if row.current { 28.0 * s } else { 0.0 };
         // Conversations read as the sidebar's cards do: the project small on top, the title
         // in the heavier weight under it.
         let card = picker.kind == Kind::Session && !row.description.is_empty();
-        let title_y = if card { 21.0 } else if row.description.is_empty() { 13.0 } else { 5.0 } * s;
+        let title_y = if card { 21.0 } else if provider || row.description.is_empty() { 13.0 } else { 5.0 } * s;
         item = item.child(text(row.title.clone()).font(sans(14.0 * s, if card { 600.0 } else { 500.0 })).color(rgb(p.fg)).truncate()
             .max_w((footer_x - title_x - 14.0 * s).max(48.0)).absolute(title_x, title_y));
         if card {
             item = item.child(text(row.description.clone()).font(sans(11.5 * s, 400.0)).color(rgb(p.muted)).truncate()
                 .max_w((footer_x - title_x - 12.0 * s).max(48.0)).absolute(title_x, 6.0 * s));
-        } else if !row.description.is_empty() {
+        } else if !provider && !row.description.is_empty() {
             item = item.child(text(row.description.clone()).font(sans(12.0 * s, 400.0)).color(rgb(p.muted)).truncate()
                 .max_w((footer_x - title_x - 12.0 * s).max(48.0)).absolute(title_x, 25.0 * s));
         }
-        if !row.footer.is_empty() {
+        if provider {
+            let connected = row.footer == "Manage";
+            let label = if connected { "Connected" } else if row.description.is_empty() { "Connect" } else { &row.description };
+            item = item.child(rune::row().w(footer_w - 18.0 * s).h(row_h).gap(6.0 * s).center_y().absolute(footer_x, 0.0)
+                .child(el().grow(1.0))
+                .child_if(connected, || el().w(6.0 * s).h(6.0 * s).radius(3.0 * s).fill(rgb(p.green)))
+                .child_if(cw >= 250.0 * s, || text(label.to_owned()).font(sans(12.0 * s, 500.0)).color(rgb(if connected { p.green } else { p.dim })).shrink().truncate()));
+        } else if !row.footer.is_empty() {
             if let Some(status) = row.status {
                 let color = match status { Status::Good => p.green, Status::Warning => p.yellow, Status::Error => p.red, Status::Muted => p.muted };
                 item = item.child(el().w(6.0 * s).h(6.0 * s).radius(3.0 * s).fill(rgb(color)).absolute(footer_x - 12.0 * s, (ROW_H - 6.0) * 0.5 * s));
@@ -301,7 +345,7 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
         }
     }
 
-    card = card.child_if(show_rail, || model_rail::view(app, true, height).absolute(cw, 0.0));
+    card = card.child_if(show_rail && !directory, || model_rail::view(app, true, height).absolute(cw, 0.0));
     let scrim = el().key("prompt-picker-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .transition(rune::Transition::none())
         .fill(if modal { Color::BLACK.alpha(0.4) } else { Color::TRANSPARENT })
@@ -346,8 +390,9 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
     const SIDE: f32 = 190.0;
     let (p, s) = (app.pal, app.ty.scale());
     // Opened out, the card is a modal in the middle of the window with room for more models.
-    let modal = app.composer.card_modal;
-    let footer_h = if app.chat_first { (66.0 * s).max(50.0) } else { 0.0 };
+    let settings = app.chat_first && app.settings.is_some();
+    let modal = settings || app.composer.card_modal;
+    let footer_h = if settings { 40.0 * s } else if app.chat_first { (66.0 * s).max(50.0) } else { 0.0 };
     let [cx, cy, card_w, _] = if modal {
         let width = app.window[0] - safe_left - safe_right;
         let w = (820.0 * s).min((width - 48.0).max(1.0));
@@ -413,7 +458,7 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
     let search = el().key("picker-header").w(list_w).h(SEARCH_H * s).min_h(SEARCH_H * s).instant_changes()
         .child(glyph(crate::ui::theme::glyph::SEARCH_LINE, 14.0, p.muted).absolute(16.0 * s, 15.0 * s))
         .child(query_row(app, picker, (list_w - 60.0 * s - close_w - expand_w).max(1.0)).absolute(40.0 * s, 13.0 * s))
-        .child_if(app.chat_first, || el().key("model-card-expand").role("button").label(if modal { "Collapse model selector" } else { "Expand model selector" })
+        .child_if(app.chat_first && !settings, || el().key("model-card-expand").role("button").label(if modal { "Collapse model selector" } else { "Expand model selector" })
             .w(expand_w).h(SEARCH_H * s).center().absolute(list_w - close_w - expand_w, 0.0)
             .child(glyph(if modal { "\u{f0615}" } else { "\u{f0616}" }, 14.0, p.dim))
             .on_press_tx(App::toggle_picker_modal))
@@ -460,6 +505,10 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
         .child(el().h(1.0).mx(8.0 * s).mb(6.0 * s).fill(rgb(p.fg).alpha(0.08)));
     let mut options = rune::col().w_full();
     let footer = app.chat_first.then(|| {
+        if settings {
+            return rune::row().w(cw).h(footer_h).px(16.0 * s).center_y().fill(rgb(p.surface))
+                .child(text("Select a default model for new chats").font(sans(12.0 * s, 550.0)).color(rgb(p.dim)).truncate());
+        }
         let selected = levels.iter().position(|level| level.current).unwrap_or(0);
         let label = levels.get(selected).filter(|_| levels.len() > 1).map(|level| thinking_label(&level.title))
             .unwrap_or_else(|| "Unavailable".into());
@@ -571,20 +620,29 @@ fn model_row(app: &App, index: usize, width: f32, favorites: &[String]) -> El {
     let Some(row) = picker.rows().get(index) else { return el() };
     let item = el().w(width).h(MODEL_H * s).transition(rune::Transition::none()).instant_changes();
     if row.header {
-        return item.child(text(row.title.clone()).font(sans(11.5 * s, 600.0)).color(rgb(p.muted)).absolute(18.0 * s, 15.0 * s));
+        return item.child(text(row.title.clone()).font(sans(11.5 * s, 600.0)).color(rgb(p.dim)).truncate().max_w((width - 36.0 * s).max(1.0)).absolute(18.0 * s, 15.0 * s));
     }
     let glyph = |g: &'static str, size: f32, color: u32| text(g).font(TextStyle::new(size * s, 400.0).family(NERD)).color(rgb(color));
     let selected = index == picker.selected;
     let provider = row.value.split_once('/').map(|(provider, _)| provider).unwrap_or_default();
     // Leave the title room up to the trailing controls, not a fixed desktop-sized gutter.
-    let title_right = if app.chat_first { if row.current { 72.0 } else { 48.0 } } else { 146.0 };
+    let default = app.configured_model() == Some(row.value.as_str());
+    let title_right = if row.current && app.settings.is_none() { 72.0 } else { 48.0 };
+    let badge = default && width > 248.0 * s;
     let mut item = item.child_if(selected, || el().key("picker-highlight").w(width - 16.0 * s).h((MODEL_H - 4.0) * s)
         .radius(8.0 * s).fill(rgb(p.fg).alpha(0.07)).absolute(8.0 * s, 2.0 * s))
         .child(model_mark(app, provider, &row.section, 16.0).absolute(18.0 * s, (MODEL_H - 16.0) * 0.5 * s))
         .child(text(row.title.clone()).font(sans(14.0 * s, 500.0)).color(rgb(p.fg)).truncate()
-            .max_w(if app.chat_first { (width - (44.0 + title_right) * s).max(1.0) } else { (width - 190.0 * s).max(60.0) })
-            .absolute(44.0 * s, 10.0 * s));
-    if row.current {
+            .max_w((width - (44.0 + title_right + if badge { 64.0 } else { 0.0 }) * s).max(1.0))
+            .absolute(44.0 * s, if default && !badge { 1.0 } else { 10.0 } * s));
+    if default {
+        let label = text("Default").font(sans(11.0 * s, 600.0)).color(rgb(p.blue));
+        item = item.child(if badge {
+            el().w(56.0 * s).h(21.0 * s).radius(6.0 * s).center().fill(rgb(p.blue).alpha(0.12)).child(label)
+                .absolute(width - (title_right + 56.0) * s, (MODEL_H - 21.0) * 0.5 * s)
+        } else { label.absolute(44.0 * s, 20.0 * s) });
+    }
+    if row.current && app.settings.is_none() {
         item = item.child(glyph(crate::ui::theme::glyph::CHECK, 12.0, p.dim).absolute(width - 66.0 * s, 13.0 * s));
     }
     let favorite = favorites.iter().any(|model| model == &row.value);
@@ -622,7 +680,7 @@ pub(super) fn query_row(app: &App, picker: &Picker, width: f32) -> El {
         .animate_edit_layout()
         .key("prompt-picker-query")
         .caret(Color::TRANSPARENT, crate::ui::cursor::selection(app))
-        .placeholder(picker.placeholder.clone(), rgb(p.muted))
+        .placeholder(if picker.kind == Kind::Connect && width < 160.0 * s { "Search".into() } else { picker.placeholder.clone() }, rgb(p.muted))
         .color(rgb(p.fg)).w(width)
         .on_edit(|a: &mut App| &mut a.composer.picker.as_mut().expect("picker open").query)
         .on_input_change(|a: &mut App, _: &mut Tx| {

@@ -31,16 +31,6 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let glass = native_header::update(app, history);
     #[cfg(not(target_os = "ios"))]
     let glass = false;
-    if app.settings.is_some() {
-        if native_titlebar { cx.caption_color(rgb(p.fg)); }
-        return col().key("app-shell").w_full().h_full().fill(rgb(p.bg))
-            .pt(top).pr(right).pb(bottom).pl(left)
-            .on_layout(|a: &mut App, [_, _, w, h]: [f32; 4]| a.window = [w, h])
-            .child_if(native_titlebar, || el().key("settings-titlebar").w_full().h(chrome.height).window_drag())
-            .child(crate::settings::mobile_view(app, left + right).grow(1.0).shrink())
-            .children(crate::settings::view::chrome_dropdown(app))
-            .child_if(app.modal.is_some(), || crate::ui::modal::view(app));
-    }
     let pairing = app.mobile_pairing.gate || app.mobile_pairing.adding;
     let tool = !cfg!(target_os = "ios") && !matches!(app.active_tab().kind, TabKind::Agent { .. });
     let show_wallpaper = !pairing && (!tool || matches!(app.active_tab().kind, TabKind::Editor { .. } | TabKind::Terminal)) && app.wallpaper.active();
@@ -179,7 +169,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(tool && !pairing && app.diag_popup.is_some(), || crate::editor::diag_popup::view(app))
         .child_if(files && !pairing && app.tree_dnd.is_some(), || crate::tree::drag::ghost(app))
         .child_if(history && app.mobile_pairing.devices && !pairing, || device_picker(app, header_bottom, bottom))
-        .child_if((!history || !compact) && !pairing, || crate::agent::overlay(app, [top, right, bottom, left]))
+        .child_if(app.settings.is_none() && (!history || !compact) && !pairing, || crate::agent::overlay(app, [top, right, bottom, left]))
         .child_if(app.mobile_composer_menu && (!history || !compact) && !pairing, || crate::agent::mobile_menu(app))
         .child_if(app.project_menu.is_some(), || crate::agent::project_menu(app))
         .child_if(app.project_add.is_some(), || crate::agent::project_add(app))
@@ -187,6 +177,21 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(desktop_chrome && app.picker.is_some() && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::window_cursor::cursor_quad(app))
         .child_if(app.browser.is_some(), || crate::browser::view::view(app))
         .child_if(app.form.is_some(), || crate::servers::form::view(app))
+        .child_if(app.settings.is_some(), || {
+            let inset = if compact { 8.0 } else { 24.0 };
+            let width = (app.window[0] - left - right - inset * 2.0).clamp(1.0, 960.0);
+            let height = (app.window[1] - top - bottom - titlebar_height - inset * 2.0).clamp(1.0, 620.0);
+            el().key("settings-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .pt(top + titlebar_height).pb(bottom).pl(left).pr(right).center().fill(rune::Color::BLACK.alpha(0.5))
+                .on_press(|a: &mut App| a.settings = None)
+                .on_wheel(|_: &mut App, _, _: &mut rune::Tx| true)
+                .child(col().key("settings-modal").w(width).h(height).radius(16.0).clip_rounded(16.0)
+                    .fill(rgb(p.bg)).border(1.0, rgb(p.border)).shadow(8.0, 28.0, rune::Color::BLACK.alpha(0.4))
+                    .on_press(|_: &mut App| {})
+                    .child(crate::settings::mobile_view(app, app.window[0] - width).grow(1.0).shrink()))
+                .children(crate::settings::view::chrome_dropdown(app))
+                .child_if(app.composer.picker.is_some(), || crate::agent::slash::picker_card(app, [top, right, bottom, left]))
+        })
         .child_if(app.modal.is_some(), || crate::ui::modal::view(app))
         .child_if(app.context.is_some(), || crate::ui::context::menu_view(app))
         .child_if(app.prompt.is_some(), || crate::ui::context::prompt_view(app))

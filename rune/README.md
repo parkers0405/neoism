@@ -316,6 +316,8 @@ Sending an agent message without an available model opens provider connection or
 
 ## Data and performance rules
 
+On Windows, active scrolling and animations still follow VSync. By default Rune stops requesting extra frames when motion settles. If a windowed G-SYNC or FreeSync display flickers during intermittent updates, launch with `RUNE_WINDOWS_VRR_HOLD=1` to keep the focused window presenting for one second after each change. This can increase GPU use while typing or when the caret blinks.
+
 Lessons from the GPUiX frame investigation (`docs/gpuix-live-rendering-baseline.md`):
 
 - Never block the UI thread on daemon traffic. Parse WebSocket frames off the UI thread into typed events.

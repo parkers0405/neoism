@@ -197,6 +197,33 @@ pub fn run() {
                     "id": "inline-image", "role": "Assistant", "kind": "Assistant", "text": source,
                 }]).to_string());
             }),
+            ("settings-models", |app| {
+                context_fixture(app);
+                open_settings(app);
+                app.settings.as_mut().unwrap().category = crate::settings::Category::Agent;
+                app.update_default_model(Some("openai/gpt-6.1-sol"));
+                app.open_selection(crate::agent::slash::Kind::Model);
+            }),
+            ("model-preferences", |app| {
+                context_fixture(app);
+                open_settings(app);
+                app.settings.as_mut().unwrap().category = crate::settings::Category::Agent;
+                app.update_default_model(Some("openai/gpt-6.1-sol"));
+            }),
+            ("connect-providers", |app| {
+                fixture(app);
+                app.connect_from_model_card();
+                app.apply_agent(neoism_protocol::agent::AgentServerMessage::ConnectProviderCatalog {
+                    request_id: None, auth: serde_json::json!({
+                        "openai":[{"type":"oauth","label":"ChatGPT"},{"type":"api"}],
+                        "anthropic":[{"type":"api"}], "google":[{"type":"api"}], "openrouter":[{"type":"api"}]
+                    }),
+                    providers: serde_json::json!({"connected":["openai"], "all":[
+                        {"id":"openai","name":"OpenAI"}, {"id":"anthropic","name":"Anthropic"},
+                        {"id":"google","name":"Google"}, {"id":"openrouter","name":"OpenRouter"}
+                    ]}),
+                });
+            }),
             ("models", |app| {
                 use neoism_protocol::agent::{AgentServerMessage, ModelInfo, ProviderInfo};
                 fixture(app);
@@ -209,6 +236,7 @@ pub fn run() {
                     catalog_status: None, request_id: None,
                 });
                 app.composer.selection.model = "anthropic/claude-sonnet-5".into();
+                app.update_default_model(Some("anthropic/claude-opus-4-6"));
                 app.composer.selection.thinking = "high".into();
                 app.sync_chips();
                 app.open_selection(crate::agent::slash::Kind::Model);

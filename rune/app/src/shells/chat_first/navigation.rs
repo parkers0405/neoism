@@ -216,6 +216,9 @@ pub(super) fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if app.image_preview_key(event) { return true; }
     if app.capture_binding(event, tx) { return true; }
     if app.modal.is_none() && crate::keys::zoom_shortcut(app, event, tx) { return true; }
+    if app.settings.is_some() && app.modal.is_none() && app.composer.picker.is_some() {
+        return app.picker_key(event, tx);
+    }
     if event.key == Key::Escape && app.modal.is_none() {
         if let Some(s) = app.settings.as_mut() && s.chrome_dropdown.take().is_some() { return true; }
         if app.settings.is_some() { crate::settings::mobile_back(app); return true; }

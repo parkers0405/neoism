@@ -5,6 +5,31 @@ use crate::app::{App, Focus};
 use crate::tabs::TabKind;
 use crate::ui::theme::rgb;
 
+#[test]
+fn settings_picker_escape_preserves_settings_on_desktop_and_phone() {
+    use rune::{Key, KeyEvent};
+    for (width, height) in [(1252.0, 800.0), (390.0, 844.0)] {
+        let mut app = App::new_surface(String::new(), true);
+        fixture(&mut app);
+        app.settings = Some(crate::settings::Settings::default());
+        let mut rt = rune::Runtime::new(app, root, (width, height), rune::Env::default());
+        rt.on_key = Some(super::navigation::on_key);
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        let modal = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("settings-modal")).unwrap().rect;
+        assert!(modal[0] >= 0.0 && modal[1] >= 0.0);
+        assert!(modal[0] + modal[2] <= width && modal[1] + modal[3] <= height);
+        rt.update(|a, _| a.open_selection(crate::agent::slash::Kind::Model));
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.composer.picker.is_none());
+        assert!(rt.state.settings.is_some());
+        rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.settings.is_none());
+    }
+}
+
 #[cfg(not(target_os = "ios"))]
 #[test]
 fn alt_n_toggles_the_default_notes_tree_in_chat_first() {

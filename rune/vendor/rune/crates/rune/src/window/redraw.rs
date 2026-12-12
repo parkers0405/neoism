@@ -86,6 +86,8 @@ pub(super) const STEADY: Duration = Duration::from_secs(1);
 #[cfg(target_os = "windows")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Steady {
+    /// Do not extend a finished animation or turn a caret blink into a second of redraws.
+    Disabled,
     /// No run: the window rests when its frames stop changing.
     Rest,
     /// Presenting every refresh until `until`.
@@ -108,10 +110,15 @@ pub(super) enum SteadyEvent {
 
 #[cfg(target_os = "windows")]
 impl Steady {
+    pub(super) fn new() -> Self {
+        if std::env::var("RUNE_WINDOWS_VRR_HOLD").as_deref() == Ok("1") { Self::Rest } else { Self::Disabled }
+    }
+
     /// The next state, and whether the window asks for another frame.
     pub(super) fn step(self, event: SteadyEvent) -> (Steady, bool) {
         use {Steady::*, SteadyEvent::*};
         match (self, event) {
+            (Disabled, _) => (Disabled, false),
             (_, Ends) | (_, Drew { focused: false, .. }) => (Rest, false),
             (_, Drew { changed: true, now, .. }) => (Hold { until: now + STEADY }, false),
             (HeldFrame { until }, Drew { changed: false, .. }) => (Hold { until }, false),
@@ -123,4 +130,41 @@ impl Steady {
 
     /// The frame now drawing was asked for by the run alone.
     pub(super) fn held_frame(self) -> bool { matches!(self, Steady::HeldFrame { .. }) }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_hold_never_requests_extra_frames() {
+        let now = Instant::now();
+        let mut state = Steady::Disabled;
+        for event in [
+            SteadyEvent::Drew { changed: true, focused: true, now },
+            SteadyEvent::Rests { now },
+            SteadyEvent::Ends,
+            SteadyEvent::Drew { changed: false, focused: false, now },
+            SteadyEvent::Drew { changed: true, focused: true, now },
+            SteadyEvent::Rests { now: now + STEADY },
+        ] {
+            let (next, redraw) = state.step(event);
+            assert_eq!(next, Steady::Disabled);
+            assert!(!redraw);
+            assert!(!next.held_frame());
+            state = next;
+        }
+    }
+
+    #[test]
+    fn enabled_hold_expires_and_stops_on_focus_loss() {
+        let now = Instant::now();
+        let (hold, redraw) = Steady::Rest.step(SteadyEvent::Drew { changed: true, focused: true, now });
+        assert!(!redraw);
+        let (held, redraw) = hold.step(SteadyEvent::Rests { now });
+        assert!(redraw && held.held_frame());
+        assert_eq!(held.step(SteadyEvent::Rests { now: now + STEADY }), (Steady::Rest, false));
+        assert_eq!(held.step(SteadyEvent::Ends), (Steady::Rest, false));
+        assert_eq!(held.step(SteadyEvent::Drew { changed: true, focused: false, now }), (Steady::Rest, false));
+    }
 }

@@ -233,7 +233,7 @@ impl<S: 'static> Host<S> {
             timer_frame: TimerFrame::default(),
             presented: None,
             #[cfg(target_os = "windows")]
-            steady: Steady::Rest,
+            steady: Steady::new(),
             redraw: std::cell::Cell::new(Redraw::Idle),
         });
         if launcher { self.win.as_mut().unwrap().first_frame.prepare(); }

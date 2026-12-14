@@ -1045,10 +1045,7 @@ impl App {
                 self.refresh_threads();
             }
             AgentServerMessage::ThreadUpdated { session_id, title, pinned } => {
-                if let Some(thread) = self.threads.iter_mut().find(|t| t.session_id == session_id) {
-                    if let Some(title) = title { thread.title = title; }
-                    if let Some(pinned) = pinned { thread.pinned = pinned; }
-                } else if !self.families.is_child(&session_id) {
+                if !self.update_thread_metadata(&session_id, title.as_deref(), pinned) && !self.families.is_child(&session_id) {
                     // The catalog also sends ThreadUpdated for chats created by another client.
                     self.refresh_threads();
                 }

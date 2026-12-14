@@ -745,17 +745,19 @@ fn model_row(app: &App, index: usize, width: f32, favorites: &[String]) -> El {
     if row.header {
         return item.child(text(row.title.clone()).font(sans(11.5 * s, 600.0)).color(rgb(p.dim)).truncate().max_w((width - 36.0 * s).max(1.0)).absolute(18.0 * s, 15.0 * s));
     }
-    let glyph = |g: &'static str, size: f32, color: u32| text(g).font(TextStyle::new(size * s, 400.0).family(NERD)).color(rgb(color));
+    use crate::ui::feather::{view, Icon as F};
     let selected = index == picker.selected;
     let provider = row.value.split_once('/').map(|(provider, _)| provider).unwrap_or_default();
     // Leave the title room up to the trailing controls, not a fixed desktop-sized gutter.
     let default = app.configured_model() == Some(row.value.as_str());
     let offer_default = selected && !default && row.value.contains('/');
     let compact = width < 330.0 * s;
-    let action_w = if compact { 26.0 } else { 56.0 };
+    let slot = 26.0;
+    let action_w = if compact { slot } else { 56.0 };
     let current = row.current && app.settings.is_none();
-    let star_right = if current { 66.0 } else { 42.0 };
-    let title_right = star_right + 6.0 + if offer_default { action_w + 6.0 } else { 0.0 };
+    let star_right = 42.0 + if current { slot } else { 0.0 };
+    let control_y = (MODEL_H - slot) * 0.5 * s;
+    let title_right = star_right + 6.0 + if offer_default { action_w } else { 0.0 };
     let badge = default && width > 248.0 * s;
     let mut item = item.child_if(selected, || el().key("picker-highlight").w(width - 16.0 * s).h((MODEL_H - 4.0) * s)
         .radius(8.0 * s).fill(rgb(p.fg).alpha(0.07)).absolute(8.0 * s, 2.0 * s))
@@ -771,22 +773,22 @@ fn model_row(app: &App, index: usize, width: f32, favorites: &[String]) -> El {
         } else { label.absolute(44.0 * s, 20.0 * s) });
     }
     if current {
-        item = item.child(glyph(crate::ui::theme::glyph::CHECK, 12.0, p.dim).absolute(width - 34.0 * s, 13.0 * s));
+        item = item.child(el().w(slot * s).h(slot * s).center().absolute(width - 42.0 * s, control_y).child(view(app, F::Check, 16.0, p.dim)));
     }
     if offer_default {
         let model = row.value.clone();
         item = item.child(el().key("make-default").role("button").label("Make default").cursor(rune::Cursor::Pointer)
-            .w(action_w * s).h(26.0 * s).radius(7.0 * s).center().absolute(width - (title_right - 6.0) * s, (MODEL_H - 26.0) * 0.5 * s)
+            .w(action_w * s).h(slot * s).radius(7.0 * s).center().absolute(width - (star_right + action_w) * s, control_y)
             .hover(rgb(p.fg).alpha(0.1)).touch_scroll()
-            .child(if compact { glyph("\u{f0403}", 15.0, p.dim) } else { text("Default").font(sans(12.0 * s, 500.0)).color(rgb(p.dim)) })
+            .child(if compact { view(app, F::Pin, 16.0, p.dim) } else { text("Default").font(sans(12.0 * s, 500.0)).color(rgb(p.dim)) })
             .on_press(move |a: &mut App| a.write_setting("agent.model", serde_json::json!(model))));
     }
     let favorite = favorites.iter().any(|model| model == &row.value);
     if favorite || selected {
         let model = row.value.clone();
-        item = item.child(el().key("star").w(26.0 * s).h(26.0 * s).radius(7.0 * s).center().absolute(width - star_right * s, (MODEL_H - 26.0) * 0.5 * s)
+        item = item.child(el().key("star").w(slot * s).h(slot * s).radius(7.0 * s).center().absolute(width - star_right * s, control_y)
             .hover(rgb(p.fg).alpha(0.1)).touch_scroll()
-            .child(glyph(if favorite { "\u{f04ce}" } else { "\u{f04d2}" }, 15.0, if favorite { p.yellow } else { p.dim }))
+            .child(view(app, if favorite { F::StarFilled } else { F::Star }, 16.0, if favorite { p.yellow } else { p.dim }))
             .on_press(move |a: &mut App| a.toggle_favorite_model(&model)));
     }
     item.touch_scroll()

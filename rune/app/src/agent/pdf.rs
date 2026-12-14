@@ -131,6 +131,7 @@ struct Thumb { key: String, source: Source, load: Load }
 struct Mark { page: usize, rects: Vec<[f32; 4]>, comment: String, color: Option<[u8; 3]> }
 
 struct PendingMark {
+    selected_text: String,
     mark: Mark,
     anchor: [f32; 2],
     above: bool,
@@ -307,8 +308,20 @@ impl State {
 
     pub fn is_open(&self) -> bool { self.reader.is_some() }
 
-    pub fn key(&mut self, event: &KeyEvent) -> bool {
+    pub fn key(&mut self, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
         let Some(reader) = &mut self.reader else { return false };
+        let m = event.mods;
+        let copy = match &event.key {
+            Key::Command('c' | 'C') => true,
+            Key::Text(t) => (m.cmd || m.logo || m.ctrl) && t.eq_ignore_ascii_case("c"),
+            Key::Insert => m.ctrl,
+            _ => false,
+        };
+        if copy && !m.alt && !m.shift {
+            if let Some(p) = &reader.pending && p.comment.is_none() && !p.selected_text.is_empty() {
+                tx.copy(p.selected_text.clone());
+            }
+        }
         if event.key == Key::Escape {
             if reader.pending.take().is_none() && reader.open_note.take().is_none() { self.reader = None; }
         }
@@ -611,7 +624,7 @@ fn mark_popup(app: &App, pending: &PendingMark, width: f32) -> El {
             .placeholder("Write a comment…", rgb(p.muted)).color(rgb(p.fg)).w_full().single_line()
             .caret(rgb(p.fg), crate::ui::cursor::selection(app))
             .on_edit(|a: &mut App| a.attach.pdf.reader.as_mut().unwrap().pending.as_mut().unwrap().comment.as_mut().unwrap())
-            .on_input_key(|a: &mut App, e: &KeyEvent, _: &mut rune::Tx| e.key == Key::Escape && a.attach.pdf.key(e))
+            .on_input_key(|a: &mut App, e: &KeyEvent, tx: &mut rune::Tx| e.key == Key::Escape && a.attach.pdf.key(e, tx))
             .on_submit(|a: &mut App, _: &mut rune::Tx| save_mark(a, None));
         popup.child(el().role("textbox").w_full().h(34.0).px(8.0).center_y().radius(6.0).fill(rgb(p.bg)).child(input))
             .child(row().w_full().justify_end().gap(4.0)
@@ -671,26 +684,27 @@ fn page_row(app: &App, index: usize, width: f32, can_mark: bool, [left, top, rig
             if can_mark && reader.annotation_path.is_some() && !page.text.is_empty() && reader.saving.is_none() && reader.marks.len() < MARK_LIMIT {
                 glass = glass.cursor(rune::Cursor::Text).on_drag(move |a: &mut App, drag: &mut rune::Drag, tx: &mut rune::Tx| {
                     let Some(reader) = &mut a.attach.pdf.reader else { return };
-                    let mark = || {
+                    let mark = |copy: Option<&mut String>| {
                         let Some(Load::Ready(render)) = reader.loads.get(&index) else { return None };
                         let text = &render.page.text;
                         let start = text.hit([drag.start_x / drag.w, drag.start_y / drag.h], true)?;
                         let end = text.hit([drag.x / drag.w, drag.y / drag.h], false)?;
-                        let rects = text.selection(start, end);
+                        let rects = text.selection(start, end, copy);
                         (!rects.is_empty()).then_some(Mark { page: index, rects, comment: String::new(), color: None })
                     };
                     match drag.phase {
                         rune::Phase::Down => if reader.pending.take().is_some() { tx.instant(); } else { tx.live_only(); },
-                        rune::Phase::Move => { reader.drag = mark(); tx.instant(); }
+                        rune::Phase::Move => { reader.drag = mark(None); tx.instant(); }
                         rune::Phase::Up => {
                             reader.drag = None;
-                            if let Some(mark) = (!drag.cancelled()).then(mark).flatten() {
+                            let mut selected_text = String::new();
+                            if !drag.cancelled() && let Some(mark) = mark(Some(&mut selected_text)) {
                                 let [wx, wy] = drag.window_point();
                                 let x = wx.clamp(left, (right - 260.0).max(left));
                                 let above = wy + 90.0 > bottom && wy - top >= 90.0;
                                 let y = if above { wy - 8.0 } else { (wy + 8.0).clamp(top, (bottom - 82.0).max(top)) };
                                 // Store page-local coordinates so the popup follows the selection while scrolling.
-                                reader.pending = Some(PendingMark { mark, anchor: [gx + drag.x + x - wx, gy + drag.y + y - wy], above, comment: None, palette: false });
+                                reader.pending = Some(PendingMark { mark, selected_text, anchor: [gx + drag.x + x - wx, gy + drag.y + y - wy], above, comment: None, palette: false });
                             }
                             tx.instant();
                         }
@@ -918,7 +932,9 @@ mod tests {
             col().w_full().h_full().child(card(app, "sample".into(), "Brief.pdf", 320.0, || Source::Inline(sample_url().into())))
                 .child(preview(app, [0.0; 4], 30.0))
         }, (390.0, 620.0), rune::Env::default());
-        rt.on_key = Some(|app, key, _| app.image_preview_key(key));
+        rt.on_key = Some(|app, key, tx| app.image_preview_key(key, tx));
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
         fn rect(rt: &rune::Runtime<App>, key: &str) -> [f32; 4] {
             rt.elements().iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}")).rect
         }
@@ -955,6 +971,9 @@ mod tests {
         rt.pointer_up(x + 64.0, y + 68.0);
         rt.frame(1.0 / 120.0);
         let [px, py, pw, ph] = rect(&rt, "pdf-mark-popup");
+        rt.key(KeyEvent { key: Key::Command('c'), mods: rune::Mods { cmd: true, ..Default::default() } });
+        rt.frame(0.0);
+        assert!(clipboard.text().unwrap().as_str().contains("age two\nSecond"));
         assert!(px >= 0.0 && px + pw <= 390.0 && py >= 82.0 && py + ph <= 576.0);
         click(&mut rt, "pdf-mark-highlight");
         click(&mut rt, "pdf-color-Blue");

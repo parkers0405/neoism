@@ -945,8 +945,10 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
                                  .images(move |src| images.get(src).cloned())
                                  .image_frame(|image, frame| {
                                      let src = frame.src.to_owned();
-                                     let name = if frame.alt.is_empty() { "Image preview" } else { frame.alt }.to_owned();
-                                     image.on_press(move |app: &mut App| app.preview_inline_image(&src, &name))
+                                      let name = if frame.alt.is_empty() { "Image preview" } else { frame.alt }.to_owned();
+                                      let image = image.on_press(move |app: &mut App| app.preview_inline_image(&src, &name));
+                                      // Constrain the column before measuring the image's aspect ratio.
+                                      if let Some([w, _]) = frame.image.size() { col().w_full().max_w(w as f32).child(image) } else { image }
                                  })
                                  .highlights(if app.chat_first { Vec::new() } else { prose::highlights(piece, p) })
                                 .streaming(arriving)
@@ -1259,6 +1261,43 @@ mod reasoning_tests {
         let label = elements.iter().find(|e| e.text.as_deref() == Some("Thinking")).unwrap();
         let heading = elements.iter().find(|e| e.text.as_deref() == Some("Updating fixture live state")).unwrap();
         assert!(heading.rect[1] >= label.rect[1] + label.rect[3] + 7.0, "the heading stays below its Thinking label");
+    }
+
+    #[test]
+    fn portrait_image_reserves_only_its_displayed_height() {
+        for width in [390.0_f32, 660.0] {
+            check_portrait_spacing(width);
+        }
+    }
+
+    fn check_portrait_spacing(width: f32) {
+        let mut app = App::new();
+        app.chat_first = true;
+        app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(480, 960, image::Rgb([50, 90, 140])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        let source = format!("**Phone**\n\n![Phone](data:image/png;base64,{data})\n\n**Desktop**\n\n![Desktop]({}/assets/splash/neoism-wordmark.png)\n\nAll tests passed.", env!("CARGO_MANIFEST_DIR"));
+        let images = app.markdown_images(&source);
+        assert_eq!(images.len(), 2);
+        for image in images.values() { image.wait().unwrap(); }
+        app.load_fixture("portrait", "Screenshots", &serde_json::json!([{
+            "id":"pictures", "role":"Assistant", "kind":"Assistant", "text":source, "status":"Build · Model"
+        }]).to_string());
+        let mut rt = rune::Runtime::new(app, |a: &App, _: &mut rune::Cx<App>| {
+            col().w_full().child(message_row(a, &a.sessions["portrait"].messages[0], false))
+        }, (width, 1900.0), rune::Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        let elements = rt.elements();
+        let rect = |s: &str| elements.iter().find(|e| e.text.as_deref() == Some(s)).unwrap().rect;
+        let line = rect("All tests passed.");
+        let w = width.min(480.0);
+        let phone = elements.iter().find(|e| e.rect[2..] == [w, w * 2.0]).unwrap().rect;
+        let space = rect("Desktop")[1] - phone[1] - phone[3];
+        assert!((0.0..=26.0).contains(&space), "image gap: {space}");
+        let gap = rect("Build")[1] - line[1] - line[3];
+        assert!((0.0..=BLOCK_GAP + 6.0).contains(&gap), "footer gap: {gap}");
     }
 
     #[test]

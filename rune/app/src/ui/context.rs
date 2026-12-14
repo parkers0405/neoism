@@ -179,7 +179,7 @@ impl App {
                 meta: "This cannot be undone.".into(), accept: "Delete", input: None, target, command }),
             (Target::Chat { session, pinned, .. }, Command::Pin) => {
                 let (session, pinned) = (session.clone(), !*pinned);
-                if let Some(thread) = self.threads.iter_mut().find(|t| t.session_id == session) { thread.pinned = pinned; }
+                self.update_thread_metadata(&session, None, Some(pinned));
                 self.send_agent_message(AgentClientMessage::SetPinned { session_id: session, pinned });
                 None
             }
@@ -236,7 +236,7 @@ impl App {
             }
             (Target::Chat { session, .. }, Command::RenameChat) => {
                 if value.is_empty() { self.prompt = Some(prompt); return; }
-                if let Some(thread) = self.threads.iter_mut().find(|t| &t.session_id == session) { thread.title = value.clone(); }
+                self.update_thread_metadata(session, Some(&value), None);
                 self.send_agent_message(AgentClientMessage::SetTitle { session_id: session.clone(), title: value });
             }
             (Target::Chat { session, .. }, Command::DeleteChat) => {

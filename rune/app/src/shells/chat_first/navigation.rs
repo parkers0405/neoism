@@ -215,7 +215,7 @@ pub(super) fn open_settings(app: &mut App) {
 }
 
 pub(super) fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if app.image_preview_key(event) { return true; }
+    if app.image_preview_key(event, tx) { return true; }
     if app.capture_binding(event, tx) { return true; }
     if app.modal.is_none() && crate::keys::zoom_shortcut(app, event, tx) { return true; }
     if app.settings.is_some() && app.modal.is_none() && app.composer.picker.is_some() {

@@ -12,6 +12,8 @@ pub(super) struct TextLayer {
 
 struct Line {
     glyphs: Vec<Rect>,
+    text: String,
+    offsets: Vec<usize>,
     bounds: Rect,
     last: Rect,
     axis: usize,
@@ -56,13 +58,18 @@ impl TextLayer {
         Some(Caret(index, best.1))
     }
 
-    pub(super) fn selection(&self, a: Caret, b: Caret) -> Vec<[f32; 4]> {
+    pub(super) fn selection(&self, a: Caret, b: Caret, mut copy: Option<&mut String>) -> Vec<[f32; 4]> {
         let (start, end) = (a.min(b), a.max(b));
         self.lines[start.0..=end.0].iter().enumerate().filter_map(|(i, line)| {
             let i = i + start.0;
             let from = if i == start.0 { start.1 } else { 0 };
             let to = if i == end.0 { end.1 } else { line.glyphs.len() };
             let bounds = line.glyphs[from..to].iter().copied().reduce(|a, b| a.union(b))?;
+            if let Some(out) = copy.as_deref_mut() {
+                let part = &line.text[line.offsets[from]..line.offsets[to]];
+                if !out.is_empty() && !part.is_empty() { out.push('\n'); }
+                out.push_str(part);
+            }
             let (w, h) = (self.bounds.width(), self.bounds.height());
             Some([bounds.x0 / w, bounds.y0 / h, bounds.x1 / w, bounds.y1 / h].map(|v| v as f32))
         }).collect()
@@ -110,8 +117,16 @@ impl<'a> hi::Device<'a> for TextLayer {
                 line.bounds = line.bounds.union(rect);
                 line.last = rect;
             } else {
-                self.lines.push(Line { glyphs: vec![rect], bounds: rect, last: rect, axis, forward });
+                self.lines.push(Line { glyphs: vec![rect], text: String::new(), offsets: vec![0], bounds: rect, last: rect, axis, forward });
             }
+            // A glyph can map to multiple Unicode characters, e.g. a ligature.
+            let line = self.lines.last_mut().unwrap();
+            match glyph.as_unicode() {
+                Some(hi::hayro_cmap::BfString::Char(c)) => line.text.push(c),
+                Some(hi::hayro_cmap::BfString::String(s)) => line.text.push_str(&s),
+                None => {}
+            }
+            line.offsets.push(line.text.len());
             self.count += 1;
         }
     }

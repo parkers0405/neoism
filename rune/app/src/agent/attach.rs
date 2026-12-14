@@ -490,8 +490,8 @@ impl App {
     }
 
     /// Esc closes the preview. Returns whether the key was taken.
-    pub fn image_preview_key(&mut self, event: &KeyEvent) -> bool {
-        if self.attach.pdf.key(event) {
+    pub fn image_preview_key(&mut self, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
+        if self.attach.pdf.key(event, tx) {
             return true;
         }
         if self.attach.preview.is_none() { return false; }

@@ -32,7 +32,7 @@ pub(crate) fn clipboard_shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -
 
 pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     // The image preview is modal over everything.
-    if app.image_preview_key(event) { return true; }
+    if app.image_preview_key(event, tx) { return true; }
     if app.modal.is_some() { return crate::ui::modal::keys(app, event, tx); }
     if app.workflows.is_some() { return shortcut(app, event, tx); }
     if app.prompt.is_some() { return app.context_prompt_key(event); }

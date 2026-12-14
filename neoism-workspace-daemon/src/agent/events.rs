@@ -459,7 +459,10 @@ fn forward_catalog_event(tx: &AgentReplySender, event: Value) {
                 AgentServerMessage::ThreadUpdated {
                     session_id: session_id.to_owned(),
                     title: info.get("title").and_then(Value::as_str).map(str::to_owned),
-                    pinned: info.get("pinned").and_then(Value::as_bool),
+                    // Catalog snapshots omit the key when unpinned. An ID-only
+                    // notification, unlike a snapshot, has no pin information.
+                    pinned: info.get("pinned").and_then(Value::as_bool)
+                        .or_else(|| info.get("id").map(|_| false)),
                 }
             };
             let _ = tx.send(message);
@@ -1451,7 +1454,9 @@ mod tests {
             }}),
         );
         assert!(
-            matches!(rx.try_recv().unwrap(), AgentServerMessage::ThreadUpdated { session_id, .. } if session_id == "root")
+            matches!(rx.try_recv().unwrap(), AgentServerMessage::ThreadUpdated {
+                session_id, title: Some(title), pinned: Some(false)
+            } if session_id == "root" && title == "Renamed")
         );
         forward_catalog_event(
             &tx,
@@ -1828,6 +1833,12 @@ mod tests {
         assert!(matches!(
             rx.try_recv().unwrap(),
             AgentServerMessage::StreamingState { .. }
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            AgentServerMessage::SessionEvent { session_id, kind, properties }
+                if session_id == "child" && kind == "session.status"
+                    && properties["status"]["type"] == "retry"
         ));
 
         forward_agent_server_event(

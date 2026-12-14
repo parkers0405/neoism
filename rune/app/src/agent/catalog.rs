@@ -77,6 +77,21 @@ impl Catalog {
 }
 
 impl App {
+    /// Keep the visible list and its backing rows in sync across page arrivals.
+    pub(crate) fn update_thread_metadata(&mut self, id: &str, title: Option<&str>, pinned: Option<bool>) -> bool {
+        let update = |thread: &mut ThreadSummary| {
+            if let Some(title) = title { title.clone_into(&mut thread.title); }
+            if let Some(pinned) = pinned { thread.pinned = pinned; }
+        };
+        let pages = self.catalog.pages.values_mut().flat_map(|page| &mut page.threads);
+        for thread in self.catalog.pinned.iter_mut().chain(pages).filter(|t| t.session_id == id) {
+            update(thread);
+        }
+        let Some(thread) = self.threads.iter_mut().find(|t| t.session_id == id) else { return false; };
+        update(thread);
+        true
+    }
+
     /// Ask for the project list; its reply asks for the pages.
     pub fn refresh_catalog(&self) {
         self.catalog.generation.set(self.catalog.generation.get() + 1);
@@ -165,6 +180,20 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_sidebar_updates_survive_another_project_page() {
+        use neoism_protocol::agent::AgentServerMessage::ThreadUpdated;
+        let mut app = App::new();
+        app.activate_project(super::super::projects::ALL_PROJECTS);
+        app.apply_session_projects(IDENTITY, vec![SessionProjectSummary { directory: "/work".into(), updated_ms: 1 }],
+            vec![serde_json::json!({"id":"chat", "title":"Old", "directory":"/work"})]);
+        app.apply_agent(ThreadUpdated { session_id: "chat".into(), title: Some("New".into()), pinned: Some(false) });
+        assert!(!app.threads[0].pinned);
+        app.apply_project_page(IDENTITY, "/work", None, vec![], None);
+        assert_eq!(app.threads[0].title, "New");
+        assert!(!app.threads[0].pinned);
+    }
 
     #[test]
     fn workspace_switch_restores_its_project_filter_and_options() {

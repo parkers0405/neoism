@@ -10,7 +10,7 @@ struct Control {
 enum Service {
     Configured(MobileState),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    Automatic(Option<(MobileState, Listener)>),
+    Automatic(crate::server::AppState, Option<(MobileState, Listener)>),
 }
 
 impl Control {
@@ -29,10 +29,10 @@ impl Control {
         match &mut *self.service.lock().await {
             Service::Configured(state) => Ok(state.clone()),
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-            Service::Automatic(slot) => {
+            Service::Automatic(host, slot) => {
                 if let Some((state, _)) = slot { return Ok(state.clone()); }
                 let config = provision::provision().await?;
-                let (state, listener) = listen(config.addr, config.origin, self.local_key, &config.cert, &config.key, config.ca.as_deref(), true).await?;
+                let (state, listener) = listen(host.clone(), config.addr, config.origin, self.local_key, &config.cert, &config.key, config.ca.as_deref(), true).await?;
                 let marker = enabled_file();
                 std::fs::create_dir_all(marker.parent().unwrap())?;
                 std::fs::write(marker, b"enabled\n")?;
@@ -47,6 +47,8 @@ impl Control {
 #[serde(deny_unknown_fields)]
 struct QuickInviteBody {
     file_scope: Option<FileScope>,
+    #[serde(default)]
+    workspace: bool,
 }
 
 async fn quick_invite(State(control): State<Control>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, body: axum::body::Bytes) -> Result<Response, StatusCode> {
@@ -63,7 +65,7 @@ async fn quick_invite(State(control): State<Control>, peer: Option<ConnectInfo<S
             .ok_or(StatusCode::BAD_REQUEST)?)
     } else { None };
     match control.ready().await {
-        Ok(state) => mint_invite(&state, "", file_scope).await,
+        Ok(state) => mint_invite(&state, "", file_scope, body.workspace).await,
         Err(error) => {
             tracing::warn!(%error, "phone pairing unavailable");
             let hint = if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) {
@@ -91,14 +93,14 @@ fn enabled_file() -> std::path::PathBuf { crate::auth::data_dir().join("phone-ac
 async fn active(control: Control, peer: Option<ConnectInfo<SocketAddr>>, headers: &HeaderMap) -> Result<MobileState, StatusCode> {
     if !control.allowed(peer, headers) { return Err(StatusCode::FORBIDDEN); }
     match &*control.service.lock().await {
-        Service::Automatic(Some((state, _))) => Ok(state.clone()),
+        Service::Automatic(_, Some((state, _))) => Ok(state.clone()),
         _ => Err(StatusCode::SERVICE_UNAVAILABLE),
     }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(super) fn automatic() -> anyhow::Result<(Router, Listener)> {
-    let control = Control::new(Service::Automatic(None))?;
+pub(super) fn automatic(host: crate::server::AppState) -> anyhow::Result<(Router, Listener)> {
+    let control = Control::new(Service::Automatic(host, None))?;
     let restore = control.clone();
     let task = tokio::spawn(async move {
         if !enabled_file().is_file() { return; }
@@ -126,6 +128,111 @@ mod tests {
     use futures::{SinkExt, StreamExt};
     use serde_json::{json, Value};
     use tokio_tungstenite::{connect_async, tungstenite::{client::IntoClientRequest, Message as Frame}};
+
+    #[tokio::test]
+    async fn workspace_requires_both_opt_ins_and_revokes_live_and_persistent_access() {
+        use super::super::tests::{serve, state};
+        use crate::server::{AppState, AuthService, CrdtSyncHub, PairedHostStore, PairingTokenStore, SessionRegistry, WorkspaceManager};
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("selected");
+        fs::create_dir(&folder).unwrap();
+        let registry = temp.path().join("registry");
+        let mut mobile = state();
+        mobile.credentials = Arc::new(Mutex::new(Credentials::open(&registry).unwrap()));
+        let control = Control {
+            local_key: digest("local"),
+            service: Arc::new(tokio::sync::Mutex::new(Service::Configured(mobile.clone()))),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer local".parse().unwrap());
+        assert!(!control.allowed(Some(ConnectInfo("192.0.2.1:443".parse().unwrap())), &headers));
+        let host = AppState {
+            auth: AuthService::bootstrap(temp.path()).unwrap(),
+            sessions: SessionRegistry::shared(),
+            workspaces: WorkspaceManager::bootstrap_isolated(temp.path().into()),
+            pairing_tokens: PairingTokenStore::in_memory(),
+            crdt: CrdtSyncHub::default(),
+            lsp_runtime: neoism_agent_server::language_server::LspRuntime::new(
+                neoism_agent_neoism_adapter::neoism_services(),
+            ),
+            paired_hosts: PairedHostStore::in_memory(),
+        };
+        let (local, local_task) = serve(routes().with_state(control)).await;
+        let (remote, remote_task) = serve(phone_router(mobile.clone()).merge(workspace_router(mobile.clone(), host.clone()))).await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mint = format!("http://{local}/mobile-device/quick-invite");
+        let claim = format!("http://{remote}/mobile-device/claim");
+        let ws = format!("ws://{remote}/mobile-device/workspace");
+        let connect = |token: &str| {
+            let mut req = ws.as_str().into_client_request().unwrap();
+            req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+            connect_async(req)
+        };
+        assert_eq!(http.post(&mint).json(&json!({"workspace":true})).send().await.unwrap().status(), 403);
+        let old = {
+            let mut creds = mobile.credentials.lock();
+            let now = Instant::now();
+            let code = creds.mint("", now, None).unwrap();
+            creds.claim(&code, "desktop".into(), "", now).unwrap()
+        };
+        let mut denied = vec![old, "local".into()];
+        let mut full = String::new();
+        for (grant, request) in [(true, true), (false, true), (true, false)] {
+            let mut body = json!({"file_scope":{"kind":"directory","path":folder}});
+            if grant { body["workspace"] = json!(true); }
+            let invite: Value = http.post(&mint).bearer_auth("local").json(&body).send().await.unwrap()
+                .error_for_status().unwrap().json().await.unwrap();
+            assert_eq!(invite["workspace_granted"].as_bool(), grant.then_some(true));
+            let link = Url::parse(invite["invite"].as_str().unwrap()).unwrap();
+            let code = link.query_pairs().find(|(k, _)| k == "code").unwrap().1;
+            let mut body = json!({"code":code,"device_label":"Rune desktop"});
+            if request { body["workspace"] = json!(true); }
+            let reply: Value = http.post(&claim).json(&body).send().await.unwrap()
+                .error_for_status().unwrap().json().await.unwrap();
+            let token = reply["token"].as_str().unwrap().to_owned();
+            if grant && request {
+                assert_eq!(reply["workspace_root"], json!(folder.canonicalize().unwrap()));
+                full = token;
+            } else {
+                assert_eq!(reply, json!({"token":token}));
+                denied.push(token);
+            }
+        }
+        // Reload after subsequent scoped writes to exercise both persistence paths.
+        *mobile.credentials.lock() = Credentials::default();
+        *mobile.credentials.lock() = Credentials::open(&registry).unwrap();
+        for token in denied { assert!(connect(&token).await.is_err()); }
+        assert!(connect_async(ws.as_str()).await.is_err());
+        assert!(connect_async(format!("{ws}?token={full}")).await.is_err());
+        let (other, other_task) = serve(workspace_router(state(), host)).await;
+        let mut req = format!("ws://{other}/mobile-device/workspace").into_client_request().unwrap();
+        req.headers_mut().insert("authorization", format!("Bearer {full}").parse().unwrap());
+        assert!(connect_async(req).await.is_err());
+        other_task.abort();
+        let (mut socket, _) = connect(&full).await.unwrap();
+        for (id, message) in [(1, json!({"Hello":{}})), (2, json!("ListProjectRoots"))] {
+            socket.send(Frame::Text(json!({"Workspace":{"request_id":id,"message":message}}).to_string().into())).await.unwrap();
+            let reply = timeout(Duration::from_secs(5), async {
+                loop {
+                    let frame = socket.next().await.unwrap().unwrap();
+                    let reply: Value = serde_json::from_slice(&frame.into_data()).unwrap();
+                    if reply["WorkspaceReply"]["request_id"] == id { break reply["WorkspaceReply"]["message"].clone(); }
+                }
+            }).await.unwrap();
+            if id == 1 { assert_eq!(reply["HelloAck"]["accepted"], true); }
+            else { assert_eq!(reply["ProjectRootList"]["project_roots"], json!([])); }
+        }
+        let id = mobile.credentials.lock().devices[&digest(&full)].info.device_id;
+        assert!(mobile.credentials.lock().revoke(id).unwrap());
+        timeout(Duration::from_secs(3), async {
+            while let Some(Ok(frame)) = socket.next().await { if frame.is_close() { break; } }
+        }).await.unwrap();
+        assert!(connect(&full).await.is_err());
+        *mobile.credentials.lock() = Credentials::default();
+        assert!(Credentials::open(&registry).unwrap().authenticate(&full).is_none());
+        local_task.abort();
+        remote_task.abort();
+    }
 
     #[tokio::test]
     async fn scoped_quick_invite_advertises_and_enforces_only_its_root() {

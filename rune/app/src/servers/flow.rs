@@ -343,8 +343,14 @@ impl App {
                 let id = if self.workspaces.iter().any(|entry| entry.id == id) { crate::workspace::new_id() } else { id };
                 (id, title, "~".to_owned(), None)
             }
-            // The daemon picks the workspace once it handshakes (`adopt_workspace`).
-            None => (crate::workspace::new_id(), selection.name.clone(), "~".to_owned(), Some(Adopt::Resolve)),
+            // A QR grant names the host's selected folder. Other servers resolve their own workspace.
+            None => {
+                let (cwd, adopt) = match &selection.paired_workspace {
+                    Some(root) => (root.clone(), None),
+                    None => ("~".into(), Some(Adopt::Resolve)),
+                };
+                (crate::workspace::new_id(), selection.name.clone(), cwd, adopt)
+            }
         };
         self.open_workspace(crate::workspace::Opening { id, title, cwd, target: Some(target), link: Link { current: Some(selection), tunnel, adopt, redial: None } });
     }
@@ -410,7 +416,11 @@ impl App {
                 let target = form.value("system_target").unwrap_or("").to_owned();
                 let name = form.value("system_name").unwrap_or("").to_owned();
                 match super::add_system(&target, &name) {
-                    Ok(()) => { self.form = None; self.open_picker(crate::palette::Mode::Systems); }
+                    Ok(system) => {
+                        self.form = None;
+                        self.picker = None;
+                        self.connect_system(&system.id, &system.name);
+                    }
                     Err(error) => form.error = Some(error),
                 }
             }

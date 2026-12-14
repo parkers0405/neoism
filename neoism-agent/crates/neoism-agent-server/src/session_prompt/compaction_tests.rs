@@ -184,7 +184,6 @@ async fn compaction_overflow_recovery_is_bounded_and_keeps_run_ownership() {
             vec![],
             None,
             false,
-            false,
         )
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), expected_calls);

@@ -383,13 +383,8 @@ impl App {
         session.map_or(18.0, |id| self.activity_top_padding(id)) + LINE_H * self.ty.scale() * lines as f32
     }
 
-    #[cfg(test)]
+    /// Move glyphs every frame; the flame textures have their own 16 Hz cache.
     pub fn tick_activity(&mut self) -> (bool, bool) {
-        self.update_activity(true)
-    }
-
-    /// Apply state changes immediately, but only move existing glyphs on status ticks.
-    pub fn update_activity(&mut self, animate: bool) -> (bool, bool) {
         let session = match &self.active_tab().kind { crate::tabs::TabKind::Agent { session: Some(id) } => Some(id.clone()), _ => None };
         let state = session.as_deref().and_then(|id| self.activity_state(id));
         let background = session.as_deref().map_or(0, |id| self.background_count(id));
@@ -441,14 +436,12 @@ impl App {
             let step = self.sessions.get(id).filter(|_| self.focused_view && matches!(activity.state, State::Working | State::Generating))
                 .and_then(|s| super::focus::current_step(&s.messages[s.live_from.unwrap_or(0).min(s.messages.len())..]));
             if *activity.step.borrow() != step { *activity.step.borrow_mut() = step; step_changed = true; }
-            if animate || structure || step_changed {
-                activity.opacity.set(opacity);
-                // The work row above the turn breathes with it: a slow shimmer and counting dots.
-                let t = activity.turn.elapsed().as_secs_f32();
-                self.work_dots.set(".".repeat((t * 2.2) as usize % 4));
-                self.work_ink.set(mix(rgb(self.pal.muted), rgb(self.pal.fg), (t * 2.4).sin() * 0.5 + 0.5));
-                activity.tick(self.pal, self.ty.scale(), self.wordmark.fire_enabled && std::env::var("NEOISM_REDUCED_MOTION").as_deref() != Ok("1"));
-            }
+            activity.opacity.set(opacity);
+            // The work row above the turn breathes with it: a slow shimmer and counting dots.
+            let t = activity.turn.elapsed().as_secs_f32();
+            self.work_dots.set(".".repeat((t * 2.2) as usize % 4));
+            self.work_ink.set(mix(rgb(self.pal.muted), rgb(self.pal.fg), (t * 2.4).sin() * 0.5 + 0.5));
+            activity.tick(self.pal, self.ty.scale(), self.wordmark.fire_enabled && std::env::var("NEOISM_REDUCED_MOTION").as_deref() != Ok("1"));
         }
         // Following the end of an overflowing transcript, the line pins above the composer.
         let pinned = self.activity.is_some() && session.as_deref().is_some_and(|id| self.activity_follows_end(id));

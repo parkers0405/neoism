@@ -32,7 +32,7 @@ impl FileScope {
         if Path::new(scope.path()).parent().is_none() { return None; }
         Some(scope)
     }
-    fn path(&self) -> &str {
+    pub(super) fn path(&self) -> &str {
         match self { Self::Directory { path } | Self::System { path } => path }
     }
 

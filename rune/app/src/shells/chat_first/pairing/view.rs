@@ -28,7 +28,7 @@ pub(in super::super) fn pairing_view(app: &App, width: f32, height: f32) -> El {
             .child(text("Pair a device").font(app.ty.sans(28.0, 650.0)).color(rgb(p.fg)))
             .child(text(if cfg!(target_os = "ios") {
                 "Connect to Tailscale, then scan the QR code from desktop Neoism or paste an invite link. Older invites may ask for a password."
-            } else { "Paste a Fast Server invite to join a shared workspace, or a device pairing link to access chats over Tailscale." })
+            } else { "Scan the host’s QR code or paste its pairing link to open the full workspace over Tailscale. Fast Server invites also work." })
                 .font(app.ty.sans(14.0, 450.0).lh(21.0)).color(rgb(p.dim)).w_full().wrap())
             .child_if(state.adding, || text("To sync or refresh your chat profile, scan a fresh pairing code from the same desktop. You don’t need to forget it first.")
                 .font(app.ty.sans(14.0, 450.0).lh(21.0)).color(rgb(p.dim)).w_full().wrap())
@@ -96,7 +96,7 @@ pub(in super::super) fn device_picker(app: &App, top: f32, bottom: f32) -> El {
             .child_if(!cfg!(target_os = "ios") && selected, || {
                 let copying = app.device_invite.as_ref().is_some_and(crate::ui::phone_share::PendingInvite::copies_link) || app.pairing_copy.is_some();
                 el().key("device-copy-local").label(if copying { "Generating pairing link" } else { "Copy pairing link" })
-                    .help("Copy a one-time link to this computer's chats").w(36.0).h(36.0).radius(7.0).center().hover(rgb(p.hover))
+                    .help("Copy a one-time link granting full file and terminal access").w(36.0).h(36.0).radius(7.0).center().hover(rgb(p.hover))
                     .group_opacity(0.0, 1.0).press_scale(0.88).cursor(rune::Cursor::Pointer)
                     .child(crate::ui::feather::view(app, Icon::Copy, 16.0, if copying { p.dim } else { p.accent }))
                     .on_press(crate::ui::phone_share::copy_link)

@@ -40,6 +40,10 @@ pub fn run() {
             ("splash-replay", |app| { app.replay_empty_wordmark(); }),
             ("settings", |app| { fixture(app); open_history(app); open_settings(app); }),
             ("layout-settings", |app| { open_settings(app); app.settings.as_mut().unwrap().category = crate::settings::Category::Layout; }),
+            ("settings-first-dropdown", |app| {
+                open_settings(app);
+                app.settings.as_mut().unwrap().chrome_dropdown = Some(crate::settings::LayoutDropdown::ChatWidth);
+            }),
             ("layout-chat-width", |app| {
                 open_settings(app);
                 if let Some(settings) = &mut app.settings {
@@ -168,7 +172,7 @@ pub fn run() {
             ("editor-markdown", |app| {
                 fixture(app);
                 app.open_file("example.md", None);
-                app.apply_opened_file("example.md", b"# Markdown heading\n\n- [x] Use the shared renderer\n\nA **bold** word and a [link](https://example.com).\n");
+                app.apply_opened_file("example.md", b"# Markdown heading\n\n- [] Shorthand task\n- [ ] Open task\n- [x] Use the shared renderer\n\nA **bold** word and a [link](https://example.com).\n");
             }),
             ("queued", |app| {
                 fixture(app);
@@ -189,6 +193,7 @@ pub fn run() {
                 app.set_content_tabs_visible(false);
                 crate::agent::peer_message_scene(app);
             }),
+            ("workflow-notices", |app| { fixture(app); crate::agent::workflow_notice_scene(app); }),
             ("timeline-inline-image", |app| {
                 fixture(app);
                 let source = concat!("## Screenshots\n\n### Town and woodland\n\n![Town preview](", env!("CARGO_MANIFEST_DIR"), "/assets/splash/neoism-wordmark.png)");
@@ -356,7 +361,7 @@ pub(super) fn fixture(app: &mut App) {
     }
     app.cwd = "/projects/neoism".into();
     app.load_fixture("mobile-preview", "A calmer onboarding", r#"[
-        {"id":"prompt","kind":"User","role":"User","text":"How could we make onboarding feel lighter?"},
+        {"id":"prompt","kind":"User","role":"User","author":"Parker","text":"How could we make onboarding feel lighter?"},
         {"id":"answer","kind":"Assistant","role":"Assistant","text":"Start with one action: **open a workspace**. Show the rest when it is useful.\n\n- Keep the first screen quiet.\n- Explain what the agent can do in context.\n- Make every setup step skippable."}
     ]"#);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;

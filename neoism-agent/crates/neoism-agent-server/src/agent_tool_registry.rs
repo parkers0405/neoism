@@ -373,8 +373,9 @@ pub(crate) async fn provider_tools_for_agent(
     let mcp = visible
         .extract_if(.., |tool| tool.id.starts_with("mcp__"))
         .collect::<Vec<_>>();
-    if !mcp.is_empty() {
-        visible.push(mcp_gateway_tool(&mcp));
+    let oauth = mcp_oauth_servers(state, snapshot, execution, permissions);
+    if !mcp.is_empty() || !oauth.is_empty() {
+        visible.push(mcp_gateway_tool(&mcp, &oauth));
     }
     append_task_agent_descriptions(snapshot, directory, permissions, &mut visible)?;
     visible.sort_by(|left, right| left.id.cmp(&right.id));
@@ -432,15 +433,54 @@ fn task_agent_description(
     )
 }
 
-fn mcp_gateway_tool(tools: &[ToolListItem]) -> ToolListItem {
+fn mcp_oauth_servers<'a>(
+    state: &AppState,
+    snapshot: &'a crate::workspace_runtime::PluginGenerationLease,
+    execution: &neoism_agent_service_api::ExecutionPolicy,
+    permissions: &[PermissionRule],
+) -> Vec<&'a str> {
+    if state.services().hosted
+        || !crate::caller::native_execution_allowed(execution)
+        || tool_contribution(snapshot, MCP_GATEWAY_TOOL).is_none()
+        || permission::disabled(&[MCP_GATEWAY_TOOL.to_string()], permissions)
+            .contains(MCP_GATEWAY_TOOL)
+    {
+        return Vec::new();
+    }
+    snapshot.config().mcp.iter()
+        .filter_map(|(name, entry)| {
+            let neoism_agent_core::McpConfig::Remote {
+                oauth: Some(neoism_agent_core::McpOAuthSetting::Config(_)), ..
+            } = entry else {
+                return None;
+            };
+            let id = mcp::tool_runtime_id(name, "oauth");
+            (mcp::is_enabled(entry)
+                && !permission::disabled(std::slice::from_ref(&id), permissions).contains(&id)
+                && permission::evaluate("mcp", &id, permissions).action != PermissionAction::Deny)
+                .then_some(name.as_str())
+        })
+        .collect()
+}
+
+fn mcp_gateway_tool(tools: &[ToolListItem], oauth: &[&str]) -> ToolListItem {
+    let mut actions = vec!["search", "call"];
+    let mut description = mcp_gateway_description(tools);
+    if !oauth.is_empty() {
+        actions.push("oauth");
+        description.insert_str(0, &format!(
+            "For user-requested MCP sign-in use action=oauth with namespace set to an exact configured name from {}. This opens the user's browser like /mcp. Never use CLI flags for MCP login.\n",
+            json!(oauth)
+        ));
+    }
     ToolListItem {
         id: MCP_GATEWAY_TOOL.to_string(),
-        description: mcp_gateway_description(tools),
+        description,
         parameters: json!({
             "type": "object",
             "required": ["action"],
             "properties": {
-                "action": { "type": "string", "enum": ["search", "call"] },
+                "action": { "type": "string", "enum": actions },
                 "query": { "type": "string", "description": "Words used only to discover a callable MCP tool in the tool catalog, or an exact server.tool path. Not a content-search query." },
                 "namespace": { "type": "string", "description": "Optional MCP server namespace." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": MCP_SEARCH_MAX_LIMIT },
@@ -748,6 +788,43 @@ pub(crate) async fn execute_mcp_gateway(
     let runtime_state = state
         .clone()
         .ok_or_else(|| anyhow::anyhow!("MCP tool runtime requires AppState"))?;
+    // Login must work before the server can provide a tool catalog.
+    if arguments["action"] == "oauth" {
+        let name = arguments["namespace"].as_str().ok_or_else(|| {
+            anyhow::anyhow!("execute action=oauth requires namespace")
+        })?;
+        if !mcp_oauth_servers(&runtime_state, snapshot, execution, permissions).contains(&name) {
+            anyhow::bail!("MCP browser sign-in unavailable for {name}; check /mcp");
+        }
+        ensure_tool_permission(permissions, "mcp", &mcp::tool_runtime_id(name, "oauth"))
+            .map_err(|error| anyhow::anyhow!(error))?;
+        let start = mcp::auth_start_with_config(
+            &snapshot.config().mcp, directory, name, auth_store, None,
+        );
+        let started = if let Some(cancel) = cancel {
+            tokio::select! {
+                biased;
+                _ = wait_for_cancellation(cancel) => anyhow::bail!("MCP sign-in aborted"),
+                result = start => result?,
+            }
+        } else {
+            start.await?
+        };
+        let url = reqwest::Url::parse(&started.authorization_url)?;
+        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if !(url.scheme() == "https" || (url.scheme() == "http" && local))
+            || !url.username().is_empty() || url.password().is_some()
+        {
+            anyhow::bail!("Unsafe MCP authorization URL");
+        }
+        crate::auth_cli::open_browser(runtime_state.services(), url.as_str())
+            .map_err(|_| anyhow::anyhow!("Could not launch browser; use /mcp to sign in"))?;
+        return Ok(Some(tool::ToolExecutionResult {
+            title: format!("MCP sign-in: {name}"),
+            output: format!("Requested browser sign-in for {name}. Ask the user to finish authorization, then retry action=search. Do not restart OAuth while waiting."),
+            metadata: None,
+        }));
+    }
     let namespace = match arguments.get("action").and_then(Value::as_str) {
         Some("call") => arguments
             .get("tool")
@@ -867,7 +944,7 @@ pub(crate) async fn execute_mcp_gateway(
             .await
         }
         action => {
-            anyhow::bail!("unknown execute action {action}; expected search or call")
+            anyhow::bail!("unknown execute action {action}; check the available actions")
         }
     }
 }
@@ -1041,6 +1118,15 @@ mod cancellation_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oauth_is_discoverable_before_catalog_login() {
+        let gateway = mcp_gateway_tool(&[], &["work-account"]);
+        assert!(gateway.description.contains("work-account"));
+        assert_eq!(gateway.parameters["properties"]["action"]["enum"], json!(["search", "call", "oauth"]));
+        let unavailable = mcp_gateway_tool(&[], &[]);
+        assert_eq!(unavailable.parameters["properties"]["action"]["enum"], json!(["search", "call"]));
+    }
 
     #[test]
     fn hosted_discovery_fails_closed_only_for_enabled_authorized_remote_tools() {
@@ -1247,7 +1333,7 @@ mod tests {
                 ))
             })
             .collect::<Vec<_>>();
-        let gateway = mcp_gateway_tool(&tools);
+        let gateway = mcp_gateway_tool(&tools, &[]);
         assert_eq!(gateway.id, "execute");
         assert!(gateway.description.contains("- github: 80 tools"));
         assert!(gateway.description.contains("Catalog partial"));

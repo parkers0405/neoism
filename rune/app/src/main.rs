@@ -223,10 +223,11 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // Tools and conversation status marks share live offsets. Tabs move without the sidebar.
     app.tools.clock = clock;
     // A live write can trigger another poll. Gate the writes, not just the timer.
-    let status_step = std::time::Duration::from_millis(62); // match the 16 Hz flame animation
+    let status_step = std::time::Duration::from_millis(62); // spinners only
     let status_now = std::time::Instant::now();
     let status_wait = app.status_tick.map_or(std::time::Duration::ZERO, |at| status_step.saturating_sub(status_now.duration_since(at)));
     let spinner = app.running_tools() || app.server.progress().is_some() || app.sidebar_working() || app.project_job.is_some()
+        || app.composer.picker.as_ref().is_some_and(|p| p.oauth_wait().is_some())
         || app.tabs.iter().any(|t| agent::sidebar::Status::for_tab(app, &t.kind).animated());
     if spinner && status_wait.is_zero() {
         app.tools.spinner.tick(clock, app.ty.scale());
@@ -296,8 +297,9 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let edge_scrolling = app.timeline_edge_scroll(tx);
     if edge_scrolling { wake!("edge", std::time::Duration::ZERO); }
     // The live turn's status line animates on live bindings; it rebuilds only on state changes.
-    let (busy, activity_changed) = app.update_activity(status_wait.is_zero());
-    if busy || spinner {
+    let (busy, activity_changed) = app.tick_activity();
+    if busy { wake!("activity", std::time::Duration::ZERO); }
+    if spinner {
         if status_wait.is_zero() { app.status_tick = Some(status_now); }
         wake!("status", if status_wait.is_zero() { status_step } else { status_wait });
     } else { app.status_tick = None; }

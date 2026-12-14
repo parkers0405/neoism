@@ -12,7 +12,7 @@ fn count(n: u64) -> String {
     }
 }
 
-pub(super) fn view(app: &App, composer: [f32; 4]) -> El {
+pub(super) fn view(app: &App, composer: [f32; 4], top: f32) -> El {
     let (p, s) = (app.pal, app.ty.scale());
     let cw = composer[2];
     let session = match &app.active_tab().kind { TabKind::Agent { session: Some(id) } => app.sessions.get(id), _ => None };
@@ -20,7 +20,7 @@ pub(super) fn view(app: &App, composer: [f32; 4]) -> El {
     let mut content = col().w((cw - 2.0 * s).max(0.0)).px(16.0 * s).py(12.0 * s).gap(12.0 * s);
     let Some(usage) = usage else {
         let content = content.child(text("No usage yet. It appears after the first reply.").font(app.ty.sans(13.0, 400.0)).color(rgb(p.muted)).w_full().wrap());
-        return super::panel::view(app, composer, "context", "Context".to_owned(), "Esc close", content);
+        return super::panel::view(app, composer, top, "context", "Context".to_owned(), "Esc close", content);
     };
     let total = if usage.total > 0 { usage.total } else { usage.input + usage.output };
     let model = app.composer.selection.model.to_lowercase();
@@ -57,7 +57,7 @@ pub(super) fn view(app: &App, composer: [f32; 4]) -> El {
             .child(text("Compact conversation").font(app.ty.sans(12.5, 500.0)).color(rgb(p.fg)))
             .on_press_tx(|a: &mut App, tx: &mut Tx| { a.close_prompt_picker(); a.run_slash("/compact", tx); })));
     let title = if model.is_empty() { "Context".to_owned() } else { format!("Context  \u{b7}  {}", app.composer.selection.model) };
-    super::panel::view(app, composer, "context", title, "Esc close", content)
+    super::panel::view(app, composer, top, "context", title, "Esc close", content)
 }
 
 impl App {

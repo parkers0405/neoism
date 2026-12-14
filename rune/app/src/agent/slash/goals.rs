@@ -70,7 +70,7 @@ impl Goal {
     }
 }
 
-pub(super) fn view(app: &App, composer: [f32; 4]) -> El {
+pub(super) fn view(app: &App, composer: [f32; 4], top: f32) -> El {
     let picker = app.composer.picker.as_ref().expect("goals panel");
     let p = app.pal;
     let s = app.ty.scale();
@@ -104,7 +104,7 @@ pub(super) fn view(app: &App, composer: [f32; 4]) -> El {
             else { "No goal set. Use /goal <description> to set one." };
         content = content.child(text(message).font(app.ty.body()).color(rgb(p.muted)).w_full().wrap());
     }
-    super::panel::view(app, composer, "goals", "Current goal".into(), "Enter refresh · Esc close", content)
+    super::panel::view(app, composer, top, "goals", "Current goal".into(), "Enter refresh · Esc close", content)
 }
 
 impl App {

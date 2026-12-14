@@ -192,6 +192,15 @@ impl Picker {
 
     pub fn rows(&self) -> &[Row] { &self.filtered }
 
+    pub fn oauth_wait(&self) -> Option<&Activity> {
+        self.activity.as_ref().filter(|a| a.busy && !a.show_input && a.url.is_some())
+    }
+
+    pub(super) fn connected(&self) -> bool {
+        matches!(self.kind, Kind::Connect | Kind::McpActions)
+            && self.activity.as_ref().is_some_and(|a| !a.busy && a.status == "Connected")
+    }
+
     pub(super) fn model_scroll_key(&self) -> String {
         format!("model-list:{:?}:{:?}", self.provider, self.query.text)
     }

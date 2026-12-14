@@ -199,7 +199,7 @@ pub(super) fn view(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, sa
     let modal = app.composer.card_modal;
     let subagents = picker.kind == Kind::SubagentModels;
     let [cx, cy, cw, _] = composer;
-    let top = app.rects.get(&format!("agent-area:{}", app.active_tab().id)).map_or(safe_top, |r| r[1].max(safe_top)) + 8.0 * s;
+    let top = super::view::picker_top(app, safe_top);
     let gap = 6.0 * s;
     let (x, y, width, height) = if modal {
         let usable_w = app.window[0] - safe_left - safe_right;
@@ -279,9 +279,9 @@ pub(super) fn view(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, sa
             true
         })
         .child_if(!subagents, || el().w(side).h(42.0 * s)
+            .child(super::view::field_background(app, side - 10.0 * s).absolute(5.0 * s, s))
             .child(text(glyph::SEARCH_LINE).font(rune::tok::TextStyle::new(14.0 * s, 400.0).family(NERD)).color(rgb(p.muted)).absolute(13.0 * s, 13.0 * s))
-            .child(query_row(app, picker, (side - 42.0 * s).max(1.0)).absolute(33.0 * s, 11.0 * s))
-            .child(el().w((side - 24.0 * s).max(1.0)).h(1.5 * s).fill(rgb(p.blue).alpha(0.65)).absolute(12.0 * s, 40.0 * s)))
+            .child(query_row(app, picker, (side - 46.0 * s).max(1.0)).absolute(33.0 * s, 11.0 * s)))
         .child(if subagents { el().w_full().grow(1.0).min_h(0.0).clip_rounded(0.0).child(list) } else { list });
 
     let mut details = rune::col().key("connect-agent-details").w(detail_w).h(body).px(17.0 * s).py(12.0 * s).gap(4.0 * s);

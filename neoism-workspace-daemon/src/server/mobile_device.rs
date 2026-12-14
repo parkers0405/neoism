@@ -1,4 +1,4 @@
-//! An opt-in TLS listener for paired chat and explicitly scoped read-only files.
+//! TLS listener for scoped phone sessions and explicitly granted full workspace sessions.
 
 use super::{extract_bearer, socket::ServiceServerMessage};
 use crate::agent::{self, mobile::MobileAgent};
@@ -61,6 +61,7 @@ struct Credentials {
 }
 
 struct Invite {
+    workspace: bool,
     expires: Instant,
     password: Digest32,
     remaining_attempts: u8,
@@ -68,6 +69,7 @@ struct Invite {
 }
 
 struct Device {
+    workspace: bool,
     info: DeviceInfo,
     file_scope: Option<FileScope>,
     // Dropping the sender terminates all active sessions for this device.
@@ -87,6 +89,8 @@ struct DeviceInfo {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StoredDevice {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    workspace: bool,
     token_hash: Digest32,
     info: DeviceInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,6 +98,7 @@ struct StoredDevice {
 }
 
 struct AuthenticatedDevice {
+    workspace: bool,
     label: String,
     alive: watch::Receiver<()>,
     file_scope: Option<FileScope>,
@@ -243,11 +248,12 @@ impl Credentials {
         let store = RegistryStore::open(root)?;
         let mut devices = HashMap::new();
         let mut ids = std::collections::HashSet::new();
-        for StoredDevice { token_hash, info, file_scope } in store.load()? {
+        for StoredDevice { token_hash, info, file_scope, workspace } in store.load()? {
             anyhow::ensure!(ids.insert(info.device_id) && !devices.contains_key(&token_hash), "duplicate stored mobile device");
             // Never re-resolve a stored grant through potentially changed symlinks.
             anyhow::ensure!(file_scope.as_ref().is_none_or(FileScope::valid_stored), "invalid stored mobile file scope");
-            devices.insert(token_hash, Device { info, file_scope, alive: Some(watch::channel(()).0) });
+            anyhow::ensure!(!workspace || file_scope.is_some(), "missing workspace grant root");
+            devices.insert(token_hash, Device { info, file_scope, workspace, alive: Some(watch::channel(()).0) });
         }
         Ok(Self { devices, invites: HashMap::new(), store: Some(store) })
     }
@@ -255,20 +261,26 @@ impl Credentials {
     fn persist_change(&self, add: Option<StoredDevice>) -> Result<(), StatusCode> {
         if let Some(store) = &self.store {
             let devices = self.devices.iter().filter(|(_, device)| device.alive.is_some())
-                .map(|(hash, device)| StoredDevice { token_hash: *hash, info: device.info.clone(), file_scope: device.file_scope.clone() })
+                .map(|(hash, device)| StoredDevice { token_hash: *hash, info: device.info.clone(), file_scope: device.file_scope.clone(), workspace: device.workspace })
                 .chain(add).collect::<Vec<_>>();
             store.replace(&devices).map_err(write_error)?;
         }
         Ok(())
     }
 
+    #[cfg(test)]
     fn mint(&mut self, password: &str, now: Instant, file_scope: Option<FileScope>) -> Result<String, StatusCode> {
+        self.mint_with_grant(password, now, file_scope, false)
+    }
+
+    fn mint_with_grant(&mut self, password: &str, now: Instant, file_scope: Option<FileScope>, workspace: bool) -> Result<String, StatusCode> {
         self.invites.retain(|_, invite| invite.expires > now);
         if self.invites.len() >= MAX_INVITES || self.devices.len() >= MAX_DEVICES {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         let code = secret("ndi_");
         self.invites.insert(digest(&code), Invite {
+            workspace,
             expires: now + INVITE_TTL,
             password: password_digest(&code, password),
             remaining_attempts: MAX_PASSWORD_ATTEMPTS,
@@ -277,7 +289,12 @@ impl Credentials {
         Ok(code)
     }
 
+    #[cfg(test)]
     fn claim(&mut self, code: &str, label: String, password: &str, now: Instant) -> Result<String, StatusCode> {
+        self.redeem(code, label, password, now, false).map(|reply| reply.token)
+    }
+
+    fn redeem(&mut self, code: &str, label: String, password: &str, now: Instant, request_workspace: bool) -> Result<ClaimReply, StatusCode> {
         self.invites.retain(|_, invite| invite.expires > now);
         let key = digest(code);
         let invite = self.invites.get_mut(&key).ok_or(StatusCode::UNAUTHORIZED)?;
@@ -295,10 +312,13 @@ impl Credentials {
         let token_hash = digest(&token);
         let info = DeviceInfo { device_id: Uuid::new_v4(), device_label: label };
         let file_scope = invite.file_scope.clone();
-        self.persist_change(Some(StoredDevice { token_hash, info: info.clone(), file_scope: file_scope.clone() }))?;
+        // The folder is a starting location, not a sandbox for the full host socket.
+        let workspace = invite.workspace && request_workspace;
+        let workspace_root = if workspace { file_scope.as_ref().map(|scope| scope.path().to_owned()) } else { None };
+        self.persist_change(Some(StoredDevice { token_hash, info: info.clone(), file_scope: file_scope.clone(), workspace }))?;
         self.invites.remove(&key);
-        self.devices.insert(token_hash, Device { info, file_scope, alive: Some(watch::channel(()).0) });
-        Ok(token)
+        self.devices.insert(token_hash, Device { info, file_scope, workspace, alive: Some(watch::channel(()).0) });
+        Ok(ClaimReply { token, workspace_root })
     }
 
     fn authenticate(&self, token: &str) -> Option<AuthenticatedDevice> {
@@ -307,6 +327,7 @@ impl Credentials {
         }
         let device = self.devices.get(&digest(token))?;
         Some(AuthenticatedDevice {
+            workspace: device.workspace,
             label: device.info.device_label.clone(),
             alive: device.alive.as_ref()?.subscribe(),
             file_scope: device.file_scope.clone(),
@@ -338,17 +359,28 @@ struct MintBody { password: String }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ClaimBody { code: String, device_label: String, #[serde(default)] password: String }
+struct ClaimBody {
+    code: String,
+    device_label: String,
+    #[serde(default)] password: String,
+    #[serde(default)] workspace: bool,
+}
 
 #[derive(Serialize)]
 struct InviteReply {
     invite: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     file_scope_granted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_granted: Option<bool>,
 }
 
 #[derive(Serialize)]
-struct ClaimReply { token: String }
+struct ClaimReply {
+    token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_root: Option<String>,
+}
 
 fn valid_password(password: &str) -> bool {
     !password.trim().is_empty() && password.len() <= 256 && !password.chars().any(char::is_control)
@@ -365,17 +397,17 @@ async fn invite(State(state): State<MobileState>, peer: Option<ConnectInfo<Socke
     if !valid_password(&body.password) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    mint_invite(&state, &body.password, None).await
+    mint_invite(&state, &body.password, None, false).await
 }
 
-async fn mint_invite(state: &MobileState, password: &str, file_scope: Option<FileScope>) -> Result<Response, StatusCode> {
+async fn mint_invite(state: &MobileState, password: &str, file_scope: Option<FileScope>, workspace: bool) -> Result<Response, StatusCode> {
     let root = state.workspace_root.clone();
     let file_scope = Some(tokio::task::spawn_blocking(move || {
         file_scope.or_else(|| FileScope::workspace_default(&root))
     }).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?);
     let file_scope_granted = file_scope.as_ref().map(|_| true);
-    let code = state.credentials.lock().mint(password, Instant::now(), file_scope)?;
+    let code = state.credentials.lock().mint_with_grant(password, Instant::now(), file_scope, workspace)?;
     let mut uri = Url::parse("neoism://device").expect("static invite URI");
     uri.query_pairs_mut()
         .append_pair("origin", state.origin.as_str().trim_end_matches('/'))
@@ -383,7 +415,7 @@ async fn mint_invite(state: &MobileState, password: &str, file_scope: Option<Fil
         .append_pair("name", &state.name);
     if let Some(ca) = &state.ca { uri.query_pairs_mut().append_pair("ca", ca); }
     if password.is_empty() { uri.query_pairs_mut().append_pair("v", "2"); }
-    Ok(private_json(InviteReply { invite: uri.into(), file_scope_granted }))
+    Ok(private_json(InviteReply { invite: uri.into(), file_scope_granted, workspace_granted: workspace.then_some(true) }))
 }
 
 async fn claim(State(state): State<MobileState>, uri: Uri, Json(body): Json<ClaimBody>) -> Result<Response, StatusCode> {
@@ -391,8 +423,8 @@ async fn claim(State(state): State<MobileState>, uri: Uri, Json(body): Json<Clai
     if uri.query().is_some() || (!body.password.is_empty() && !valid_password(&body.password)) || label.is_empty() || label.len() > 128 || label.chars().any(char::is_control) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let token = state.credentials.lock().claim(&body.code, label.into(), &body.password, Instant::now())?;
-    Ok(private_json(ClaimReply { token }))
+    let reply = state.credentials.lock().redeem(&body.code, label.into(), &body.password, Instant::now(), body.workspace)?;
+    Ok(private_json(reply))
 }
 
 async fn devices(State(state): State<MobileState>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap) -> Result<Response, StatusCode> {
@@ -417,7 +449,7 @@ async fn upgrade(State(state): State<MobileState>, uri: Uri, headers: HeaderMap,
     if uri.query().is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let AuthenticatedDevice { label, mut alive, file_scope } = extract_bearer(&headers)
+    let AuthenticatedDevice { label, mut alive, file_scope, .. } = extract_bearer(&headers)
         .and_then(|token| state.credentials.lock().authenticate(&token))
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let permit = state.sessions.clone().try_acquire_owned().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -439,7 +471,7 @@ async fn upgrade(State(state): State<MobileState>, uri: Uri, headers: HeaderMap,
     }))
 }
 
-/// This listener never dispatches through the general services router.
+/// The scoped session never dispatches through the general services router.
 #[derive(Deserialize)]
 enum Input {
     Workspace { #[serde(default)] request_id: u64, message: WorkspaceInput },
@@ -533,6 +565,39 @@ fn operator_router(state: MobileState) -> Router {
         .layer(DefaultBodyLimit::max(4096)).with_state(state)
 }
 
+fn workspace_router(state: MobileState, host: super::AppState) -> Router {
+    Router::new().route("/mobile-device/workspace", get(workspace_upgrade)).with_state((state, host))
+}
+
+async fn workspace_upgrade(
+    State((state, host)): State<(MobileState, super::AppState)>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<Response, StatusCode> {
+    if uri.query().is_some() { return Err(StatusCode::BAD_REQUEST); }
+    let mut alive = extract_bearer(&headers)
+        .and_then(|token| state.credentials.lock().authenticate(&token))
+        .filter(|device| device.workspace)
+        .ok_or(StatusCode::UNAUTHORIZED)?.alive;
+    let permit = state.sessions.try_acquire_owned().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(ws.max_frame_size(64 * 1024 * 1024).on_upgrade(move |socket| async move {
+        let _permit = permit;
+        let output = host.sessions.subscribe();
+        // A full grant has normal host permissions. Never fall back to Hello auth.
+        tokio::select! {
+            biased;
+            _ = alive.changed() => {},
+            _ = super::socket::handle_socket(
+                socket, host.sessions, output, None, Some("valid workspace device token"),
+                Some(peer.ip().to_string()), host.workspaces, host.pairing_tokens,
+                host.crdt, host.lsp_runtime,
+            ) => {},
+        }
+    }))
+}
+
 fn phone_router(state: MobileState) -> Router {
     Router::new().route("/mobile-device/claim", post(claim))
         .route("/mobile-device/session", get(upgrade))
@@ -563,10 +628,10 @@ impl Drop for Listener {
     fn drop(&mut self) { self.0.abort(); }
 }
 
-pub(crate) async fn start() -> anyhow::Result<Option<(Router, Listener)>> {
+pub(crate) async fn start(host: super::AppState) -> anyhow::Result<Option<(Router, Listener)>> {
     let Some(bind) = std::env::var_os("NEOISM_MOBILE_LISTEN") else {
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        return quick::automatic().map(Some);
+        return quick::automatic(host).map(Some);
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         return Ok(None);
     };
@@ -578,7 +643,7 @@ pub(crate) async fn start() -> anyhow::Result<Option<(Router, Listener)>> {
         "NEOISM_MOBILE_OPERATOR_KEY must be 32 random bytes, base64url without padding");
     let cert = std::env::var_os("NEOISM_MOBILE_TLS_CERT").ok_or_else(|| anyhow::anyhow!("missing NEOISM_MOBILE_TLS_CERT"))?;
     let key = std::env::var_os("NEOISM_MOBILE_TLS_KEY").ok_or_else(|| anyhow::anyhow!("missing NEOISM_MOBILE_TLS_KEY"))?;
-    let (state, listener) = listen(addr, origin, digest(&operator_key), cert.as_ref(), key.as_ref(), std::env::var_os("NEOISM_MOBILE_TLS_CA").as_deref().map(std::path::Path::new), false).await?;
+    let (state, listener) = listen(host, addr, origin, digest(&operator_key), cert.as_ref(), key.as_ref(), std::env::var_os("NEOISM_MOBILE_TLS_CA").as_deref().map(std::path::Path::new), false).await?;
     Ok(Some((operator_router(state.clone()).merge(quick::configured(state)?), listener)))
 }
 
@@ -643,7 +708,7 @@ async fn automatic_listener(mut addr: SocketAddr, mut origin: Url, root: &FsPath
     Ok((listener, origin, credentials))
 }
 
-async fn listen(addr: SocketAddr, origin: Url, operator_key: Digest32, cert: &std::path::Path, key: &std::path::Path, ca: Option<&std::path::Path>, automatic: bool) -> anyhow::Result<(MobileState, Listener)> {
+async fn listen(host: super::AppState, addr: SocketAddr, origin: Url, operator_key: Digest32, cert: &std::path::Path, key: &std::path::Path, ca: Option<&std::path::Path>, automatic: bool) -> anyhow::Result<(MobileState, Listener)> {
     let endpoint = agent::configured_agent_server();
     anyhow::ensure!(agent::mobile::local_endpoint(&endpoint), "mobile chat requires the local Agent endpoint");
     let ca = ca.map(|path| -> anyhow::Result<_> {
@@ -667,7 +732,7 @@ async fn listen(addr: SocketAddr, origin: Url, operator_key: Digest32, cert: &st
         operator_key, agent_endpoint: endpoint,
         credentials: Arc::new(Mutex::new(credentials)), sessions: Arc::new(Semaphore::new(32)),
     };
-    let app = phone_router(state.clone());
+    let app = phone_router(state.clone()).merge(workspace_router(state.clone(), host));
     let connections = Arc::new(Semaphore::new(64));
     tracing::info!(%addr, "mobile device HTTPS listener ready");
     let task = tokio::spawn(async move {
@@ -690,13 +755,13 @@ async fn listen(addr: SocketAddr, origin: Url, operator_key: Digest32, cert: &st
             }))
         });
         loop {
-            let (stream, _) = match listener.accept().await {
+            let (stream, peer) = match listener.accept().await {
                 Ok(peer) => peer,
                 Err(_) => { tokio::time::sleep(Duration::from_millis(250)).await; continue; }
             };
             let Ok(permit) = connections.clone().try_acquire_owned() else { continue; };
             let acceptor = acceptor.read().clone();
-            let service = TowerToHyperService::new(app.clone());
+            let service = TowerToHyperService::new(app.clone().layer(axum::Extension(ConnectInfo(peer))));
             tokio::spawn(async move {
                 let _permit = permit;
                 let _ = stream.set_nodelay(true);
@@ -806,7 +871,8 @@ mod tests {
 
         let mut restored = Credentials::open(root.path()).unwrap();
         assert_eq!(restored.claim(&pending, "other".into(), password, now), Err(StatusCode::UNAUTHORIZED));
-        let AuthenticatedDevice { label, alive: session, file_scope } = restored.authenticate(&token).unwrap();
+        let AuthenticatedDevice { label, alive: session, file_scope, workspace } = restored.authenticate(&token).unwrap();
+        assert!(!workspace);
         assert_eq!(label, "phone");
         assert!(file_scope.is_none());
         assert_eq!(restored.revoke(id), Ok(true));
@@ -1080,7 +1146,11 @@ mod tests {
             assert_eq!(image["source"], source);
             assert_eq!(image["bytes"], json!(if allowed { png.clone() } else { Vec::new() }), "{source}");
         }
-        socket.send(Frame::Text(json!({"Agent":{"request_id":2,"message":{"GetChatImage":{"session_id":"other-session","source":shared}}}}).to_string().into())).await.unwrap();
+        socket.send(Frame::Text(json!({"Agent":{"request_id":2,"message":{"GetChatImage":{"session_id":"test-session","source":shared,"accept_base64":true}}}}).to_string().into())).await.unwrap();
+        let reply = timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
+        let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        assert_eq!(reply["AgentReply"]["message"]["ChatImageBase64"]["data"], base64::engine::general_purpose::STANDARD.encode(&png));
+        socket.send(Frame::Text(json!({"Agent":{"request_id":2,"message":{"GetChatImage":{"session_id":"other-session","source":shared,"accept_base64":true}}}}).to_string().into())).await.unwrap();
         let reply = timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
         let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
         assert_eq!(reply["AgentReply"]["message"]["ChatImage"]["bytes"], json!([]));

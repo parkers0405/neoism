@@ -105,7 +105,7 @@ impl MobileAgent {
             Request::ConnectListConnections { provider_id } if safe_segment(provider_id) => (),
             Request::GetHistory { session_id, .. } | Request::SwitchThread { session_id }
                 if safe_segment(session_id) => (),
-            Request::GetChatImage { session_id, source }
+            Request::GetChatImage { session_id, source, .. }
                 if safe_segment(session_id) && source.len() <= 4096 => (),
             Request::CreateThread { directory, .. }
                 if directory.as_deref().is_none_or(|path| std::path::Path::new(path).is_absolute()) => (),
@@ -130,8 +130,8 @@ impl MobileAgent {
             let tx = inner.tx.clone();
             if tokio::time::timeout(Duration::from_secs(30), async move {
                 match message {
-                    Request::GetChatImage { session_id, source } =>
-                        super::chat_image::handle(inner, session_id, source).await,
+                    Request::GetChatImage { session_id, source, accept_base64 } =>
+                        super::chat_image::handle(inner, session_id, source, accept_base64).await,
                     Request::ListSessionProjects { catalog_identity, generation } =>
                         handle_session_projects(inner, catalog_identity, generation).await,
                     Request::ListProjectSessions { catalog_identity, directory, cursor, generation } =>

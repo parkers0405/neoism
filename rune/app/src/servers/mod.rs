@@ -92,6 +92,7 @@ pub struct Selection {
     pub endpoint: String,
     pub pairing_token: Option<String>,
     pub auth_token: Option<String>,
+    pub paired_workspace: Option<String>,
     pub temporary: bool,
     pub hosted: bool,
     pub invite: Option<String>,
@@ -148,7 +149,7 @@ pub fn resolve(id: &str) -> Result<Selection, String> {
 
 fn fast_selection(host: &crate::fast_servers::FastHost) -> Selection {
     Selection { id: host.id.clone(), name: host.name.clone(), endpoint: host.endpoint.clone(), pairing_token: Some(host.token.clone()),
-        auth_token: Some(host.token.clone()), temporary: true, hosted: true, invite: Some(host.public_url.clone()), system: None }
+        auth_token: Some(host.token.clone()), temporary: true, hosted: true, invite: Some(host.public_url.clone()), system: None, paired_workspace: None }
 }
 
 fn expand_home(raw: &str) -> Result<PathBuf, String> {
@@ -325,14 +326,15 @@ pub fn systems() -> Vec<SystemEntry> {
     }).collect()).unwrap_or_default()
 }
 
-/// Save an SSH system (`ssh.systems.add`): new systems are saved deactivated.
-pub fn add_system(target: &str, name: &str) -> Result<(), String> {
+/// Save and activate the SSH system selected for connection.
+pub fn add_system(target: &str, name: &str) -> Result<crate::system_registry::SavedSystem, String> {
     let target = target.trim();
     if target.is_empty() || target.starts_with('-') || target.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("Enter an SSH host alias or user@host".into());
     }
     let mut registry = crate::system_registry::SystemRegistry::load().map_err(|e| e.to_string())?;
-    registry.upsert(name.trim(), target, Vec::new()).map(|_| ()).map_err(|e| e.to_string())
+    let system = registry.upsert(name.trim(), target, Vec::new()).map_err(|e| e.to_string())?;
+    registry.set_enabled(&system.id, true).map_err(|e| e.to_string())
 }
 
 pub fn remove_system(id: &str) -> Result<(), String> {
@@ -464,11 +466,12 @@ mod tests {
         assert!(list().iter().all(|s| s.id != saved.id));
 
         assert!(add_system("-oProxyCommand=x", "").is_err());
-        add_system("me@build-box", "Build box").unwrap();
+        let added = add_system("me@build-box", "Build box").unwrap();
         let system = systems().into_iter().find(|s| s.target == "me@build-box").unwrap();
-        assert!(!system.enabled, "new systems are saved deactivated");
-        set_system_enabled(&system.id, true).unwrap();
-        assert!(systems()[0].enabled);
+        assert_eq!(added.id, system.id);
+        assert!(system.enabled);
+        set_system_enabled(&system.id, false).unwrap();
+        assert!(!systems()[0].enabled);
         remove_system(&system.id).unwrap();
         assert!(systems().is_empty());
         unsafe { std::env::remove_var("NEOISM_CONFIG_HOME"); }

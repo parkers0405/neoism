@@ -611,6 +611,7 @@ impl App {
                     self.server.link.adopt = None;
                     self.conv_all = true;
                     self.workspace_ready = true;
+                    if !cfg!(target_os = "ios") { self.list_dir(Sidebar::Files, ""); }
                     self.agent_connected();
                     if std::mem::take(&mut self.agent_resync_due) { self.agent_resync(true); }
                     return;

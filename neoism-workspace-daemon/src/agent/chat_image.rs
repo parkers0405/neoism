@@ -4,8 +4,8 @@ use std::{io::Read, path::{Path, PathBuf}, sync::Arc};
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-pub(super) async fn handle(inner: Arc<AgentInner>, session_id: String, source: String) {
-    let bytes = async {
+pub(super) async fn handle(inner: Arc<AgentInner>, session_id: String, source: String, accept_base64: bool) {
+    let reply = async {
         if session_id.is_empty() || session_id.len() > 128 || !session_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) || source.len() > 4096 { return None; }
         let session = http_get_json(&inner, &format!("/v2/sessions/{session_id}")).await.ok()?;
         let directory = session.get("directory")?.as_str()?.to_owned();
@@ -42,9 +42,19 @@ pub(super) async fn handle(inner: Arc<AgentInner>, session_id: String, source: S
             }
             if !authorized { return None; }
         }
-        tokio::task::spawn_blocking(move || read_raster(&path)).await.ok()?
-    }.await.unwrap_or_default();
-    let _ = inner.tx.send(AgentServerMessage::ChatImage { session_id, source, bytes });
+        let id = session_id.clone();
+        let src = source.clone();
+        tokio::task::spawn_blocking(move || {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let bytes = read_raster(&path)?;
+            Some(if accept_base64 {
+                AgentServerMessage::ChatImageBase64 { session_id: id, source: src, data: STANDARD.encode(bytes) }
+            } else {
+                AgentServerMessage::ChatImage { session_id: id, source: src, bytes }
+            })
+        }).await.ok()?
+    }.await;
+    let _ = inner.tx.send(reply.unwrap_or_else(|| AgentServerMessage::ChatImage { session_id, source, bytes: Vec::new() }));
 }
 
 fn assistant_images(messages: &[serde_json::Value]) -> Vec<String> {

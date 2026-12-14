@@ -72,14 +72,13 @@ impl Window {
 }
 
 /// Read-only account dashboard, using the GPUiX usage picker's exact geometry.
-pub(super) fn view(app: &App, composer: [f32; 4]) -> rune::El {
+pub(super) fn view(app: &App, composer: [f32; 4], top: f32) -> rune::El {
     use crate::ui::theme::rgb;
     use rune::{el, text, tok::TextStyle, Tx, WheelEvent};
     let picker = app.composer.picker.as_ref().expect("usage picker");
     let p = app.pal;
     let s = app.ty.scale();
     let [cx, cy, cw, _] = composer;
-    let top = app.rects.get(&format!("agent-area:{}", app.active_tab().id)).map_or(0.0, |r| r[1]) + 8.0 * s;
     let available = (cy - top - 6.0 * s).max(0.0);
     let header = (40.0 * s).min(available);
     let footer = if available >= header + 60.0 * s { 26.0 * s } else { 0.0 };

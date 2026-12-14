@@ -11,13 +11,16 @@ pub(crate) fn decode_ca(encoded: &str) -> Result<Vec<u8>, String> {
 }
 
 pub(crate) const SESSION: &str = "/mobile-device/session";
+pub(crate) const WORKSPACE: &str = "/mobile-device/workspace";
 pub(crate) fn is_session(endpoint: &str) -> bool {
-    url::Url::parse(endpoint).is_ok_and(|url| url.scheme() == "wss" && url.path() == SESSION)
+    url::Url::parse(endpoint).is_ok_and(|url| url.scheme() == "wss" && matches!(url.path(), SESSION | WORKSPACE))
 }
 
 impl crate::app::App {
     pub(crate) fn paired_chat_device(&self) -> bool {
-        self.server.link.current.as_ref().is_some_and(|server| is_session(&server.endpoint))
+        self.server.link.current.as_ref().is_some_and(|server| {
+            url::Url::parse(&server.endpoint).is_ok_and(|url| url.scheme() == "wss" && url.path() == SESSION)
+        })
     }
 }
 pub(crate) type Reply<T> = Arc<Mutex<Option<Result<T, String>>>>;

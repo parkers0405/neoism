@@ -3990,6 +3990,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn existing_chat_wake_reads_file_and_follows_up_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let directory = workspace.to_str().unwrap();
+        std::fs::write(workspace.join("input.txt"), "workflow file contents").unwrap();
+        let state = AppState::open_database(workspace.join("state.sqlite3")).await.unwrap();
+        let chat = crate::session_routes::create_session_in_directory(
+            &state, directory, CreateSessionRequest {
+                parent_id: None, title: Some("Inbox".into()), agent: None,
+                model: Some(ModelRef {
+                    provider_id: "neoism".into(), id: "stub".into(), connection_id: None, variant: None,
+                }),
+                permission: None, workspace_id: None, external_provider: None, external_options: None,
+            }, BTreeMap::new(),
+        ).await.unwrap();
+        let source = parse_source_text(&workspace.join(".agent/workflows/report.md"), &format!(
+            "---\nid: report\nname: Report\nschedule: {{ frequency: daily }}\nconversation: {{ mode: existing, sessionId: {} }}\n---\nread-tool: input.txt\n", chat.id,
+        )).unwrap();
+        let projection = ensure_projection(&state, directory.into(), source, false).await.unwrap();
+        let mut run = claim_manual_run(&state, &projection).await.unwrap();
+        execute_run_inner(&state, &projection, &mut run, None).await.unwrap();
+        assert_eq!(run.session_id.as_deref(), Some(chat.id.as_str()));
+        let messages = state.inner.store.list_context_messages(chat.id.as_str()).await.unwrap();
+        assert!(serde_json::to_string(&messages).unwrap().contains("workflow file contents"));
+        let reply = messages.last().unwrap();
+        assert!(reply.parts.iter().any(|part| {
+            matches!(part, Part::Text(text) if text.text.contains("Tool result received"))
+        }), "unexpected workflow reply: {reply:?}");
+    }
+
+    #[tokio::test]
     async fn conversation_routing_round_trips_and_posts_only_selected_notices() {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().canonicalize().unwrap();

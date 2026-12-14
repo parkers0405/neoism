@@ -2,14 +2,13 @@
 use crate::{app::App, ui::theme::rgb};
 use rune::{El, Tx, WheelEvent, el, text};
 
-pub(super) fn view(app: &App, composer: [f32; 4], key: &str, title: String, footer: &str, content: El) -> El {
+pub(super) fn view(app: &App, composer: [f32; 4], top: f32, key: &str, title: String, footer: &str, content: El) -> El {
     let picker = app.composer.picker.as_ref().expect("read-only panel");
     let kind = picker.kind;
     let p = app.pal;
     let s = app.ty.scale();
     let tab = app.active_tab();
     let [cx, cy, cw, _] = composer;
-    let top = app.rects.get(&format!("agent-area:{}", tab.id)).map_or(0.0, |r| r[1]) + 8.0 * s;
     let available = (cy - top - 6.0 * s).max(0.0);
     let header_h = (40.0 * s).min(available);
     let footer_h = if available >= header_h + 60.0 * s { 26.0 * s } else { 0.0 };

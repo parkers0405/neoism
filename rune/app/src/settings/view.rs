@@ -77,13 +77,18 @@ pub(crate) fn mobile_back(app: &mut App) {
 
 const MOBILE_SETTINGS_MAX_W: f32 = 1360.0;
 
+fn modal_page(settings: &Settings, width: f32) -> (bool, Category) {
+    let wide = !cfg!(target_os = "ios") && width >= 768.0;
+    let category = if wide && settings.category == Category::General { Category::Layout } else { settings.category };
+    (wide, category)
+}
+
 pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
     let Some(settings) = &app.settings else { return el() };
     let p = app.pal;
     let s = app.ty.scale().clamp(0.75, 2.0);
-    let wide = !cfg!(target_os = "ios") && app.window[0] - horizontal_inset >= 768.0;
+    let (wide, category) = modal_page(settings, app.window[0] - horizontal_inset);
     let sidebar_w = if wide { 240.0 } else { 0.0 };
-    let category = if wide && settings.category == Category::General { Category::Layout } else { settings.category };
     let subpage = is_mobile_subpage(category);
     let body = if category == Category::Agent {
         col().key("settings-models-scroll").w_full().h(0.0).grow(1.0).scroll(ScrollSpec { stick_bottom: false })
@@ -325,8 +330,8 @@ const CHAT_WIDTH_OPTIONS: [(&str, &str, Option<u8>); 13] = [
     ("chat-width:95", "95%", Some(95)), ("chat-width:100", "100%", Some(100)),
 ];
 
-pub(crate) fn chrome_dropdown(app: &App) -> Option<El> {
-    let dropdown = app.settings.as_ref().filter(|s| s.category == Category::Layout)?.chrome_dropdown?;
+pub(crate) fn chrome_dropdown(app: &App, width: f32) -> Option<El> {
+    let dropdown = app.settings.as_ref().filter(|s| modal_page(s, width).1 == Category::Layout)?.chrome_dropdown?;
     let (trigger, menu_key, options): (_, _, Vec<_>) = match dropdown {
         LayoutDropdown::Header => ("top-chrome-style", "top-chrome-dropdown",
             CHROME_OPTIONS.into_iter().map(|(key, label, style)| (key, label, app.chat_chrome.header == style)).collect()),

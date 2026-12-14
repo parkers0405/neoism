@@ -271,7 +271,13 @@ pub fn connect_providers(providers: &[ConnectProvider]) -> Vec<Row> {
     let popular: Vec<&ConnectProvider> = POPULAR.iter().filter_map(|id| providers.iter().find(|p| !p.connected && p.id == *id)).collect();
     let mut rest: Vec<&ConnectProvider> = providers.iter().filter(|p| !p.connected && !POPULAR.contains(&p.id.as_str())).collect();
     rest.sort_by_key(|p| p.name.to_lowercase());
-    let mut rows: Vec<_> = providers.iter().filter(|p| p.connected).chain(popular).chain(rest).map(row).collect();
+    let connected = providers.iter().filter(|p| p.connected).collect();
+    let mut rows = Vec::new();
+    for (label, group) in [("Connected", connected), ("Recommended", popular), ("Other providers", rest)] {
+        if group.is_empty() { continue; }
+        rows.push(Row::header(label));
+        rows.extend(group.into_iter().map(row));
+    }
     if rows.is_empty() { rows.push(Row::new("No providers available", "The agent server returned no providers", "empty", "")); }
     rows
 }
@@ -370,14 +376,14 @@ mod tests {
     }
 
     #[test]
-    fn connect_groups_popular_first() {
+    fn connect_groups_recommended_after_connected() {
         let (providers, methods) = parse_connect(
-            &json!({"all": [{"id": "zai", "name": "Z.ai"}, {"id": "openai", "name": "OpenAI"}, {"id": "claude-code", "name": "Claude Code"}], "connected": ["openai"]}),
+            &json!({"all": [{"id": "zai", "name": "Z.ai"}, {"id": "openai", "name": "OpenAI"}, {"id": "claude-code", "name": "Claude Code"}, {"id": "anthropic", "name": "Anthropic"}], "connected": ["openai"]}),
             &json!({"openai": [{"type": "oauth", "label": "ChatGPT"}, {"type": "api"}]}),
         );
         let rows = connect_providers(&providers);
         let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
-        assert_eq!(titles, ["OpenAI", "Z.ai"]);
+        assert_eq!(titles, ["Connected", "OpenAI", "Recommended", "Anthropic", "Other providers", "Z.ai"]);
         let auth = connect_methods(&providers[1], &methods["openai"]);
         assert_eq!(auth.iter().map(|r| r.footer.as_str()).collect::<Vec<_>>(), ["remove auth", "oauth", "api key"]);
     }

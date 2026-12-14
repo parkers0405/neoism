@@ -103,12 +103,12 @@ impl Form {
         let mut form = Form {
             kind: Kind::System,
             title: "Add system",
-            description: Some("New systems are saved deactivated. Turn on Active in Systems when you want to connect."),
+            description: Some("Connect with full SSH access as your remote user. Turn off Active in Systems to disconnect."),
             fields: vec![
                 field("system_target", "Computer", "", "laptop, hostname, or SSH alias", false),
                 field("system_name", "Name (optional)", "", "Mac Studio", false),
             ],
-            submit: "Add system",
+            submit: "Add and connect",
             focus: Focus::Field(0),
             error: None,
         };

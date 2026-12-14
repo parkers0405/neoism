@@ -4,7 +4,7 @@ use crate::app::App;
 
 pub(crate) const DEFAULT_FONT_SIZE: f32 = if cfg!(target_os = "ios") { 17.0 } else { 16.0 };
 
-#[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub(crate) struct DesktopChrome {
     pub content_tabs: bool,
@@ -16,6 +16,21 @@ pub(crate) struct DesktopChrome {
     hide_composer_footer: bool,
     pub chat_width_percent: Option<u8>,
     pub header: HeaderStyle,
+}
+
+impl Default for DesktopChrome {
+    fn default() -> Self {
+        Self {
+            content_tabs: false,
+            workspace_tabs: false,
+            status_bar: false,
+            hide_chat_title: false,
+            input_bar_style: InputBarStyle::default(),
+            hide_composer_footer: false,
+            chat_width_percent: Some(60),
+            header: HeaderStyle::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, serde::Deserialize, serde::Serialize)]

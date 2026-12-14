@@ -470,6 +470,7 @@ pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
                     "wake": { "type": "boolean", "description": "Defaults to false." },
                     "request_reply": { "type": "boolean", "description": "Temporarily disabled. Leave false or omit; receive child results through normal task completion." },
                     "enabled": { "type": "boolean" },
+                    "image_indices": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "uniqueItems": true, "description": "On send to a built-in child, attach selected images from your latest image-bearing user message, numbered from 1. Use [1] for a single screenshot. Requires a vision-capable child." },
                     "idempotency_key": { "type": "string", "maxLength": 128 },
                     "after": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
@@ -511,6 +512,7 @@ pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
                         "type": "string",
                         "description": "A short 3-5 word description of the task."
                     },
+                    "image_indices": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "uniqueItems": true, "description": "When delegating visual work, attach the relevant images from your latest image-bearing user message, numbered from 1. Use [1] for a single screenshot. Built-in vision-capable subagents only, including task follow-ups." },
                     "prompt": {
                         "type": "string",
                         "description": "The full task for the subagent to perform. Do not use a placeholder prompt that only asks the subagent to announce it is ready."

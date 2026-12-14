@@ -41,6 +41,7 @@ pub struct Tree {
     requested: HashMap<String, u64>,
     listing_error: Option<String>,
     pub(crate) paired_root: Option<String>,
+    paired_listing_started: Option<(std::time::Instant, bool)>,
     paired_file_request: Option<u64>,
     pub selected: usize,
     pub(crate) query: rune::TextEdit,
@@ -94,7 +95,7 @@ impl Tree {
         // Folders first, then names case-insensitively (dot entries sort first naturally).
         entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
         self.requested.remove(&dir);
-        if dir.is_empty() { self.listing_error = None; }
+        if dir.is_empty() { self.listing_error = None; self.paired_listing_started = None; }
         self.listings.insert(dir, entries);
     }
 }
@@ -173,11 +174,13 @@ impl App {
 
     pub(crate) fn list_dir(&mut self, sidebar: Sidebar, dir: &str) {
         let paired = self.paired_chat_device();
-        if paired && (sidebar != Sidebar::Files || self.tree.paired_root.is_none()) { return; }
+        // BrowserLocations is a display label. The paired host scopes relative requests itself.
+        if paired && (sidebar != Sidebar::Files || !self.workspace_ready || self.connection != crate::app::Connection::Connected) { return; }
         let daemon = self.daemon.clone();
         let cwd = self.cwd.clone();
         let tree = self.tree_of(sidebar);
         if tree.requested.contains_key(dir) { return; }
+        if paired && dir.is_empty() { tree.paired_listing_started = Some((std::time::Instant::now(), false)); }
         let path = tree.request_path(dir);
         let scope = tree.root.clone().unwrap_or(cwd);
         let request = daemon.map_or(0, |daemon| daemon.request(Family::Files, serde_json::json!({"ListDir": {"path": path}}), (!paired).then_some(scope)));
@@ -190,9 +193,20 @@ impl App {
     pub(crate) fn tree_ensure_listed(&mut self) {
         if self.connection != crate::app::Connection::Connected || !self.workspace_ready { return; }
         let Some(sidebar) = self.sidebar.filter(|s| matches!(s, Sidebar::Files | Sidebar::Notes)) else { return };
-        if self.paired_chat_device() && (sidebar != Sidebar::Files || self.tree.paired_root.is_none()) { return; }
+        if self.paired_chat_device() && sidebar != Sidebar::Files { return; }
         let tree = self.tree_of(sidebar);
         if tree.loaded() || tree.listing_error.is_some() { return; }
+        if let Some((start, retried)) = tree.paired_listing_started && start.elapsed().as_secs() >= 5 {
+            tree.requested.remove("");
+            if retried {
+                tree.paired_listing_started = None;
+                tree.listing_error = Some("Host files unavailable. Reopen File Tree to retry.".into());
+            } else {
+                self.list_dir(sidebar, "");
+                self.tree.paired_listing_started = Some((std::time::Instant::now(), true));
+            }
+            return;
+        }
         if sidebar == Sidebar::Notes && self.notes.root.is_none() {
             // The vault is resolved per workspace; its listing follows `NotesVaultResolved`.
             if !self.notes.requested.contains_key(RESOLVE) && let Some(daemon) = &self.daemon {
@@ -288,7 +302,10 @@ impl App {
         for tree in [&mut self.tree, &mut self.notes] {
             if let Some(dir) = tree.requested.iter().find(|(_, id)| **id == request_id).map(|(dir, _)| dir.clone()) {
                 tree.requested.remove(&dir);
-                if dir.is_empty() || dir == RESOLVE { tree.listing_error = Some(error.to_owned()); }
+                if dir.is_empty() || dir == RESOLVE {
+                    tree.paired_listing_started = None;
+                    tree.listing_error = Some(error.to_owned());
+                }
                 return true;
             }
         }
@@ -569,7 +586,7 @@ impl App {
         } else {
             let path = tree.open_path(&row.path);
             if !self.paired_chat_device() { self.open_file(&path, None); }
-            else if self.tree.paired_root.is_some() && let Some(daemon) = &self.daemon {
+            else if self.tree.loaded() && let Some(daemon) = &self.daemon {
                 use crate::ui::modal::{Action, Modal};
                 self.tree.paired_file_request = Some(daemon.request(Family::Files, serde_json::json!({"ReadFile": {"path":path}}), None));
                 let mut modal = Modal::notice("Read-only file", "Loading file...");
@@ -632,12 +649,16 @@ mod tests {
     }
 
     #[test]
-    fn paired_device_waits_for_host_locations_before_listing() {
+    fn paired_desktop_loads_files_without_host_locations() {
         let mut app = App::new_surface("~".into(), true);
         app.server.link.current = Some(crate::servers::Selection { endpoint: "wss://host.example/mobile-device/session".into(), ..Default::default() });
         app.apply(crate::daemon::Inbound::Connected { again: false });
+        let request_id = app.tree.requested[""];
+        app.apply(crate::daemon::Inbound::Reply { family: "Files".into(), request_id,
+            message: serde_json::json!({"DirListing":{"path":"","entries":[{"name":"host.txt"}]}}) });
         app.toggle_file_tree();
         app.tree_ensure_listed();
+        assert_eq!(app.tree.rows()[0].path, "host.txt");
         assert!(app.tree.requested.is_empty());
     }
 
@@ -648,7 +669,7 @@ mod tests {
             app.server.link.current = Some(crate::servers::Selection { endpoint: "wss://host.example/mobile-device/session".into(), ..Default::default() });
             app.apply(crate::daemon::Inbound::Connected { again: false });
             app.toggle_file_tree();
-            assert!(app.tree.requested.is_empty());
+            assert!(app.tree.requested.contains_key(""));
             app.apply(crate::daemon::Inbound::Reply { family: "Files".into(), request_id: 0,
                 message: serde_json::json!({"BrowserLocations":{"locations":[{"kind":"workspace","label":"Workspace","path":"/host-project"}]}}) });
             assert_eq!(app.tree.paired_root.as_deref(), Some("/host-project"));

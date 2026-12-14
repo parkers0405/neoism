@@ -212,14 +212,17 @@ fn pieces(app: &App, line: &Line, width: f32, x: f32) -> Vec<Piece> {
 
 fn pieces_with_ink(app: &App, line: &Line, width: f32, x: f32, code_ink: Option<&[Span]>) -> Vec<Piece> {
     let font = font(app, &line.kind);
-    let spans = code_ink.map_or_else(|| ink(app, line), <[Span]>::to_vec);
+    let mut spans = code_ink.map_or_else(|| ink(app, line), <[Span]>::to_vec);
     // The checked mark is a native overlay, not a different-width font glyph. Toggling a
     // task must not shift the label, selection or caret beside it.
     let stable = if let Kind::Task { marker, .. } = line.kind {
-        line.text.char_indices().find(|&(i, ch)| ch == '☑' && line.source[i] == marker - 1).map(|(i, ch)| {
+        line.text.char_indices().find(|&(i, ch)| matches!(ch, '☐' | '☑') && line.source[i] == marker - 1).and_then(|(i, ch)| {
+            // Reserve the hit area without painting over the editor or selection.
+            spans.insert(0, Span::new(i, i + ch.len_utf8()).color(rgb(app.pal.fg).alpha(0.0)));
+            if ch == '☐' { return None; }
             let mut value = line.text.clone();
             value.replace_range(i..i + ch.len_utf8(), "☐");
-            value
+            Some(value)
         })
     } else { None };
     let value = stable.as_deref().unwrap_or(&line.text);
@@ -611,11 +614,9 @@ fn row_view(app: &App, buffer: &Buffer, i: usize) -> El {
                 for [x, _, w, _] in piece.geometry.range_rects(byte..byte + ch.len_utf8()) {
                     let size = (12.0 * s).min(w);
                     let mut control = el().w(size).h(size).radius(2.0 * s)
-                        .fill(rgb(if *checked { p.green } else { p.bg }))
                         .border(1.0 * s, rgb(if *checked { p.green } else { p.dim }));
-                    if *checked { control = control.child(rune::text("✓").font(TextStyle::new(size, 600.0).lh(size)).color(rgb(p.bg)).absolute(0.0, 0.0)); }
-                    visual = visual.child(el().absolute(piece.x + x, 0.0).w(w).h(entry.row.height).fill(rgb(p.bg))
-                        .child(control.absolute((w - size) * 0.5, (entry.row.height - size) * 0.5)));
+                    if *checked { control = control.fill(rgb(p.green)).child(rune::text("✓").font(TextStyle::new(size, 600.0).lh(size)).color(rgb(p.bg)).absolute(0.0, 0.0)); }
+                    visual = visual.child(control.absolute(piece.x + x + (w - size) * 0.5, (entry.row.height - size) * 0.5));
                 }
             }
             for strike in &piece.strikes {

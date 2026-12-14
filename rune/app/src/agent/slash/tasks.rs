@@ -18,7 +18,7 @@ impl Status {
     }
 }
 
-pub(super) fn view(app: &App, composer: [f32; 4]) -> El {
+pub(super) fn view(app: &App, composer: [f32; 4], top: f32) -> El {
     let p = app.pal;
     let s = app.ty.scale();
     let tab = app.active_tab();
@@ -59,7 +59,7 @@ pub(super) fn view(app: &App, composer: [f32; 4]) -> El {
             content = content.child(task);
         }
     }
-    super::panel::view(app, composer, "tasks", title, "↑↓ scroll · Esc close", content)
+    super::panel::view(app, composer, top, "tasks", title, "↑↓ scroll · Esc close", content)
 }
 
 impl App {

@@ -70,6 +70,7 @@ impl SystemContextService for WorkspaceContext {
         );
         content.push_str("\n\n## Concurrent tool calls\n\nWhen compose is available, prefer one bounded JavaScript compose call with Promise.all for independent native/MCP tool calls whose signatures are known, rather than serial awaits. If signatures are unknown, discover them synchronously with search({query: 'read', namespace: 'neoism', limit: 10, offset: 0}) in compose (omit or change namespace for MCP), then call the returned signatures via tools.<namespace>.<tool>. Skip discovery for signatures already known. Await dependent results before constructing follow-up calls; do not parallelize conflicting mutations. Keep batches and returned results small, reuse prior results, and avoid redundant reads or polling. Compose must still use native file tools first, not shell/script file operations. Ordinary independent tool calls do not require subagents.");
         content.push_str("\n\n## Instruction updates\n\nAutomatically loaded global, ancestor, and configured file instructions below are the session's initial ambient instructions. Later runtime <system-reminder> entries may explicitly replace or remove those ambient instructions; apply the latest update instead of the superseded text. Nested AGENTS.md instructions arrive in conversation history when their directory is read and remain independent of ambient updates.");
+        content.push_str("\n\nNeoism instantly loads new MCP servers and reloads changes without a restart.");
         for key in ["instructions", "serviceFragments"] {
             for fragment in request
                 .options
@@ -115,6 +116,11 @@ impl SystemContextService for WorkspaceContext {
                 content: include_str!("html_artifacts.md").into(),
             });
         }
+        sections.push(SystemContextSection {
+            id: "chat-images".into(),
+            title: None,
+            content: "When delegating visual work to a vision-capable built-in subagent, forward relevant originals from the latest user message containing images via `image_indices` on `task` or `session_message` (e.g. `[1]` for the first image).\n\nShow workspace images inline beside the relevant explanation using `![description](relative/path.png)` rather than plain links.".into(),
+        });
         // Keep the catalog on demand so ordinary turns only pay for discovery.
         sections.push(SystemContextSection {
             id: "json-render".into(),

@@ -322,7 +322,7 @@ pub(crate) async fn append_child_subtask_prompt(
     state: &AppState,
     child_id: &str,
     generation: MessageId,
-    prompt: &str,
+    parts: Vec<PromptPart>,
     agent: String,
     model: Option<UserModel>,
 ) -> Result<MessageWithParts, ApiError> {
@@ -337,9 +337,7 @@ pub(crate) async fn append_child_subtask_prompt(
             system: None,
             tools: None,
             author: None,
-            parts: vec![PromptPart::Text {
-                text: prompt.to_string(),
-            }],
+            parts,
         },
         true,
     ))
@@ -350,7 +348,7 @@ pub(crate) fn spawn_background_subtask_prompt(
     state: AppState,
     child_id: String,
     generation: MessageId,
-    prompt: String,
+    parts: Vec<PromptPart>,
     agent: String,
     model: Option<UserModel>,
     _plugin_generation: Option<crate::workspace_runtime::PluginGenerationLease>,
@@ -362,7 +360,7 @@ pub(crate) fn spawn_background_subtask_prompt(
             &state,
             &child_id,
             generation.clone(),
-            &prompt,
+            parts,
             agent,
             model,
         )

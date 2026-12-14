@@ -142,7 +142,7 @@ pub struct AssistantMessage {
     pub error: Option<Value>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UserModel {
     pub provider_id: String,
@@ -391,7 +391,7 @@ pub struct PromptRequest {
     pub parts: Vec<PromptPart>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum PromptPart {
     Text {

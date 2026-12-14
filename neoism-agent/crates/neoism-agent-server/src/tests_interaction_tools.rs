@@ -446,6 +446,11 @@ async fn todowrite_tool_updates_session_todos_and_event() {
 
 #[tokio::test]
 async fn workflow_permission_asks_are_denied_without_waiting() {
+    check_workflow_permission_asks(false).await;
+    check_workflow_permission_asks(true).await;
+}
+
+async fn check_workflow_permission_asks(existing_chat: bool) {
     let root = std::env::temp_dir().join(format!(
         "neoism-agent-workflow-permission-{}",
         Id::ascending(IdKind::Event)
@@ -466,10 +471,13 @@ async fn workflow_permission_asks_are_denied_without_waiting() {
         .unwrap(),
     )
     .await;
-    session
-        .extra
-        .insert("workflowRunID".to_string(), json!("run-test"));
-    state.inner.store.update_session(&session).await.unwrap();
+    if existing_chat {
+        let id = format!("{}test", crate::workflow::WORKFLOW_WAKE_MESSAGE_PREFIX);
+        assert!(crate::session_run::start_session_run_for_prompt(&state, &session.id, Some(id)).await.is_ok());
+    } else {
+        session.extra.insert("workflowRunID".to_string(), json!("run-test"));
+        state.inner.store.update_session(&session).await.unwrap();
+    }
 
     for permissions in [
         Vec::new(),

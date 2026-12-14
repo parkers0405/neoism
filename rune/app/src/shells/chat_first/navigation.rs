@@ -68,11 +68,13 @@ pub(super) fn new_terminal_tab(app: &mut App) {
 pub(crate) fn desktop_shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if cfg!(target_os = "ios") || app.settings.is_some() || app.modal.is_some() || app.browser.is_some()
         || app.mobile_pairing.gate || app.mobile_pairing.adding { return false; }
+    if cfg!(target_os = "linux") && crate::keys::clipboard_shortcut(app, event, tx) { return true; }
     let m = event.mods;
-    let alt_move = m.alt && m.shift && !m.cmd && !m.logo;
-    let ctrl_move = m.ctrl && m.alt && !m.shift && !m.cmd && !m.logo;
+    // Rune also sets cmd for physical Ctrl on Linux and Windows. logo distinguishes Super.
+    let alt_move = m.alt && m.shift && !m.logo;
+    let ctrl_move = m.ctrl && m.alt && !m.shift && !m.logo;
     let mac_move = cfg!(target_os = "macos") && m.ctrl && m.shift && m.logo && !m.alt;
-    let switch_tab = m.ctrl && m.shift && !m.alt && !m.cmd && !m.logo;
+    let switch_tab = m.ctrl && m.shift && !m.alt && !m.logo;
     if (alt_move || ctrl_move || mac_move || switch_tab) && matches!(event.key, Key::Left | Key::Right) {
         if app.picker.is_some() || app.project_menu.is_some() || app.project_add.is_some() { return false; }
         let forward = event.key == Key::Right;

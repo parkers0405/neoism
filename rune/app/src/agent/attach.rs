@@ -258,7 +258,7 @@ impl App {
         self.attach.remote_retry.borrow_mut().insert(key.clone(), std::time::Instant::now() + std::time::Duration::from_secs(60));
         self.attach.images.borrow_mut().insert(key, None);
         self.daemon.as_ref()?.agent(&neoism_protocol::agent::AgentClientMessage::GetChatImage {
-            session_id: session.to_owned(), source: source.to_owned(),
+            session_id: session.to_owned(), source: source.to_owned(), accept_base64: true,
         });
         // Requests originate during view construction, after poll. Arrange one
         // poll to arm the deadline even if the host never sends any reply.
@@ -996,7 +996,7 @@ mod tests {
         assert!(app.markdown_images(&markdown).is_empty());
         let sent = requests();
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].1, serde_json::json!({"GetChatImage":{"session_id":session,"source":source}}));
+        assert_eq!(sent[0].1, serde_json::json!({"GetChatImage":{"session_id":session,"source":source,"accept_base64":true}}));
         let bytes = include_bytes!("../../assets/splash/neoism-wordmark.png").to_vec();
         app.apply_agent(neoism_protocol::agent::AgentServerMessage::ChatImage { session_id: session, source: source.into(), bytes });
         let images = app.markdown_images(&markdown);

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 pub fn button(app: &App, height: f32) -> El {
     let p = app.pal;
-    row().key("workspace-phone-share").label("Pair a phone")
-        .help("Pair a phone").w(34.0).h(height).center().radius(6.0).hover(rgb(p.hover))
+    row().key("workspace-phone-share").label("Pair a device")
+        .help("Pair a device").w(34.0).h(height).center().radius(6.0).hover(rgb(p.hover))
         .child(feather::view(app, feather::Icon::QrCode, 15.0, p.accent))
         .on_press(open)
 }
@@ -95,12 +95,12 @@ fn folder_scope(app: &mut App) -> Option<serde_json::Value> {
         app.modal = Some(Modal::notice("Pairing unavailable", "Open a local folder first."));
         return None;
     }
-    Some(serde_json::json!({"file_scope": {"kind": "directory", "path": app.cwd}}))
+    Some(serde_json::json!({"workspace": true, "file_scope": {"kind": "directory", "path": app.cwd}}))
 }
 
 fn open_scoped_with(app: &mut App, local: impl FnOnce() -> Result<(url::Url, String), String>) {
     let Some(body) = folder_scope(app) else { return; };
-    let generating = Modal::notice("Pair a phone", &format!("Generating a one-time code…\n\nRead-only files: {}", app.cwd));
+    let generating = Modal::notice("Pair a phone", &format!("Generating a one-time code…\n\nOpening folder: {}", app.cwd));
     app.device_qr = None;
     app.modal = Some(match local() {
         Ok((endpoint, token)) => {
@@ -116,6 +116,8 @@ pub(crate) struct InviteReply {
     invite: String,
     #[serde(default)]
     file_scope_granted: bool,
+    #[serde(default)]
+    workspace_granted: bool,
 }
 
 pub(super) const QR_TITLE: &str = "Pair this computer";
@@ -129,7 +131,7 @@ fn invite_with_profile(app: &App, invite: String) -> String {
 
 pub(crate) fn ready(app: &mut App, invite: String) -> Modal {
     app.device_qr = Some(invite_with_profile(app, invite));
-    let mut modal = Modal::notice(QR_TITLE, "");
+    let mut modal = Modal::notice(QR_TITLE, "Only share with trusted devices. This code can grant full access to files and terminal commands as your user.");
     modal.buttons.insert(0, super::modal::Button { label: "Copy pairing link".into(), key: "Enter".into(), action: super::modal::Action::CopyDeviceInvite });
     modal
 }
@@ -141,8 +143,8 @@ pub(crate) fn poll(app: &mut App, tx: &mut Tx) -> bool {
         app.device_invite = None;
         if copy || app.modal.as_ref().is_some_and(|m| m.title == "Pair a phone") {
             match result {
-                Ok(reply) if scoped && !reply.file_scope_granted => {
-                    app.modal = Some(Modal::notice("Pairing unavailable", "The host daemon did not grant file access. Update the daemon before sharing files."));
+                Ok(reply) if scoped && !(reply.file_scope_granted && reply.workspace_granted) => {
+                    app.modal = Some(Modal::notice("Pairing unavailable", "The host did not grant full workspace access. Update the host daemon and generate a new invite."));
                 }
                 Ok(reply) if crate::device_pair::parse(&reply.invite).is_ok_and(|i| i.scan_only) => {
                     if copy {
@@ -243,10 +245,11 @@ mod tests {
         app.device_invite = Some(PendingInvite {
             reply: std::sync::Arc::new(std::sync::Mutex::new(Some(Ok(InviteReply {
                 invite: "neoism://device?origin=https://desk.invalid&v=2&code=fixture".into(),
-                file_scope_granted: false,
+                file_scope_granted: true,
+                workspace_granted: true,
             })))),
             copy: true,
-            scoped: false,
+            scoped: true,
         });
         let clipboard = rune::clipboard::memory();
         let mut rt = rune::Runtime::new(app, |a, _| copy_toast(a).unwrap_or_else(el), (400.0, 300.0), rune::Env::default());
@@ -270,8 +273,8 @@ mod tests {
         let url = format!("http://{}/mobile-device/quick-invite", listener.local_addr().unwrap()).parse().unwrap();
         let service = Router::new().route("/mobile-device/quick-invite", post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
             assert_eq!(headers["authorization"], "Bearer local-test");
-            assert_eq!(body, serde_json::json!({"file_scope":{"kind":"directory","path":std::env::temp_dir()}}));
-            Json(serde_json::json!({"invite": INVITE, "file_scope_granted": true}))
+            assert_eq!(body, serde_json::json!({"workspace":true,"file_scope":{"kind":"directory","path":std::env::temp_dir()}}));
+            Json(serde_json::json!({"invite": INVITE, "file_scope_granted": true, "workspace_granted": true}))
         }));
         let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
         let mut app = App::new_surface(String::new(), true);
@@ -332,7 +335,8 @@ mod tests {
         app.device_invite = Some(PendingInvite {
             reply: std::sync::Arc::new(std::sync::Mutex::new(Some(Ok(InviteReply {
                 invite: "neoism://device?origin=https://desk.invalid&v=2&code=fixture".into(),
-                file_scope_granted: false,
+                file_scope_granted: true,
+                workspace_granted: false,
             })))), copy: false, scoped: true,
         });
         assert!(poll(&mut app, &mut Tx::default()));

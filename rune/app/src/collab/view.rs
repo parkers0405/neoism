@@ -37,7 +37,7 @@ fn rainbow(t: f32) -> Color {
 fn ringed(app: &App, name: &str, size: f32) -> El {
     let pad = app.ty.scale().max(1.0);
     el().w(size + 2.0 * pad).h(size + 2.0 * pad).radius(size / 2.0 + pad).fill(rgb(app.pal.bg)).center()
-        .child(app.orbs.view(name, size))
+        .child(app.profile_orb(Some(name), size))
 }
 
 fn tooltip_text(peer: &PresenceAvatarPeer) -> String {
@@ -203,7 +203,7 @@ pub fn decorate(app: &App, mut visual: El, mark: &Mark, g: &RowGeometry) -> El {
     let size = (g.font * 0.58).max(8.0);
     let tall = size + 4.0;
     let flag = row().key(format!("peer-flag:{}", mark.name)).h(tall).gap(2.0).center_y()
-        .child(app.orbs.view(&mark.name, tall))
+        .child(app.profile_orb(Some(&mark.name), tall))
         .child(row().h(tall).px(4.0).center_y().radius(3.0).fill(color.alpha(0.9))
             .child(text(mark.name.clone()).font(rune::TextStyle::new(size, app.ty.weight).mono()).color(rgb(app.pal.bg))))
         .absolute(x, if g.top { 0.0 } else { y - tall });

@@ -326,6 +326,9 @@ pub(crate) async fn start_task_tool(
         }
     }
     if crate::external_agent::is_external_agent(&agent_name) {
+        if !crate::session_messaging::image_indices(&input)?.is_empty() {
+            return Err("Image forwarding requires a built-in subagent such as general".into());
+        }
         if !crate::caller::native_execution_allowed(
             &crate::caller::session_execution_policy(state.services(), &parent),
         ) {
@@ -359,6 +362,8 @@ pub(crate) async fn start_task_tool(
     if input.get("external_options").is_some() {
         return Err("external_options requires an external subagent_type".into());
     }
+    let indices = crate::session_messaging::image_indices(&input)?;
+    let parts = crate::session_messaging::child_parts(state, session_id.as_str(), prompt, indices).await?;
     let agents = plugins::agent_catalog(&snapshot, &parent.directory)
         .map_err(|error| error.to_string())?;
     let agent = agents.get(&agent_name).ok_or_else(|| {
@@ -433,7 +438,7 @@ pub(crate) async fn start_task_tool(
             let queue_len = crate::tool_runtime::steer_child_task_prompt(
                 state,
                 &child_session_id,
-                &prompt,
+                parts,
                 &agent.name,
                 child_model,
             )
@@ -492,7 +497,7 @@ pub(crate) async fn start_task_tool(
             state.clone(),
             child_session_id.clone(),
             generation,
-            prompt,
+            parts,
             agent.name.clone(),
             child_model,
             Some(snapshot.clone()),
@@ -529,7 +534,7 @@ pub(crate) async fn start_task_tool(
         state,
         &child_session_id,
         Id::ascending(IdKind::Message),
-        &prompt,
+        parts,
         agent.name.clone(),
         child_model,
         cancel,

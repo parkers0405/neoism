@@ -6,6 +6,30 @@ use crate::panes::{Axis, Direction};
 use crate::tabs::TabKind;
 use rune::{Key, KeyEvent, Tx};
 
+pub(crate) fn clipboard_shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    let m = event.mods;
+    if m.logo && !m.ctrl && !m.alt && !m.shift {
+        let letter = match &event.key {
+            Key::Text(t) if t.len() == 1 => t.chars().next(),
+            Key::Command(c) => Some(*c),
+            _ => None,
+        };
+        match letter {
+            Some('v' | 'V') => { app.paste_chord(tx); return true; }
+            Some('c' | 'C') => return app.copy_chord(tx) || !cfg!(target_os = "macos"),
+            _ => {}
+        }
+    }
+    // Hyprland can consume Super+C/V and forward Ctrl+Insert / Shift+Insert instead.
+    match (&event.key, m.ctrl, m.shift, m.alt || m.logo) {
+        (Key::Insert, true, false, false) => { app.copy_chord(tx); }
+        (Key::Insert, false, true, false) => app.paste_chord(tx),
+        (Key::Delete, false, true, false) if app.focused_field_mut().is_some() => app.cut_chord(tx),
+        _ => return false,
+    }
+    true
+}
+
 pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     // The image preview is modal over everything.
     if app.image_preview_key(event) { return true; }
@@ -109,24 +133,8 @@ pub fn shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if app.capture_binding(event, tx) { return true; }
-    // Super+V / Super+C, as the desktop binds them (fields keep their own Ctrl chords).
+    if clipboard_shortcut(app, event, tx) { return true; }
     let m = event.mods;
-    if m.logo && !m.ctrl && !m.alt && !m.shift {
-        let letter = match &event.key { Key::Text(t) => t.to_lowercase(), Key::Command(c) => c.to_ascii_lowercase().to_string(), _ => String::new() };
-        match letter.as_str() {
-            "v" => { app.paste_chord(tx); return true; }
-            "c" => { if app.copy_chord(tx) || !cfg!(target_os = "macos") { return true; } }
-            _ => {}
-        }
-    }
-    // Ctrl+Insert / Shift+Insert / Shift+Delete: the terminal-style chords, and what a Hyprland
-    // Super+C / Super+V bind sends as `send_shortcut` (the compositor keeps the Super itself).
-    match (&event.key, m.ctrl, m.shift, m.alt || m.logo) {
-        (Key::Insert, true, false, false) => { app.copy_chord(tx); return true; }
-        (Key::Insert, false, true, false) => { app.paste_chord(tx); return true; }
-        (Key::Delete, false, true, false) if app.focused_field_mut().is_some() => { app.cut_chord(tx); return true; }
-        _ => {}
-    }
     // An open menu owns its navigation keys before anything else.
     if app.menu.is_some() && app.menu_key(event) { return true; }
     if app.bound_shortcut(event, tx) { return true; }
@@ -681,6 +689,29 @@ mod tests {
         let alias = KeyEvent { key: Key::Up, mods: Mods { logo: true, ctrl: true, cmd: true, ..Default::default() } };
         assert!(shortcut(&mut app, &alias, &mut Tx::default()));
         assert_eq!(app.focus, Focus::Buffers(app.active));
+    }
+
+    #[test]
+    fn chat_first_linux_shortcuts() {
+        let mut app = App::new();
+        app.chat_first = true;
+        let home = app.active_tab().id;
+        app.open_file("shortcut.rs", None);
+        let editor = app.active_tab().id;
+        for (key, expected) in [(Key::Left, home), (Key::Right, editor)] {
+            let mods = Mods { ctrl: true, cmd: true, shift: true, ..Default::default() };
+            assert!(super::shortcut(&mut app, &KeyEvent { key, mods }, &mut Tx::default()));
+            assert_eq!(app.active_tab().id, expected);
+        }
+        app.selection.copy.selected = Some("selected".into());
+        for (key, mods) in [
+            (Key::Text("c".into()), Mods { logo: true, ..Default::default() }),
+            (Key::Insert, Mods { ctrl: true, cmd: true, ..Default::default() }),
+        ] {
+            app.clipboard = None;
+            assert!(super::clipboard_shortcut(&mut app, &KeyEvent { key, mods }, &mut Tx::default()));
+            assert_eq!(app.clipboard.as_deref(), Some("selected"));
+        }
     }
 
     #[test]

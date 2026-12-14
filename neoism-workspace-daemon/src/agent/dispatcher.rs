@@ -590,8 +590,8 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
         AgentClientMessage::Ping => {
             let _ = inner.tx.send(AgentServerMessage::Pong);
         }
-        AgentClientMessage::GetChatImage { session_id, source } => {
-            tokio::spawn(super::chat_image::handle(inner, session_id, source));
+        AgentClientMessage::GetChatImage { session_id, source, accept_base64 } => {
+            tokio::spawn(super::chat_image::handle(inner, session_id, source, accept_base64));
         }
     }
 }

@@ -189,7 +189,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
                     .fill(rgb(p.bg)).border(1.0, rgb(p.border)).shadow(8.0, 28.0, rune::Color::BLACK.alpha(0.4))
                     .on_press(|_: &mut App| {})
                     .child(crate::settings::mobile_view(app, app.window[0] - width).grow(1.0).shrink()))
-                .children(crate::settings::view::chrome_dropdown(app))
+                .children(crate::settings::view::chrome_dropdown(app, width))
                 .child_if(app.composer.picker.is_some(), || crate::agent::slash::picker_card(app, [top, right, bottom, left]))
         })
         .child_if(app.modal.is_some(), || crate::ui::modal::view(app))

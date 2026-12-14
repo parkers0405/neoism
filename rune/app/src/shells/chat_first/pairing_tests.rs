@@ -10,9 +10,10 @@ use crate::app::Sidebar;
 fn desktop_launches_locally_and_switching_systems_keeps_history_visible() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mobile-devices.json");
-    let remote = Device { name: "Studio".into(), endpoint: "wss://studio.invalid/session".into(), token: "fixture".into(), profile: None };
+    let remote = Device { name: "Studio".into(), endpoint: "wss://studio.invalid/session".into(), token: "fixture".into(), profile: None, workspace_root: None };
     save_devices_at(std::slice::from_ref(&remote), &path).unwrap();
     let mut app = App::new_surface("/local".into(), true);
+    app.chat_chrome.workspace_tabs = false;
     app.mobile_pairing.local_name = Some("This computer".into());
     restore_devices_at(&mut app, &path);
     assert_eq!(app.workspaces.len(), 1, "a saved desktop must not reopen on launch");
@@ -32,7 +33,24 @@ fn desktop_launches_locally_and_switching_systems_keeps_history_visible() {
         assert!(app.server.link.current.is_none());
         assert_eq!(app.sidebar, Some(Sidebar::Conversations));
         assert!(!app.mobile_pairing.devices);
+        assert_eq!(app.workspaces.len(), 2);
     }
+
+    app.chat_chrome.workspace_tabs = true;
+    app.mobile_pairing.devices = true;
+    select_device(&mut app, remote.clone());
+    app.tabs[0].draft.replace_text("first draft");
+    app.mobile_pairing.devices = true;
+    select_device(&mut app, remote);
+    assert_eq!((app.workspaces.len(), app.workspace_active), (4, 3));
+    assert_ne!(app.workspaces[2].id, app.workspaces[3].id);
+    assert!(app.active_tab().draft.text.is_empty());
+    app.mobile_pairing.devices = true;
+    select_local_device(&mut app);
+    assert_eq!((app.workspaces.len(), app.workspace_active), (5, 4));
+    assert!(app.server.link.current.is_none());
+    app.select_workspace(2);
+    assert_eq!(app.active_tab().draft.text, "first draft");
 }
 
 #[test]
@@ -40,7 +58,7 @@ fn forget_system_cancels_safely_and_drops_only_the_confirmed_saved_connection() 
     let mut app = App::new_surface(String::new(), true);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("mobile-devices.json");
-    let device = |host: &str| Device { name: "Studio".into(), endpoint: format!("wss://{host}.invalid/session"), token: host.into(), profile: None };
+    let device = |host: &str| Device { name: "Studio".into(), endpoint: format!("wss://{host}.invalid/session"), token: host.into(), profile: None, workspace_root: None };
     let first = device("one");
     let other = device("two");
     app.mobile_pairing.saved = vec![first.clone(), other.clone()];
@@ -71,13 +89,36 @@ fn scan_pinned_v2_immediately_starts_a_claim_and_retains_the_ca_for_reconnect() 
     let qr = crate::device_pair::with_profile(&base, &profile).unwrap();
     let invite = crate::device_pair::parse(&qr).unwrap();
     let ca = invite.ca.as_deref().unwrap();
-    assert_eq!(claim_body(&invite, "stale password"), serde_json::json!({"code":"fixture", "device_label":"Neoism Mobile"}));
+    assert_eq!(claim_body(&invite, "stale password", false), serde_json::json!({"code":"fixture", "device_label":"Neoism Mobile"}));
+    assert_eq!(claim_body(&invite, "", true), serde_json::json!({"code":"fixture", "device_label":"Neoism Desktop", "workspace":true}));
     accept_scanned_invite(&mut app, &qr);
     let pending = app.mobile_pairing.claim.as_ref().unwrap();
     assert_eq!(pending.endpoint, format!("wss://127.0.0.1:1/mobile-device/session#{ca}"));
     assert_eq!(pending.profile.as_ref(), Some(&profile));
     assert!(app.mobile_pairing.saved.is_empty());
     assert!(app.mobile_pairing.password.text.is_empty());
+}
+
+#[test]
+fn desktop_workspace_replaces_the_scoped_entry_and_reopens_the_granted_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("mobile-devices.json");
+    let mut saved: Vec<Device> = serde_json::from_str(r#"[
+        {"name":"Studio","endpoint":"wss://desk.invalid/mobile-device/session#pin","token":"old"}
+    ]"#).unwrap();
+    let full = Device { name: "Studio".into(), endpoint: "wss://desk.invalid/mobile-device/workspace#pin".into(),
+        token: "new".into(), profile: None, workspace_root: Some("/host/project".into()) };
+    remember_device_at(&mut saved, full.clone(), &path).unwrap();
+    assert_eq!(saved.len(), 1);
+    let mut app = App::new_surface(String::new(), true);
+    app.mobile_pairing.saved = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    select_device(&mut app, full);
+    assert_eq!(app.cwd, "/host/project");
+    assert!(!app.paired_chat_device());
+    assert!(app.server.link.adopt.is_none());
+    let current = app.server.link.current.as_ref().unwrap();
+    assert!(current.pairing_token.is_none());
+    assert_eq!(current.auth_token.as_deref(), Some("new"));
 }
 
 #[test]
@@ -130,12 +171,12 @@ fn scan_only_starts_claim_immediately_and_never_sends_stale_password() {
     accept_scanned_invite(&mut app, &legacy);
     pair_device(&mut app);
     assert!(app.mobile_pairing.claim.is_none());
-    assert_eq!(claim_body(&crate::device_pair::parse(&legacy).unwrap(), "secret")["password"], "secret");
+    assert_eq!(claim_body(&crate::device_pair::parse(&legacy).unwrap(), "secret", true)["password"], "secret");
     let scan = format!("{legacy}&v=2");
     app.mobile_pairing.password.replace_text("stale");
     accept_scanned_invite(&mut app, &scan);
     assert!(app.mobile_pairing.claim.is_some());
-    assert_eq!(claim_body(&crate::device_pair::parse(&scan).unwrap(), "stale"), serde_json::json!({"code":"sample", "device_label":"Neoism Mobile"}));
+    assert_eq!(claim_body(&crate::device_pair::parse(&scan).unwrap(), "stale", false), serde_json::json!({"code":"sample", "device_label":"Neoism Mobile"}));
 }
 
 #[test]

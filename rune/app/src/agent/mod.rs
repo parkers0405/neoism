@@ -238,6 +238,8 @@ impl Session {
     fn upsert_message(&mut self, mut message: HistoryMessage) {
         if let Some(at) = self.message_position(&message.id) {
             let existing = &self.messages[at];
+            // A workflow notice's bare message event must not blank its text, whichever lands first.
+            if existing.tool == WORKFLOW_NOTICE && message.tool == WORKFLOW_NOTICE && message.text.is_empty() { return; }
             // User text and image parts share their parent ID but arrive independently.
             // An image-only update must not erase the caption (or earlier photos).
             if existing.kind == HistoryMessageKind::User && message.kind == HistoryMessageKind::User {
@@ -875,9 +877,9 @@ impl App {
         match &mut message {
             AgentServerMessage::HistoryChunk { messages, .. }
             | AgentServerMessage::SessionHistoryEdited { messages: Some(messages), .. } => {
-                for message in messages { normalize_peer_message(message); }
+                for message in messages { normalize_peer_message(message); normalize_workflow_notice(message); }
             }
-            AgentServerMessage::MessageUpdated { message, .. } => normalize_peer_message(message),
+            AgentServerMessage::MessageUpdated { message, .. } => { normalize_peer_message(message); normalize_workflow_notice(message); }
             _ => {}
         }
         if self.apply_prompt_event(&message) { return true; }
@@ -977,6 +979,7 @@ impl App {
                 self.sessions.entry(session_id).or_default().todos = Some(todos);
             }
             AgentServerMessage::ChatImage { session_id, source, bytes } => self.apply_chat_image(&session_id, &source, bytes),
+            AgentServerMessage::ChatImageBase64 { .. } => {} // Normalized on the socket thread.
             AgentServerMessage::ThreadForked { session_id, .. } => {
                 self.fork_pending = None;
                 self.refresh_threads();
@@ -1045,6 +1048,9 @@ impl App {
                 if let Some(thread) = self.threads.iter_mut().find(|t| t.session_id == session_id) {
                     if let Some(title) = title { thread.title = title; }
                     if let Some(pinned) = pinned { thread.pinned = pinned; }
+                } else if !self.families.is_child(&session_id) {
+                    // The catalog also sends ThreadUpdated for chats created by another client.
+                    self.refresh_threads();
                 }
             }
             AgentServerMessage::HistoryChunk { session_id, messages, next_cursor } => {
@@ -1322,6 +1328,60 @@ pub(crate) fn peer_message_scene(app: &mut App) {
             message: serde_json::from_value(json!({"id":id,"kind":"User","role":"User",
                 "text":r#"{"message":"Requested sprite checks: 7 passed, 0 failed.","sender_session_id":"ses_child","recipient_session_id":"ses_parent","wake":false}"#})).unwrap() });
     }
+}
+
+/// Workflow notices posted into a chat, as the agent server sends them: user-role messages.
+pub(crate) fn workflow_notice_scene(app: &mut App) {
+    app.load_fixture("fixture-workflow", "Parker fleet", r#"[
+        {"id":"ask","kind":"User","role":"User","text":"Keep an eye on the fleet race check."},
+        {"id":"reply","kind":"Assistant","role":"Assistant","text":"Will do. Its runs report here."}
+    ]"#);
+    for (id, text) in [
+        ("msg_wf_started", r#"Workflow "Parker fleet hourly race check" started (attempt 1)."#),
+        ("msg_wf_done", r#"Workflow "Parker fleet hourly race check" completed (attempt 1). Run chat: `ses_0a1b2c3d4e5f`."#),
+        ("msg_wf_failed", r#"Workflow "Parker fleet hourly race check" failed (attempt 2). Run chat: `ses_9f8e7d6c5b4a`."#),
+    ] {
+        app.apply_agent(AgentServerMessage::MessageUpdated { session_id: "fixture-workflow".into(), parent_message_id: None,
+            message: serde_json::from_value(json!({"id":id,"kind":"User","role":"User","author":WORKFLOW_AUTHOR,"text":text})).unwrap() });
+    }
+}
+
+/// The author the agent server stamps on a workflow's conversation notice (`workflow.rs`).
+const WORKFLOW_AUTHOR: &str = "Neoism Workflow";
+/// A normalized workflow notice is a `System` row with this tool (`timeline::workflow_notice`).
+pub(crate) const WORKFLOW_NOTICE: &str = "workflow_notice";
+
+/// The agent server posts a workflow's start and finish into its target chat as a user
+/// message: `Workflow "<name>" <status> (attempt <n>).`, then ` Run chat: \`<id>\`.` when the
+/// run had its own chat. It is a notice, not a question: no bubble, turn or rail mark. Its
+/// status goes in `status` and the run chat's ID in `detail`. Only that exact shape is taken,
+/// since a prompt's author is a display name its sender picks.
+fn normalize_workflow_notice(message: &mut HistoryMessage) {
+    if message.kind != HistoryMessageKind::User || message.author.as_deref() != Some(WORKFLOW_AUTHOR)
+        || !message.attachments.is_empty() { return; }
+    let text = message.text.trim();
+    // The notice's message event comes before its text part. Kept with its author, the part merges in.
+    if !text.is_empty() && !text.starts_with("Workflow \"") { return; }
+    let (summary, run) = match text.rsplit_once(" Run chat: `") {
+        Some((summary, rest)) => match rest.strip_suffix("`.") {
+            Some(id) if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) => (summary, id),
+            _ => return,
+        },
+        None => (text, ""),
+    };
+    let status = summary.strip_suffix(").").and_then(|head| head.rsplit_once(" (attempt "))
+        .filter(|(_, attempt)| !attempt.is_empty() && attempt.chars().all(|c| c.is_ascii_digit()))
+        .and_then(|(head, _)| head.rsplit_once(' ')).map(|(_, status)| status)
+        .filter(|status| matches!(*status, "started" | "completed" | "failed"));
+    let Some(status) = status.or(text.is_empty().then_some("")) else { return };
+    let (summary, status, run) = (summary.to_owned(), status.to_owned(), run.to_owned());
+    message.kind = HistoryMessageKind::System;
+    message.role = Role::System;
+    message.title = "Workflow".into();
+    message.tool = WORKFLOW_NOTICE.into();
+    message.text = summary;
+    message.status = status;
+    message.detail = run;
 }
 
 fn normalize_peer_message(message: &mut HistoryMessage) {
@@ -1685,6 +1745,58 @@ mod cache_tests {
         assert!(session.messages.iter().all(|m| m.id != id));
         assert!(session.messages.iter().any(|m| m.text == "First"));
         assert_eq!(app.modal.as_ref().unwrap().body, "HTTP 413");
+    }
+
+    #[test]
+    fn workflow_notices_are_system_rows_with_their_run_chat_not_user_bubbles() {
+        let user = |id: &str, author: Option<&str>, text: &str| serde_json::from_value::<HistoryMessage>(
+            json!({"id":id,"role":"User","kind":"User","author":author,"text":text})).unwrap();
+        let mut app = App::new();
+        workflow_notice_scene(&mut app);
+        let session = &app.sessions["fixture-workflow"];
+        let done = session.messages.iter().find(|m| m.id == "msg_wf_done").unwrap();
+        assert_eq!((done.kind, done.tool.as_str(), done.status.as_str()), (HistoryMessageKind::System, WORKFLOW_NOTICE, "completed"));
+        assert_eq!(done.text, r#"Workflow "Parker fleet hourly race check" completed (attempt 1)."#);
+        assert_eq!(done.detail, "ses_0a1b2c3d4e5f");
+        let started = session.messages.iter().find(|m| m.id == "msg_wf_started").unwrap();
+        assert_eq!((started.status.as_str(), started.detail.as_str()), ("started", ""));
+        assert!(tools::visible(done, 2, 0), "the notice shows like a location notice");
+        // No question-rail mark, live turn boundary or undo target.
+        assert_eq!(session.messages.iter().filter(|m| m.kind == HistoryMessageKind::User).count(), 1);
+
+        // Live: the bare message event and its text part merge, in either order.
+        for (first, second) in [("", "Workflow \"W\" failed (attempt 3). Run chat: `ses_x`."), ("Workflow \"W\" failed (attempt 3). Run chat: `ses_x`.", "")] {
+            app.load_fixture("live", "Live", "[]");
+            for text in [first, second] {
+                app.apply_agent(AgentServerMessage::MessageUpdated { session_id: "live".into(), parent_message_id: None,
+                    message: user("msg_live", Some(WORKFLOW_AUTHOR), text) });
+            }
+            let notice = &app.sessions["live"].messages[0];
+            assert_eq!((notice.kind, notice.text.as_str(), notice.status.as_str(), notice.detail.as_str()),
+                (HistoryMessageKind::System, "Workflow \"W\" failed (attempt 3).", "failed", "ses_x"));
+        }
+
+        // A person's message, or a borrowed author on free text, stays a question.
+        app.apply_agent(AgentServerMessage::HistoryChunk { session_id: "live".into(), next_cursor: None, messages: vec![
+            user("plain", None, "Workflow \"W\" completed (attempt 1)."),
+            user("spoof", Some(WORKFLOW_AUTHOR), "hello"),
+            user("bad-id", Some(WORKFLOW_AUTHOR), "Workflow \"W\" completed (attempt 1). Run chat: `a b`."),
+            user("history", Some(WORKFLOW_AUTHOR), "Workflow \"W\" started (attempt 1)."),
+        ] });
+        let kinds: Vec<_> = app.sessions["live"].messages.iter().map(|m| (m.id.as_str(), m.kind)).collect();
+        assert!(kinds.contains(&("plain", HistoryMessageKind::User)));
+        assert!(kinds.contains(&("spoof", HistoryMessageKind::User)));
+        assert!(kinds.contains(&("bad-id", HistoryMessageKind::User)));
+        assert!(kinds.contains(&("history", HistoryMessageKind::System)));
+    }
+
+    #[test]
+    fn opening_a_workflow_run_chat_selects_its_conversation() {
+        let mut app = App::new();
+        workflow_notice_scene(&mut app);
+        let run = app.sessions["fixture-workflow"].messages.iter().find(|m| m.id == "msg_wf_done").unwrap().detail.clone();
+        app.open_conversation(&run);
+        assert_eq!(app.active_tab().kind, TabKind::Agent { session: Some(run) });
     }
 
     #[test]

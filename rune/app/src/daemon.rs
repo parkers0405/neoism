@@ -594,6 +594,15 @@ fn close_socket(socket: &mut Socket, id: u64, workspace: &str) {
 
 /// `{"AgentReply": {"request_id": n, "message": {...}}}` and its siblings.
 fn parse(text: &str) -> Option<Inbound> {
+    // Decode image replies on the socket thread, without building or cloning
+    // a Value tree for every byte sent by older hosts.
+    if text.starts_with("{\"AgentReply\"") && text[..text.floor_char_boundary(128)].contains("\"ChatImage") {
+        #[derive(serde::Deserialize)]
+        enum Envelope { AgentReply { message: AgentServerMessage } }
+        if let Ok(Envelope::AgentReply { message }) = serde_json::from_str(text) {
+            return agent_event(message);
+        }
+    }
     let value: Value = serde_json::from_str(text).ok()?;
     let (tag, body) = value.as_object()?.iter().next()?;
     if std::env::var_os("NEOISM_RUNE_TRACE_DAEMON").is_some() {
@@ -619,10 +628,33 @@ fn parse(text: &str) -> Option<Inbound> {
     }
     if family == "Agent" {
         if let Ok(typed) = serde_json::from_value::<AgentServerMessage>(message.clone()) {
-            return Some(Inbound::Agent(Box::new(typed)));
+            return agent_event(typed);
         }
     }
     Some(Inbound::Reply { family, request_id, message })
+}
+
+fn agent_event(message: AgentServerMessage) -> Option<Inbound> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let message = match message {
+        AgentServerMessage::ChatImageBase64 { session_id, source, data } => {
+            AgentServerMessage::ChatImage { session_id, source, bytes: STANDARD.decode(data).ok()? }
+        }
+        other => other,
+    };
+    Some(Inbound::Agent(Box::new(message)))
+}
+
+#[test]
+fn remote_chat_image_formats() {
+    for message in [
+        json!({"ChatImage":{"session_id":"s","source":"a.png","bytes":[0,255,1]}}),
+        json!({"ChatImageBase64":{"session_id":"s","source":"a.png","data":"AP8B"}}),
+    ] {
+        let text = json!({"AgentReply":{"request_id":1,"message":message}}).to_string();
+        let Some(Inbound::Agent(event)) = parse(&text) else { panic!() };
+        assert_eq!(*event, AgentServerMessage::ChatImage { session_id:"s".into(), source:"a.png".into(), bytes:vec![0,255,1] });
+    }
 }
 
 #[cfg(test)]

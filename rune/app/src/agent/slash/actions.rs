@@ -590,9 +590,20 @@ impl App {
 
     // -- picker choices ------------------------------------------------------------------
 
+    pub(super) fn finish_connection(&mut self) {
+        let Some(picker) = self.composer.picker.as_ref().filter(|p| p.connected()) else { return };
+        if picker.kind == Kind::McpActions { return self.close_prompt_picker(); }
+        let provider = self.composer.connect.take().and_then(|flow| flow.provider);
+        self.composer.connect_from_model = false;
+        self.open_selection(Kind::Model);
+        if let Some(provider) = provider { self.select_model_provider(&provider.id); }
+    }
+
     /// Run the selected row (or row `index`, when clicked).
     pub fn accept_picker_row(&mut self, index: Option<usize>, tx: &mut Tx) {
         let Some(picker) = self.composer.picker.as_mut() else { return };
+        if picker.oauth_wait().is_some() { return; }
+        if picker.connected() { return self.finish_connection(); }
         if let Some(index) = index { picker.selected = index; }
         let kind = picker.kind;
         if kind == Kind::Usage { self.open_usage(); return; }
@@ -919,7 +930,7 @@ impl App {
         if value == ADD_ACCOUNT {
             flow.adding = true;
             flow.connection = None;
-            return self.focus_picker(Picker::new(Kind::ConnectLabel, "Label new account", Vec::new()).placeholder("Account label"));
+            return self.focus_picker(Picker::new(Kind::ConnectLabel, "Add account", Vec::new()).placeholder("Name your account here"));
         }
         let Some(account) = flow.connections.iter().find(|c| c.connection_id == value).cloned() else { return };
         flow.connection = Some(account.clone());
@@ -931,6 +942,15 @@ impl App {
         if !account.is_default { rows.push(Row::new("Make default", account.label.clone(), "default", "default")); }
         rows.push(Row::new("Disconnect", account.label.clone(), "remove", "disconnect"));
         self.focus_picker(Picker::new(Kind::ConnectAccountActions, "Account actions", rows));
+    }
+
+    pub(super) fn make_default_account(&mut self, id: &str) {
+        if self.paired_chat_device() { return; }
+        let Some(flow) = self.composer.connect.as_mut().filter(|f| !f.waiting) else { return };
+        let Some(account) = flow.connections.iter().find(|c| c.connection_id == id && !c.is_default) else { return };
+        flow.connection = Some(account.clone());
+        flow.adding = false;
+        self.run_account_action("default");
     }
 
     fn run_account_action(&mut self, action: &str) {
@@ -1059,7 +1079,7 @@ impl App {
                 let authenticating = flow.method.is_some();
                 let rows = vec![Row::new("Done", "", "", DONE)];
                 self.focus_picker(Picker::new(Kind::Connect, "Provider connection", rows));
-                let (body, status) = if authenticating { (format!("{name} connected. Open /model to pick a model."), "Connected") } else { (format!("{name} account updated."), "Updated") };
+                let (body, status) = if authenticating { (format!("{name} connected."), "Connected") } else { (format!("{name} account updated."), "Updated") };
                 self.connect_activity(body.clone(), status, false);
                 self.notice(status, body);
                 let request_id = self.composer.request_id("models");
@@ -1191,7 +1211,7 @@ impl App {
                 self.begin_mcp_oauth_check(name);
                 open_in_browser(url);
                 if let Some(picker) = self.composer.picker.as_mut() {
-                    picker.activity = Some(Activity { body: format!("Authorize {name} in your browser."), status: "Waiting for authorization".into(), busy: true, show_input: false, url: Some(url.clone()) });
+                    picker.activity = Some(Activity { body: String::new(), status: "Waiting for browser approval".into(), busy: true, show_input: false, url: Some(url.clone()) });
                 }
                 true
             }
@@ -1215,13 +1235,7 @@ impl App {
                 flow.methods = methods;
                 flow.waiting = false;
                 if let Some(picker) = self.composer.picker.as_mut().filter(|p| p.kind == Kind::Connect) {
-                    let mut rows = catalog::connect_providers(&flow.providers);
-                    for row in &mut rows {
-                        if let Some(methods) = flow.methods.get(&row.value) {
-                            row.description = methods.iter().map(|m| if m.api { "API key" } else { m.label.as_str() }).collect::<Vec<_>>().join(" · ");
-                        }
-                    }
-                    picker.replace(rows);
+                    picker.replace(catalog::connect_providers(&flow.providers));
                 }
                 true
             }
@@ -1269,9 +1283,8 @@ impl App {
                 if *auto {
                     // The daemon waits for the browser redirect; Neoism connects on its own.
                     self.agent_send(Client::ConnectOauthCallback { provider_id: provider.id, method_index: method.index, code: None, attempt_id: attempt_id.clone() });
-                    let body = if instructions.trim().is_empty() { "Finish signing in in your browser. Neoism connects automatically.".to_owned() } else { instructions.clone() };
                     if let Some(picker) = self.composer.picker.as_mut() {
-                        picker.activity = Some(Activity { body, status: "Waiting for authorization".into(), busy: true, show_input: false, url: Some(url.clone()) });
+                        picker.activity = Some(Activity { body: instructions.trim().into(), status: "Waiting for browser sign-in".into(), busy: true, show_input: false, url: Some(url.clone()) });
                     }
                 } else {
                     self.open_secret_entry(false);

@@ -1,5 +1,5 @@
-//! The conversations panel's project filter. A rounded popover anchored 6 pt under the
-//! panel's filter button, 300 pt wide: a "Search projects…" field over an accent rule, then
+//! The project filter. A rounded popover anchored 6 pt from the trigger,
+//! 300 pt wide: a "Search projects…" field over an accent rule, then
 //! up to six 46 pt rows, each a name over its path. Rows (`conversation_project_rows`): the `~` dashboard, the current
 //! root, the window's other workspace roots and every project that has chats (most recent
 //! first), then "Add workspace…" on the dashboard. The current one carries a check badge; the
@@ -209,14 +209,28 @@ pub fn view(app: &App) -> El {
     let s = app.ty.scale();
     let pad = PADDING * s;
     let rows = menu.visible();
-    let visible = rows.len().clamp(1, MAX_ROWS);
     let margin = 8.0 * s;
     let w = (WIDTH * s).min((app.window[0] - 2.0 * margin).max(0.0));
     let row_h = ROW_H * s;
     let add_new = app.chat_first && !app.paired_chat_device();
-    let h = 2.0 + INPUT_H * s + SEPARATOR * s + 2.0 * pad + row_h * (visible as f32 + if add_new { 1.0 } else { 0.0 });
+    let fixed = 2.0 + INPUT_H * s + SEPARATOR * s + 2.0 * pad + if add_new { row_h } else { 0.0 };
+    let gap = 6.0 * s;
+    let below = anchor[1] + anchor[3] + gap;
+    let above = anchor[1] - gap;
+    let room_below = app.window[1] - margin - below;
+    let room_above = above - margin;
+    // Choose before filtering so typing doesn't move the search field across the button.
+    let full_h = fixed + menu.rows.len().clamp(1, MAX_ROWS) as f32 * row_h;
+    let flip = room_below < full_h && room_above > room_below;
+    let room = if flip { room_above } else { room_below };
+    // Chat-first uses a native scroll viewport; the workspace pages by MAX_ROWS.
+    let capacity = if app.chat_first { ((room - fixed) / row_h).floor().max(1.0) as usize } else { MAX_ROWS };
+    let visible = rows.len().clamp(1, MAX_ROWS.min(capacity));
+    let h = fixed + visible as f32 * row_h;
     let x = anchor[0].clamp(margin, (app.window[0] - margin - w).max(margin));
-    let y = (anchor[1] + anchor[3] + 6.0 * s).clamp(margin, (app.window[1] - margin - h).max(margin));
+    let max_y = (app.window[1] - margin - h).max(margin);
+    let y = if flip { above - h } else { below };
+    let y = y.clamp(margin, max_y);
     let body_w = w - 2.0 - 2.0 * pad;
     // The window's own background, set off by its border and shadow.
     let panel = rgb(p.bg);

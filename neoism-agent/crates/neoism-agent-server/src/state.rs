@@ -5641,6 +5641,20 @@ impl SessionStore {
         row.map(|row| decode_json(row.get_str("message_json")?)).transpose()
     }
 
+    pub(crate) async fn latest_image_message(&self, session_id: &str) -> anyhow::Result<Option<MessageWithParts>> {
+        let row = self.db.fetch_optional(
+            "SELECT message_json FROM messages WHERE session_id = ?
+             AND json_extract(message_json, '$.info.role') = 'user'
+             AND id NOT GLOB 'msg_peer_*'
+             AND EXISTS (SELECT 1 FROM json_each(message_json, '$.parts') p
+                         WHERE json_extract(p.value, '$.type') = 'file'
+                         AND json_extract(p.value, '$.mime') GLOB 'image/*')
+             ORDER BY position DESC LIMIT 1",
+            vec![text(session_id)],
+        ).await?;
+        row.map(|row| decode_json(row.get_str("message_json")?)).transpose()
+    }
+
     pub(crate) async fn list_messages(
         &self,
         session_id: &str,

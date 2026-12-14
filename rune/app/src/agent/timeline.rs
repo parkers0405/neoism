@@ -764,6 +764,30 @@ fn compaction_divider(app: &App, message: &HistoryMessage, label: &str) -> El {
         .child(el().grow(1.0).h(1.0).fill(rgb(app.pal.border)))
 }
 
+/// A workflow's start or finish in the chat it reports to (`normalize_workflow_notice`): a quiet
+/// notice like the others, a failure in red, and the run's own chat a press away.
+fn workflow_notice(app: &App, message: &HistoryMessage) -> El {
+    let p = app.pal;
+    let s = app.ty.scale();
+    let key = format!("msg:{}", message.id);
+    if message.text.is_empty() { return el().key(key).w_full().h(0.0); }
+    let ink = if message.status == "failed" { p.red } else { p.muted };
+    let mut notice = col().key(key).w_full().pt(16.0)
+        .child(text(message.text.clone()).font(app.ty.small()).color(rgb(ink)).w_full().wrap()
+            .selectable(true).selection_color(selection_color(app)));
+    if !message.detail.is_empty() {
+        let run = message.detail.clone();
+        // Under the line, inset like a reply's actions, so a narrow column keeps the text whole.
+        notice = notice.child(row().key(format!("workflow-run-chat:{}", message.id)).mt(2.0 * s).ml(-7.0 * s)
+            .h(24.0 * s).px(7.0 * s).gap(5.0 * s).radius(6.0 * s).center_y()
+            .hover(rgb(p.fg).alpha(0.08)).cursor(rune::Cursor::Pointer)
+            .child(text("Open run chat").font(app.ty.sans(12.0, 500.0)).color(rgb(p.muted)))
+            .child(text("\u{f054}").font(app.ty.icon_sized(10.0)).color(rgb(p.muted)))
+            .on_press(move |a: &mut App| a.open_conversation(&run)));
+    }
+    notice
+}
+
 /// A thought: its title over its text. `newest_only` draws just the part being written
 /// (a folded turn's current thought, `focus.rs`).
 fn reasoning_row(app: &App, message: &HistoryMessage, streaming: bool, newest_only: bool) -> El {
@@ -848,6 +872,7 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
                 .child(label)
                 .child(el().grow(1.0).h(1.0).fill(rgb(p.border)))
         },
+        HistoryMessageKind::System if message.tool == super::WORKFLOW_NOTICE => workflow_notice(app, message),
         // Bound notices to six source lines before layout: `max_lines`
         // alone leaves a many-paragraph text its full height, which breaks narrow transcripts.
         HistoryMessageKind::System => text(message.text.lines().take(6).collect::<Vec<_>>().join("\n")).key(key)

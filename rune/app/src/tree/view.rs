@@ -103,8 +103,8 @@ pub(crate) fn view_with_header(app: &App, header: Option<El>) -> El {
     }
     if rows.is_empty() {
         let status = if app.paired_chat_device() && notes { "Notes are not available on paired connections." }
-            else if app.paired_chat_device() && tree.paired_root.is_none() { "Waiting for host files. If unavailable, update the host daemon and reconnect; no new pairing is needed." }
             else if let Some(error) = &tree.listing_error { error }
+            else if app.paired_chat_device() && !tree.loaded() { "Loading files..." }
             else if !tree.loaded() { if notes { "Waiting for notes..." } else { "Waiting for the workspace files..." } }
             else if searching { if notes { "No matching notes" } else { "No matching files" } }
             else { "This folder is empty" };
@@ -130,6 +130,8 @@ pub(crate) fn view_with_header(app: &App, header: Option<El>) -> El {
             }
             header
         }))
+        .child_opt((!cfg!(target_os = "ios") && app.paired_chat_device() && !notes).then(||
+            text("Read-only. Pair again with a new QR code for full access.").font(app.ty.chat_sized(12.0)).color(rgb(p.dim)).wrap().ml(16.0 * s).mr(8.0 * s)))
         .child_opt(tree.paired_root.as_ref().map(|root| text(root.clone()).key("paired-files-root")
             .font(app.ty.chat_sized(12.0)).color(rgb(p.dim)).truncate().ml(16.0 * s).mr(8.0 * s)))
         .child_opt(chat_shell.then(|| row().w_full().h(48.0).pl(16.0 * s).pr(10.0 * s).center_y().gap(2.0 * s)

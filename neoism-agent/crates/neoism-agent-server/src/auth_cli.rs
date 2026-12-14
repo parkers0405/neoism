@@ -548,7 +548,7 @@ fn prompt_secret(prompt: &str) -> Result<String, String> {
     }
 }
 
-fn open_browser(
+pub(crate) fn open_browser(
     services: &neoism_agent_service_api::AgentServices,
     url: &str,
 ) -> Result<(), String> {

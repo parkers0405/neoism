@@ -1262,7 +1262,7 @@ pub(crate) async fn session_is_running(state: &AppState, session_id: &str) -> bo
 pub(crate) async fn steer_child_task_prompt(
     state: &AppState,
     child_session_id: &str,
-    prompt: &str,
+    parts: Vec<PromptPart>,
     agent: &str,
     model: Option<UserModel>,
 ) -> Result<usize, String> {
@@ -1275,9 +1275,7 @@ pub(crate) async fn steer_child_task_prompt(
         system: None,
         tools: None,
         author: None,
-        parts: vec![PromptPart::Text {
-            text: prompt.to_string(),
-        }],
+        parts,
     };
     // Persist the exact drain generation before the queue row can run.
     crate::session_actions::mark_subtask_notify_on_idle(
@@ -1486,7 +1484,7 @@ pub(crate) async fn run_child_task_prompt_with_cancel(
     state: &AppState,
     child_id: &str,
     generation: MessageId,
-    prompt: &str,
+    parts: Vec<PromptPart>,
     agent: String,
     model: Option<UserModel>,
     cancel: Option<Arc<AtomicBool>>,
@@ -1502,7 +1500,7 @@ pub(crate) async fn run_child_task_prompt_with_cancel(
         })
     });
     let result =
-        append_child_subtask_prompt(state, child_id, generation, prompt, agent, model)
+        append_child_subtask_prompt(state, child_id, generation, parts, agent, model)
             .await;
     if let Some(task) = abort_task {
         task.abort();
@@ -1612,9 +1610,15 @@ pub(crate) fn execute_tool_call_scoped<'a>(
             .get_session(session_id.as_str())
             .await
             .map_err(|error| error.to_string())?;
+        // Existing-chat workflows own only this turn. Never stamp the shared session
+        // with workflowRunID, which would also restrict later interactive turns.
         let unattended = session
             .as_ref()
-            .is_some_and(|session| session.extra.contains_key("workflowRunID"));
+            .is_some_and(|session| session.extra.contains_key("workflowRunID"))
+            || matches!(
+                state.inner.session_coordinator.queue_identity(session_id.as_str()).await.0,
+                Some((_, Some(id))) if id.starts_with(crate::workflow::WORKFLOW_WAKE_MESSAGE_PREFIX)
+            );
         if let Some(owner) = &scope.background_owner {
             if !scope.child {
                 return Err("background composition no longer owns this session/directory".into());

@@ -23,7 +23,8 @@ pub fn visible(message: &HistoryMessage, index: usize, live_from: usize) -> bool
     if live_subagent(message) { return true; }
     match message.kind {
         HistoryMessageKind::Compaction | HistoryMessageKind::User | HistoryMessageKind::Assistant => true,
-        HistoryMessageKind::System => tool == "location_notice" || message.title == "Goal Started",
+        HistoryMessageKind::System => tool == "location_notice" || message.title == "Goal Started"
+            || (tool == crate::agent::WORKFLOW_NOTICE && !message.text.is_empty()),
         HistoryMessageKind::Reasoning | HistoryMessageKind::Tool | HistoryMessageKind::Subtask => index >= live_from,
     }
 }

@@ -85,11 +85,16 @@ pub fn view(app: &App, id: &str, message: &str, attachments: &[neoism_protocol::
             .child(tail(s, blue).pin(None, None, Some(-3.0 * s), Some(-5.0 * s)))
             .child(body));
     }
-    let (seed, gold) = app.chat_orb_identity(author);
-    let orb = ORB * s;
+    let orb = (ORB * s).min(lane * 0.7);
+    let name = author.map(str::trim).filter(|name| !name.is_empty()).unwrap_or("Unknown user");
+    let tip = row().px(8.0 * s).h(22.0 * s).center_y().radius(6.0 * s)
+        .fill(app.surface(app.pal.bg)).border(1.0, crate::ui::theme::rgb(app.pal.border))
+        .child(text(name.to_owned()).font(app.ty.sized(12.0)).color(crate::ui::theme::rgb(app.pal.fg))
+            .max_w((width - 16.0 * s).max(1.0)).max_lines(1))
+        .pin(None, Some(orb + 5.0 * s), Some(0.0), None).raise().inert().group_opacity(0.0, 1.0);
     row().w_full().justify_end().items_end().pb(TAIL_H * s)
         .child(content)
-        .child(row().w(lane).justify_end().child(app.orbs.view_with_palette(seed, orb.min(lane * 0.7), gold)))
+        .child(row().w(lane).justify_end().child(app.profile_orb(author, orb).label(name.to_owned()).hover_group().child(tip)))
 }
 
 /// A sent reply's quote and its own text: the leading `> ` lines, then the rest.

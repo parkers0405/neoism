@@ -1,6 +1,6 @@
 //! Presence orbs (`shared/src/editor/crdt/presence_avatar.rs`): a person's profile picture is a
 //! round pixel-plasma grid seeded from their display name, so the same person wears the same orb
-//! everywhere, with an optional local palette override. Cell geometry is fixed per orb; only colours flow. An orb is one picture
+//! everywhere, with an optional palette override. Only the lighting changes over time. An orb is one picture
 //! (`rune::Pixels`) that `tick` repaints in place, so no view re-runs and it is a single
 //! element: a hundred-odd live-coloured cells per orb made user rows most of a transcript's
 //! elements, built and diffed again on every commit.
@@ -74,14 +74,19 @@ impl Profile {
         }).collect()
     }
 
-    /// The cell's sRGB colour at time `t`.
-    fn color(&self, nx: f32, ny: f32, t: f32) -> [f32; 3] {
+    fn wave(&self, nx: f32, ny: f32, t: f32) -> f32 {
         let dist = nx.hypot(ny);
-        let mut p = (nx * self.f[0] + t * self.s[0] + self.p[0]).sin()
+        let p = (nx * self.f[0] + t * self.s[0] + self.p[0]).sin()
             + (ny * self.f[1] - t * self.s[1] + self.p[1]).sin()
             + ((nx + ny) * self.f[2] + t * self.s[2]).sin()
             + (dist * self.f[3] - t * self.s[3]).sin();
-        p = (p + 4.0) / 8.0;
+        (p + 4.0) / 8.0
+    }
+
+    // Anchor each cell to the same frame on every device, regardless of app uptime.
+    fn color(&self, nx: f32, ny: f32) -> [f32; 3] {
+        let p = self.wave(nx, ny, 0.0);
+        let dist = nx.hypot(ny);
         let rim = 1.0 - ((dist - 0.62) / 0.38).max(0.0) * 0.55;
         if self.gold {
             // Obsidian shadows, antique bronze, molten gold, and champagne highlights.
@@ -118,14 +123,16 @@ const TEXELS: f32 = 2.0;
 struct Orb {
     profile: Profile,
     side: u32,
-    cells: Vec<([usize; 4], f32, f32)>,
+    cells: Vec<([usize; 4], f32, f32, [f32; 3])>,
     pixels: Pixels,
 }
 
 impl Orb {
     fn new(profile: Profile, side: u32, t: f32) -> Orb {
         let edge = |k: u32| ((k as f32 * side as f32 / profile.grid as f32).round() as usize).min(side as usize);
-        let cells = profile.cells().into_iter().map(|(i, j, nx, ny)| ([edge(i), edge(j), edge(i + 1), edge(j + 1)], nx, ny)).collect();
+        let cells = profile.cells().into_iter().map(|(i, j, nx, ny)| {
+            ([edge(i), edge(j), edge(i + 1), edge(j + 1)], nx, ny, profile.color(nx, ny))
+        }).collect();
         let orb = Orb { profile, side, cells, pixels: Pixels::new() };
         orb.paint(t);
         orb
@@ -138,8 +145,9 @@ impl Orb {
     fn picture(&self, t: f32) -> Vec<u8> {
         let side = self.side as usize;
         let mut rgba = vec![0u8; side * side * 4];
-        for ([x0, y0, x1, y1], nx, ny) in &self.cells {
-            let [r, g, b] = self.profile.color(*nx, *ny, t).map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+        for ([x0, y0, x1, y1], nx, ny, color) in &self.cells {
+            let light = 0.75 + 0.25 * self.profile.wave(*nx, *ny, t);
+            let [r, g, b] = color.map(|c| (c * light * 255.0).round() as u8);
             for y in *y0..*y1 {
                 for texel in rgba[(y * side + x0) * 4..(y * side + x1) * 4].chunks_exact_mut(4) { texel.copy_from_slice(&[r, g, b, 255]); }
             }
@@ -184,11 +192,6 @@ impl Orbs {
         orb
     }
 
-    /// The orb for `seed`, `size` points square.
-    pub fn view(&self, seed: &str, size: f32) -> El {
-        self.view_with_palette(seed, size, self.uses_gold(seed))
-    }
-
     pub(crate) fn view_with_palette(&self, seed: &str, size: f32, gold: bool) -> El {
         let orb = self.orb(seed, (size * TEXELS).round().max(1.0) as u32, gold);
         el().w(size).h(size).pixels(&orb.pixels)
@@ -208,6 +211,11 @@ impl Orbs {
 }
 
 impl crate::app::App {
+    pub(crate) fn profile_orb(&self, author: Option<&str>, size: f32) -> El {
+        let (seed, gold) = self.chat_orb_identity(author);
+        self.orbs.view_with_palette(seed, size, gold)
+    }
+
     pub(crate) fn chat_author(&self) -> &str {
         self.paired_chat_profile().map_or(self.local_name.as_str(), |profile| profile.author.as_str())
     }
@@ -260,11 +268,31 @@ mod tests {
         assert_eq!(alpha(0, 0), 0);
         assert_eq!(alpha(55, 55), 0);
         // Cells tile the grid edge to edge on whole texels.
-        assert!(orb.cells.iter().all(|([x0, y0, x1, y1], _, _)| x0 < x1 && y0 < y1 && *x1 <= 56 && *y1 <= 56));
+        assert!(orb.cells.iter().all(|([x0, y0, x1, y1], ..)| x0 < x1 && y0 < y1 && *x1 <= 56 && *y1 <= 56));
         // The colours flow: another moment paints another picture of the same shape.
         let later = orb.picture(2.5);
         assert_ne!(picture, later);
         assert!(picture.chunks_exact(4).zip(later.chunks_exact(4)).all(|(a, b)| a[3] == b[3]));
+    }
+
+    #[test]
+    fn different_sizes_and_uptimes_keep_the_same_cell_hues() {
+        for gold in [false, true] {
+            let profile = Profile { gold, ..Profile::from_seed("Parker") };
+            let image = |scale, t| Orb::new(profile, profile.grid * scale, t).picture(t);
+            let small = image(2, 0.0);
+            let large = image(4, 731.0);
+            for (x, y, ..) in profile.cells() {
+                let pixel = |scale: u32| ((y * profile.grid * scale + x) * scale * 4) as usize;
+                let a = &small[pixel(2)..][..3];
+                let b = &large[pixel(4)..][..3];
+                // Brightness can vary, but channel ratios must agree to byte rounding.
+                for i in 0..3 {
+                    let j = (i + 1) % 3;
+                    assert!((a[i] as i32 * b[j] as i32 - a[j] as i32 * b[i] as i32).abs() <= 510);
+                }
+            }
+        }
     }
 
     #[test]

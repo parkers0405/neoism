@@ -110,7 +110,7 @@ pub fn apply_agent_event_to_pane_with_history_kind(
     match parsed {
         // -- Original direct-proxy surface ------------------------
         // Only Rune requests these image bytes; the legacy UI never does.
-        AgentServerMessage::ChatImage { .. } => {}
+        AgentServerMessage::ChatImage { .. } | AgentServerMessage::ChatImageBase64 { .. } => {}
         AgentServerMessage::Disabled { reason: _ } => {
             pane.note_streaming(NeoismAgentStreamingState::Idle, None);
         }
@@ -1421,6 +1421,7 @@ pub fn agent_event_session_id(
     match parsed {
         AgentServerMessage::ThreadCreated { session_id, .. }
         | AgentServerMessage::ChatImage { session_id, .. }
+        | AgentServerMessage::ChatImageBase64 { session_id, .. }
         | AgentServerMessage::ThreadSwitched { session_id, .. }
         | AgentServerMessage::HistoryChunk { session_id, .. }
         | AgentServerMessage::SessionHistoryEdited { session_id, .. }

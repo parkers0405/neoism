@@ -322,7 +322,11 @@ impl ResponsesSseParser {
                     cache_write_tokens: usage.cache_write_tokens,
                 });
             }
-            "response.failed" => {
+            // A top-level `error` event is terminal: the server sends it in place
+            // of `response.failed`/`response.completed` and then closes the
+            // stream. Ignoring it replaced the provider's explanation with a
+            // generic "stream ended before a terminal event".
+            "response.failed" | "error" => {
                 events.push(ProviderStreamEvent::Error {
                     message: error_message(&value),
                 });

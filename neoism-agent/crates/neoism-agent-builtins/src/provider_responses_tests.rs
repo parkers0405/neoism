@@ -727,6 +727,36 @@ fn parses_failed_event_as_error() {
 }
 
 #[test]
+fn preserves_top_level_error_event_message() {
+    // Flat shape from the Responses API, framed with an explicit SSE event name.
+    let mut parser = ResponsesSseParser::default();
+    assert!(parser.push_line("event: error").unwrap().is_empty());
+    let events = parser
+        .push_line(
+            r#"data: {"type":"error","code":"invalid_image","message":"Image exceeds the 20 MB limit","param":null,"sequence_number":3}"#,
+        )
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        ProviderStreamEvent::Error { message } => {
+            assert_eq!(message, "Image exceeds the 20 MB limit")
+        }
+        other => panic!("expected error, got {other:?}"),
+    }
+
+    // Nested shape, without an SSE `event:` line.
+    let events = parse_responses_sse_line(
+        r#"data: {"type":"error","error":{"type":"invalid_request_error","message":"context too long"}}"#,
+    )
+    .unwrap();
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        ProviderStreamEvent::Error { message } => assert_eq!(message, "context too long"),
+        other => panic!("expected error, got {other:?}"),
+    }
+}
+
+#[test]
 fn ignores_unknown_events() {
     let mut parser = ResponsesSseParser::default();
 

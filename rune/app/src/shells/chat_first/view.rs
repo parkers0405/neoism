@@ -178,9 +178,9 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(app.browser.is_some(), || crate::browser::view::view(app))
         .child_if(app.form.is_some(), || crate::servers::form::view(app))
         .child_if(app.settings.is_some(), || {
-            let inset = if compact { 8.0 } else { 24.0 };
-            let width = (app.window[0] - left - right - inset * 2.0).clamp(1.0, 960.0);
-            let height = (app.window[1] - top - bottom - titlebar_height - inset * 2.0).clamp(1.0, 620.0);
+            let inset = if compact { 8.0 } else { 12.0 };
+            let width = (app.window[0] - left - right - inset * 2.0).max(1.0);
+            let height = (app.window[1] - top - bottom - titlebar_height - inset * 2.0).max(1.0);
             el().key("settings-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .pt(top + titlebar_height).pb(bottom).pl(left).pr(right).center().fill(rune::Color::BLACK.alpha(0.5))
                 .on_press(|a: &mut App| a.settings = None)

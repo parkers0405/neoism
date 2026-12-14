@@ -221,6 +221,10 @@ pub(super) fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if event.key == Key::Escape && app.modal.is_none() {
         if let Some(s) = app.settings.as_mut() && s.chrome_dropdown.take().is_some() { return true; }
+        if let Some(s) = app.settings.as_mut() && !s.category_search.text.is_empty() {
+            s.category_search = rune::TextEdit::new("");
+            return true;
+        }
         if app.settings.is_some() { crate::settings::mobile_back(app); return true; }
         if app.mobile_pairing.adding { app.mobile_pairing.adding = false; return true; }
         if app.mobile_pairing.devices { app.mobile_pairing.devices = false; return true; }

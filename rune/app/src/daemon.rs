@@ -380,6 +380,7 @@ struct Liveness {
     heard: Instant,
     /// The ping in flight: its nonce and when it stops being worth waiting for.
     asked: Option<(u64, Instant)>,
+    confirming: bool,
     /// The ping in flight was sent because the machine woke.
     waking: bool,
     wall: SystemTime,
@@ -400,7 +401,7 @@ impl Liveness {
     /// link that is still coming back is dialed again, which waits for it just the same.
     const WAKE_ANSWER: Duration = Duration::from_secs(4);
 
-    fn new(now: Instant, wall: SystemTime) -> Self { Liveness { heard: now, asked: None, waking: false, wall, nonce: 0 } }
+    fn new(now: Instant, wall: SystemTime) -> Self { Liveness { heard: now, asked: None, confirming: false, waking: false, wall, nonce: 0 } }
 
     fn tick(&mut self, now: Instant, wall: SystemTime) -> Beat {
         let gap = wall.duration_since(self.wall).unwrap_or_default();
@@ -408,10 +409,18 @@ impl Liveness {
         if gap >= Self::SLEPT {
             self.nonce += 1;
             self.waking = true;
+            self.confirming = false;
             self.asked = Some((self.nonce, now + Self::WAKE_ANSWER));
             return Beat::Ping(self.nonce);
         }
         match self.asked {
+            // The network or daemon can still be resuming. Confirm once on the
+            // same socket; either reply proves this generation is alive.
+            Some((nonce, deadline)) if now >= deadline && !self.confirming => {
+                self.confirming = true;
+                self.asked = Some((nonce, now + Self::WAKE_ANSWER));
+                Beat::Ping(nonce)
+            }
             Some((_, deadline)) if now >= deadline => Beat::Dead,
             Some(_) => Beat::Quiet,
             None if now.saturating_duration_since(self.heard) >= Self::QUIET => {
@@ -432,6 +441,7 @@ impl Liveness {
         self.heard = now;
         if self.asked.is_none_or(|(asked, _)| asked != nonce) { return false; }
         self.asked = None;
+        self.confirming = false;
         std::mem::take(&mut self.waking)
     }
 }
@@ -493,8 +503,11 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
         let greeted = Instant::now();
         let mut acknowledged = false;
         let reason = 'session: loop {
-            // Writes first: user actions should not wait behind a read timeout.
-            loop {
+            // Don't spend queued requests on an unaccepted socket. Bound each
+            // batch so queued writes cannot starve HelloAck or heartbeat replies.
+            if !acknowledged && alive.strong_count() == 0 { return; }
+            let write_budget = if acknowledged { 16 } else { 0 };
+            for _ in 0..write_budget {
                 match rx.try_recv() {
                     Ok(Outbound::Close(id, workspace, done)) => {
                         close_socket(&mut socket, id, &workspace);
@@ -684,6 +697,28 @@ mod cleanup_tests {
     }
 
     #[test]
+    fn queued_request_survives_a_refused_handshake() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/session", listener.local_addr().unwrap());
+        let (daemon, _inbox) = Daemon::start_to(Some(Target { url, ..Default::default() }), || {});
+        daemon.send(Family::Agent, json!({"ResumeStream":{"session_id":"s"}}));
+        for accepted in [false, true] {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut socket = tungstenite::accept(tcp).unwrap();
+            socket.read().unwrap(); // Hello
+            let ack = json!({"WorkspaceReply":{"request_id":0,"message":{"HelloAck":{"accepted":accepted}}}});
+            socket.send(Message::text(ack.to_string())).unwrap();
+            if accepted {
+                let queued: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(queued["Agent"]["message"]["ResumeStream"]["session_id"], "s");
+            } else {
+                assert!(!matches!(socket.read(), Ok(Message::Text(_))));
+            }
+        }
+    }
+
+    #[test]
     fn a_quiet_connection_is_asked_and_one_that_does_not_answer_is_dead() {
         let start = Instant::now();
         let wall = SystemTime::now();
@@ -711,9 +746,10 @@ mod cleanup_tests {
         live.heard(at(21.0));
         assert_eq!(run(&mut live, 25.0), []);
         assert!(!live.answered(1, at(25.0)), "answered, and not because of a wake");
-        // The next one is never answered: eight seconds, then dead.
+        // The next one is never answered: one confirmation, then dead.
         assert_eq!(run(&mut live, 42.9), [(350, Beat::Ping(2))]);
-        assert_eq!(run(&mut live, 43.0), [(430, Beat::Dead)]);
+        assert_eq!(run(&mut live, 43.0), [(430, Beat::Ping(2))]);
+        assert_eq!(run(&mut live, 47.0), [(470, Beat::Dead)]);
     }
 
     #[test]
@@ -731,11 +767,13 @@ mod cleanup_tests {
         assert_eq!(live.tick(woke + Duration::from_secs(1), wall + Duration::from_secs(1)), Beat::Quiet);
         assert!(live.answered(1, woke + Duration::from_secs(1)), "the window is told it woke");
         assert!(!live.answered(1, woke + Duration::from_secs(1)), "once");
-        // A link that is gone does not answer: dead within the short deadline, not the long one.
+        // A slow resume can answer after the first deadline without losing the socket.
         let mut live = Liveness::new(start, wall);
         assert_eq!(live.tick(woke, wall + Duration::from_secs(60)), Beat::Ping(1));
         assert_eq!(live.tick(woke + Duration::from_secs(3), wall + Duration::from_secs(63)), Beat::Quiet);
-        assert_eq!(live.tick(woke + Liveness::WAKE_ANSWER, wall + Duration::from_secs(64)), Beat::Dead);
+        assert_eq!(live.tick(woke + Liveness::WAKE_ANSWER, wall + Duration::from_secs(64)), Beat::Ping(1));
+        assert!(live.answered(1, woke + Duration::from_secs(5)));
+        assert!(!live.answered(1, woke + Duration::from_secs(6)));
     }
 
     #[test]

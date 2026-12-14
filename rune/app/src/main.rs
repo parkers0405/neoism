@@ -222,11 +222,15 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if animating { wake!("wordmark-effect", std::time::Duration::ZERO); }
     // Tools and conversation status marks share live offsets. Tabs move without the sidebar.
     app.tools.clock = clock;
-    if app.running_tools() || app.server.progress().is_some() || app.sidebar_working() || app.project_job.is_some()
-        || app.tabs.iter().any(|t| agent::sidebar::Status::for_tab(app, &t.kind).animated()) {
+    // A live write can trigger another poll. Gate the writes, not just the timer.
+    let status_step = std::time::Duration::from_millis(62); // match the 16 Hz flame animation
+    let status_now = std::time::Instant::now();
+    let status_wait = app.status_tick.map_or(std::time::Duration::ZERO, |at| status_step.saturating_sub(status_now.duration_since(at)));
+    let spinner = app.running_tools() || app.server.progress().is_some() || app.sidebar_working() || app.project_job.is_some()
+        || app.tabs.iter().any(|t| agent::sidebar::Status::for_tab(app, &t.kind).animated());
+    if spinner && status_wait.is_zero() {
         app.tools.spinner.tick(clock, app.ty.scale());
         if let Some(letters) = app.tools.script_letters.get() { letters.tick(clock as f32, app.ty.scale(), app.pal); }
-        wake!("spinner", std::time::Duration::from_millis(45));
     }
     // A chat table under the turning wheel shows its scroll bar.
     let (table_changed, table_held) = app.table_tick();
@@ -237,8 +241,10 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if table_held { wake!("table-bar", std::time::Duration::from_millis(300)); }
     // The input bar's stars sparkle while one is on screen (live opacities, ten steps a second).
     if !app.chat_first && app.tick_stars(clock) { wake!("stars", std::time::Duration::from_millis(100)); }
-    // Presence orbs flow (at 30 Hz) while one is in view.
-    if app.orbs_on_screen() && let Some(next) = app.orbs.tick() { wake!("orbs", next); }
+    // A transcript avatar can ride existing frames. Only live presence needs a timer.
+    if app.orbs_on_screen() && let Some(next) = app.orbs.tick() && app.collab.anyone() {
+        wake!("orbs", next);
+    }
     app.editor_follow_cursor(tx);
     app.tree_follow_selection(tx);
     app.conversation_follow(tx);
@@ -290,8 +296,11 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let edge_scrolling = app.timeline_edge_scroll(tx);
     if edge_scrolling { wake!("edge", std::time::Duration::ZERO); }
     // The live turn's status line animates on live bindings; it rebuilds only on state changes.
-    let (busy, activity_changed) = app.tick_activity();
-    if busy { wake!("activity", std::time::Duration::ZERO); }
+    let (busy, activity_changed) = app.update_activity(status_wait.is_zero());
+    if busy || spinner {
+        if status_wait.is_zero() { app.status_tick = Some(status_now); }
+        wake!("status", if status_wait.is_zero() { status_step } else { status_wait });
+    } else { app.status_tick = None; }
     // The finder searches once its query settles.
     if let Some(delay) = app.finder_tick(std::time::Instant::now()) { wake!("finder", delay); }
     // A pressed Copy button reads "Copied" for a moment.
@@ -315,15 +324,22 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         eprintln!("cursor {:.3} target {:?} quad {:?}", clock, target.map(|t| t.map(|v| (v * 10.0).round() / 10.0)), q.map(|c| c.map(|v| (v * 10.0).round() / 10.0)));
     }
     // Everything the app steps itself once a frame (glides, the cursor trail, the yank flash,
-    // the mode pill, the wordmark, the activity line, skits) keeps Rune drawing every vblank
+    // the mode pill, the wordmark, skits) keeps Rune drawing every vblank
     // while it runs; a poll wake alone is held to a 16.7 ms timer on Linux, i.e. 60 fps.
     let per_frame = gliding || list_sliding || cursor_wake == Some(std::time::Duration::ZERO) || flashing || external_landing || mode_changing
-        || wordmark_moving || animating || busy || skit || edge_scrolling || marquee_moving;
+        || wordmark_moving || animating || skit || edge_scrolling || marquee_moving;
     let clip = app.cursor_clip();
     // The blink is a live opacity and travel a live offset: only the block appearing, leaving,
     // changing shape (a trail) or clip re-runs the views (`Cursor::place`).
     let glass_changed = glass_cursor::update(app, target);
-    app.keep_vsync(per_frame || glass_cursor::animating());
+    let moving = per_frame || glass_cursor::animating();
+    if cfg!(target_os = "macos") {
+        // The display link handles zero-delay wakes directly. A synthetic spring
+        // outlives each cursor blink and overlaps the next one.
+        if moving { wake!("motion", std::time::Duration::ZERO); }
+    } else {
+        app.keep_vsync(moving);
+    }
     let caret_changed = (app.cursor.place(clip) && !app.cursor.native_glass) | glass_changed;
     // Refresh the FPS pill when the measured rate moves; check again as old frames age out.
     // While animating, the pill shows the presentation rate; at rest it holds the last one.

@@ -75,14 +75,14 @@ pub(crate) fn mobile_back(app: &mut App) {
     } else { app.settings = None; }
 }
 
-const MOBILE_SETTINGS_MAX_W: f32 = 740.0;
+const MOBILE_SETTINGS_MAX_W: f32 = 1360.0;
 
 pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
     let Some(settings) = &app.settings else { return el() };
     let p = app.pal;
     let s = app.ty.scale().clamp(0.75, 2.0);
     let wide = !cfg!(target_os = "ios") && app.window[0] - horizontal_inset >= 768.0;
-    let sidebar_w = if wide { 212.0 } else { 0.0 };
+    let sidebar_w = if wide { 240.0 } else { 0.0 };
     let category = if wide && settings.category == Category::General { Category::Layout } else { settings.category };
     let subpage = is_mobile_subpage(category);
     let body = if category == Category::Agent {
@@ -104,7 +104,7 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
                 .child(crate::ui::feather::view(app, crate::ui::feather::Icon::Right, 15.0, p.dim))
                 .on_press(App::open_connect)))
     } else if category == Category::Layout {
-        layout_preferences(app, settings, s)
+        layout_preferences(app, settings, s, wide)
     } else if settings.category == Category::Keybinds {
         col().key("chat-controls").w_full().h(0.0).grow(1.0).min_h(0.0)
             .scroll(ScrollSpec { stick_bottom: false })
@@ -169,7 +169,7 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
     };
     if wide {
         let sections = [
-            ("Chat", Category::Layout, "Layout", "mobile-settings-top-chrome", "header title width input bar"),
+            ("Chat", Category::Layout, "Layout", "mobile-settings-top-chrome", "header style show chat title chat width input bar window show content tabs show workspace tabs show status bar"),
             ("Chat", Category::Agent, "Models", "mobile-settings-models", "default provider connect"),
             ("Appearance", Category::Themes, "Themes", "mobile-settings-themes", "colors light dark"),
             ("Appearance", Category::Backgrounds, "Backgrounds", "mobile-settings-backgrounds", "wallpaper image"),
@@ -186,13 +186,12 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
             if !query.is_empty() && !format!("{group} {label} {keywords}").to_lowercase().contains(&query) { continue; }
             if last != group {
                 last = group;
-                nav = nav.child(text(group).font(app.ty.sans(12.0, 500.0)).color(rgb(p.dim)).mt(16.0).mb(5.0).px(9.0));
+                nav = nav.child(text(group).font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)).mt(22.0).mb(6.0).px(12.0));
             }
-            let color = if active { p.fg } else { p.dim };
-            nav = nav.child(row().key(key).label(label).w_full().h(34.0).px(9.0).gap(10.0).center_y().radius(6.0)
-                .fill(rgb(p.blue).alpha(if active { 0.14 } else { 0.0 })).hover(rgb(p.fg).alpha(0.07))
-                .child(icon(page.icon(), 15.0, color))
-                .child(text(label).font(app.ty.sans(14.0, 500.0)).color(rgb(color)))
+            nav = nav.child(row().key(key).label(label).w_full().h(38.0).px(12.0).gap(11.0).center_y().radius(8.0)
+                .fill(rgb(p.fg).alpha(if active { 0.10 } else { 0.0 })).hover(rgb(p.fg).alpha(0.07))
+                .child(icon(page.icon(), 16.0, if active { p.fg } else { p.dim }))
+                .child(text(label).font(app.ty.sans(14.0, if active { 600.0 } else { 450.0 })).color(rgb(p.fg)))
                 .on_press(move |a: &mut App| if let Some(s) = &mut a.settings {
                     s.category = page;
                     s.chrome_dropdown = None;
@@ -204,17 +203,21 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
         }
         if last.is_empty() { nav = nav.child(text("No matching settings").mt(16.0).px(9.0).font(app.ty.sans(13.0, 450.0)).color(rgb(p.dim))); }
         return row().key("mobile-settings-page").w_full().min_h(0.0)
-            .child(col().w(sidebar_w).h_full().padding(12.0).fill(rgb(p.fg).alpha(0.05)).border_sides([0.0, 1.0, 0.0, 0.0], rgb(p.border))
-                .child(text("Settings").font(app.ty.sans(18.0, 650.0)).color(rgb(p.fg)).px(8.0).mt(6.0).mb(16.0))
-                .child(row().w_full().h(34.0).px(9.0).gap(10.0).center_y().radius(7.0).fill(rgb(p.bg)).border(1.0, rgb(p.border)).hover(rgb(p.hover))
-                    .child(icon(glyph::SEARCH_LINE, 14.0, p.dim))
+            .child(col().w(sidebar_w).h_full().padding(8.0).fill(rgb(p.fg).alpha(0.04)).border_sides([0.0, 1.0, 0.0, 0.0], rgb(p.border))
+                .child(row().w_full().h(32.0).px(8.0).gap(8.0).center_y().radius(6.0).hover(rgb(p.hover))
+                    .child(icon(glyph::SEARCH_LINE, 16.0, p.dim))
                     .child(rune::text_input(&settings.category_search, app.ty.sans(14.0, 450.0)).key("settings-category-search").single_line()
                         .placeholder("Search settings", rgb(p.dim)).color(rgb(p.fg)).grow(1.0).shrink()
-                        .on_edit(|a: &mut App| &mut a.settings.as_mut().expect("settings open").category_search)))
+                        .on_edit(|a: &mut App| &mut a.settings.as_mut().expect("settings open").category_search))
+                    .child_if(!settings.category_search.text.is_empty(), || el().key("settings-clear-search").label("Clear search").w(22.0).h(22.0).center().radius(5.0).hover(rgb(p.surface))
+                        .child(feather::view(app, Icon::Close, 12.0, p.dim))
+                        .on_press(|a: &mut App| if let Some(s) = &mut a.settings { s.category_search = rune::TextEdit::new(""); })))
                 .child(col().key("settings-navigation").w_full().h(0.0).grow(1.0).scroll(ScrollSpec { stick_bottom: false }).child(nav)))
             .child(col().w(0.0).grow(1.0).h_full()
-                .child(row().key("settings-header").w_full().h(48.0).pl(20.0).pr(8.0).gap(10.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], rgb(p.border))
-                    .child(text(title).font(app.ty.sans(16.0, 600.0)).color(rgb(p.fg)).grow(1.0))
+                .child(row().key("settings-header").w_full().h(48.0).pl(20.0).pr(8.0).gap(12.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], rgb(p.border))
+                    .child(text("Settings").font(app.ty.sans(14.0, 450.0)).color(rgb(p.dim)))
+                    .child(feather::view(app, Icon::Right, 14.0, p.muted))
+                    .child(text(title).font(app.ty.sans(14.0, 600.0)).color(rgb(p.fg)).grow(1.0))
                     .child(el().key("settings-close").label("Close Settings").w(32.0).h(32.0).center().radius(6.0).hover(rgb(p.hover))
                         .child(crate::ui::feather::view(app, crate::ui::feather::Icon::Close, 16.0, p.dim))
                         .on_press(|a: &mut App| a.settings = None)))
@@ -244,48 +247,52 @@ fn mobile_toggle(app: &App, s: f32, key: &'static str, label: &'static str, enab
         .child(switch(app, enabled, s))
 }
 
-fn desktop_preferences(app: &App, s: f32) -> El {
-    col().w_full().mt(24.0)
-        .child(text("Window").font(app.ty.sans(13.0, 600.0)).color(rgb(app.pal.blue)).mb(6.0))
-        .child(mobile_toggle(app, s, "mobile-layout-content-tabs", "Show content tabs", app.chat_chrome.content_tabs)
-            .on_press(|a: &mut App| { a.set_content_tabs_visible(!a.chat_chrome.content_tabs); a.chat_chrome.save(); }))
-        .child(mobile_toggle(app, s, "mobile-layout-workspace-tabs", "Show workspace tabs", app.chat_chrome.workspace_tabs)
-            .on_press(|a: &mut App| { a.chat_chrome.workspace_tabs = !a.chat_chrome.workspace_tabs; a.chat_chrome.save(); }))
-        .child(mobile_toggle(app, s, "mobile-layout-status-bar", "Show status bar", app.chat_chrome.status_bar)
-            .on_press(|a: &mut App| { a.chat_chrome.status_bar = !a.chat_chrome.status_bar; a.chat_chrome.save(); }))
-}
-
-fn layout_preferences(app: &App, settings: &Settings, s: f32) -> El {
+fn layout_preferences(app: &App, settings: &Settings, s: f32, wide: bool) -> El {
     let p = app.pal;
     let value = CHROME_OPTIONS.iter().find(|(_, _, style)| *style == app.chat_chrome.header).map_or("Match theme", |(_, label, _)| *label);
     let width = CHAT_WIDTH_OPTIONS.iter().find(|(_, _, width)| *width == app.chat_chrome.chat_width_percent).map_or("Auto", |(_, label, _)| *label);
     let input_style = INPUT_BAR_OPTIONS.iter().find(|(_, _, style)| *style == app.chat_chrome.input_bar_style)
         .map_or("Single line", |(_, label, _)| *label);
-    let setting = || row().w_full().h(50.0).px(6.0).gap(10.0).center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], rgb(p.border));
-    let body = col().w_full().padding(24.0);
-    let body = if cfg!(target_os = "ios") { body } else { body
-        .child(text("Conversation").font(app.ty.sans(13.0, 600.0)).color(rgb(p.blue)).mb(6.0))
-        .child(setting()
-            .child(text("Header style").font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)).grow(1.0))
-            .child(layout_trigger(app, settings, LayoutDropdown::Header, "top-chrome-style", "Header style", value)))
-        .child(mobile_toggle(app, s, "mobile-layout-chat-title", "Show chat title", !app.chat_chrome.hide_chat_title)
-             .on_press(|a: &mut App| { a.chat_chrome.hide_chat_title = !a.chat_chrome.hide_chat_title; a.chat_chrome.save(); }))
-        .child(setting().key("chat-width-setting")
-            .child(text("Chat width").font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
-            .child(layout_trigger(app, settings, LayoutDropdown::ChatWidth, "chat-width-trigger", "Chat width", width))) };
-    let body = body
-        .child(setting()
-            .child(text("Input bar").font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)).grow(1.0))
-            .child(layout_trigger(app, settings, LayoutDropdown::InputBar, "input-bar-style-trigger", "Input bar style", input_style)))
-        .child_if(!cfg!(target_os = "ios"), || desktop_preferences(app, s));
+    let preference = |label: &'static str, detail: &'static str, control: El| {
+        row().w_full().px(if wide { 16.0 } else { 12.0 }).py(12.0).gap(12.0).center_y()
+            .child(col().grow(1.0).shrink().gap(4.0)
+                .child(text(label).font(app.ty.sans(14.0, 500.0)).color(rgb(p.fg)).wrap())
+                .child_if(wide, || text(detail).font(app.ty.sans(12.0, 400.0)).color(rgb(p.dim)).wrap()))
+            .child(control)
+    };
+    let toggle = |key: &'static str, label, detail, enabled| preference(label, detail, switch(app, enabled, s))
+        .key(key).label(label).hover(rgb(p.fg).alpha(0.04)).cursor(rune::Cursor::Pointer);
+    let section = |title: &'static str, rows| col().w_full().gap(10.0)
+        .child(text(title).px(16.0).font(app.ty.sans(16.0, 600.0)).color(rgb(p.fg)))
+        .child(card(app, rows, 1.0));
+    let mut conversation = Vec::new();
+    if !cfg!(target_os = "ios") {
+        conversation.push(preference("Header style", "Choose the background behind the chat header.",
+            layout_trigger(app, settings, LayoutDropdown::Header, "top-chrome-style", "Header style", value)));
+        conversation.push(toggle("mobile-layout-chat-title", "Show chat title", "Display the conversation name in the header.", !app.chat_chrome.hide_chat_title)
+            .on_press(|a: &mut App| { a.chat_chrome.hide_chat_title = !a.chat_chrome.hide_chat_title; a.chat_chrome.save(); }));
+        conversation.push(preference("Chat width", "Set how much of the window messages can use.",
+            layout_trigger(app, settings, LayoutDropdown::ChatWidth, "chat-width-trigger", "Chat width", width)).key("chat-width-setting"));
+    }
+    conversation.push(preference("Input bar", "Choose how the message field and send button are arranged.",
+        layout_trigger(app, settings, LayoutDropdown::InputBar, "input-bar-style-trigger", "Input bar style", input_style)));
+    let body = col().w_full().padding(if wide { 32.0 } else { 16.0 }).gap(32.0)
+        .child(section("Conversation", conversation))
+        .child_if(!cfg!(target_os = "ios"), || section("Window", vec![
+            toggle("mobile-layout-content-tabs", "Show content tabs", "Switch between open chats and files using tabs.", app.chat_chrome.content_tabs)
+                .on_press(|a: &mut App| { a.set_content_tabs_visible(!a.chat_chrome.content_tabs); a.chat_chrome.save(); }),
+            toggle("mobile-layout-workspace-tabs", "Show workspace tabs", "Keep open workspaces within reach at the top of the window.", app.chat_chrome.workspace_tabs)
+                .on_press(|a: &mut App| { a.chat_chrome.workspace_tabs = !a.chat_chrome.workspace_tabs; a.chat_chrome.save(); }),
+            toggle("mobile-layout-status-bar", "Show status bar", "Display workspace status at the bottom of the window.", app.chat_chrome.status_bar)
+                .on_press(|a: &mut App| { a.chat_chrome.status_bar = !a.chat_chrome.status_bar; a.chat_chrome.save(); }),
+        ]));
     col().key("top-chrome-settings-scroll").w_full().h(0.0).grow(1.0).min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false }).child(body)
 }
 
 fn layout_trigger(app: &App, settings: &Settings, dropdown: LayoutDropdown, key: &'static str, label: &str, value: &str) -> El {
     let p = app.pal;
-    row().key(key).label(format!("{label}: {value}")).w(if dropdown == LayoutDropdown::InputBar { 186.0 } else { 166.0 }).shrink().h(34.0).px(10.0).gap(8.0).center_y()
+    row().key(key).label(format!("{label}: {value}")).w(186.0).shrink().h(34.0).px(10.0).gap(8.0).center_y()
         .radius(7.0).fill(rgb(p.bg)).border(1.0, rgb(if settings.chrome_dropdown == Some(dropdown) { p.accent } else { p.border }))
         .hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
         .child(text(value).font(app.ty.sans(14.0, 500.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())

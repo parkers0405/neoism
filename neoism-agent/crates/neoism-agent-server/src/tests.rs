@@ -6077,6 +6077,32 @@ async fn session_artifacts_reach_provider_as_media_bytes() {
     state.inner.store.insert_session(&session).await.unwrap();
     let router = app(state.clone());
 
+    let mut png = std::io::Cursor::new(Vec::new());
+    image_rs::RgbImage::new(2400, 600)
+        .write_to(&mut png, image_rs::ImageFormat::Png)
+        .unwrap();
+    let mut png = png.into_inner();
+    png.resize(2 * 1024 * 1024, 0);
+    let mut current = ProviderMessage::text(ProviderRole::User, "inspect");
+    current.attachments.push(ProviderAttachment {
+        mime: "image/png".into(),
+        filename: Some("large.png".into()),
+        url: format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)),
+    });
+    let mut turns = [current.clone(), ProviderMessage::text(ProviderRole::Assistant, "ok"), current];
+    crate::artifact_routes::hydrate_provider_attachments(&state, session.id.as_str(), &mut turns)
+        .await.unwrap();
+    assert!(turns[0].attachments.is_empty());
+    assert!(turns[0].content.contains("Earlier image omitted"));
+    let resized = &turns[2].attachments[0];
+    assert_eq!(resized.mime, "image/jpeg");
+    assert_eq!(resized.filename.as_deref(), Some("large.jpg"));
+    let jpeg = base64::engine::general_purpose::STANDARD
+        .decode(resized.url.strip_prefix("data:image/jpeg;base64,").unwrap()).unwrap();
+    assert!(jpeg.len() <= 1024 * 1024);
+    let decoded = image_rs::load_from_memory(&jpeg).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (2048, 512));
+
     for (mime, filename, bytes) in [
         (
             "image/png",

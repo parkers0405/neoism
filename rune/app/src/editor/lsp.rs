@@ -270,11 +270,11 @@ impl App {
         let Some(buffer) = self.buffers.get_mut(path).filter(|b| b.lsp_enabled()) else {
             return;
         };
-        buffer.lsp.synced = Some(buffer.doc.revision);
-        buffer.lsp.changed_at = None;
-        if buffer.lsp.status.is_none() {
+        if buffer.lsp.synced.is_none() && buffer.lsp.status.is_none() {
             buffer.lsp.status = Some(Status::Initializing);
         }
+        buffer.lsp.synced = Some(buffer.doc.revision);
+        buffer.lsp.changed_at = None;
         let message = EditorClientMessage::OpenBuffer {
             path: PathBuf::from(buffer.host_path()),
             text: Some(buffer.doc.text_for_disk()),
@@ -436,20 +436,19 @@ impl App {
                         "available" | "ready" | "initializing" | "starting" | "indexing"
                     )
                 });
-                buffer.lsp.status = Some(if active {
-                    Status::Active
+                // Snapshots repeat after edits. Report health in the pill, not the message line.
+                buffer.lsp.status = if active {
+                    Some(Status::Active)
                 } else if warming {
-                    Status::Initializing
+                    Some(Status::Initializing)
+                } else if servers.iter().any(|s| {
+                    s.source.as_deref() != Some("missing")
+                        && matches!(state(&s.state).as_str(), "error" | "errored" | "failed")
+                }) {
+                    Some(Status::Missing)
                 } else {
-                    Status::Missing
-                });
-                if !active && !warming {
-                    if let Some(message) =
-                        servers.iter().find_map(|s| s.message.as_deref())
-                    {
-                        buffer.message = Some(format!("LSP: {message}"));
-                    }
-                }
+                    None
+                };
             }
             EditorServerMessage::LspStatus {
                 surface_id, state, ..
@@ -459,11 +458,11 @@ impl App {
                     return;
                 };
                 buffer.lsp.status = match state.as_str() {
-                    "none" => None,
+                    "none" | "missing" | "disabled" => None,
                     "connected" | "active" | "attached" | "daemon" => {
                         Some(Status::Active)
                     }
-                    "missing" | "error" | "errored" | "failed" | "disabled" => {
+                    "error" | "errored" | "failed" => {
                         Some(Status::Missing)
                     }
                     _ => Some(Status::Initializing),
@@ -539,7 +538,11 @@ impl App {
                 if let Some(b) = self.buffer_for_reply(surface_id.as_deref(), None) {
                     b.lsp.hover = None;
                     b.lsp.completion = None;
-                    b.message = Some(format!("LSP: {message}"));
+                    if message.contains("LSP request `initialize` failed") {
+                        b.lsp.status = Some(Status::Missing);
+                    } else {
+                        b.message = Some(format!("LSP: {message}"));
+                    }
                 }
             }
             _ => {}
@@ -846,11 +849,31 @@ mod tests {
                 filetype: "typescript".into(),
                 servers: vec![serde_json::from_value(serde_json::json!({
                     "name": "TypeScript", "binary": "typescript-language-server",
-                    "filetype": "typescript", "state": state
+                    "filetype": "typescript", "state": state, "message": "server detail"
                 })).unwrap()],
             });
             assert_eq!(app.buffers[path].lsp.status, Some(expected));
+            assert!(app.buffers[path].message.is_none());
         }
+    }
+
+    #[test]
+    fn unsupported_file_stays_quiet_on_resync() {
+        let mut app = App::new();
+        let path = "/project/example.unknown";
+        let mut buffer = Buffer::new(path.into(), "/project".into(), None);
+        buffer.loaded = true;
+        app.buffers.insert(path.into(), buffer);
+        app.lsp_sync(path);
+        app.apply_editor_message(EditorServerMessage::LspSnapshot {
+            surface_id: Some(surface_of(path)),
+            file_path: Some(path.into()),
+            filetype: String::new(),
+            servers: vec![],
+        });
+        app.lsp_sync(path);
+        assert_eq!(app.buffers[path].lsp.status, None);
+        assert!(app.buffers[path].message.is_none());
     }
 
     #[test]

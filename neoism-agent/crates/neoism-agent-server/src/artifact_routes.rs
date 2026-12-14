@@ -4,7 +4,8 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use base64::Engine;
-use neoism_agent_core::{ArtifactInfo, Id, IdKind, ProviderMessage};
+use image_rs as image;
+use neoism_agent_core::{ArtifactInfo, Id, IdKind, ProviderAttachment, ProviderMessage, ProviderRole};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -290,6 +291,67 @@ async fn store_artifact(
     Ok(artifact)
 }
 
+const LARGE_IMAGE_BYTES: usize = 1024 * 1024;
+
+fn compressed_image(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(192 * 1024 * 1024);
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = image::ImageDecoder::orientation(&mut decoder).ok()?;
+    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
+    for edge in [2048, 1536, 1024] {
+        if image.width().max(image.height()) > edge {
+            image = image.thumbnail(edge, edge);
+        }
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
+            .encode_image(&image.to_rgb8())
+            .ok()?;
+        if jpeg.len() <= LARGE_IMAGE_BYTES {
+            return Some(jpeg);
+        }
+    }
+    None
+}
+
+async fn prepare_large_image(
+    attachment: &mut ProviderAttachment,
+    source: Option<Vec<u8>>,
+) -> Result<(), ApiError> {
+    let url = std::mem::take(&mut attachment.url);
+    let mime = attachment.mime.clone();
+    let (url, compressed) = tokio::task::spawn_blocking(move || {
+        let engine = base64::engine::general_purpose::STANDARD;
+        let decoded = source.is_none().then(|| engine.decode(url.split_once(',')?.1).ok()).flatten();
+        if let Some(jpeg) = source.as_deref().or(decoded.as_deref()).and_then(compressed_image) {
+            return (format!("data:image/jpeg;base64,{}", engine.encode(jpeg)), true);
+        }
+        // Preserve the original on unsupported or malformed input.
+        match source {
+            Some(bytes) => (format!("data:{mime};base64,{}", engine.encode(bytes)), false),
+            None => (url, false),
+        }
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    attachment.url = url;
+    if compressed {
+        attachment.mime = "image/jpeg".into();
+        if let Some(name) = &mut attachment.filename {
+            let stem = name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem);
+            *name = format!("{stem}.jpg");
+        }
+    }
+    Ok(())
+}
+
 /// Resolve only our own session-bound uploads before a model request. Persisted
 /// message parts stay small and never contain the base64 payload.
 pub(crate) async fn hydrate_provider_attachments(
@@ -297,8 +359,25 @@ pub(crate) async fn hydrate_provider_attachments(
     session_id: &str,
     messages: &mut [ProviderMessage],
 ) -> Result<(), ApiError> {
-    for message in messages.iter_mut() {
+    // Tool-call steps still need the current turn's images.
+    let history_end = messages.iter().rposition(|message| {
+        matches!(message.role, ProviderRole::Assistant) && message.tool_calls.is_empty()
+    }).unwrap_or(0);
+    for (index, message) in messages.iter_mut().enumerate() {
         for attachment in &mut message.attachments {
+            let image = attachment.mime.starts_with("image/");
+            if image && attachment.url.starts_with("data:image/")
+                && attachment.url.split_once(";base64,").is_some_and(|(_, data)| {
+                    data.len() > LARGE_IMAGE_BYTES.div_ceil(3) * 4
+                })
+            {
+                if index < history_end {
+                    attachment.url.clear();
+                } else {
+                    prepare_large_image(attachment, None).await?;
+                }
+                continue;
+            }
             let Some(id) = attachment
                 .url
                 .strip_prefix("/v2/artifacts/")
@@ -333,6 +412,10 @@ pub(crate) async fn hydrate_provider_attachments(
                 return Err(ApiError::bad_request(
                     "Attached artifact does not match this session",
                 ));
+            }
+            if image && index < history_end && artifact.size > LARGE_IMAGE_BYTES as u64 {
+                attachment.url.clear();
+                continue;
             }
             let bytes = state
                 .get_artifact_blob(&tenant, id)
@@ -372,12 +455,23 @@ pub(crate) async fn hydrate_provider_attachments(
                 ));
             }
             attachment.filename = Some(artifact.filename);
+            if image && bytes.len() > LARGE_IMAGE_BYTES {
+                prepare_large_image(attachment, Some(bytes)).await?;
+                continue;
+            }
             attachment.url = format!(
                 "data:{};base64,{}",
                 artifact.media_type,
                 base64::engine::general_purpose::STANDARD.encode(bytes),
             );
         }
+        message.attachments.retain(|attachment| {
+            if attachment.mime.starts_with("image/") && attachment.url.is_empty() {
+                message.content.push_str("\n[Earlier image omitted to reduce request size. Ask for it again if needed.]");
+                return false;
+            }
+            true
+        });
     }
     // Resolve artifact references before measuring encoded payloads. Use V2's
     // trigger/target policy for both supported media types, not only tool images.

@@ -168,6 +168,7 @@ pub struct App {
     pub chrome_scroll: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, [f32; 2]>>>,
     pub tab_drag: Option<crate::ui::tab_drag::TabDrag>,
     pub suppress_tab_press: bool,
+    pub status_tick: Option<std::time::Instant>,
     /// The live turn's animated status line ("Crafting . . . · 4.2s model").
     pub activity: Option<crate::agent::Activity>,
     pub replay: Option<crate::replay::Replay>,
@@ -519,6 +520,7 @@ impl App {
             peer_blink: rune::Live::new(1.0),
             orbs: crate::ui::orb::Orbs::new(config.gold_avatar.then(|| local_name.clone())),
             local_name,
+            status_tick: None,
             waker: None,
             #[cfg(target_os = "ios")]
             mobile_photo: None,

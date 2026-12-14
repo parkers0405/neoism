@@ -278,6 +278,20 @@ pub fn run() {
             .menu_item(MenuItem::new("Reset Zoom", |a: &mut App, tx| a.run_action(Action::ResetFontSize, tx))
                 .menu("View").key_equivalent("cmd+0".parse().unwrap()))
     };
+    let mut last = None;
+    let app = if std::env::var("NEOISM_RUNE_FRAME_TRACE").as_deref() == Ok("1") {
+        app.on_frame_encoded(move |frame| {
+            if let Some(feedback) = frame.presentation_feedback() {
+                let times = feedback.timestamps();
+                for at in times.iter().copied() {
+                    if last.is_none_or(|t| at > t) {
+                        eprintln!("[rune-present] mono_us={}", crate::ui::fps::monotonic_us(at));
+                        last = Some(at);
+                    }
+                }
+            }
+        })
+    } else { app };
     app
         .on_close(|app, _| app.close_window_resources())
         .on_quit(|app, _| app.close_window_resources())

@@ -132,7 +132,8 @@ impl AcpClient {
     ) -> Result<(Self, mpsc::UnboundedReceiver<AcpEvent>), String> {
         let cwd = normalize_existing_dir(&config.cwd)
             .map_err(|err| format!("Invalid ACP cwd {}: {err}", config.cwd.display()))?;
-        let mut command = tokio::process::Command::new(&config.command);
+        let mut workload = crate::workload::Workload::sync(&config.command, true);
+        let command = &mut workload.command;
         command
             .args(&config.args)
             .envs(config.env.iter().map(|(key, value)| (key, value)))
@@ -140,9 +141,9 @@ impl AcpClient {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        crate::tool::process::set_new_process_group(&mut command);
+        crate::tool::process::set_new_process_group(command);
 
-        let mut child = command.spawn().map_err(|err| {
+        let (mut child, guard) = workload.spawn().map_err(|err| {
             format!("Could not start ACP server `{}`: {err}", config.command)
         })?;
         let pid = child.id();
@@ -194,6 +195,7 @@ impl AcpClient {
         spawn_waiter(
             config.id,
             child,
+            guard,
             pending,
             event_tx,
             shutdown_rx,
@@ -513,6 +515,7 @@ fn spawn_stderr(
 fn spawn_waiter(
     server_id: String,
     mut child: tokio::process::Child,
+    guard: crate::workload::Guard,
     pending: PendingMap,
     event_tx: mpsc::UnboundedSender<AcpEvent>,
     shutdown: oneshot::Receiver<()>,
@@ -525,6 +528,7 @@ fn spawn_waiter(
         let exit = async {
             tokio::select! {
                 result = child.wait() => result.ok().and_then(|status| status.code()),
+                never = guard.regulate() => match never {},
                 _ = shutdown => {
                     crate::tool::process::kill_process_group(child.id());
                     let _ = child.kill().await;

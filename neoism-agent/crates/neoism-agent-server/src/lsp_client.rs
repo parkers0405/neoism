@@ -135,11 +135,13 @@ type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
 /// PID is subsequently reused for another child of this process.
 struct OwnedLspChild {
     child: Child,
+    _guard: crate::workload::Guard,
     reaped: bool,
 }
 
 impl OwnedLspChild {
-    fn new(child: Child) -> Self { Self { child, reaped: false } }
+    #[cfg(test)]
+    fn new(child: Child) -> Self { Self { child, reaped: false, _guard: Default::default() } }
     fn id(&self) -> u32 { self.child.id() }
     fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
         if self.reaped {
@@ -202,7 +204,7 @@ fn build_lsp_command(
     program: &str,
     args: &[String],
 ) -> Result<Command> {
-    let mut command = Command::new(program);
+    let mut command = crate::workload::Workload::sync(program, program.contains("rust-analyzer")).command.into_std();
     command.args(args);
     Ok(command)
 }
@@ -295,11 +297,15 @@ impl LspClient {
             root = %project_root.display(),
             "lsp process spawning"
         );
-        let mut child = command_proc
+        command_proc
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        let (mut child, guard) = if program.contains("rust-analyzer") {
+            crate::workload::spawn_analyzer(&mut command_proc)
+        } else {
+            command_proc.spawn().map(|child| (child, Default::default()))
+        }
             .with_context(|| {
                 format!("failed to spawn LSP command `{}`", command.join(" "))
             })?;
@@ -350,7 +356,7 @@ impl LspClient {
             label,
             Box::new(BufReader::new(stdout)),
             Box::new(stdin),
-            LspTransportHandle::Stdio { child: Some(OwnedLspChild::new(child)), stderr_tail },
+            LspTransportHandle::Stdio { child: Some(OwnedLspChild { child, reaped: false, _guard: guard }), stderr_tail },
             service,
         )
     }

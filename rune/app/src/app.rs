@@ -301,6 +301,8 @@ pub struct App {
     pub splash: crate::home::SplashState,
     /// The open centered picker (`Alt+P`, themes), above everything else.
     pub picker: Option<crate::palette::Picker>,
+    /// Rune can still blur the previous frame's input after an action closes its picker.
+    pub dismissed_picker_query: rune::TextEdit,
     pub workflows: Option<crate::workflows::Panel>,
     /// The file browser modal (Change Directory, attaching a picture).
     pub browser: Option<crate::browser::Browser>,
@@ -468,6 +470,7 @@ impl App {
             mcp_icons: Default::default(),
             tools: Default::default(),
             picker: None,
+            dismissed_picker_query: rune::TextEdit::new(""),
             workflows: None,
             browser: None,
             form: None,

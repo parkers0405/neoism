@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use anyhow::Context;
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 use crate::tool::process;
 
@@ -85,7 +84,12 @@ async fn run_inner(
     {
         anyhow::bail!("command aborted");
     }
-    let mut command = Command::new(&spec.executable);
+    // Pinned workflows must exec directly with a cleared environment. Login
+    // environment discovery must not cache per-command parallelism settings.
+    let mut workload = crate::workload::Workload::new(
+        &spec.executable, pinned_directory.is_none() && spec.cwd.is_some(),
+    ).await;
+    let command = &mut workload.command;
     #[cfg(unix)]
     if let Some(directory) = pinned_directory {
         use std::os::fd::AsRawFd;
@@ -117,8 +121,8 @@ async fn run_inner(
     if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
     }
-    process::set_new_process_group(&mut command);
-    let mut child = command.spawn().context("failed to spawn process")?;
+    process::set_new_process_group(command);
+    let (mut child, guard) = workload.spawn().context("failed to spawn process")?;
     let child_id = child.id();
     let mut stdout =
         process::read_child_output_observed(child.stdout.take(), MAX_CAPTURE_BYTES_PER_STREAM, stdout_observer);
@@ -151,7 +155,10 @@ async fn run_inner(
             let status = child.wait().await?;
             (&mut input).await??;
             let stdout = (&mut stdout).await??;
-            let stderr = (&mut stderr).await??;
+            let mut stderr = (&mut stderr).await??;
+            if let Some(hint) = crate::workload::failure(status) {
+                stderr.bytes.extend_from_slice(format!("\n{hint}").as_bytes());
+            }
             Ok::<_, anyhow::Error>(ExecResult {
                 status: status.code().unwrap_or(-1),
                 stdout: stdout.bytes,
@@ -161,6 +168,7 @@ async fn run_inner(
         } => result,
         _ = timeout => Err(anyhow::anyhow!("process timed out after {}ms", timeout_ms.unwrap_or(0))),
         _ = process::wait_for_cancel(cancel) => Err(anyhow::anyhow!("command aborted")),
+        never = guard.regulate() => match never {},
     };
     if result.is_err() {
         process::terminate_child(&mut child, child_id).await;
@@ -178,7 +186,7 @@ mod tests {
         ProcessSpec {
             executable: "sh".into(),
             args: vec!["-c".into(), command.into()],
-            cwd: None,
+            cwd: Some(std::env::current_dir().unwrap()),
             env: BTreeMap::new(),
             stdin: None,
             timeout_ms: Some(5_000),

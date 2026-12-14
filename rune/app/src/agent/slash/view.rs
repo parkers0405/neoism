@@ -827,7 +827,10 @@ pub(super) fn query_row(app: &App, picker: &Picker, width: f32) -> El {
         .caret(if app.chat_first { rgb(p.fg) } else { Color::TRANSPARENT }, crate::ui::cursor::selection(app))
         .placeholder(if app.chat_first && picker.query.focused { format!(" {placeholder}") } else { placeholder.to_owned() }, rgb(if hint { p.dim } else { p.muted }))
         .color(rgb(p.fg)).w(width)
-        .on_edit(|a: &mut App| &mut a.composer.picker.as_mut().expect("picker open").query)
+        .on_edit(|a: &mut App| match &mut a.composer.picker {
+            Some(picker) => &mut picker.query,
+            None => &mut a.dismissed_picker_query,
+        })
         .on_input_change(|a: &mut App, _: &mut Tx| {
             if let Some(picker) = a.composer.picker.as_mut() { let q = picker.query.text.clone(); picker.set_query(&q); }
             a.sync_subagent_models();

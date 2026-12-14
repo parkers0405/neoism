@@ -41,6 +41,7 @@ mod interaction;
 pub mod language_server;
 mod local_gui;
 mod local_process;
+mod workload;
 mod lsp;
 mod lsp_routes;
 mod management;

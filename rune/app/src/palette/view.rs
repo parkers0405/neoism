@@ -84,7 +84,10 @@ pub fn view(app: &App) -> El {
             Mode::Commands => "Type a command… · ? all",
             Mode::Directories => "Type a command..." }, rgb(p.dim))
         .color(rgb(p.fg)).w_full()
-        .on_edit(|a: &mut App| &mut a.picker.as_mut().expect("picker open").query)
+        .on_edit(|a: &mut App| match &mut a.picker {
+            Some(picker) => &mut picker.query,
+            None => &mut a.dismissed_picker_query,
+        })
         .on_input_change(|a: &mut App, _: &mut Tx| {
             if let Some(picker) = &mut a.picker { picker.selected = 0; picker.top = 0; }
             a.search_directories();

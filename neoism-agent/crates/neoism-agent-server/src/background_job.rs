@@ -16,6 +16,7 @@ use neoism_agent_core::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
+#[cfg(test)]
 use tokio::process::Command;
 use tokio::sync::{oneshot, Notify, RwLock};
 
@@ -260,8 +261,9 @@ pub(crate) async fn start_background_task_tool(
         .max(1);
     let runtime = &state.inner.utilities.shell;
     let shell = runtime.program().to_string_lossy().into_owned();
-    let mut command_proc = Command::new(&shell);
-    runtime.apply_command(&mut command_proc, &command, true);
+    let mut workload = crate::workload::Workload::new(&shell, true).await;
+    let command_proc = &mut workload.command;
+    runtime.apply_command(command_proc, &command, true);
     command_proc
         .current_dir(&cwd)
         .env("TERM", "xterm-256color")
@@ -271,10 +273,10 @@ pub(crate) async fn start_background_task_tool(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    process::set_new_process_group(&mut command_proc);
+    process::set_new_process_group(command_proc);
     let _execution_admission =
         crate::execution_activity::admission_guard(state, session_id.as_str()).await;
-    let child = command_proc
+    let (child, guard) = workload
         .spawn()
         .with_context(|| format!("failed to spawn shell {shell}"))
         .map_err(|error| error.to_string())?;
@@ -324,6 +326,7 @@ pub(crate) async fn start_background_task_tool(
         background,
         job.clone(),
         child,
+        guard,
         cancel_rx,
         generation,
     ));
@@ -468,10 +471,14 @@ async fn run_background_job(
     background: std::sync::Arc<BackgroundWorkspaceRuntime>,
     mut job: BackgroundJob,
     mut child: tokio::process::Child,
+    guard: crate::workload::Guard,
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
     generation: crate::workspace_runtime::PluginGenerationLease,
 ) {
-    let finish = wait_for_background_job(&mut child, &job, cancel_rx).await;
+    let finish = tokio::select! {
+        result = wait_for_background_job(&mut child, &job, cancel_rx) => result,
+        never = guard.regulate() => match never {},
+    };
     background.cancellations.write().await.remove(&job.id);
     job.status = finish.status;
     job.finished_at = Some(now_millis());
@@ -547,6 +554,7 @@ async fn wait_for_background_job(
         Ok(status) => {
             exit_code = status.code();
             signal = exit_signal(&status);
+            error = crate::workload::failure(status).map(str::to_owned);
             BackgroundJobStatus::Error
         }
         Err(wait_error) => {

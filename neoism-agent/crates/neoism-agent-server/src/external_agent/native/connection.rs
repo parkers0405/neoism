@@ -56,12 +56,13 @@ impl Drop for Call {
 
 impl NativeClient {
     pub(super) fn spawn(node: &str, host: &Path, cwd: &Path) -> Result<(Self, mpsc::Receiver<WireEvent>), String> {
-        let mut command = tokio::process::Command::new(node);
+        let mut workload = crate::workload::Workload::sync(node, true);
+        let command = &mut workload.command;
         command.arg(host).current_dir(cwd)
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped()).kill_on_drop(true);
-        crate::tool::process::set_new_process_group(&mut command);
-        let mut child = command.spawn().map_err(|error| format!("Could not start native agent host: {error}"))?;
+        crate::tool::process::set_new_process_group(command);
+        let (mut child, guard) = workload.spawn().map_err(|error| format!("Could not start native agent host: {error}"))?;
         let pid = child.id();
         let mut stdin = child.stdin.take().ok_or("native host has no stdin")?;
         let stdout = child.stdout.take().ok_or("native host has no stdout")?;
@@ -134,6 +135,7 @@ impl NativeClient {
         });
         tokio::spawn(async move {
             let status = tokio::select! {
+                never = guard.regulate() => match never {},
                 result = child.wait() => result.ok(),
                 _ = stop => {
                     if let Ok(Some(status)) = child.try_wait() { Some(status) } else {

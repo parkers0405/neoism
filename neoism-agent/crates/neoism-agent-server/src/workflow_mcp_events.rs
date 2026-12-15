@@ -122,7 +122,11 @@ impl Binding {
             FsPath::new(&path).starts_with(&workspace)
                 && parse_source(FsPath::new(&path)).is_ok_and(|source| {
                     FsPath::new(&source.source_path).starts_with(&workspace)
-                        && workflow_source_is_managed(&workspace, &source)
+                        && execution_source_path(
+                            FsPath::new(&workspace),
+                            &source.definition.id,
+                            FsPath::new(&source.source_path),
+                        ).is_ok_and(|expected| expected == FsPath::new(&source.source_path))
                         && source.source_hash == revision
                 })
         })

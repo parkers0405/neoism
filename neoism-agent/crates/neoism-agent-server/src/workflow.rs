@@ -1114,7 +1114,7 @@ fn managed_workflow_root(workspace: &FsPath) -> PathBuf {
         .strip_prefix(INSTALLATION_CONTEXT_PREFIX)
     {
         Some(root) => PathBuf::from(root),
-        None => workspace.join(".agent"),
+        None => workspace.join(".neoism"),
     }
 }
 
@@ -1130,6 +1130,19 @@ fn canonical_definition_context(workspace: &FsPath) -> std::io::Result<PathBuf> 
 }
 
 fn managed_workflow_path(workspace: &FsPath, id: &str) -> anyhow::Result<PathBuf> {
+    checked_workflow_path(managed_workflow_root(workspace), id)
+}
+
+fn execution_source_path(workspace: &FsPath, id: &str, source: &FsPath) -> anyhow::Result<PathBuf> {
+    let legacy = workspace.join(".agent");
+    if source.starts_with(&legacy) {
+        checked_workflow_path(legacy, id)
+    } else {
+        managed_workflow_path(workspace, id)
+    }
+}
+
+fn checked_workflow_path(root: PathBuf, id: &str) -> anyhow::Result<PathBuf> {
     if id.is_empty()
         || id.len() > 80
         || !id.as_bytes()[0].is_ascii_lowercase()
@@ -1141,7 +1154,6 @@ fn managed_workflow_path(workspace: &FsPath, id: &str) -> anyhow::Result<PathBuf
     {
         bail!("id must be a 1-80 character lowercase workflow slug");
     }
-    let root = managed_workflow_root(workspace);
     for candidate in [root.as_path(), root.join("workflows").as_path()] {
         if candidate.exists() && fs::symlink_metadata(candidate)?.file_type().is_symlink()
         {
@@ -1870,9 +1882,7 @@ async fn find_source(
     })
 }
 
-// Managed workflow writes retain their shipped .agent destination even when a
-// host adapter discovers other resources under .neoism. Reads and watches must
-// include that destination too; managed project definitions take precedence.
+// Discovery is last-wins. Watch legacy project files but prefer managed definitions.
 fn workflow_discovery_roots(
     services: &neoism_agent_service_api::AgentServices,
     workspace: &str,
@@ -1881,10 +1891,11 @@ fn workflow_discovery_roots(
         return vec![PathBuf::from(root)];
     }
     let mut roots = crate::config::roots(services, workspace);
-    let managed = FsPath::new(workspace).join(".agent");
-    if !roots.contains(&managed) {
-        roots.push(managed);
-    }
+    let workspace = FsPath::new(workspace);
+    let legacy = workspace.join(".agent");
+    let managed = managed_workflow_root(workspace);
+    roots.retain(|root| root != &legacy && root != &managed);
+    roots.extend([legacy, managed]);
     roots
 }
 
@@ -3406,7 +3417,8 @@ fn prepare_workflow_shell(
     if root != canonical_root {
         return Err(ApiError::conflict("Direct workflow workspace changed"));
     }
-    let expected = managed_workflow_path(root, &definition.id).map_err(shell_admission_error)?;
+    let expected = execution_source_path(root, &definition.id, FsPath::new(source_path))
+        .map_err(shell_admission_error)?;
     if expected != FsPath::new(source_path) {
         return Err(ApiError::forbidden("Direct workflows must use their managed workspace source"));
     }
@@ -4288,7 +4300,7 @@ mod tests {
             action: PermissionAction::Allow,
         }];
         let id = format!("draft-{}", unique.to_ascii_lowercase());
-        let path = root.join(".agent/workflows").join(format!("{id}.md"));
+        let path = root.join(".neoism/workflows").join(format!("{id}.md"));
         let mut input = json!({"action":"draft", "definition":{
             "id": id, "name":"Review", "prompt":"List changed files.", "active":true,
             "schedule":{"frequency":"daily", "time":"09:00"}
@@ -4311,7 +4323,7 @@ mod tests {
     async fn agent_workflow_lifecycle_requires_permission_and_current_revision() {
         let unique = Id::ascending(IdKind::Event).to_string();
         let root = std::env::temp_dir().join(format!("neoism-workflow-lifecycle-{unique}"));
-        let workflow_dir = root.join(".agent/workflows");
+        let workflow_dir = root.join(".neoism/workflows");
         fs::create_dir_all(&workflow_dir).unwrap();
         let path = workflow_dir.join("approval-flow.md");
         let original = "---\nid: approval-flow\nname: Review\nschedule:\n  date: 2099-09-15\n  time: '09:30'\n---\nReview changed files.\n";
@@ -4684,7 +4696,7 @@ mod tests {
     async fn active_frontmatter_hot_reloads_activation() {
         let unique = Id::ascending(IdKind::Event).to_string();
         let root = std::env::temp_dir().join(format!("neoism-workflow-hot-{unique}"));
-        let workflow_dir = root.join(".agent/workflows");
+        let workflow_dir = root.join(".neoism/workflows");
         std::fs::create_dir_all(&workflow_dir).unwrap();
         let workflow_path = workflow_dir.join("once.md");
         let source = |active: bool| {
@@ -4861,8 +4873,8 @@ mod tests {
         let path =
             managed_workflow_path(FsPath::new(&workspace), "selected-flow").unwrap();
         atomic_workflow_write(FsPath::new(&workspace), &path, b"---\nid: selected-flow\nname: Selected flow\nschedule:\n  date: 2099-09-15\n  time: '09:30'\n---\nRun once.\n").unwrap();
-        assert!(selected.join(".agent/workflows/selected-flow.md").is_file());
-        assert!(!other.join(".agent").exists());
+        assert!(selected.join(".neoism/workflows/selected-flow.md").is_file());
+        assert!(!other.join(".neoism").exists());
         let catalog = discover(&services, &workspace).unwrap();
         let source = catalog
             .workflows
@@ -4886,7 +4898,7 @@ mod tests {
     fn watcher_covers_existing_and_not_yet_created_workflow_roots() {
         let unique = Id::ascending(IdKind::Event).to_string();
         let root = std::env::temp_dir().join(format!("neoism-workflow-watch-{unique}"));
-        let workflow_root = root.join(".agent/workflows");
+        let workflow_root = root.join(".neoism/workflows");
         std::fs::create_dir_all(&workflow_root).unwrap();
         let workspace = root.display().to_string();
         let paths = workflow_watch_paths(
@@ -4898,7 +4910,7 @@ mod tests {
             Some(&RecursiveMode::Recursive)
         );
 
-        std::fs::remove_dir_all(root.join(".agent")).unwrap();
+        std::fs::remove_dir_all(root.join(".neoism")).unwrap();
         let paths = workflow_watch_paths(&crate::standard_services(), &[workspace]);
         assert_eq!(
             paths.get(&root.canonicalize().unwrap()),
@@ -4911,7 +4923,7 @@ mod tests {
     async fn watcher_emits_when_workflow_directory_is_created() {
         let unique = Id::ascending(IdKind::Event).to_string();
         let root = std::env::temp_dir().join(format!("neoism-workflow-event-{unique}"));
-        std::fs::create_dir_all(root.join(".agent")).unwrap();
+        std::fs::create_dir_all(root.join(".neoism")).unwrap();
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
         let watcher = install_workflow_watches(
             &crate::standard_services(),
@@ -4920,7 +4932,7 @@ mod tests {
         )
         .unwrap();
 
-        std::fs::create_dir(root.join(".agent/workflows")).unwrap();
+        std::fs::create_dir(root.join(".neoism/workflows")).unwrap();
         tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
             .await
             .expect("filesystem watcher did not report workflow directory creation")
@@ -4970,10 +4982,18 @@ mod tests {
         .unwrap();
         assert_eq!(response.status, 201);
         let revision = response.body["revision"].as_str().unwrap().to_string();
-        let path = root.join(".agent/workflows/managed-daily.md");
+        let path = root.join(".neoism/workflows/managed-daily.md");
         let first = std::fs::read_to_string(&path).unwrap();
         assert!(first.starts_with("---\nactive: false\nconcurrency:"));
         assert!(first.ends_with("---\nReview the workspace.\n"));
+
+        let legacy = root.join(".agent/workflows/managed-daily.md");
+        assert!(!legacy.exists());
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::copy(&path, &legacy).unwrap();
+        let workspace = root.to_str().unwrap();
+        let catalog = discover(state.services(), workspace).unwrap();
+        assert!(workflow_source_is_managed(workspace, &catalog.workflows["managed-daily"]));
 
         let mut stale = HeaderMap::new();
         stale.insert("if-match", "sha256:stale".parse().unwrap());
@@ -5020,6 +5040,9 @@ mod tests {
         .unwrap();
         assert_eq!(response.status, 204);
         assert!(!path.exists());
+
+        let catalog = discover(state.services(), workspace).unwrap();
+        assert!(!workflow_source_is_managed(workspace, &catalog.workflows["managed-daily"]));
 
         let discovered = root.join(".agent/workflow");
         std::fs::create_dir_all(&discovered).unwrap();

@@ -44,7 +44,7 @@ When the optional `dev.neoism.workflows` plugin and management capability are
 enabled, authenticated local callers can create definitions with `POST
 /v2/plugins/dev.neoism.workflows`, or update, patch, and delete
 `/v2/plugins/dev.neoism.workflows/{workflow_id}`. Managed definitions are the
-canonical `.agent/workflows/{id}.md` files used by discovery, the watcher, and
+canonical `.neoism/workflows/{id}.md` files used by discovery, the watcher, and
 the scheduler. Writes are deterministic and atomic. Updates/deletes accept the
 returned `sha256:` revision through `If-Match` (or `expectedRevision` for
 delete); built-in and other discovered definitions remain read-only.

@@ -66,8 +66,8 @@ async fn installation_workflow_uses_configured_root_and_scoped_lifecycle() {
     let path = global.join("workflows/global-flow.md");
     assert_eq!(created.body["sourcePath"], path.display().to_string());
     assert!(path.is_file());
-    assert!(!project.join(".agent").exists());
-    assert!(!global.join(".agent").exists());
+    assert!(!project.join(".neoism").exists());
+    assert!(!global.join(".neoism").exists());
     let context = installation_context(state.services()).unwrap();
     assert_eq!(
         workflow_discovery_roots(state.services(), &context),
@@ -176,7 +176,7 @@ async fn installation_workflow_uses_configured_root_and_scoped_lifecycle() {
     )
     .await;
     assert_eq!(workspace_created.status, 201);
-    assert!(project.join(".agent/workflows/workspace-flow.md").is_file());
+    assert!(project.join(".neoism/workflows/workspace-flow.md").is_file());
     let deleted = call(
         &state,
         WorkflowAction::Delete,
@@ -188,7 +188,7 @@ async fn installation_workflow_uses_configured_root_and_scoped_lifecycle() {
     .await;
     assert_eq!(deleted.status, 204);
     assert!(!path.exists());
-    assert!(project.join(".agent/workflows/workspace-flow.md").is_file());
+    assert!(project.join(".neoism/workflows/workspace-flow.md").is_file());
     let listed = call(
         &state,
         WorkflowAction::List,

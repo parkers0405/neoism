@@ -89,7 +89,9 @@ pub fn run() {
                 fixture(app);
                 app.chat_chrome.workspace_tabs = true;
                 app.workspaces[app.workspace_active].server = Some("studio".into());
-                app.workspace_name = "Studio".into();
+                app.server.link.current = Some(crate::servers::Selection { name: "Studio".into(), id: "studio".into(), ..Default::default() });
+                app.conv_all = true;
+                app.workspace_name = "Neo".into();
                 app.cwd = "/projects/Neo".into();
                 app.sidebar = Some(Sidebar::Files);
                 app.apply_dir_listing("", &serde_json::json!([{"name":"shared.rs","is_dir":false}]));

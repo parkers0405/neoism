@@ -141,6 +141,7 @@ pub(crate) fn desktop_shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> 
         }
         "toggleconversations" => toggle_history(app),
         "togglegitdiffpanel" => app.toggle_git_panel(),
+        "createtab" => app.new_workspace_from_strip(),
         "createworkspaceterminaltab" => new_terminal_tab(app),
         "openagent" => new_chat_tab(app),
         "opencommandpalette" => {

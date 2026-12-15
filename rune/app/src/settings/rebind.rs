@@ -120,6 +120,7 @@ fn same(a: (&str, &str), b: (&str, &str)) -> bool {
 
 pub(crate) fn chat_label(action: &str) -> Option<&'static str> {
     Some(match action {
+        "createtab" => "New workspace",
         "openagent" => "New agent chat tab",
         "createworkspaceterminaltab" => "New terminal tab",
         "opencommandpalette" => "Command palette",
@@ -133,10 +134,18 @@ pub(crate) fn chat_label(action: &str) -> Option<&'static str> {
     })
 }
 
+// Keep the old Mac shortcut only while New Workspace uses its default binding.
+fn workspace_alias(values: &Value, mods: &str, key: &str) -> Option<&'static str> {
+    (cfg!(target_os = "macos") && key == "w" && same((mods, key), ("control | shift", "w"))
+        && KEYBINDS.iter().any(|d| d.action == "createtab" && binding(values, d) == default(d)))
+        .then_some("createtab")
+}
+
 pub(crate) fn chat_binding(values: &Value, event: &KeyEvent, tx: &Tx) -> Option<&'static str> {
     if !(event.mods.ctrl || event.mods.alt || event.mods.shift || event.mods.logo) { return None; }
     let (mods, key) = chord(event, tx.key_base())?;
     KEYBINDS.iter().find(|d| chat_label(d.action).is_some() && same(binding(values, d), (&mods, &key))).map(|d| d.action)
+        .or_else(|| workspace_alias(values, &mods, &key))
 }
 impl App {
     /// Resolve hints through the same configured binding as dispatch and Settings.
@@ -233,7 +242,8 @@ impl App {
                     && (!matches!(d.action, "selectnextbuffertab" | "selectprevbuffertab") || matches!(self.active_tab().kind, TabKind::Editor { .. }))
                     && same(binding(&self.keybindings, d), (&mods, &key))
             })
-            .map(|d| d.action);
+            .map(|d| d.action)
+            .or_else(|| workspace_alias(&self.keybindings, &mods, &key));
         if let Some(name) = chosen {
             if let Some(action) = action(name) {
                 self.run_action(action, tx);
@@ -334,7 +344,7 @@ mod tests {
     #[test]
     fn mac_app_defaults_match_panels_and_preserve_other_editing_chords() {
         for (name, mods, key) in [
-            ("createtab", "control | shift", "w"),
+            ("createtab", "alt", "w"),
             ("openagent", "alt", "a"),
             ("toggleconversations", "alt", "c"),
             ("togglefiletree", "alt", "e"),

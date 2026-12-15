@@ -29,7 +29,7 @@ async fn request(agent: &EmbeddedAgent, dir: &Path, suffix: &str, post: bool, re
 
 async fn phase(root: &Path, phase: &str, previous: &str) -> Result<String> {
     let dir = root.join("workspace");
-    let path = dir.join(".agent/workflows/probe.md");
+    let path = dir.join(".neoism/workflows/probe.md");
     let revision = || -> Result<String> { Ok(format!("sha256:{:x}", Sha256::digest(fs::read(&path)?))) };
     let options = EmbeddedOptions::new(root.join("state.db"), standard_services().with_documentation(Arc::new(Docs)))
         .with_config(if phase == "deny" { json!({"permission":{"docs":"deny"}}) } else { json!({}) })?;
@@ -82,7 +82,7 @@ fn main() -> Result<()> {
     std::env::set_var("NEOISM_AGENT_DISABLE_MODELS_FETCH", "1");
     std::env::set_var("NEOISM_WORKFLOW_COMPOSE_DOCS_PERMISSION", "allow");
     std::env::remove_var("NEOISM_WORKFLOW_COMPOSE_APPROVALS");
-    let workflows = root.join("workspace/.agent/workflows");
+    let workflows = root.join("workspace/.neoism/workflows");
     fs::create_dir_all(&workflows)?;
     let at = (chrono::Utc::now() + chrono::Duration::seconds(8)).to_rfc3339();
     fs::write(workflows.join("probe.md"), SOURCE.replace("frequency: cron\n  cron: '0 * * * *'", &format!("at: '{at}'")))?;

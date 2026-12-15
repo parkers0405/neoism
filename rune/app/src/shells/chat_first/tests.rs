@@ -31,6 +31,26 @@ fn settings_picker_escape_preserves_settings_on_desktop_and_phone() {
 }
 
 #[cfg(not(target_os = "ios"))]
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_workspace_shortcuts_open_a_new_workspace() {
+    use rune::{Key, KeyEvent, Mods};
+    for (text, mods) in [("w", Mods { alt: true, ..Default::default() }),
+                         ("W", Mods { ctrl: true, shift: true, ..Default::default() })] {
+        let mut app = App::new_surface("/project".into(), true);
+        app.keybindings = serde_json::json!([]);
+        app.tabs[app.active].draft.focused = true;
+        let previous = app.workspace_id.clone();
+        let mut rt = rune::Runtime::new(app, root, (1100.0, 674.0), rune::Env::default());
+        rt.on_key = Some(super::navigation::on_key);
+        rt.frame(0.0);
+        rt.key(KeyEvent { key: Key::Text(text.into()), mods });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.workspaces.len(), 2, "{text}");
+        assert_ne!(rt.state.workspace_id, previous, "{text}");
+    }
+}
+
 #[test]
 fn alt_n_toggles_the_default_notes_tree_in_chat_first() {
     use crate::app::Sidebar;

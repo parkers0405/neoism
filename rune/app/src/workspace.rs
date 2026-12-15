@@ -359,8 +359,16 @@ pub struct Entry {
 impl Entry {
     pub(crate) fn tab_title(&self, app: &App, active: bool) -> String {
         if app.chat_first && self.server.is_some() {
-            let root = if active { Some(&app.cwd) } else { self.state.as_ref().map(|s| &s.cwd) };
-            if let Some(root) = root.filter(|path| crate::startup::absolute(path)) {
+            let (all, root, link) = if active {
+                (app.conv_all, &app.cwd, &app.server.link)
+            } else if let Some(state) = &self.state {
+                (state.conv_all, &state.cwd, &state.link)
+            } else { return self.title.clone(); };
+            if all {
+                if let Some(system) = link.current.as_ref().filter(|s| !s.name.is_empty()) {
+                    return system.name.clone();
+                }
+            } else if crate::startup::absolute(root) {
                 return root.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(root).to_owned();
             }
         }

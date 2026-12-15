@@ -142,7 +142,7 @@ pub const KEYBINDS: &[KeybindDef] = &[
         "createtab",
         "New workspace",
         KeyGroup::Global,
-        "control | shift",
+        "alt",
         "w",
         "control | shift",
         "w",

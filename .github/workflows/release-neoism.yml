@@ -131,6 +131,8 @@ jobs:
       # attempt without interrupting the other jobs in its original run.
       cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && inputs.platform == matrix.platform }}
     env:
+      # Stable tags use the chat-first desktop without opting into nightly publication.
+      CHAT_FIRST_APP: ${{ inputs.chat_first || !contains(needs.prepare.outputs.tag, '-') }}
       CARGO_BUILD_JOBS: 2
       CARGO_TERM_COLOR: always
       CARGO_PROFILE_RELEASE_DEBUG: 0
@@ -219,11 +221,10 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-          CHAT_FIRST: ${{ inputs.chat_first || false }}
         run: |
-          if [[ "$CHAT_FIRST" == true ]]; then
+          if [[ "$CHAT_FIRST_APP" == true ]]; then
             for value in "$CERTIFICATE" "$CERTIFICATE_PASSWORD" "$APPLE_ID" "$APPLE_TEAM_ID" "$APPLE_APP_PASSWORD"; do
-              [[ -n "$value" ]] || { echo 'Chat-first macOS nightly requires signing and notarization'; exit 1; }
+              [[ -n "$value" ]] || { echo 'Chat-first macOS release requires signing and notarization'; exit 1; }
             done
           fi
           if [ -z "$CERTIFICATE" ]; then
@@ -250,7 +251,7 @@ jobs:
           fi
       - name: Build, test, and package the app and services
         id: bundle
-        run: python scripts/build-rune-release.py ${{ inputs.validate_only && '--test-app-only' || '' }} ${{ inputs.chat_first && '--chat-first' || '' }}
+        run: python scripts/build-rune-release.py ${{ inputs.validate_only && '--test-app-only' || '' }} ${{ env.CHAT_FIRST_APP == 'true' && '--chat-first' || '' }}
       - name: Build and validate Windows MSI and updater transactions
         if: runner.os == 'Windows' && !inputs.validate_only
         shell: pwsh

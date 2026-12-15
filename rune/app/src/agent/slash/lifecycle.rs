@@ -5,6 +5,7 @@ use neoism_protocol::agent::AgentClientMessage as Client;
 use std::time::{Duration, Instant};
 
 pub(super) struct McpOauthCheck {
+    callback: Option<tokio::sync::mpsc::Receiver<Client>>,
     directory: String,
     next: Instant,
     deadline: Instant,
@@ -13,6 +14,41 @@ pub(super) struct McpOauthCheck {
 
 const MCP_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const MCP_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
+
+// A browser on a joined device resolves the host's loopback redirect locally.
+// Only accept the pending attempt's path and state, and stop on picker close.
+fn loopback_callback(name: &str, authorization: &str) -> std::io::Result<Option<tokio::sync::mpsc::Receiver<Client>>> {
+    use axum::{extract::Query, http::{StatusCode, Uri}, routing::get, Router};
+    let Ok(auth) = url::Url::parse(authorization) else { return Ok(None) };
+    let param = |key: &str| auth.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned());
+    let Some(uri) = param("redirect_uri").and_then(|s| url::Url::parse(&s).ok()) else { return Ok(None) };
+    if uri.scheme() != "http" || !matches!(uri.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) { return Ok(None); }
+    let Some(state) = param("state").filter(|s| !s.is_empty()) else { return Err(std::io::Error::other("Missing OAuth state")) };
+    let host = if uri.host_str() == Some("[::1]") { "::1" } else { "127.0.0.1" };
+    let listener = std::net::TcpListener::bind((host, uri.port_or_known_default().unwrap()))?;
+    listener.set_nonblocking(true)?;
+    let name = name.to_owned();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    std::thread::Builder::new().name("mcp-callback".into()).spawn(move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+        runtime.block_on(async move {
+            let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return };
+            let cancel = tx.clone();
+            let app = Router::new().fallback(get(move |path: Uri, Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                if path.path() != uri.path() || q.get("state") != Some(&state) { return Err(StatusCode::FORBIDDEN); }
+                let code = q.get("code").filter(|c| !c.is_empty()).ok_or(StatusCode::BAD_REQUEST)?;
+                tx.try_send(Client::McpOauthCallback { name, code: code.clone(), state }).map_err(|_| StatusCode::GONE)?;
+                Ok("Authorization received. Return to Neoism to confirm the connection.")
+            }));
+            tokio::select! {
+                _ = cancel.closed() => (),
+                _ = tokio::time::sleep(MCP_CHECK_TIMEOUT) => (),
+                _ = async { let _ = axum::serve(listener, app).await; } => (),
+            }
+        });
+    })?;
+    Ok(Some(rx))
+}
 
 impl App {
     pub(crate) fn authentication_picker_open(&self) -> bool {
@@ -34,11 +70,21 @@ impl App {
     pub(super) fn begin_mcp_oauth_check(&mut self, name: &str) {
         let now = Instant::now();
         self.composer.mcp_oauth_check = Some(McpOauthCheck {
+            callback: None,
             directory: self.cwd.clone(),
             next: now + MCP_CHECK_INTERVAL,
             deadline: now + MCP_CHECK_TIMEOUT,
             was_connected: catalog::mcp_connected(&self.composer.mcp_status[name]),
         });
+    }
+
+    pub(super) fn prepare_mcp_callback(&mut self, name: &str, url: &str) -> std::io::Result<()> {
+        if self.paired_chat_device() || self.server.remote() {
+            if let Some(check) = self.composer.mcp_oauth_check.as_mut() {
+                check.callback = loopback_callback(name, url)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn mcp_oauth_tick(&mut self, now: Instant) -> (Option<Duration>, bool) {
@@ -61,6 +107,14 @@ impl App {
         }
         // OAuth is a workspace operation; chat-scoped streams do not carry its completion.
         // An already-connected runtime is not proof that reauthorization finished.
+        if check.callback.is_some() {
+            let check = self.composer.mcp_oauth_check.as_mut().unwrap();
+            if let Ok(message) = check.callback.as_mut().unwrap().try_recv() {
+                check.callback = None;
+                self.agent_send(message);
+            }
+            return (Some(MCP_CHECK_INTERVAL), false);
+        }
         if check.was_connected { return (Some(check.deadline - now), false); }
         if now < check.next { return (Some(check.next.min(check.deadline) - now), false); }
         let directory = check.directory.clone();
@@ -112,6 +166,18 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn joined_mcp_callback_requires_pending_path_and_state() {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let auth = format!("https://example.org/auth?redirect_uri=http://{addr}/callback&state=expected");
+        let mut rx = loopback_callback("demo", &auth).unwrap().unwrap();
+        for path in ["/other?state=expected", "/callback?state=wrong"] {
+            assert_eq!(reqwest::get(format!("http://{addr}{path}&code=test")).await.unwrap().status(), 403);
+        }
+        assert!(reqwest::get(format!("http://{addr}/callback?state=expected&code=a%26b")).await.unwrap().status().is_success());
+        assert!(matches!(rx.try_recv(), Ok(Client::McpOauthCallback { name, code, state }) if name == "demo" && state == "expected" && code == "a&b"));
+    }
     use crate::agent::slash::{ConnectFlow, Picker};
     use crate::agent::slash::picker::{Activity, Row};
     use neoism_protocol::agent::AgentServerMessage as Server;

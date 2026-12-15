@@ -51,7 +51,7 @@ pub(crate) fn view(app: &App, show_qr: bool) -> El {
     if app.chat_first { strip = strip.px(12.0).gap(6.0).center_y().fill(rune::Color::TRANSPARENT); }
     for (index, entry) in app.workspaces.iter().enumerate() {
         let active = index == app.workspace_active;
-        let title = if active { app.workspace_name.clone() } else { entry.title.clone() };
+        let title = entry.tab_title(app, active);
         let identity = entry.id.clone();
         let drag_identity = identity.clone();
         let hover_identity = identity.clone();

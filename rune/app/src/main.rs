@@ -242,8 +242,8 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if table_held { wake!("table-bar", std::time::Duration::from_millis(300)); }
     // The input bar's stars sparkle while one is on screen (live opacities, ten steps a second).
     if !app.chat_first && app.tick_stars(clock) { wake!("stars", std::time::Duration::from_millis(100)); }
-    // A transcript avatar can ride existing frames. Only live presence needs a timer.
-    if app.orbs_on_screen() && let Some(next) = app.orbs.tick() && app.collab.anyone() {
+    // Visible avatars need their own frames even in an idle solo chat.
+    if app.orbs_on_screen() && let Some(next) = app.orbs.tick() {
         wake!("orbs", next);
     }
     app.editor_follow_cursor(tx);

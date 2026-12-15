@@ -300,7 +300,7 @@ pub fn composer(app: &App, max_w: f32) -> El {
         let buttons_below = matches!(style, InputBarStyle::UnifiedSendBelow | InputBarStyle::OutlinedSendBelow);
         let (send_in_input, send_in_footer) = if buttons_below { (None, Some(send)) } else { (Some(send), None) };
         let chrome = |body: El| body.radius(single_line_height / 2.0)
-            .backdrop_blur(10.0).fill(rgb(p.bg).mix(rgb(p.surface), 0.42).alpha(if cfg!(target_os = "ios") { 0.97 } else { 0.78 }))
+            .backdrop_blur(10.0).fill(rgb(p.bg).mix(rgb(p.surface), 0.42).alpha(0.78))
             .border(1.0, rgb(p.fg).alpha(0.13)).shadow(3.0, 14.0, Color::BLACK.alpha(0.14));
         let input_row = row().key("composer-pill").min_h(single_line_height).w_full().px(inset).py(inset).gap(inset).center_y()
             .child_opt((!buttons_below).then(plus))

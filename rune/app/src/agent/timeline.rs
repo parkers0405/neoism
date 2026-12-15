@@ -230,9 +230,10 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
             .child_if(session.is_some_and(|s| s.away), || el().key("chat-jump-anchor")
                 .pin(Some(0.0), Some(0.0), Some(0.0), None).h(0.0)
                 .child(jump_button().pin(None, None, Some(0.0), Some(10.0 * app.ty.scale()))));
-        let bar = col().key("agent-composer-overlay").w_full().px(composer_pad).pb(10.0).items_center()
+        let bar = col().key("agent-composer-overlay").w_full().px(composer_pad)
+            .pb(if cfg!(target_os = "ios") { 0.0 } else { 10.0 }).items_center()
             .child(column);
-        return pane.child(if cfg!(target_os = "ios") { bar } else { bar.pin(Some(0.0), None, Some(0.0), Some(0.0)) });
+        return pane.child(bar.pin(Some(0.0), None, Some(0.0), Some(0.0)));
     }
     pane.child(col().w_full().px((pad - 16.0).max(12.0)).pb(6.0)
         .items_center().pin(Some(0.0), None, Some(0.0), Some(0.0)).child(composer(app, f32::INFINITY)))
@@ -250,8 +251,6 @@ fn composer_top(app: &App, tab_id: u64) -> Option<f32> {
 /// How far above the transcript viewport's bottom its content ends: the composer floats over
 /// that much of it.
 fn transcript_foot(app: &App, tab_id: u64) -> f32 {
-    // The mobile composer is outside the scroll viewport, not overlaid on the rows.
-    if app.chat_first && cfg!(target_os = "ios") { return 6.0; }
     let Some(top) = composer_top(app, tab_id) else { return FOOT };
     // Measured from the transcript's own view and from the pane the input bar is pinned to the
     // bottom of, whichever says more: one of the two can be a frame behind the other while the

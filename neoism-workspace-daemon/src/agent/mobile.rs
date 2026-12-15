@@ -35,6 +35,12 @@ fn safe_prompt(text: &str) -> bool {
     !text.is_empty() && !text.starts_with(['/', '!'])
 }
 
+async fn known_project(inner: &AgentInner, directory: &str) -> bool {
+    http_get_json(inner, "/v2/session-projects").await.ok().is_some_and(|value| {
+        value["items"].as_array().is_some_and(|items| items.iter().any(|item| item["directory"].as_str() == Some(directory)))
+    })
+}
+
 fn validate_photos(attachments: &[Attachment]) -> Result<(), &'static str> {
     if attachments.len() > MOBILE_PHOTO_MAX_COUNT
         || attachments.iter().map(|a| a.bytes.len()).sum::<usize>() > MOBILE_PHOTO_MAX_BYTES
@@ -95,6 +101,49 @@ impl MobileAgent {
             _ => (),
         }
         if self.jobs.len() >= 16 { return Err(BUSY); }
+        if let Request::McpOauthCallback { name, code, state } = message {
+            self.jobs.spawn(handle_mcp_callback(inner, name, code, state));
+            return Ok(());
+        }
+        // Keep OAuth redirects host-controlled. A paired client may select an
+        // existing project, but cannot point the config loader at arbitrary paths.
+        let mcp = match &message {
+            Request::ShowMcp { directory } => Some((None, directory)),
+            Request::McpConnect { name, directory, redirect_uri: None }
+            | Request::McpOauthAuthorize { name, directory, redirect_uri: None }
+            | Request::McpDisconnect { name, directory }
+            | Request::McpSetEnabled { name, directory, .. }
+            | Request::McpRemoveAuth { name, directory } => Some((Some(name.clone()), directory)),
+            _ => None,
+        };
+        if let Some((name, directory)) = mcp {
+            let directory = directory.clone().filter(|d| !d.is_empty() && d != "/");
+            self.jobs.spawn(async move {
+                let tx = inner.tx.clone();
+                let result = tokio::time::timeout(Duration::from_secs(30), async {
+                    if name.as_deref().is_some_and(|n| n.is_empty() || n.len() > 256 || matches!(n, "." | "..") || n.contains(['/', '\\'])) {
+                        return Err("Invalid MCP server name");
+                    }
+                    if let Some(dir) = &directory {
+                        if !known_project(&inner, dir).await { return Err("Choose an existing chat project"); }
+                    }
+                    match message {
+                        Request::ShowMcp { .. } => handle_list_mcp(inner, directory).await,
+                        Request::McpConnect { name, .. } => handle_mcp_simple_action(inner, name, directory, "connect", None).await,
+                        Request::McpDisconnect { name, .. } => handle_mcp_simple_action(inner, name, directory, "disconnect", None).await,
+                        Request::McpOauthAuthorize { name, .. } => handle_mcp_oauth_authorize(inner, name, directory, None).await,
+                        Request::McpSetEnabled { name, enabled, .. } => handle_mcp_set_enabled(inner, name, enabled, directory).await,
+                        Request::McpRemoveAuth { name, .. } => handle_mcp_remove_auth(inner, name, directory).await,
+                        _ => unreachable!("checked MCP capability"),
+                    }
+                    Ok(())
+                }).await.unwrap_or(Err("MCP request timed out"));
+                if let Err(error) = result {
+                    let _ = tx.send(Reply::McpFailed { name, error: error.into() });
+                }
+            });
+            return Ok(());
+        }
         let author = self.label.clone();
         // Reject unknown capabilities before spawning anything.
         match &message {
@@ -152,9 +201,7 @@ impl MobileAgent {
                         // Only the default is resolved by the host; explicit paths must be known projects.
                         let directory = match directory {
                             None => dirs::home_dir().filter(|path| path.is_absolute() && path.parent().is_some()).and_then(|path| path.into_os_string().into_string().ok()),
-                            Some(directory) => http_get_json(&inner, "/v2/session-projects").await.ok().is_some_and(|value| {
-                                value["items"].as_array().is_some_and(|items| items.iter().any(|item| item["directory"].as_str() == Some(directory.as_str())))
-                            }).then_some(directory),
+                            Some(directory) => known_project(&inner, &directory).await.then_some(directory),
                         };
                         if let Some(directory) = directory {
                             if let Some(choice) = validated_selection(&inner, model, connection_id, thinking, None).await {
@@ -268,6 +315,40 @@ mod tests {
     use super::*;
     use axum::{routing::{get, post}, Json, Router};
     use tokio::{net::TcpListener, sync::mpsc, time::timeout};
+
+    #[tokio::test]
+    async fn paired_mcp_uses_host_projects_and_host_oauth() {
+        let app = Router::new()
+            .route("/v2/health", get(|| async { Json(json!({"healthy":true,"version":"test","providerCredentialStore":"test"})) }))
+            .route("/v2/session-projects", get(|| async { Json(json!({"items":[{"directory":"/work"}]})) }))
+            .route("/v2/plugins/dev.neoism.mcp/catalog", get(|axum::extract::Query(q): axum::extract::Query<Value>| async move {
+                assert_eq!(q["directory"], "/work");
+                Json(json!({"test.server":{"enabled":true}}))
+            }))
+            .route("/v2/plugins/dev.neoism.mcp/test.server/connect", post(|| async { Json(false) }))
+            .route("/v2/plugins/dev.neoism.mcp/test.server/auth", post(|| async { Json(json!({"authorizationUrl":"https://example.org/auth"})) }))
+            .route("/v2/plugins/dev.neoism.mcp/test.server/auth/callback", get(|axum::extract::Query(q): axum::extract::Query<Value>| async move {
+                assert_eq!(q, json!({"code":"a&b","state":"s+1"}));
+                "Connected"
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let (tx, mut rx) = super::super::reply_queue::channel();
+        let mut agent = MobileAgent::new(endpoint, "Phone".into(), tx);
+        let directory = Some("/work".to_owned());
+        let name = "test.server".to_owned();
+        agent.admit(Request::ShowMcp { directory: directory.clone() }).unwrap();
+        assert!(matches!(rx.recv().await, Some(Reply::McpCatalog {status, directory: d}) if d == directory && status[&name]["enabled"] == true));
+        agent.admit(Request::ShowMcp { directory: Some("/other".into()) }).unwrap();
+        assert!(matches!(rx.recv().await, Some(Reply::McpFailed {name: None, ..})));
+        assert!(agent.admit(Request::McpConnect { name: name.clone(), directory: None, redirect_uri: Some("https://example.org".into()) }).is_err());
+        agent.admit(Request::McpConnect { name: name.clone(), directory, redirect_uri: None }).unwrap();
+        assert!(matches!(rx.recv().await, Some(Reply::McpOauthUrl {..})));
+        agent.admit(Request::McpOauthCallback { name, code: "a&b".into(), state: "s+1".into() }).unwrap();
+        assert!(matches!(rx.recv().await, Some(Reply::McpChanged {..})));
+        server.abort();
+    }
 
     #[tokio::test]
     async fn mobile_model_and_connection_are_validated_and_forwarded_without_secrets() {

@@ -6,6 +6,14 @@ use super::*;
 impl<S: 'static> Host<S> {
     pub(super) fn resume(&mut self, event_loop: &ActiveEventLoop) {
         if self.started {
+            #[cfg(target_os = "ios")]
+            if let Some(w) = &mut self.win {
+                w.stop_pacing();
+                let id = w.window.id();
+                // Reuse uncovering to clear any surface retry and restore visibility.
+                self.handle_window_event(event_loop, id, WindowEvent::Occluded(false));
+                if let Some(w) = &self.win { w.request_redraw(); }
+            }
             return;
         }
         // Updates queued before launch (the link that launched the app) show in the first frame.

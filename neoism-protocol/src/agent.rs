@@ -380,6 +380,8 @@ pub enum AgentClientMessage {
         #[serde(default)]
         directory: Option<String>,
     },
+    /// Relay a browser loopback callback to the host that started OAuth.
+    McpOauthCallback { name: String, code: String, state: String },
     McpRemoveAuth {
         name: String,
         #[serde(default)]

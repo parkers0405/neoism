@@ -84,6 +84,25 @@ pub fn run() {
                     insert: true, rainbow: false, updated_at_ms: 0,
                 }]);
             }),
+            ("desktop-cursor-modes", |app| {
+                use neoism_protocol::crdt::{CrdtCursorPosition, CrdtPeerPresence, CrdtPresenceColor};
+                fixture(app);
+                app.chat_chrome.workspace_tabs = true;
+                app.workspaces[app.workspace_active].server = Some("studio".into());
+                app.workspace_name = "Studio".into();
+                app.cwd = "/projects/Neo".into();
+                app.sidebar = Some(Sidebar::Files);
+                app.apply_dir_listing("", &serde_json::json!([{"name":"shared.rs","is_dir":false}]));
+                app.open_file("shared.rs", None);
+                app.apply_opened_file("shared.rs", b"fn main() {\n\n    let width = 640;\n\n    let height = 480;\n}\n");
+                let peer = |name: &str, line, insert, [r, g, b]: [u8; 3]| CrdtPeerPresence {
+                    buffer_id: App::buffer_id(&format!("{}/shared.rs", app.cwd.trim_end_matches('/'))),
+                    peer_id: format!("{name}@scene"), display_name: name.into(), client_os: None,
+                    color: CrdtPresenceColor { r, g, b }, cursor: CrdtCursorPosition { line, column: 8, offset: None },
+                    selection: None, insert, rainbow: false, updated_at_ms: 0,
+                };
+                app.collab.stage(vec![peer("Ada", 2, true, [35, 125, 240]), peer("Sam", 4, false, [232, 92, 33])]);
+            }),
             ("paired-files", |app| {
                 fixture(app);
                 app.server.link.current = Some(crate::servers::Selection { endpoint: "wss://host.example.invalid/mobile-device/session".into(), ..Default::default() });

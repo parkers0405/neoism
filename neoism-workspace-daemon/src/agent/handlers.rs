@@ -1895,6 +1895,20 @@ pub(crate) async fn handle_mcp_simple_action(
     emit_mcp_changed(&inner, name, result);
 }
 
+pub(crate) async fn handle_mcp_callback(inner: Arc<AgentInner>, name: String, code: String, state: String) {
+    // Use the state-checked browser route. The agent resolves the original
+    // project from the single-use attempt; never forward an arbitrary URL.
+    let ok = if name.is_empty() || matches!(name.as_str(), "." | "..") || name.contains(['/', '\\'])
+        || code.is_empty() || state.is_empty() || code.len() + state.len() > 16384 {
+        false
+    } else {
+        let url = format!("{}/v2/plugins/dev.neoism.mcp/{}/auth/callback", inner.agent_server, percent_encode(&name));
+        inner.authorize_agent_request(inner.agent_http.get(url).query(&[("code", code), ("state", state)]))
+            .timeout(std::time::Duration::from_secs(30)).send().await.is_ok_and(|r| r.status().is_success())
+    };
+    emit_mcp_changed(&inner, name, if ok { Ok(Value::Null) } else { Err("MCP authorization failed or expired".into()) });
+}
+
 pub(crate) async fn handle_mcp_remove_auth(
     inner: Arc<AgentInner>,
     name: String,

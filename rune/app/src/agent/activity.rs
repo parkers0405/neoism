@@ -56,7 +56,7 @@ impl State {
             State::Compacting => p.green,
             State::Thinking => p.magenta,
             State::Working | State::WaitingSubagents => p.yellow,
-            State::Generating => p.accent,
+            State::Generating => crate::wordmark::tint_for(p),
             State::Background => p.red,
         }
     }
@@ -227,7 +227,7 @@ impl Activity {
             let lift = (swell * 0.5 + 0.5) * 1.7 * scale;
             let drift = (phase * 0.55 + 1.2).cos() * scale;
             dot.offset.set([drift_x + drift, -lift]);
-            dot.color.set(trailing.alpha(0.40 + (swell * 0.5 + 0.5) * 0.45));
+            dot.color.set(if self.state == State::Generating { fg } else { trailing.alpha(0.40 + (swell * 0.5 + 0.5) * 0.45) });
         }
         let elapsed = format_elapsed(self.turn.elapsed().as_secs_f32());
         self.time.set(match (self.step.borrow().as_deref(), self.state.detail()) {

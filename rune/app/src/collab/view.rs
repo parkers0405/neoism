@@ -80,12 +80,30 @@ pub(crate) fn titlebar_peers(app: &App) -> Option<El> {
     let peers = app.collab.rail_peers(app.presence_color());
     if peers.is_empty() { return None; }
     let size = 19.0;
-    let mut group = row().key("titlebar-presence").center_y().gap(3.0);
-    for peer in peers.iter().take(RAIL_CAP) {
-        let name = tooltip_text(peer);
-        group = group.child(ringed(app, &peer.display_name, size)
-            .key(format!("titlebar-presence:{}", peer.peer_id)).label(name.clone()).help(name));
+    let diameter = size + 2.0 * app.ty.scale().max(1.0);
+    let shown = peers.len().min(RAIL_CAP);
+    let step = if app.collab.titlebar_hover { diameter + 3.0 } else { diameter * ROW_STEP };
+    let mut group = row().key("titlebar-presence").center_y().gap(3.0)
+        .on_hover_change(|a: &mut App, inside, _| {
+            a.collab.titlebar_hover = inside;
+            if !inside { a.collab.hovered_peer = None; }
+        });
+    if let Some(peer) = peers.iter().take(shown).find(|p| Some(&p.peer_id) == app.collab.hovered_peer.as_ref()) {
+        group = group.child(text(tooltip_text(peer)).font(app.ty.sans(12.0, 550.0)).truncate().max_w(140.0).mr(4.0)
+            .color(rgb(crate::shells::chat_first::header_palette(app).fg)));
     }
+    let mut stack = el().key("titlebar-orbs").w(diameter + step * (shown - 1) as f32).h(diameter);
+    for (i, peer) in peers.iter().take(shown).enumerate().rev() {
+        let name = tooltip_text(peer);
+        let id = peer.peer_id.clone();
+        stack = stack.child(ringed(app, &peer.display_name, size).absolute(i as f32 * step, 0.0)
+            .key(format!("titlebar-presence:{id}")).label(name)
+            .on_hover_change(move |a: &mut App, inside, _| {
+                if inside { a.collab.hovered_peer = Some(id.clone()); }
+                else if a.collab.hovered_peer.as_ref() == Some(&id) { a.collab.hovered_peer = None; }
+            }));
+    }
+    group = group.child(stack);
     if peers.len() > RAIL_CAP {
         let names = peers.iter().skip(RAIL_CAP).map(tooltip_text).collect::<Vec<_>>().join(", ");
         group = group.child(row().px(3.0).center_y().label(names.clone()).help(names)
@@ -196,7 +214,7 @@ pub fn decorate(app: &App, mut visual: El, mark: &Mark, g: &RowGeometry) -> El {
     let x = (g.x_of)(byte.min(g.line_len));
     let caret_h = (g.font * 1.2).min(g.line_h).round();
     let y = (g.line_h - caret_h) / 2.0;
-    let (w, alpha) = if insert { (2.0, 0.95) } else { (g.adv, 0.38) };
+    let (w, alpha) = if insert { (2.0, 1.0) } else { (g.adv, 0.55) };
     visual = visual.child(el().key(format!("peer-caret:{}", mark.name)).w(w).h(caret_h).absolute(x, y).fill(color.alpha(alpha)).live_opacity(&app.peer_blink));
     if mark.name.is_empty() { return visual; }
     // The flag: the person's orb and their name on their colour, directly above the caret.

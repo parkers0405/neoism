@@ -272,7 +272,13 @@ impl ApplicationHandler<WakeEvent> for Windows {
     }
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let _handling = crate::quit::handling();
-        let Some(factory) = self.factory.take() else { return };
+        let Some(factory) = self.factory.take() else {
+            // UIKit's sceneDidBecomeActive follows willEnterForeground. The
+            // earlier redraw may have missed its drawable during the transition.
+            #[cfg(target_os = "ios")]
+            for host in self.hosts.iter_mut().flatten() { host.resumed(event_loop); }
+            return;
+        };
         let primary = event_loop.primary_monitor();
         let displays: Vec<_> = event_loop.available_monitors().map(|m| Display {
             id: Some(crate::DisplayId::from_monitor(m.clone(), is_wayland(event_loop))),

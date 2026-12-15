@@ -38,6 +38,8 @@ pub struct Collab {
     next_client: u64,
     /// Peers were put here by a headless scene: nothing is published and nobody expires.
     fixture: bool,
+    titlebar_hover: bool,
+    hovered_peer: Option<String>,
 }
 
 fn peer_id() -> String {
@@ -65,7 +67,7 @@ impl Collab {
         remote.set_local_peer_id(peer_id());
         // Yrs client ids stay under 2^53 and unique per binding (`DocumentController.clientId`).
         let seed = u32::from_le_bytes(uuid::Uuid::new_v4().as_bytes()[..4].try_into().unwrap_or([1, 0, 0, 0]));
-        Collab { publisher: publisher(name), remote, live: false, ticked: None, known: BTreeSet::new(), focus: None, shared: false, next_client: u64::from(seed.max(1)) * 1024, fixture: false }
+        Collab { publisher: publisher(name), remote, live: false, ticked: None, known: BTreeSet::new(), focus: None, shared: false, next_client: u64::from(seed.max(1)) * 1024, fixture: false, titlebar_hover: false, hovered_peer: None }
     }
 
     fn client_id(&mut self) -> u64 {
@@ -143,10 +145,10 @@ impl App {
         if let (Some(daemon), Ok(value)) = (&self.daemon, serde_json::to_value(message)) { daemon.send(Family::Crdt, value); }
     }
 
-    /// Presence runs on a server other than this machine's own daemon, in a workspace the
-    /// daemon marks shared or team, or when asked for (`collaborativeWorkspace`).
+    /// QR guests join the desktop host's CRDT hub without changing workspace visibility.
     fn collaborative(&self) -> bool {
-        !self.paired_chat_device() && (self.server.remote() || self.collab.shared || std::env::var_os("NEOISM_RUNE_COLLABORATIVE").is_some())
+        !self.paired_chat_device() && ((self.chat_first && !cfg!(target_os = "ios"))
+            || self.server.remote() || self.collab.shared || std::env::var_os("NEOISM_RUNE_COLLABORATIVE").is_some())
     }
 
     /// The colour this user's cursor shows in for others: the theme accent (`PresenceController.color`).
@@ -346,6 +348,39 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_host_and_qr_guest_exchange_active_file_presence() {
+        use neoism_protocol::crdt::CrdtPresenceUpdate;
+        for remote in [false, true] {
+            let mut app = App::new_surface("/project".into(), true);
+            if remote {
+                app.server.link.current = Some(crate::servers::Selection {
+                    endpoint: "wss://host.invalid/mobile-device/workspace".into(), ..Default::default()
+                });
+            }
+            let (daemon, requests) = crate::daemon::Daemon::capture_requests();
+            app.daemon = Some(daemon);
+            app.connection = Connection::Connected;
+            app.workspace_ready = true;
+            app.open_file("shared.rs", None);
+            app.apply_opened_file("shared.rs", b"fn main() {}\n");
+            app.presence_tick();
+            let mut peer = requests().into_iter().find_map(|(_, value)| match serde_json::from_value::<Out>(value) {
+                Ok(Out::PublishPresence { presence }) => Some(presence),
+                _ => None,
+            }).expect("both desktops publish without a shared visibility flag");
+            assert_eq!(peer.buffer_id, App::buffer_id("/project/shared.rs"));
+            peer.peer_id = "other@desktop".into();
+            peer.display_name = "Ada".into();
+            assert!(app.apply_crdt(0, In::Presence { update: CrdtPresenceUpdate::Upsert(peer.clone()) }));
+            assert!(view::titlebar_peers(&app).is_some());
+            assert!(view::tree_row(&app, "/project/shared.rs").is_some());
+            assert_eq!(view::line_marks(&app, Some(&peer.buffer_id), 0, "fn main() {}").len(), 1);
+            app.presence_leave();
+            assert!(view::titlebar_peers(&app).is_none());
+        }
+    }
 
     #[test]
     fn presence_positions_are_utf16_columns_and_offsets() {

@@ -380,6 +380,8 @@ pub const WORKSPACE_PRESENCE_BUFFER_ID: &str = "workspace://presence";
 #[derive(Debug, Clone, PartialEq)]
 struct PublishedState {
     buffer_id: PresenceBufferId,
+    color: PresenceColor,
+    rainbow: bool,
     cursor: PeerCursor,
     selection: Option<PeerSelection>,
     insert: bool,
@@ -428,8 +430,7 @@ impl PresencePublisher {
 
     /// Publish under the LOCAL THEME'S cursor color — every other
     /// screen then draws THIS peer's caret/flag/roster dot in the
-    /// color this user's cursor actually has. Heartbeats propagate a
-    /// theme switch within a few seconds.
+    /// color this user's cursor actually has, even without movement.
     pub fn set_color(&mut self, color: PresenceColor) {
         self.color = color;
     }
@@ -508,6 +509,8 @@ impl PresencePublisher {
 
                 let next = PublishedState {
                     buffer_id: buffer_id.to_string(),
+                    color: self.color,
+                    rainbow: self.rainbow,
                     cursor,
                     selection,
                     insert,
@@ -791,6 +794,20 @@ mod tests {
         publisher.set_client_os(None);
         let switched = publisher.tick(Some(("buf-b", cursor(0, 0), None, false)), 6_000);
         assert_eq!(published(&switched)[0].client_os, None);
+    }
+
+    #[test]
+    fn stationary_cursor_publishes_theme_and_mode_changes_before_heartbeat() {
+        let mut publisher = PresencePublisher::new("me", "Desktop");
+        let focus = |insert| Some(("buf-a", cursor(0, 0), None, insert));
+        publisher.tick(focus(false), 1000);
+        publisher.set_color(PresenceColor { r: 240, g: 80, b: 65 });
+        let theme = publisher.tick(focus(false), 1100);
+        let peer = published(&theme)[0];
+        assert_eq!([peer.color.r, peer.color.g, peer.color.b], [240, 80, 65]);
+        assert!(!peer.insert);
+        assert!(published(&publisher.tick(focus(true), 1200))[0].insert);
+        assert!(publisher.tick(focus(true), 1300).is_empty());
     }
 
     #[test]

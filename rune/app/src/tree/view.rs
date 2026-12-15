@@ -130,8 +130,6 @@ pub(crate) fn view_with_header(app: &App, header: Option<El>) -> El {
             }
             header
         }))
-        .child_opt((!cfg!(target_os = "ios") && app.paired_chat_device() && !notes).then(||
-            text("Read-only. Pair again with a new QR code for full access.").font(app.ty.chat_sized(12.0)).color(rgb(p.dim)).wrap().ml(16.0 * s).mr(8.0 * s)))
         .child_opt(tree.paired_root.as_ref().map(|root| text(root.clone()).key("paired-files-root")
             .font(app.ty.chat_sized(12.0)).color(rgb(p.dim)).truncate().ml(16.0 * s).mr(8.0 * s)))
         .child_opt(chat_shell.then(|| row().w_full().h(48.0).pl(16.0 * s).pr(10.0 * s).center_y().gap(2.0 * s)

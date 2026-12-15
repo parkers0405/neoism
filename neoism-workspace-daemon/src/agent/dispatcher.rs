@@ -407,6 +407,9 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
                     .await;
             });
         }
+        AgentClientMessage::McpOauthCallback { name, code, state } => {
+            tokio::spawn(handle_mcp_callback(inner, name, code, state));
+        }
         AgentClientMessage::McpRemoveAuth { name, directory } => {
             tokio::spawn(async move {
                 handle_mcp_remove_auth(inner, name, directory).await;

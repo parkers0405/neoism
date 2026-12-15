@@ -356,6 +356,18 @@ pub struct Entry {
     pub state: Option<State>,
 }
 
+impl Entry {
+    pub(crate) fn tab_title(&self, app: &App, active: bool) -> String {
+        if app.chat_first && self.server.is_some() {
+            let root = if active { Some(&app.cwd) } else { self.state.as_ref().map(|s| &s.cwd) };
+            if let Some(root) = root.filter(|path| crate::startup::absolute(path)) {
+                return root.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(root).to_owned();
+            }
+        }
+        if active { app.workspace_name.clone() } else { self.title.clone() }
+    }
+}
+
 /// A workspace to open in a new tab (`App::open_workspace`).
 pub struct Opening {
     pub id: String,

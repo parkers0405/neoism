@@ -1209,6 +1209,9 @@ impl App {
                 self.composer.mcp_authorizing = true;
                 self.composer.mcp_refresh_requested = false;
                 self.begin_mcp_oauth_check(name);
+                if let Err(error) = self.prepare_mcp_callback(name, url) {
+                    return self.apply_slash_event(&Server::McpFailed { name: Some(name.clone()), error: format!("Cannot receive browser approval on this device: {error}") });
+                }
                 open_in_browser(url);
                 if let Some(picker) = self.composer.picker.as_mut() {
                     picker.activity = Some(Activity { body: String::new(), status: "Waiting for browser approval".into(), busy: true, show_input: false, url: Some(url.clone()) });

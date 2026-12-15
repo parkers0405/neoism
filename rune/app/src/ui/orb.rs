@@ -215,19 +215,16 @@ impl crate::app::App {
         self.orbs.view_with_palette(seed, size, gold)
     }
 
-    pub(crate) fn chat_author(&self) -> &str {
-        self.paired_chat_profile().map_or(self.local_name.as_str(), |profile| profile.author.as_str())
-    }
-
     /// Retain the historical author seed. On a profiled host only an exact author match
     /// gets its gold palette; a missing author is never assumed to be the local person.
     pub(crate) fn chat_orb_identity<'a>(&self, author: Option<&'a str>) -> (&'a str, bool) {
         let Some(author) = author else { return ("unknown-user", false) };
         let seed = author.trim();
         if seed.is_empty() { return ("unknown-user", false); }
-        let gold = match self.paired_chat_profile() {
-            Some(profile) => profile.gold && author == profile.author,
-            None => self.orbs.uses_gold(author),
+        let gold = if author == self.local_name {
+            self.orbs.uses_gold(author)
+        } else {
+            self.paired_chat_profile().is_some_and(|profile| profile.gold && author == profile.author)
         };
         (seed, gold)
     }

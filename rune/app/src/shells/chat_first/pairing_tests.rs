@@ -134,21 +134,25 @@ fn chat_profile_refresh_is_persisted_and_scoped_to_the_paired_credential() {
     let mut updated = app.mobile_pairing.saved[0].clone();
     let other = app.mobile_pairing.saved[1].selection();
     app.server.link.current = Some(updated.selection());
-    assert_eq!(app.chat_author(), "Phone");
+    assert!(app.paired_chat_profile().is_none());
     updated.profile = Some(ChatProfile { author: "Exact desktop".into(), gold: true });
     updated.token = "new".into();
     remember_device_at(&mut app.mobile_pairing.saved, updated.clone(), &path).unwrap();
     app.mobile_pairing.saved = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(app.mobile_pairing.saved.len(), 2);
-    assert_eq!(app.chat_author(), "Phone", "old credential must not select the new profile");
+    assert!(app.paired_chat_profile().is_none(), "old credential must not select the new profile");
     app.server.link.current = Some(updated.selection());
-    assert_eq!(app.chat_author(), "Exact desktop");
     assert_eq!(app.chat_orb_identity(Some("Exact desktop")), ("Exact desktop", true));
     assert_eq!(app.chat_orb_identity(Some("Exact desktop ")), ("Exact desktop", false));
     assert_eq!(app.chat_orb_identity(Some("Phone")), ("Phone", false));
     assert_eq!(app.chat_orb_identity(None), ("unknown-user", false));
+    app.orbs = crate::ui::orb::Orbs::new(Some(app.local_name.clone()));
     app.submit_prompt("profile-test", "hello".into());
-    assert_eq!(app.sessions["profile-test"].messages[0].author.as_deref(), Some("Exact desktop"));
+    let echo = &app.sessions["profile-test"].messages[0];
+    assert_eq!(app.chat_orb_identity(echo.author.as_deref()), ("Phone", true));
+    let sent: neoism_protocol::agent::AgentClientMessage = serde_json::from_str(app.agent_sent.borrow().last().unwrap()).unwrap();
+    let neoism_protocol::agent::AgentClientMessage::SubmitPrompt { author, .. } = sent else { panic!("expected prompt") };
+    assert_eq!(author.as_deref(), Some("Phone"));
 
     // Even a palette-only refresh on an otherwise identical saved device is a write.
     updated.profile.as_mut().unwrap().gold = false;
@@ -156,9 +160,9 @@ fn chat_profile_refresh_is_persisted_and_scoped_to_the_paired_credential() {
     app.mobile_pairing.saved = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(app.chat_orb_identity(Some("Exact desktop")), ("Exact desktop", false));
     app.server.link.current = Some(other);
-    assert_eq!(app.chat_author(), "Phone", "same host label is not a match");
+    assert!(app.paired_chat_profile().is_none(), "same host label is not a match");
     app.server.link.current = None;
-    assert_eq!(app.chat_author(), "Phone");
+    assert!(app.paired_chat_profile().is_none());
 }
 
 #[test]

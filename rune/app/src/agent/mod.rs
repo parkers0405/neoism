@@ -800,7 +800,7 @@ impl App {
 
     pub(crate) fn submit_prompt(&mut self, session_id: &str, text: String) {
         let (attachments, echo) = self.take_attachments(session_id);
-        let author = self.chat_author().to_owned();
+        let author = self.local_name.clone();
         let turn_at_top = self.turn_at_top;
         let message_id = format!("msg_rune_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
         let session = self.sessions.entry(session_id.into()).or_default();

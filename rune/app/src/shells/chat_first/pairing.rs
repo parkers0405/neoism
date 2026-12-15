@@ -44,8 +44,7 @@ struct ClaimReply { token: String, workspace_root: Option<String> }
 struct PendingClaim { reply: crate::device_pair::Reply<ClaimReply>, name: String, endpoint: String, profile: Option<ChatProfile> }
 
 impl App {
-    /// Only an explicit profile saved for the selected device session and credential can
-    /// supply a chat identity. Host labels and other authors are never used to infer one.
+    /// The selected host's palette is scoped to its credential, not the sender's identity.
     pub(crate) fn paired_chat_profile(&self) -> Option<&ChatProfile> {
         let current = self.server.link.current.as_ref()?;
         if !crate::device_pair::is_session(&current.endpoint) { return None; }

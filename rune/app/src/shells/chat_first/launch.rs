@@ -203,6 +203,23 @@ pub fn run() {
                 });
             }),
             ("history", |app| { fixture(app); open_history(app); }),
+            ("history-rail", |app| {
+                fixture(app);
+                open_history(app);
+                let messages: Vec<_> = [
+                    ("Where should onboarding start?", "Start with opening a workspace."),
+                    ("What can we skip?", "Save optional setup for later."),
+                    ("How do we handle returning users?", "Restore their last workspace."),
+                    ("What about keyboard navigation?", "Focus the first action automatically."),
+                    ("How do we test it?", "Try switching between two workspaces with the sidebar open."),
+                ].into_iter().enumerate().flat_map(|(i, (text, answer))| [
+                        serde_json::json!({"id":format!("q{i}"),"kind":"User","role":"User","text":text}),
+                        serde_json::json!({"id":format!("a{i}"),"kind":"Assistant","role":"Assistant","text":answer}),
+                    ]).collect();
+                app.load_fixture("rail-preview", "Workspace onboarding", &serde_json::Value::Array(messages).to_string());
+                app.chat_chrome.chat_width_percent = Some(100);
+                app.question_hover = Some(("rail-preview".into(), 2));
+            }),
             ("history-menu", |app| { fixture(app); open_history(app); app.open_chat_context("preview-history-3", [100.0, 280.0]); }),
             ("links", |app| { fixture(app); app.load_fixture("mobile-links", "Website links", r#"[{"id":"links","kind":"Assistant","role":"Assistant","text":"Open [Example](https://example.com) in the in-app browser."}]"#); }),
             ("timeline-pdf", |app| { fixture(app); crate::agent::pdf::scene(app); }),
@@ -218,7 +235,7 @@ pub fn run() {
             ("timeline-inline-image", |app| {
                 fixture(app);
                 let source = concat!("## Screenshots\n\n### Town and woodland\n\n![Town preview](", env!("CARGO_MANIFEST_DIR"), "/assets/splash/neoism-wordmark.png)");
-                for image in app.markdown_images(source).values() { let _ = image.wait(); }
+                for image in app.message_images("inline-image", source).values() { let _ = image.wait(); }
                 app.load_fixture("inline-image", "Screenshots", &serde_json::json!([{
                     "id": "inline-image", "role": "Assistant", "kind": "Assistant", "text": source,
                 }]).to_string());
@@ -236,6 +253,19 @@ pub fn run() {
                 app.settings.as_mut().unwrap().category = crate::settings::Category::Agent;
                 app.update_default_model(Some("openai/gpt-6.1-sol"));
             }),
+            ("mcp-loading", |app| { fixture(app); app.open_mcp(); }),
+            ("mcp-oauth-init", |app| {
+                fixture(app);
+                app.open_mcp();
+                app.apply_agent(neoism_protocol::agent::AgentServerMessage::McpCatalog {
+                    directory: None,
+                    status: serde_json::json!({"supabase": {"status": "needs_auth", "enabled": true, "oauthCapable": true, "configWritable": false}}),
+                });
+                let mut tx = Default::default();
+                app.accept_picker_row(Some(0), &mut tx); // Supabase
+                app.accept_picker_row(Some(0), &mut tx); // Connect with OAuth
+            }),
+            ("connect-loading", |app| { fixture(app); app.open_connect(); }),
             ("connect-providers", |app| {
                 fixture(app);
                 app.connect_from_model_card();

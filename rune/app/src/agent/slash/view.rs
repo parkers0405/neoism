@@ -143,7 +143,17 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
     let [cx, cy, card_w, _] = composer;
     let oauth = picker.oauth_wait();
     let connected = picker.connected();
-    let strip = oauth.is_some() || connected;
+    let progress = if picker.loading && picker.rows().is_empty() && picker.query.text.is_empty() && picker.activity.is_none() {
+        match picker.kind {
+            Kind::Mcp => Some("Checking servers…"),
+            // Keep the Models back button available while its provider directory loads.
+            Kind::Connect | Kind::ConnectAccount | Kind::ModelAccount if !show_rail => Some("Loading…"),
+            _ => None,
+        }
+    } else {
+        picker.activity.as_ref().filter(|a| a.busy && !a.show_input && a.url.is_none()).map(|a| a.body.as_str())
+    };
+    let strip = oauth.is_some() || connected || progress.is_some();
     let (cx, card_w) = if strip && app.chat_first && card_w < 350.0 * s && app.window[0] < 600.0 * s {
         let width = (app.window[0] - safe_left - safe_right - 24.0 * s).max(1.0);
         (safe_left + 12.0 * s, width)
@@ -157,7 +167,7 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
     if picker.kind == Kind::Goals { return super::goals::view(app, anchored, top); }
     let rail_w = if show_rail && !directory { model_rail::width(s) } else { 0.0 };
     let cw = (card_w - rail_w).max(1.0);
-    let cy = if show_rail && !directory && app.chat_first && !modal && cy - top < 175.0 * s { app.window[1] - safe_bottom - 6.0 } else { cy };
+    let cy = if !strip && show_rail && !directory && app.chat_first && !modal && cy - top < 175.0 * s { app.window[1] - safe_bottom - 6.0 } else { cy };
     let guidance = match picker.kind {
         Kind::ConnectLabel => Some("Use a name like Work or Personal."),
         Kind::ConnectSecret if picker.activity.is_none() => Some("Use the credential from your provider."),
@@ -168,7 +178,7 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
     let fit = (((cy - top - 6.0 * s - title_h - bottom_pad) / (ROW_H * s)).floor().max(1.0) as usize).min(MAX_ROWS);
     picker.limit.set(if palette { fit.min(8) } else { fit });
     let Layout { header_h, activity, visible } = layout(picker, cw, title_h, s);
-    let stacked = card_w < 560.0 * s;
+    let stacked = progress.is_none() && card_w < 560.0 * s;
     let instructions = oauth.map(|a| wrap(&a.body, card_w - 36.0 * s, 13.0 * s)).unwrap_or_default();
     let height = if strip { ((if stacked { 124.0 } else { 84.0 }) + 18.0 * instructions.len() as f32) * s }
         else if directory { header_h + visible as f32 * ROW_H * s + bottom_pad }
@@ -199,7 +209,7 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
         });
 
     if strip {
-        let content = oauth_strip(app, oauth, card_w, stacked, instructions);
+        let content = connection_strip(app, picker, progress, card_w, stacked, instructions);
         return picker_layer(card.child(content).absolute(cx, y), modal, true);
     }
     // Header changes land together, including the input's nested text/placeholder. Do not
@@ -405,13 +415,22 @@ fn picker_layer(card: El, modal: bool, dismiss_outside: bool) -> El {
     layer.child_if(dismiss_outside, || scrim).child(card)
 }
 
-fn oauth_strip(app: &App, wait: Option<&super::picker::Activity>, w: f32, stacked: bool, instructions: Vec<String>) -> El {
+fn connection_strip(app: &App, picker: &Picker, progress: Option<&str>, w: f32, stacked: bool, instructions: Vec<String>) -> El {
     use crate::ui::feather::{view, Icon as F};
     let p = app.pal;
     let s = app.ty.scale();
-    let connected = wait.is_none();
+    let wait = picker.oauth_wait();
+    let connected = wait.is_none() && progress.is_none();
     let mcp = app.composer.mcp_server.is_some();
-    let (title, mark) = if let Some(name) = app.composer.mcp_server.as_deref() {
+    let (title, mark) = if progress.is_some() {
+        if let Some(name) = app.composer.mcp_server.as_ref() {
+            (format!("{name} MCP"), row_icon(app, Icon::Mcp(name.clone()), 22.0 * s))
+        } else if picker.kind == Kind::Mcp {
+            (picker.title.clone(), view(app, F::Server, 22.0, p.blue))
+        } else if let Some(provider) = app.composer.connect.as_ref().and_then(|flow| flow.provider.as_ref()) {
+            (provider.name.clone(), model_mark(app, &provider.id, &provider.name, 24.0))
+        } else { (picker.title.clone(), view(app, F::Globe, 22.0, p.blue)) }
+    } else if let Some(name) = app.composer.mcp_server.as_deref() {
         (if connected { format!("{name} MCP connected") } else { format!("Connect {name} MCP") }, view(app, F::Server, 22.0, p.fg))
     } else if let Some(provider) = app.composer.connect.as_ref().and_then(|flow| flow.provider.as_ref()) {
         (if connected { format!("{} connected", provider.name) } else { format!("Sign in to {}", provider.name) }, model_mark(app, &provider.id, &provider.name, 24.0))
@@ -422,13 +441,17 @@ fn oauth_strip(app: &App, wait: Option<&super::picker::Activity>, w: f32, stacke
     let icon_only = w < 267.0 * s;
     let copy_w = if icon_only { 34.0 } else { 86.0 } * s;
     let y = if stacked { 74.0 } else { 25.0 } * s;
-    let text_w = ((if stacked { w - 48.0 * s } else { x }) - 84.0 * s).max(1.0);
+    let text_w = ((if stacked || progress.is_some() { w - 48.0 * s } else { x }) - 84.0 * s).max(1.0);
     let mut strip = el().w(w).h_full().instant_changes()
         .child(el().w(42.0*s).h(42.0*s).radius(12.0*s).fill(rgb(p.fg).alpha(0.055)).center().absolute(18.0*s, top).child(mark))
         .child(text(title).font(sans(16.0*s, 650.0)).color(rgb(p.fg)).truncate().w(text_w).absolute(74.0*s, top))
-        .child(el().key("picker-close").role("button").label("Close sign-in").cursor(rune::Cursor::Pointer).center()
+        .child(el().key("picker-close").role("button").label(if progress.is_some() { "Close" } else { "Close sign-in" }).cursor(rune::Cursor::Pointer).center()
             .w(32.0*s).h(32.0*s).radius(8.0*s).hover(rgb(p.hover)).absolute(w - 43.0*s, top + 5.0*s)
             .child(view(app, F::Close, 17.0, p.dim)).on_press(|a: &mut App| a.close_prompt_picker()));
+    if let Some(message) = progress {
+        return strip.child(crate::agent::sidebar::loader(app, p.blue).absolute(75.0*s, top + 27.0*s))
+            .child(text(message.to_owned()).font(sans(13.0*s, 500.0)).color(rgb(p.fg).alpha(0.8)).truncate().w((text_w - 18.0*s).max(1.0)).absolute(92.0*s, top + 23.0*s));
+    }
     let Some(wait) = wait else {
         let label = if mcp { "Done" } else { "Choose model" };
         let message = if mcp { "Tools are ready to use." } else { "Account ready to use." };

@@ -149,8 +149,8 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
         return result("Agent inbox", json!({"messages":inbox, "has_more":has_more}));
     }
     if action == "configure" {
-        if source.parent_id.is_some() { return Err("Only the root chat can opt its task tree into cross-chat messaging".into()); }
-        // A broad allow-all grant is not consent to make a chat discoverable.
+        if source.parent_id.is_some() { return Err("Only the root chat can change cross-chat messaging settings".into()); }
+        // Changing the setting requires an exact grant.
         let exact = permissions.iter().filter(|r| r.action != PermissionAction::Allow || (r.permission == "session_message" && r.pattern == "configure")).cloned().collect::<Vec<_>>();
         ensure_tool_permission(&exact, "session_message", "configure").map_err(|e| e.to_string())?;
         let value = input.get("enabled").and_then(Value::as_bool).ok_or("enabled must be a boolean")?;
@@ -168,7 +168,7 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
         if let Some(parent) = &source.parent_id { related.insert(0, json!({"session_id":parent,"relation":"parent"})); }
         let cross_enabled = enabled(state, &source_root).await?;
         let others = if cross_enabled {
-            state.inner.store.messaging_chats(crate::caller::session_tenant(&source), &source.directory, source.workspace_id.as_deref(), limit).await.map_err(|e| e.to_string())?
+            state.inner.store.messaging_chats(crate::caller::session_tenant(&source), &source.directory, source.workspace_id.as_deref(), source_root.id.as_str(), limit).await.map_err(|e| e.to_string())?
         } else { Vec::new() };
         return result("Message recipients", json!({"session_id":session_id,"cross_chat_enabled":cross_enabled,"related":related,"chats":others}));
     }
@@ -196,7 +196,7 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
     if crate::caller::session_tenant(&target) != crate::caller::session_tenant(&source) || target.directory != source.directory || target.workspace_id != source.workspace_id {
         return Err("Sender changed tenant or workspace during message admission".into());
     }
-    if source_root.id != target_root.id && !(enabled(state, &source_root).await? && enabled(state, &target_root).await?) { return Err("Both root chats must opt into cross-chat messaging before sending".into()); }
+    if source_root.id != target_root.id && !(enabled(state, &source_root).await? && enabled(state, &target_root).await?) { return Err("Cross-chat messaging is disabled for one of these chats".into()); }
     if wake && target.extra.contains_key("externalAgent") { return Err("External recipients must read their inbox or receive a task follow-up; wake is not supported".into()); }
     let key = input.get("idempotency_key").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| Id::ascending(IdKind::Message).to_string());
     if key.is_empty() || key.len() > 128 { return Err("idempotency_key must be 1..128 bytes".into()); }
@@ -318,8 +318,6 @@ mod tests {
         assert_eq!(state.inner.store.queued_prompt_count(parent.id.as_str()).await.unwrap(), 0);
         super::execute(&state, parent.id.as_str(), &json!({"action":"send","target":child.id,"message":"Continue the assigned work"}), &grants()).await.unwrap();
         let input = json!({"action":"send","target":other.id,"message":"Coordinate root chats"});
-        assert!(super::execute(&state, parent.id.as_str(), &input, &grants()).await.unwrap_err().contains("Both root chats"));
-        for s in [&parent, &other] { state.inner.store.configure_session_messaging(s.id.as_str(), true).await.unwrap(); }
         super::execute(&state, parent.id.as_str(), &input, &grants()).await.unwrap();
         super::execute(&state, other.id.as_str(), &json!({"action":"send","target":parent.id,"message":"Root reply"}), &grants()).await.unwrap();
         assert_eq!(state.inner.store.queued_prompt_count(parent.id.as_str()).await.unwrap(), 1);
@@ -432,26 +430,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cross_chat_requires_two_consents_and_enforces_tenant_and_workspace_boundaries() {
+    async fn cross_chat_defaults_on_and_enforces_tenant_and_workspace_boundaries() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::open_database(dir.path().join("agent.db")).await.unwrap();
         let directory = dir.path().to_str().unwrap();
         let a = session(&state, directory, None).await;
         let b = session(&state, directory, None).await;
         let child = session(&state, directory, Some(&a)).await;
-        let config = json!({"action":"configure","enabled":true});
-        assert!(execute(&state, a.id.as_str(), &config, &grants()).await.is_err(), "a broad grant cannot opt in");
+        let config = json!({"action":"configure","enabled":false});
         let mut permissions = grants();
         permissions.push(PermissionRule { permission:"session_message".into(),pattern:"configure".into(),action:PermissionAction::Allow });
-        execute(&state, a.id.as_str(), &config, &permissions).await.unwrap();
+        let listed = execute(&state, a.id.as_str(), &json!({"action":"list","limit":1}), &grants()).await.unwrap();
+        assert_eq!(listed.metadata.unwrap()["chats"][0]["session_id"], b.id.as_str());
         let input = json!({"action":"send","target":b.id,"message":"Compare our findings"});
-        assert!(execute(&state, child.id.as_str(), &input, &permissions).await.unwrap_err().contains("Both root chats"));
         assert!(execute(&state, child.id.as_str(), &config, &permissions).await.is_err());
-        execute(&state, b.id.as_str(), &config, &permissions).await.unwrap();
         let stale_b = state.inner.store.get_session(b.id.as_str()).await.unwrap().unwrap();
         let listed = execute(&state, child.id.as_str(), &json!({"action":"list"}), &permissions).await.unwrap();
         assert!(listed.metadata.unwrap()["chats"].as_array().unwrap().iter().any(|s| s["session_id"] == b.id.as_str()));
         running(&state, &b).await;
+        execute(&state, a.id.as_str(), &input, &grants()).await.unwrap();
         execute(&state, child.id.as_str(), &input, &permissions).await.unwrap();
         let mut foreign = session(&state, directory, None).await;
         foreign.extra.insert(crate::caller::TENANT_EXTRA_KEY.into(), json!("another-tenant"));
@@ -465,7 +462,7 @@ mod tests {
             state.inner.store.configure_session_messaging(target.as_str(), true).await.unwrap();
             assert!(execute(&state, a.id.as_str(), &json!({"action":"send","target":target,"message":"blocked"}), &permissions).await.is_err());
         }
-        execute(&state, b.id.as_str(), &json!({"action":"configure","enabled":false}), &permissions).await.unwrap();
+        execute(&state, b.id.as_str(), &config, &permissions).await.unwrap();
         state.inner.store.update_session(&stale_b).await.unwrap();
         assert!(execute(&state, child.id.as_str(), &input, &permissions).await.is_err());
         crate::finish_session_run(&state, b.id.as_str(), "messaging-test-run").await;
@@ -547,10 +544,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cross_chat_opt_in_requires_human_approval_even_when_permissions_are_skipped() {
+    async fn cross_chat_configuration_respects_skip_permissions() {
+        check_cross_chat_configuration(true).await;
+        check_cross_chat_configuration(false).await;
+    }
+
+    async fn check_cross_chat_configuration(skip: bool) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".agent")).unwrap();
-        std::fs::write(dir.path().join(".agent/agent.json"), r#"{"dangerouslySkipPermissions":true}"#).unwrap();
+        std::fs::write(dir.path().join(".agent/agent.json"), json!({"dangerouslySkipPermissions":skip}).to_string()).unwrap();
         let state = AppState::open_database(dir.path().join("agent.db")).await.unwrap();
         let owner = session(&state, dir.path().to_str().unwrap(), None).await;
         let task_state = state.clone();
@@ -559,9 +561,15 @@ mod tests {
             crate::tool_runtime::execute_tool_call_with_permission_wait(
                 &task_state, &task_owner.id, &Id::ascending(IdKind::Message), &task_owner.directory,
                 vec![PermissionRule { permission:"*".into(),pattern:"*".into(),action:PermissionAction::Allow }],
-                "configure-messaging", "session_message", json!({"action":"configure","enabled":true}),
+                "configure-messaging", "session_message", json!({"action":"configure","enabled":false}),
             ).await
         });
+        if skip {
+            tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap().unwrap();
+            assert!(state.inner.permissions.read().await.is_empty());
+            assert!(!enabled(&state, &owner).await.unwrap());
+            return;
+        }
         let prompt = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(prompt) = state.inner.permissions.read().await.values().next().cloned() { break prompt; }
@@ -570,13 +578,13 @@ mod tests {
             }
         }).await.unwrap();
         assert_eq!(prompt.permission, "session_message");
-        assert!(!enabled(&state, &owner).await.unwrap());
+        assert!(enabled(&state, &owner).await.unwrap());
         let _ = crate::interaction::permission_reply(
             axum::extract::State(state.clone()), axum::extract::Path(prompt.id),
             axum::Json(crate::interaction::PermissionReplyRequest { reply:Some("once".into()),response:None,message:None }),
         ).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap().unwrap();
-        assert!(enabled(&state, &owner).await.unwrap());
+        assert!(!enabled(&state, &owner).await.unwrap());
         state.shutdown().await.unwrap();
     }
 }

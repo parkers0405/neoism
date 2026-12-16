@@ -1959,10 +1959,8 @@ pub(crate) fn execute_tool_call_scoped<'a>(
                     // parse as a permission-required error), so agent-level
                     // denies — e.g. `task` for sub-agents — keep denying even
                     // in skip-permissions mode.
-                    // Clipboard replacement and cross-chat opt-in need a human
-                    // grant even when ordinary tool prompts are globally skipped.
+                    // Clipboard replacement still requires a human grant.
                     if permission != "computer_clipboard"
-                        && !(permission == "session_message" && patterns.iter().any(|pattern| pattern == "configure"))
                         && dangerously_skip_permissions_enabled(snapshot.config())
                     {
                         one_time_rules.extend(patterns.into_iter().map(|pattern| {

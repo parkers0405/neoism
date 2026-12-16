@@ -637,8 +637,8 @@ fn parse(text: &str) -> Option<Inbound> {
 fn agent_event(message: AgentServerMessage) -> Option<Inbound> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let message = match message {
-        AgentServerMessage::ChatImageBase64 { session_id, source, data } => {
-            AgentServerMessage::ChatImage { session_id, source, bytes: STANDARD.decode(data).ok()? }
+        AgentServerMessage::ChatImageBase64 { session_id, source, data, preview } => {
+            AgentServerMessage::ChatImage { session_id, source, bytes: STANDARD.decode(data).ok()?, preview }
         }
         other => other,
     };
@@ -653,7 +653,7 @@ fn remote_chat_image_formats() {
     ] {
         let text = json!({"AgentReply":{"request_id":1,"message":message}}).to_string();
         let Some(Inbound::Agent(event)) = parse(&text) else { panic!() };
-        assert_eq!(*event, AgentServerMessage::ChatImage { session_id:"s".into(), source:"a.png".into(), bytes:vec![0,255,1] });
+        assert_eq!(*event, AgentServerMessage::ChatImage { session_id:"s".into(), source:"a.png".into(), bytes:vec![0,255,1], preview:false });
     }
 }
 

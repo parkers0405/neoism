@@ -4,7 +4,7 @@ use std::{io::Read, path::{Path, PathBuf}, sync::Arc};
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-pub(super) async fn handle(inner: Arc<AgentInner>, session_id: String, source: String, accept_base64: bool) {
+pub(super) async fn handle(inner: Arc<AgentInner>, session_id: String, source: String, accept_base64: bool, preview_first: bool) {
     let reply = async {
         if session_id.is_empty() || session_id.len() > 128 || !session_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) || source.len() > 4096 { return None; }
         let session = http_get_json(&inner, &format!("/v2/sessions/{session_id}")).await.ok()?;
@@ -23,16 +23,19 @@ pub(super) async fn handle(inner: Arc<AgentInner>, session_id: String, source: S
             // user text, tool output and client-supplied session/path pairs cannot.
             let mut cursor: Option<String> = None;
             let mut authorized = false;
-            for _ in 0..100 {
+            // Live shares are usually in the last turn. Avoid fetching and parsing
+            // 200 messages for every new image; keep deep paging for older shares.
+            for page_index in 0..=100 {
+                let limit = if page_index == 0 { 12 } else { 200 };
                 let query = {
                     let mut query = url::form_urlencoded::Serializer::new(String::new());
-                    query.append_pair("order", "desc").append_pair("limit", "200").append_pair("slim", "true");
+                    query.append_pair("order", "desc").append_pair("limit", &limit.to_string()).append_pair("slim", "true");
                     if let Some(cursor) = &cursor { query.append_pair("cursor", cursor); }
                     query.finish()
                 };
                 let page = http_get_json(&inner, &format!("/v2/sessions/{session_id}/messages?{query}")).await.ok()?;
                 let items = page.as_array().or_else(|| page.get("items")?.as_array())?;
-                let next = if items.len() == 200 { items.last()?.pointer("/info/id").and_then(serde_json::Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned) } else { None };
+                let next = if items.len() == limit { items.last()?.pointer("/info/id").and_then(serde_json::Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned) } else { None };
                 let references = assistant_images(items);
                 let base = root.clone();
                 let target = path.clone();
@@ -44,17 +47,38 @@ pub(super) async fn handle(inner: Arc<AgentInner>, session_id: String, source: S
         }
         let id = session_id.clone();
         let src = source.clone();
+        let tx = inner.tx.clone();
         tokio::task::spawn_blocking(move || {
             use base64::{Engine, engine::general_purpose::STANDARD};
             let bytes = read_raster(&path)?;
             Some(if accept_base64 {
-                AgentServerMessage::ChatImageBase64 { session_id: id, source: src, data: STANDARD.encode(bytes) }
+                if let Some(small) = preview_first.then(|| preview(&bytes)).flatten() {
+                    let _ = tx.send(AgentServerMessage::ChatImageBase64 {
+                        session_id: id.clone(), source: src.clone(), data: STANDARD.encode(small), preview: true,
+                    });
+                }
+                AgentServerMessage::ChatImageBase64 { session_id: id, source: src, data: STANDARD.encode(bytes), preview: false }
             } else {
-                AgentServerMessage::ChatImage { session_id: id, source: src, bytes }
+                AgentServerMessage::ChatImage { session_id: id, source: src, bytes, preview: false }
             })
         }).await.ok()?
     }.await;
-    let _ = inner.tx.send(reply.unwrap_or_else(|| AgentServerMessage::ChatImage { session_id, source, bytes: Vec::new() }));
+    let _ = inner.tx.send(reply.unwrap_or_else(|| AgentServerMessage::ChatImage { session_id, source, bytes: Vec::new(), preview: false }));
+}
+
+fn preview(bytes: &[u8]) -> Option<Vec<u8>> {
+    // Skip small transfers and bound concurrent full raster decodes across connections.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    if bytes.len() < 256 * 1024 { return None; }
+    let _slot = SLOTS.try_acquire().ok()?;
+    let mut reader = image_rs::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image_rs::Limits::default();
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    let thumb = reader.decode().ok()?.thumbnail(480, 480);
+    let mut out = Vec::new();
+    image_rs::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 72).encode_image(&thumb.to_rgb8()).ok()?;
+    (out.len() < bytes.len() / 2).then_some(out)
 }
 
 fn assistant_images(messages: &[serde_json::Value]) -> Vec<String> {
@@ -179,6 +203,7 @@ mod tests {
         std::fs::write(&path, &png).unwrap();
         for source in ["evidence/latest-walkthrough/town%20view.png".to_owned(), path.to_string_lossy().into_owned(), url::Url::from_file_path(&path).unwrap().to_string()] {
             assert_eq!(read_image(&root, &source), Some(png.clone()), "{source}");
+            assert_eq!(read_image(&root, &format!("{source}#neoism-message=next")), Some(png.clone()));
         }
         std::fs::write(temp.path().join("private.png"), &png).unwrap();
         std::fs::write(root.join("fake.png"), b"private text").unwrap();

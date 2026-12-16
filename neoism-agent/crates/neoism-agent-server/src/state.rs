@@ -3776,10 +3776,10 @@ impl SessionStore {
         Ok(sessions)
     }
 
-    pub(crate) async fn messaging_chats(&self, tenant: &str, directory: &str, workspace: Option<&str>, limit: usize) -> anyhow::Result<Vec<Value>> {
+    pub(crate) async fn messaging_chats(&self, tenant: &str, directory: &str, workspace: Option<&str>, sender_root: &str, limit: usize) -> anyhow::Result<Vec<Value>> {
         let rows = self.db.fetch_all(
-            &format!("SELECT s.id FROM sessions s JOIN session_messaging_settings m ON m.session_id = s.id AND m.enabled = 1 WHERE {} AND json_extract(info_json, '$.directory') = ?2 AND json_extract(info_json, '$.parentId') IS NULL AND json_extract(info_json, '$.time.archived') IS NULL ORDER BY updated DESC LIMIT ?3", hosting::tenant_predicate("s", "id", "?1")),
-            vec![text(tenant), text(directory), int(limit as i64)],
+            &format!("SELECT s.id FROM sessions s LEFT JOIN session_messaging_settings m ON m.session_id = s.id WHERE COALESCE(m.enabled, 1) = 1 AND s.id != ?4 AND {} AND json_extract(info_json, '$.directory') = ?2 AND json_extract(info_json, '$.parentId') IS NULL AND json_extract(info_json, '$.time.archived') IS NULL ORDER BY updated DESC LIMIT ?3", hosting::tenant_predicate("s", "id", "?1")),
+            vec![text(tenant), text(directory), int(limit as i64), text(sender_root)],
         ).await?;
         let mut chats = Vec::new();
         for row in rows {
@@ -3806,7 +3806,7 @@ impl SessionStore {
 
     pub(crate) async fn session_messaging_enabled(&self, id: &str) -> anyhow::Result<bool> {
         Ok(self.db.fetch_optional("SELECT enabled FROM session_messaging_settings WHERE session_id = ?", vec![text(id)]).await?
-            .is_some_and(|row| row.get_i64("enabled").ok() == Some(1)))
+            .is_none_or(|row| row.get_i64("enabled").ok() == Some(1)))
     }
 
     /// Records that `requester_id` asked `child_id` something. Re-granting the

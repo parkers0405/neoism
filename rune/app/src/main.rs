@@ -397,7 +397,7 @@ fn app_spec() -> AppSpec<App> {
             }),
             ("timeline-inline-image", |s| {
                 let source = concat!("An inline local preview:\n\n![NEOISM preview](", env!("CARGO_MANIFEST_DIR"), "/assets/splash/neoism-wordmark.png)");
-                for image in s.markdown_images(source).values() { let _ = image.wait(); }
+                for image in s.message_images("inline-image", source).values() { let _ = image.wait(); }
                 s.load_fixture("inline-image", "Inline image preview", &serde_json::json!([{
                     "id": "inline-image", "role": "Assistant", "kind": "Assistant", "text": source,
                 }]).to_string());

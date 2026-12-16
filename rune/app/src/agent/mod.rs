@@ -978,7 +978,8 @@ impl App {
             AgentServerMessage::TodoUpdate { session_id, todos } => {
                 self.sessions.entry(session_id).or_default().todos = Some(todos);
             }
-            AgentServerMessage::ChatImage { session_id, source, bytes } => self.apply_chat_image(&session_id, &source, bytes),
+            AgentServerMessage::ChatImage { session_id, source, bytes, preview: true } => self.apply_chat_preview(&session_id, &source, bytes),
+            AgentServerMessage::ChatImage { session_id, source, bytes, preview: false } => self.apply_chat_image(&session_id, &source, bytes),
             AgentServerMessage::ChatImageBase64 { .. } => {} // Normalized on the socket thread.
             AgentServerMessage::ThreadForked { session_id, .. } => {
                 self.fork_pending = None;

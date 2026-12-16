@@ -201,7 +201,9 @@ pub fn view(app: &App, session_id: &str, view: [f32; 4], pane: [f32; 4], gutter:
     let s = app.ty.scale();
     let p = app.pal;
     let questions = app.questions(session_id);
-    let Some(rail) = Rail::new([view[0], view[1], gutter, view[3]], s, questions.len()) else { return el() };
+    // The full-width transcript shares the pane's left edge. Its cached window x
+    // can still belong to the previous workspace during a sidebar transition.
+    let Some(rail) = Rail::new([pane[0], view[1], gutter, view[3]], s, questions.len()) else { return el() };
     let Some(session) = app.sessions.get(session_id) else { return el() };
     let active = session.rail_active;
     let hovered = app.question_hover.as_ref().filter(|(id, _)| id == session_id).map(|(_, i)| *i);
@@ -230,7 +232,7 @@ pub fn view(app: &App, session_id: &str, view: [f32; 4], pane: [f32; 4], gutter:
     let leave_id = session_id.to_owned();
     layer = layer.child(el().key("rail-hit").w(rail.track[2]).h(rail.track[3]).absolute(tx_, ty_)
         .on_pointer_move_local(move |a: &mut App, ev: rune::PointerEvent, _: &mut Tx| {
-            let next = rail.index_at(ev.window_x, ev.window_y).map(|i| (hover_id.clone(), i));
+            let next = rail.index_at(rail.track[0] + ev.x, rail.track[1] + ev.y).map(|i| (hover_id.clone(), i));
             if a.question_hover != next { a.question_hover = next; }
         })
         .on_hover_change(move |a: &mut App, inside: bool, _: &mut Tx| {

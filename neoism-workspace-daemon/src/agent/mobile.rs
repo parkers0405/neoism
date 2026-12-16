@@ -179,8 +179,8 @@ impl MobileAgent {
             let tx = inner.tx.clone();
             if tokio::time::timeout(Duration::from_secs(30), async move {
                 match message {
-                    Request::GetChatImage { session_id, source, accept_base64 } =>
-                        super::chat_image::handle(inner, session_id, source, accept_base64).await,
+                    Request::GetChatImage { session_id, source, accept_base64, preview_first } =>
+                        super::chat_image::handle(inner, session_id, source, accept_base64, preview_first).await,
                     Request::ListSessionProjects { catalog_identity, generation } =>
                         handle_session_projects(inner, catalog_identity, generation).await,
                     Request::ListProjectSessions { catalog_identity, directory, cursor, generation } =>

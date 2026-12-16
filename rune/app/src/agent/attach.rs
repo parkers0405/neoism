@@ -59,9 +59,11 @@ pub struct Attachments {
     /// Decoded images by key (`None`: unreadable). Rune decodes on its own worker.
     images: RefCell<HashMap<String, Option<rune::Image>>>,
     inline_pending: RefCell<Vec<rune::Image>>,
+    remote_upgrades: RefCell<HashMap<String, rune::Image>>,
     inline_version: std::cell::Cell<usize>,
     /// Missing replies and negative replies must not poison the cache forever.
     remote_retry: RefCell<HashMap<String, std::time::Instant>>,
+    remote_misses: RefCell<HashMap<String, u8>>,
     pub preview: Option<Preview>,
     preview_gallery: Vec<Preview>,
     photo_zoom: PhotoZoom,
@@ -192,7 +194,15 @@ impl App {
         let mut pending = self.attach.inline_pending.borrow_mut();
         let before = pending.len();
         pending.retain(|image| !image.is_ready());
-        let ready = before - pending.len();
+        let mut ready = before - pending.len();
+        self.attach.remote_upgrades.borrow_mut().retain(|key, original| {
+            if !original.is_ready() { return true; }
+            if original.error().is_none() {
+                self.attach.images.borrow_mut().insert(key.clone(), Some(original.clone()));
+                ready += 1;
+            }
+            false
+        });
         if ready == 0 { return expired; }
         self.attach.inline_version.set(self.attach.inline_version.get().wrapping_add(ready));
         true
@@ -222,23 +232,33 @@ impl App {
     /// A daemon upgrade/reconnect can make formerly unavailable images readable.
     /// Evict only unfinished requests; decoded images remain useful offline.
     pub(crate) fn retry_chat_images(&self) {
+        self.attach.remote_misses.borrow_mut().clear();
         let mut images = self.attach.images.borrow_mut();
         for key in self.attach.remote_retry.borrow_mut().drain().map(|(key, _)| key) { images.remove(&key); }
         self.attach.inline_version.set(self.attach.inline_version.get().wrapping_add(1));
     }
 
     pub fn markdown_images(&self, source: &str) -> HashMap<String, rune::Image> {
+        self.message_images("", source)
+    }
+
+    pub(crate) fn message_images(&self, message: &str, source: &str) -> HashMap<String, rune::Image> {
         let mut result = HashMap::new();
         for event in pulldown_cmark::Parser::new(source) {
             let pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { dest_url, .. }) = event else { continue };
             let src = dest_url.to_string();
-            let image = if let Some(session) = self.remote_image_session() {
-                if src.starts_with("data:image/") { self.markdown_image_at(&src, &self.cwd) }
-                else { self.remote_chat_image(session, &src) }
-            } else { self.markdown_image_at(&src, &self.cwd) };
+            let image = self.message_image(message, &src);
             if let Some(image) = image { result.insert(src, image); }
         }
         result
+    }
+
+    fn message_image(&self, message: &str, src: &str) -> Option<rune::Image> {
+        if src.starts_with("data:image/") { return self.markdown_image_at(src, &self.cwd); }
+        if let Some(session) = self.remote_image_session() {
+            return self.remote_chat_image(session, &message_source(message, src));
+        }
+        self.inline_image_at(src, &self.cwd, message)
     }
 
     fn remote_image_session(&self) -> Option<&str> {
@@ -252,13 +272,12 @@ impl App {
     fn remote_chat_image(&self, session: &str, source: &str) -> Option<rune::Image> {
         let key = remote_image_key(session, source);
         if let Some(image) = self.attach.images.borrow().get(&key) { return image.clone(); }
-        // One request per source per minute, including missing replies from older
-        // daemons. Poll invalidates the memo when due; only rendered rows re-request.
+        // Keep a long timeout for silent older daemons. Explicit misses retry sooner.
         if self.connection != crate::app::Connection::Connected { return None; }
         self.attach.remote_retry.borrow_mut().insert(key.clone(), std::time::Instant::now() + std::time::Duration::from_secs(60));
         self.attach.images.borrow_mut().insert(key, None);
         self.daemon.as_ref()?.agent(&neoism_protocol::agent::AgentClientMessage::GetChatImage {
-            session_id: session.to_owned(), source: source.to_owned(), accept_base64: true,
+            session_id: session.to_owned(), source: source.to_owned(), accept_base64: true, preview_first: true,
         });
         // Requests originate during view construction, after poll. Arrange one
         // poll to arm the deadline even if the host never sends any reply.
@@ -266,11 +285,35 @@ impl App {
         None
     }
 
+    pub(super) fn apply_chat_preview(&mut self, session: &str, source: &str, bytes: Vec<u8>) {
+        let key = remote_image_key(session, source);
+        if !self.attach.remote_retry.get_mut().contains_key(&key) { return; }
+        let Some(cache) = &self.images else { return };
+        let image = cache.load(bytes);
+        self.attach.inline_pending.get_mut().push(image.clone());
+        self.attach.images.get_mut().insert(key, Some(image));
+    }
+
     pub(super) fn apply_chat_image(&mut self, session: &str, source: &str, bytes: Vec<u8>) {
         let key = remote_image_key(session, source);
-        if !self.attach.images.borrow().contains_key(&key) { return; }
+        if !self.attach.remote_retry.borrow().contains_key(&key) { return; }
         let image = self.images.as_ref().filter(|_| !bytes.is_empty()).map(|cache| cache.load(bytes));
-        if image.is_some() { self.attach.remote_retry.borrow_mut().remove(&key); }
+        if let Some(original) = &image {
+            self.attach.remote_retry.borrow_mut().remove(&key);
+            self.attach.remote_misses.borrow_mut().remove(&key);
+            // Keep the preview on screen until the full decode can replace it in one frame.
+            if matches!(self.attach.images.get_mut().get(&key), Some(Some(_))) {
+                self.attach.remote_upgrades.get_mut().insert(key, original.clone());
+                return;
+            }
+        } else {
+            // Streaming Markdown can reach the client before the host persists the share.
+            let misses = self.attach.remote_misses.get_mut().entry(key.clone()).or_default();
+            let delay = [500, 1500, 5000, 15000, 60000][*misses as usize];
+            *misses = (*misses + 1).min(4);
+            self.attach.remote_retry.get_mut().insert(key, std::time::Instant::now() + std::time::Duration::from_millis(delay));
+            return;
+        }
         if let Some(image) = &image { self.attach.inline_pending.borrow_mut().push(image.clone()); }
         self.attach.images.borrow_mut().insert(key, image);
         self.attach.inline_version.set(self.attach.inline_version.get().wrapping_add(1));
@@ -281,12 +324,16 @@ impl App {
     /// completion uses the same poll/version lifecycle as agent inline images.
     /// Unsupported network schemes return None (no implicit network requests).
     pub fn markdown_image_at(&self, src: &str, base_dir: &str) -> Option<rune::Image> {
+        self.inline_image_at(src, base_dir, "")
+    }
+
+    fn inline_image_at(&self, src: &str, base_dir: &str, message: &str) -> Option<rune::Image> {
         let cache = self.images.as_ref()?;
         let path = inline_path(src, base_dir).or_else(|| src.starts_with("data:image/").then(|| src.to_owned()))?;
-        let key = format!("inline:{path}");
+        let key = inline_key(message, &path);
         if let Some(image) = self.attach.images.borrow().get(&key) { return image.clone(); }
         let image = if path.starts_with("data:") { history_bytes(&path).map(|bytes| cache.load(bytes)) }
-            else { Some(cache.file(&path, 1024.0, 2.0)) };
+            else { Some(cache.file_versioned(&path, 1024.0, 2.0, message)) };
         if let Some(image) = &image { self.attach.inline_pending.borrow_mut().push(image.clone()); }
         self.attach.images.borrow_mut().insert(key, image.clone());
         image
@@ -306,17 +353,17 @@ impl App {
         self.attach.images.get_mut().remove(&format!("viewer:{tab}"));
     }
 
-    pub fn preview_inline_image(&mut self, src: &str, name: &str) {
-        let Some(preview) = self.inline_preview(src, name) else { return };
+    pub fn preview_inline_image(&mut self, message: &str, src: &str, name: &str) {
+        let Some(preview) = self.inline_preview(message, src, name) else { return };
         self.open_image_gallery(vec![preview], 0);
     }
 
-    pub(super) fn inline_preview(&self, src: &str, name: &str) -> Option<Preview> {
+    fn inline_preview(&self, message: &str, src: &str, name: &str) -> Option<Preview> {
         let key = if !src.starts_with("data:image/") && let Some(session) = self.remote_image_session() {
-            remote_image_key(session, src)
+            remote_image_key(session, &message_source(message, src))
         } else {
             let path = inline_path(src, &self.cwd).or_else(|| src.starts_with("data:image/").then(|| src.to_owned()))?;
-            format!("inline:{path}")
+            inline_key(message, &path)
         };
         Some(Preview { key, name: name.to_owned() })
     }
@@ -482,8 +529,7 @@ impl App {
     /// A history attachment's image, keyed by its message and place.
     pub fn history_image(&self, message_id: &str, index: usize, a: &HistoryAttachment) -> Option<rune::Image> {
         if !a.url.starts_with("data:") {
-            return if let Some(session) = self.remote_image_session() { self.remote_chat_image(session, &a.url) }
-                else { self.markdown_image_at(&a.url, &self.cwd) };
+            return self.message_image(message_id, &a.url);
         }
         let url = a.url.clone();
         self.attachment_image(&format!("history:{message_id}:{index}"), move || history_bytes(&url))
@@ -564,6 +610,17 @@ pub(super) fn inline_path(src: &str, cwd: &str) -> Option<String> {
         } else { std::path::PathBuf::from(src) }
     };
     Some(if path.is_absolute() { path } else { base.join(path) }.to_string_lossy().into_owned())
+}
+
+fn inline_key(message: &str, path: &str) -> String {
+    if message.is_empty() || path.starts_with("data:") { format!("inline:{path}") }
+    else { format!("message-image:{}:{message}:{path}", message.len()) }
+}
+
+// The host resolves file URLs without fragments but echoes the entire source.
+// This also separates out-of-order replies without requiring a protocol upgrade.
+fn message_source(message: &str, src: &str) -> String {
+    if message.is_empty() { src.to_owned() } else { format!("{src}#neoism-message={message}") }
 }
 
 fn remote_image_key(session: &str, source: &str) -> String {
@@ -911,7 +968,7 @@ mod tests {
         assert_eq!(app.attach.preview.as_ref().unwrap().key, "3");
         app.step_image_preview(1);
         assert_eq!(app.attach.preview.as_ref().unwrap().key, "0");
-        app.preview_inline_image("photo.png", "Photo");
+        app.preview_inline_image("", "photo.png", "Photo");
         app.step_image_preview(1);
         assert_eq!(app.attach.preview.as_ref().unwrap().name, "Photo");
         assert!(app.attach.preview_gallery.is_empty());
@@ -976,8 +1033,28 @@ mod tests {
         assert_eq!(app.attach.preview.as_ref().unwrap().name, "Town");
         app.step_image_preview(-1);
         assert_eq!(app.attach.preview.as_ref().unwrap().name, "Inventory");
-        app.preview_inline_image("single.png", "Single");
+        app.preview_inline_image("", "single.png", "Single");
         assert!(app.attach.preview_gallery.is_empty());
+    }
+
+    #[test]
+    fn reused_path_loads_new_picture_without_changing_previous_message() {
+        let mut app = App::new();
+        app.images = Some(rune::ImageCache::new(Arc::new(|| {})));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.png");
+        let url = url::Url::from_file_path(&path).unwrap();
+        let markdown = format!("![Same title]({url})");
+        for (message, width) in [("first", 20), ("second", 40)] {
+            image::RgbImage::new(width, 10).save(&path).unwrap();
+            let images = app.message_images(message, &markdown);
+            let image = &images[url.as_str()];
+            image.wait().unwrap();
+            assert_eq!(image.size(), Some([width, 10]));
+        }
+        app.preview_inline_image("first", url.as_str(), "Same title");
+        let preview = app.attach.preview.as_ref().unwrap();
+        assert_eq!(app.attach.images.borrow()[&preview.key].as_ref().unwrap().size(), Some([20, 10]));
     }
 
     #[test]
@@ -992,23 +1069,40 @@ mod tests {
         let session = app.remote_image_session().unwrap().to_owned();
         let source = "evidence/latest-walkthrough/town%20view.png";
         let markdown = format!("## Town and woodland\n![Town]({source})");
-        assert!(app.markdown_images(&markdown).is_empty());
-        assert!(app.markdown_images(&markdown).is_empty());
+        let id = "assistant-photo";
+        assert!(app.message_images(id, &markdown).is_empty());
+        assert!(app.message_images(id, &markdown).is_empty());
         let sent = requests();
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].1, serde_json::json!({"GetChatImage":{"session_id":session,"source":source,"accept_base64":true}}));
+        let first = sent[0].1["GetChatImage"]["source"].as_str().unwrap();
+        assert_eq!(sent[0].1, serde_json::json!({"GetChatImage":{"session_id":session,"source":first,"accept_base64":true,"preview_first":true}}));
         let bytes = include_bytes!("../../assets/splash/neoism-wordmark.png").to_vec();
-        app.apply_agent(neoism_protocol::agent::AgentServerMessage::ChatImage { session_id: session, source: source.into(), bytes });
-        let images = app.markdown_images(&markdown);
+        app.apply_agent(neoism_protocol::agent::AgentServerMessage::ChatImage { session_id: session, source: first.into(), bytes, preview: false });
+        let images = app.message_images(id, &markdown);
         assert!(images[source].wait().is_ok());
         let attachments = [HistoryAttachment { filename: "Town".into(), url: source.into(), mime: "image/png".into() }];
         assert!(message_strip(&app, "assistant-photo", &attachments, 300.0).is_some());
         assert!(app.attach.images.borrow()["history:assistant-photo:0"].as_ref().unwrap().wait().is_ok());
         assert!(app.inline_images_changed());
         assert!(requests().is_empty());
-        app.preview_inline_image(source, "Town");
+        app.preview_inline_image(id, source, "Town");
         let preview = app.attach.preview.as_ref().unwrap();
         assert!(app.attach.images.borrow()[&preview.key].as_ref().unwrap().error().is_none());
+        assert!(app.message_images("next", &markdown).is_empty());
+        let next = requests();
+        let requested = next[0].1["GetChatImage"]["source"].as_str().unwrap();
+        assert_ne!(requested, first);
+        app.apply_chat_image("remote-images", first, Vec::new());
+        let mut small = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(32, 16).write_to(&mut small, image::ImageFormat::Png).unwrap();
+        app.apply_chat_preview("remote-images", requested, small.into_inner());
+        assert_eq!(app.message_images("next", &markdown)[source].wait().unwrap(), [32, 16]);
+        assert!(app.inline_images_changed());
+        app.apply_chat_image("remote-images", requested, include_bytes!("../../assets/splash/neoism-wordmark.png").to_vec());
+        assert_eq!(app.message_images("next", &markdown)[source].size(), Some([32, 16]));
+        assert!(app.inline_images_changed());
+        assert_eq!(app.message_images("next", &markdown)[source].size(), images[source].size());
+        assert!(app.message_images(id, &markdown)[source].wait().is_ok());
     }
 
     #[test]
@@ -1029,6 +1123,11 @@ mod tests {
         app.apply_chat_image("remote-images", source, Vec::new());
         for _ in 0..10 { app.markdown_images(&markdown); }
         assert!(requests().is_empty(), "empty replies must not trigger a repaint loop");
+        assert!(app.expire_chat_images(std::time::Instant::now() + std::time::Duration::from_secs(1)));
+        app.markdown_images(&markdown);
+        assert_eq!(requests().len(), 1, "retry a newly shared image promptly");
+        app.apply_chat_image("remote-images", source, Vec::new());
+        assert!(!app.expire_chat_images(std::time::Instant::now() + std::time::Duration::from_secs(1)), "back off repeated misses");
         let version = app.inline_images_version();
         app.retry_chat_images();
         assert_ne!(app.inline_images_version(), version, "invalidate memoized standalone Markdown too");
@@ -1086,7 +1185,7 @@ mod tests {
         assert!(image.wait().is_ok());
         assert!(app.inline_images_changed());
         assert!(!app.inline_images_changed());
-        app.preview_inline_image(path, "Splash preview");
+        app.preview_inline_image("", path, "Splash preview");
         let preview = app.attach.preview.as_ref().unwrap();
         assert_eq!(preview.name, "Splash preview");
         assert!(app.attach.images.borrow()[&preview.key].as_ref().unwrap().error().is_none());

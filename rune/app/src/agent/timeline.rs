@@ -94,6 +94,9 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     let rows_key: RowsKey = (session.map_or(0, |s| s.structure), messages.len(), live_from, activity, app.focused_view);
     let items = session.map_or_else(Default::default, |s| s.row_items(rows_key));
     let question_rows = session.map_or_else(Default::default, |s| s.question_rows.borrow().clone());
+    // Even a full-width chat needs a left gutter when the question rail is present.
+    let rail_min = if question_rows.len() >= 2 { CHAT_COLUMN_PAD * app.ty.scale() } else { 0.0 };
+    let left_pad = rows_pad.max(rail_min);
     let (key_items, build_items, visible_items) = (items.clone(), items.clone(), items.clone());
     let (key_id, build_id, visible_id) = (session_id.to_owned(), session_id.to_owned(), session_id.to_owned());
     // The scroll view runs on under the pinned composer: the rows end `foot` points above its
@@ -104,7 +107,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     // the reply and "Crafting".)
     let foot = transcript_foot(app, tab_id);
     let rest_gap = if app.chat_first { 12.0 } else { REST_GAP };
-    let rows = col().key(format!("timeline:{session_id}")).w_full().px(rows_pad).pt(if app.chat_first { 12.0 } else { 16.0 })
+    let rows = col().key(format!("timeline:{session_id}")).w_full().pl(left_pad).pr(rows_pad).pt(if app.chat_first { 12.0 } else { 16.0 })
         .pb(if activity { foot } else { foot + rest_gap }).gap(0.0);
     // A just-sent message rests at the top of the view: room for that, whatever the reply
     // under it has come to so far (`turn.rs`). No floor at all otherwise.
@@ -120,8 +123,8 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         .on_visible_rows(move |a: &mut App, range: std::ops::Range<usize>| a.timeline_rows_visible(&visible_id, &visible_items, &question_rows, range))
         // The rows move on every frame of a scroll; only a new width re-runs the views.
         .on_layout_tx(move |a: &mut App, [_, _, w, _]: [f32; 4], tx: &mut Tx| {
-            let width = if a.chat_first { (w - 2.0 * chat_side_padding(custom, w)).max(0.0) }
-                else { (w - 2.0 * rows_pad).max(0.0) };
+            let side = if a.chat_first { chat_side_padding(custom, w) } else { rows_pad };
+            let width = (w - side.max(rail_min) - side).max(0.0);
             match a.sessions.get_mut(&width_id) {
                 Some(session) if (session.width - width).abs() > 0.5 => session.width = width,
                 _ => tx.live_only(),
@@ -184,7 +187,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
             if let Some(top) = composer_top(app, tab_id) {
                 visible[3] = (top - 6.0 - view[1]).clamp(0.0, view[3]);
             }
-            super::ticks::view(app, session_id, visible, *area, pad)
+            super::ticks::view(app, session_id, visible, *area, left_pad)
         }
         _ => el(),
     };
@@ -927,7 +930,7 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
                             } else {
                               let diagram_version = if crate::ui::mermaid::contains_fence(piece) { diagrams } else { (0, 0) };
                               rune::memo(format!("md:{n}:{k}"), (piece, look, arriving, revision.0, diagram_version), || {
-                                 let images = app.markdown_images(piece);
+                                 let images = app.message_images(&message.id, piece);
                                  let mut content = col().w_full();
                                  for part in super::gallery::parts(piece) {
                                  let piece = match part {
@@ -940,12 +943,14 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
                                  };
                                  let (rendered, diagrams) = crate::ui::mermaid::prepare(app, piece, &format!("message:{}:{n}:{k}", message.id), timeline_width(app));
                                  let images = images.clone();
+                                 let message_id = message.id.clone();
                                  content = content.child(Markdown::new(rendered.into_owned())
                                  .images(move |src| images.get(src).cloned())
-                                 .image_frame(|image, frame| {
+                                 .image_frame(move |image, frame| {
+                                     let message_id = message_id.clone();
                                      let src = frame.src.to_owned();
                                       let name = if frame.alt.is_empty() { "Image preview" } else { frame.alt }.to_owned();
-                                      let image = image.on_press(move |app: &mut App| app.preview_inline_image(&src, &name));
+                                      let image = image.on_press(move |app: &mut App| app.preview_inline_image(&message_id, &src, &name));
                                       // Constrain the column before measuring the image's aspect ratio.
                                       if let Some([w, _]) = frame.image.size() { col().w_full().max_w(w as f32).child(image) } else { image }
                                  })
@@ -1278,7 +1283,7 @@ mod reasoning_tests {
         use base64::Engine;
         let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
         let source = format!("**Phone**\n\n![Phone](data:image/png;base64,{data})\n\n**Desktop**\n\n![Desktop]({}/assets/splash/neoism-wordmark.png)\n\nAll tests passed.", env!("CARGO_MANIFEST_DIR"));
-        let images = app.markdown_images(&source);
+        let images = app.message_images("pictures", &source);
         assert_eq!(images.len(), 2);
         for image in images.values() { image.wait().unwrap(); }
         app.load_fixture("portrait", "Screenshots", &serde_json::json!([{
@@ -1334,13 +1339,15 @@ mod reasoning_tests {
             }
         };
         rt.frame(1.0 / 60.0);
-        assert_eq!(requests().len(), 1);
+        let sent = requests();
+        assert_eq!(sent.len(), 1);
+        let requested = sent[0].1["GetChatImage"]["source"].as_str().unwrap();
         assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Outlined: Send below")));
         capture(&mut rt, "-before");
         let bytes = std::env::var_os("NEOISM_RUNE_IMAGE_BYTES").map(|path| std::fs::read(path).unwrap())
             .unwrap_or_else(|| include_bytes!("../../assets/splash/neoism-wordmark.png").to_vec());
-        rt.state.apply_chat_image("phone-images", source, bytes);
-        rt.state.markdown_images(&format!("![Outlined: Send below]({source})"))[source].wait().unwrap();
+        rt.state.apply_chat_image("phone-images", requested, bytes);
+        rt.state.message_images("styles", &format!("![Outlined: Send below]({source})"))[source].wait().unwrap();
         rt.state.inline_images_changed();
         rt.update(|_, _| {});
         for _ in 0..60 { rt.frame(1.0 / 60.0); }

@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AgentClientMessage {
     /// Read a raster image inside this conversation's host-side workspace.
-    GetChatImage { session_id: String, source: String, #[serde(default)] accept_base64: bool },
+    GetChatImage { session_id: String, source: String, #[serde(default)] accept_base64: bool, #[serde(default)] preview_first: bool },
     // -- Original direct-proxy surface (preserve verbatim) -------------
     /// Submit a user prompt to the running session.
     SendMessage {
@@ -559,9 +559,9 @@ pub enum AgentClientMessage {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AgentServerMessage {
     /// Bounded image data; an empty payload means unavailable or unauthorized.
-    ChatImage { session_id: String, source: String, bytes: Vec<u8> },
+    ChatImage { session_id: String, source: String, bytes: Vec<u8>, #[serde(default)] preview: bool },
     /// Only for clients that opted in; avoids a JSON number per byte.
-    ChatImageBase64 { session_id: String, source: String, data: String },
+    ChatImageBase64 { session_id: String, source: String, data: String, #[serde(default)] preview: bool },
     // -- Original direct-proxy surface (preserve verbatim) -------------
     /// Emitted exactly once after `spawn` when the daemon couldn't
     /// initialise (typically missing `NEOISM_AGENT_API_KEY`). The

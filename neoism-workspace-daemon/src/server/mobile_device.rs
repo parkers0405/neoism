@@ -1150,6 +1150,27 @@ mod tests {
         let reply = timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
         let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
         assert_eq!(reply["AgentReply"]["message"]["ChatImageBase64"]["data"], base64::engine::general_purpose::STANDARD.encode(&png));
+        let mut seed = 17u32;
+        let pixels: Vec<u8> = (0..960 * 540 * 3).map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        }).collect();
+        let mut large = Vec::new();
+        image_rs::codecs::png::PngEncoder::new(&mut large).write_image(&pixels, 960, 540, image_rs::ExtendedColorType::Rgb8).unwrap();
+        fs::write(&shared, &large).unwrap();
+        socket.send(Frame::Text(json!({"Agent":{"request_id":3,"message":{"GetChatImage":{"session_id":"test-session","source":shared,"accept_base64":true,"preview_first":true}}}}).to_string().into())).await.unwrap();
+        for preview in [true, false] {
+            let reply = timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
+            let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+            let image = &reply["AgentReply"]["message"]["ChatImageBase64"];
+            assert_eq!(image["preview"], preview);
+            let bytes = base64::engine::general_purpose::STANDARD.decode(image["data"].as_str().unwrap()).unwrap();
+            if preview {
+                eprintln!("chat preview {} bytes, original {} bytes", bytes.len(), large.len());
+                assert!(bytes.len() < large.len() / 2);
+                assert_eq!(image_rs::load_from_memory(&bytes).unwrap().width(), 480);
+            } else { assert_eq!(bytes, large); }
+        }
         socket.send(Frame::Text(json!({"Agent":{"request_id":2,"message":{"GetChatImage":{"session_id":"other-session","source":shared,"accept_base64":true}}}}).to_string().into())).await.unwrap();
         let reply = timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
         let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();

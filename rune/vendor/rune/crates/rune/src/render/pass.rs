@@ -60,7 +60,12 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         in_layer: bool,
         hook: &mut EffectBackdropHook<'_>,
     ) -> Option<&'r wgpu::TextureView> {
-        let bd = self.split(renderer, format, origin, size, in_layer, None, |encoder, bd| {
+        let copy = (instance.params[0] == crate::el::effect::Backdrop::Local as u8 as f32).then(|| {
+            let [x, y, w, h] = instance.rect;
+            let b = instance.params[2];
+            [x - b, y - b, x + w + b, y + h + b]
+        });
+        let bd = self.split(renderer, format, origin, size, in_layer, copy, |encoder, bd| {
             let site = EffectSite {
                 index: at,
                 instance,

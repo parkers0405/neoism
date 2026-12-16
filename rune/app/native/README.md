@@ -10,7 +10,11 @@ The selection uses the existing Rune `El::effect(mark).effect_backdrop(true)` / 
 
 Reduce Motion snaps placement and disables stretch. Reduce Transparency or Increase Contrast selects the solid, outlined Rune fallback. Other platforms, explicit `RUNE_GPU_BACKEND=wgpu`, and `--snap`/`--tree` also use the fallback. Accessibility policy is queried only on the UI thread; an unchanged periodic policy check does not request a frame. GPU resources are keyed by Rune `DeviceKey` and render format; the renderer owns the pooled backdrop and command lifetimes.
 
-For another under-content optical surface, reuse Rune's ordered effect-slot API and add its uniquely marked handler to the existing app compositor; do not install a second app compositor or use the cursor's pre-present pass. Draw its foreground after the slot, keep hit targets on the original controls, and keep resource/uniform storage separate per visible slot. The current rail handler intentionally supports only its one mark. Rune currently copies a viewport-sized pooled GPU backdrop at this API boundary; it is not a CPU/readback path, but large or numerous new surfaces need copy-bandwidth profiling before reusing it broadly.
+## Chat-first header buttons
+
+On macOS 26 or later with native Metal, the round header buttons follow `appearance.effects.liquid-glass-cursor` (on by default on Mac). The buttons react to the preference, not to whether a text cursor happens to be visible. Reduce Transparency and Increase Contrast select solid controls. Other desktop platforms, older Macs, the explicit wgpu backend and users with the preference off keep the previous buttons. The native iOS header is unchanged.
+
+Each header slot uses its own mark and uniform storage in the existing compositor. `effect_local_backdrop()` copies just the slot and its bleed into the pooled GPU backdrop. The lens samples within that region, then Rune draws the original icon and handles input as before. The `chrome-glass-light` and `chrome-glass-dark` scenes exercise these lenses in headless renders on supported Macs.
 
 ## Cursor activation
 

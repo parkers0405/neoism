@@ -5,6 +5,36 @@ use crate::app::{App, Focus};
 use crate::tabs::TabKind;
 use crate::ui::theme::rgb;
 
+#[cfg(not(target_os = "ios"))]
+#[test]
+fn header_glass_keeps_sidebar_and_terminal_targets() {
+    for (cursor, allowed) in [(true, true), (false, true), (true, false)] {
+        let mut app = App::new_surface(String::new(), true);
+        fixture(&mut app);
+        open_history(&mut app);
+        app.cursor.liquid_glass = cursor;
+        app.glass_selection_policy.0 = allowed;
+        let mut rt = rune::Runtime::new(app, root, (1200.0, 700.0), rune::Env::default());
+        rt.frame(0.0);
+        let lenses = rt.instances.iter().filter(|i| i.params[1] == rune::render::KIND_EFFECT).count();
+        let supported = cfg!(target_os = "macos") && crate::glass_selection::header_supported();
+        assert_eq!(lenses, if supported && cursor && allowed { 3 } else { 0 });
+        let click = |rt: &mut rune::Runtime<App>, key: &str| {
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+        };
+        click(&mut rt, "mobile-sidebar-switch");
+        assert_eq!(rt.state.sidebar, Some(crate::app::Sidebar::Files));
+        click(&mut rt, "mobile-history");
+        assert_eq!(rt.state.sidebar, None);
+        click(&mut rt, "mobile-new-terminal");
+        assert!(matches!(rt.state.active_tab().kind, TabKind::Terminal));
+    }
+}
+
 #[test]
 fn settings_picker_escape_preserves_settings_on_desktop_and_phone() {
     use rune::{Key, KeyEvent};

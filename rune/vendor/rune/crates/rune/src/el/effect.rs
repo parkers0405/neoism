@@ -7,9 +7,18 @@ pub(crate) struct EffectSlot {
     /// Points past the rect the compositor may paint (`El::effect_bleed`).
     pub bleed: f32,
     /// Asks for a backdrop copy (`El::effect_backdrop`).
-    pub backdrop: bool,
+    pub backdrop: Backdrop,
     /// The app's payload (`El::effect_data`).
     pub data: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(u8)]
+pub(crate) enum Backdrop {
+    #[default]
+    None,
+    Full,
+    Local,
 }
 
 impl PartialEq for EffectSlot {
@@ -58,7 +67,13 @@ impl El {
     /// Ordinary slots (`false`, the default) stay inside the open render pass with no copy.
     /// A target without `COPY_SRC` usage can't be copied: the slot draws in the open pass with `backdrop == None`.
     pub fn effect_backdrop(mut self, on: bool) -> Self {
-        self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).backdrop = on;
+        self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).backdrop = if on { Backdrop::Full } else { Backdrop::None };
+        self
+    }
+    /// Copy only the slot rectangle plus its bleed into the shared backdrop. The shader
+    /// must not sample outside this region; window coordinates remain unchanged.
+    pub fn effect_local_backdrop(mut self) -> Self {
+        self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).backdrop = Backdrop::Local;
         self
     }
     /// Four floats this effect slot hands its compositor as `EffectSite::data`, such as which

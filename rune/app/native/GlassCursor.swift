@@ -94,6 +94,12 @@ public func glassReduceMotion() -> Bool {
     Thread.isMainThread && NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 }
 
+@_cdecl("neoism_glass_header_supported")
+public func glassHeaderSupported() -> Bool {
+    if #available(macOS 26.0, *) { return true }
+    return false
+}
+
 // Shared accessibility policy only; selection never reads or changes cursor enablement.
 @_cdecl("neoism_glass_selection_allowed")
 public func glassSelectionAllowed() -> Bool {

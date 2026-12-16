@@ -4,7 +4,8 @@ struct Uniform { rect: vec4f, screen: vec4f, style: vec4f }
 @group(0) @binding(1) var backdrop: texture_2d<f32>;
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
     let corners = array<vec2f, 6>(vec2f(0,0), vec2f(1,0), vec2f(0,1), vec2f(0,1), vec2f(1,0), vec2f(1,1));
-    let p = u.rect.xy - vec2f(4 * u.screen.z) + corners[i] * (u.rect.zw + vec2f(8 * u.screen.z));
+    let bleed = select(4.0, 1.0, u.style.z > 0.5) * u.screen.z;
+    let p = u.rect.xy - vec2f(bleed) + corners[i] * (u.rect.zw + vec2f(2 * bleed));
     return vec4f(p / u.screen.xy * vec2f(2,-2) + vec2f(-1,1), 0, 1);
 }
 fn sample_at(p: vec2f) -> vec3f {
@@ -15,6 +16,30 @@ fn sample_at(p: vec2f) -> vec3f {
     let scale = u.screen.z;
     let center = u.rect.xy + u.rect.zw * 0.5;
     let p = (pos.xy - center) / scale;
+    if u.style.z > 0.5 {
+        // The stationary circular case of GlassOptics.swift. Refract the live header,
+        // never the icon, which Rune draws after the slot.
+        let d = length(p) - min(u.rect.z, u.rect.w) * 0.5 / scale;
+        let coverage = 1.0 - smoothstep(-0.6, 0.6, d * scale);
+        if coverage <= 0.0 { discard; }
+        let normal = p / max(length(p), 0.0001);
+        let edge = exp(min(d, 0.0) / 2.2);
+        let prism = normal * edge * 0.65 * scale;
+        let source = center + p * scale * 0.82 - prism;
+        var color = vec3f(sample_at(source + prism).r, sample_at(source).g, sample_at(source - prism).b);
+        let light = dot(normal, normalize(vec2f(-0.65, -0.85)));
+        let specular = pow(max(light, 0.0), 8.0) * edge;
+        let counter = pow(max(-light, 0.0), 5.0) * edge;
+        let luminance = dot(color, vec3f(0.2126, 0.7152, 0.0722));
+        let dark = 1.0 - smoothstep(0.06, 0.40, luminance);
+        let bright = smoothstep(0.55, 0.90, luminance);
+        let rim = exp(-abs(d + 0.35) / max(0.5 / scale, 0.45));
+        let bevel = exp(-abs(d) / max(0.75 / scale, 0.9));
+        color = color * (1.0 - counter * 0.16) + vec3f(0.025 + specular * 0.48);
+        color += vec3f(rim * (0.07 + dark * 0.48 + 0.12 * specular) + dark * edge * (specular * 0.18 + counter * 0.14));
+        color = mix(color, vec3f(0.16, 0.19, 0.23), bright * bevel * 0.72);
+        return vec4f(color * coverage, coverage);
+    }
     let stretch = u.screen.w;
     let halfsize = u.rect.zw / scale * 0.5 + vec2f(-stretch, 2.5 * stretch);
     let waist = stretch * 0.8 * pow(max(0.0, 1.0 - abs(p.y) / halfsize.y), 2.0);

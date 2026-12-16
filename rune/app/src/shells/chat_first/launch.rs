@@ -203,6 +203,8 @@ pub fn run() {
                 });
             }),
             ("history", |app| { fixture(app); open_history(app); }),
+            ("chrome-glass-light", |app| { fixture(app); open_history(app); app.pal = crate::ui::theme::palette("neoism_light"); app.chat_chrome.header = super::preferences::HeaderStyle::Theme; }),
+            ("chrome-glass-dark", |app| { fixture(app); open_history(app); app.pal = crate::ui::theme::palette("neoism_dark"); app.chat_chrome.header = super::preferences::HeaderStyle::Theme; }),
             ("history-rail", |app| {
                 fixture(app);
                 open_history(app);
@@ -314,6 +316,10 @@ pub fn run() {
         ..AppSpec::new("Neoism", WINDOW_SIZE, init, root)
     };
     let app = rune::App::new(spec);
+    #[cfg(target_os = "macos")]
+    let app = if crate::glass_selection::header_supported() {
+        app.compositor(crate::glass_selection::Compositor::default())
+    } else { app };
     #[cfg(target_os = "windows")]
     let app = app.titlebar(rune::Titlebar::new(30.0));
     #[cfg(target_os = "ios")]
@@ -359,6 +365,8 @@ fn init() -> App {
     let directory = std::env::current_dir().map(|path| path.display().to_string()).unwrap_or_default();
     let mut app = App::new_surface(directory, true);
     app.chat_chrome = DesktopChrome::load();
+    app.glass_selection_policy.0 = crate::glass_selection::header_supported()
+        && app.cursor.liquid_glass && crate::glass_selection::transparency_allowed();
     if !cfg!(target_os = "ios") {
         let name = crate::startup::hostname();
         let short_name = name.split('.').next().filter(|name| !name.is_empty());

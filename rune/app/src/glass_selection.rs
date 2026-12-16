@@ -1,9 +1,18 @@
-//! Ordered rail material. Unlike the cursor's final Metal pass, this effect slot is
-//! BELOW the original rail children: no glyph copies, overlay views or extra hit targets.
+//! Ordered rail and header glass. Unlike the cursor's final Metal pass, these slots are
+//! below the original icons: no glyph copies, overlay views or extra hit targets.
 use crate::app::{App, Sidebar};
 use rune::{El, el};
 
 const MARK: u32 = 0x4e475301;
+const HEADER: u32 = MARK + 1;
+
+pub fn header_button(base: El, slot: u32, p: &crate::ui::theme::Palette) -> El {
+    use crate::ui::theme::rgb;
+    // A subtle wash also keeps the controls visible on surfaces without COPY_SRC.
+    base.shadow(2.0, 7.0, rune::Color::BLACK.alpha(0.14))
+        .fill(rgb(p.fg).alpha(0.045)).hover(rgb(p.fg).alpha(0.13))
+        .effect(HEADER + slot).effect_local_backdrop().effect_bleed(1.0)
+}
 
 pub fn active(app: &App) -> Option<usize> {
     // The rail's buttons, top to bottom: files, notes, agent, servers, settings.
@@ -17,16 +26,34 @@ pub fn active(app: &App) -> Option<usize> {
     }
 }
 
-fn optical() -> bool {
+pub fn header_supported() -> bool {
     #[cfg(target_os = "macos")]
     {
-        unsafe extern "C" { fn neoism_glass_selection_allowed() -> bool; }
-        (unsafe { neoism_glass_selection_allowed() })
-            && std::env::var("RUNE_GPU_BACKEND").as_deref() != Ok("wgpu")
-            && !std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--tree"))
+        static SUPPORTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            unsafe extern "C" { fn neoism_glass_header_supported() -> bool; }
+            std::env::var("RUNE_GPU_BACKEND").as_deref() != Ok("wgpu")
+                && unsafe { neoism_glass_header_supported() }
+        });
+        *SUPPORTED
     }
     #[cfg(not(target_os = "macos"))]
     { false }
+}
+
+pub fn transparency_allowed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" { fn neoism_glass_selection_allowed() -> bool; }
+        unsafe { neoism_glass_selection_allowed() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    { false }
+}
+
+fn optical() -> bool {
+    cfg!(target_os = "macos") && transparency_allowed()
+        && std::env::var("RUNE_GPU_BACKEND").as_deref() != Ok("wgpu")
+        && !std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--tree"))
 }
 
 pub fn view(app: &App) -> El {
@@ -54,8 +81,10 @@ pub fn view(app: &App) -> El {
 /// Accessibility queries stay on the UI thread, never inside the render callback.
 /// A policy change commits once; the periodic idle check does not request a frame.
 pub fn poll(app: &mut App, tx: &mut rune::Tx) -> bool {
-    let policy = (app.liquid_glass_selection && optical(), crate::glass_cursor::reduce_motion());
-    if app.liquid_glass_selection { tx.wake_after(std::time::Duration::from_secs(1)); }
+    let header = app.chat_first && header_supported() && app.cursor.liquid_glass;
+    let enabled = if app.chat_first { header && transparency_allowed() } else { app.liquid_glass_selection && optical() };
+    let policy = (enabled, crate::glass_cursor::reduce_motion());
+    if header || (!app.chat_first && app.liquid_glass_selection) { tx.wake_after(std::time::Duration::from_secs(1)); }
     let changed = app.glass_selection_policy != policy;
     app.glass_selection_policy = policy;
     changed
@@ -79,9 +108,9 @@ impl rune::compose::Compositor<App> for Compositor {
         let key = f.device_key();
         let mut seen = false;
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
-            if site.mark != MARK { return; }
+            let button = (HEADER..HEADER + 4).contains(&site.mark);
+            if !button && site.mark != MARK { return; }
             let Some(backdrop) = site.backdrop else { return; };
-            seen = true;
             if self.gpu.as_ref().is_none_or(|(k, format, _)| *k != key || *format != site.format) {
                 if std::env::var_os("NEOISM_RUNE_TRACE_GLASS_SELECTION").is_some() {
                     eprintln!("[rail-glass] native slot rect={:?} scale={} format={:?}", site.instance.rect, site.scale, site.format);
@@ -89,20 +118,24 @@ impl rune::compose::Compositor<App> for Compositor {
                 self.gpu = Some((key, site.format, Material::new(f.device, site.format)));
             }
             let rect = site.instance.rect;
-            let speed = self.last.map_or(0.0, |y| (rect[1] - y) / site.scale / (f.dt as f32).max(0.001));
-            self.last = Some(rect[1]);
-            let stretch = if site.data[1] > 0.0 { 0.0 } else { (speed.abs() / 1200.0).clamp(0.0, 1.0) };
+            let stretch = if button { 0.0 } else {
+                seen = true;
+                let speed = self.last.map_or(0.0, |y| (rect[1] - y) / site.scale / (f.dt as f32).max(0.001));
+                self.last = Some(rect[1]);
+                if site.data[1] > 0.0 { 0.0 } else { (speed.abs() / 1200.0).clamp(0.0, 1.0) }
+            };
             let data = [rect[0] - site.origin[0], rect[1] - site.origin[1], rect[2], rect[3],
                 site.size[0] as f32, site.size[1] as f32, site.scale, stretch,
-                site.data[0], if site.srgb_blend { 1.0 } else { 0.0 }, 0.0, 0.0];
+                site.data[0], if site.srgb_blend { 1.0 } else { 0.0 }, if button { 1.0 } else { 0.0 }, 0.0];
             let material = &self.gpu.as_ref().unwrap().2;
+            let uniform = &material.uniforms[(site.mark - MARK) as usize];
             let mut bytes = [0u8; 48];
             for (chunk, value) in bytes.chunks_exact_mut(4).zip(data) { chunk.copy_from_slice(&value.to_ne_bytes()); }
-            f.queue.write_buffer(&material.uniform, 0, &bytes);
+            f.queue.write_buffer(uniform, 0, &bytes);
             let bind = f.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("rail glass"), layout: &material.layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: material.uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(backdrop) },
                 ],
             });
@@ -140,7 +173,8 @@ mod tests {
 struct Material {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
-    uniform: wgpu::Buffer,
+    // Queue writes precede submission, so each visible lens needs distinct storage.
+    uniforms: [wgpu::Buffer; 5],
 }
 
 impl Material {
@@ -167,9 +201,9 @@ impl Material {
                 targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })] }),
             multiview_mask: None, cache: None,
         });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        let uniforms = std::array::from_fn(|_| device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rail glass"), size: 48, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-        });
-        Self { pipeline, layout, uniform }
+        }));
+        Self { pipeline, layout, uniforms }
     }
 }

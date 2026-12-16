@@ -334,9 +334,21 @@ pub(super) fn splash_width(available: f32) -> f32 { (available - 72.0).clamp(100
 
 pub(super) fn button(app: &App, key: &'static str, label: &'static str, icon: Icon, desktop_chrome: bool) -> El {
     let p = if desktop_chrome { header_palette(app) } else { app.pal };
-    let (bg, fg, hover) = (p.bg, p.fg, p.hover);
-    el().key(key).label(label).w(HEADER_BUTTON).h(HEADER_BUTTON).radius(HEADER_BUTTON / 2.0).center()
-        .backdrop_blur(8.0).fill(rgb(bg).mix(rgb(fg), 0.07).alpha(0.78))
-        .border(1.0, rgb(fg).alpha(0.16)).shadow(2.0, 8.0, rune::Color::BLACK.alpha(0.12)).hover(rgb(hover))
-        .child(crate::ui::feather::view(app, icon, 18.0, fg))
+    let base = el().key(key).label(label).w(HEADER_BUTTON).h(HEADER_BUTTON).radius(HEADER_BUTTON / 2.0).center();
+    let glass = desktop_chrome && app.cursor.liquid_glass && crate::glass_selection::header_supported();
+    let face = if glass && app.glass_selection_policy.0 {
+        let slot = match key {
+            "mobile-history" => 0,
+            "mobile-sidebar-switch" => 1,
+            "mobile-new-terminal" => 2,
+            _ => 3,
+        };
+        crate::glass_selection::header_button(base, slot, p)
+    } else {
+        let fill = rgb(p.bg).mix(rgb(p.fg), 0.07);
+        let face = if glass { base.fill(fill) } else { base.backdrop_blur(8.0).fill(fill.alpha(0.78)) };
+        face.border(1.0, rgb(p.fg).alpha(if glass { 0.42 } else { 0.16 }))
+            .shadow(2.0, 8.0, rune::Color::BLACK.alpha(0.12)).hover(rgb(p.hover))
+    };
+    face.child(crate::ui::feather::view(app, icon, 18.0, p.fg))
 }

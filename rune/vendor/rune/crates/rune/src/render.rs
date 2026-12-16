@@ -63,7 +63,7 @@ pub const KIND_RADIAL: f32 = 11.0;
 /// stream, so `Renderer::draw_range_with` or `Renderer::draw_with` can hand the compositor the pass
 /// at exactly this point, inside the enclosing isolated layer if there is one. `rect` is the
 /// element, `clip`/`fade` (and the rounded-clip radius in `fade[3]`) its clip, `params.x` `1.0`
-/// when the slot requests a backdrop copy (`El::effect_backdrop(true)`), `params.z` the bleed past
+/// for a full backdrop copy or `2.0` for `El::effect_local_backdrop`, `params.z` the bleed past
 /// `rect` in device pixels and `params.w` the slot's scale in device pixels per point (`Env::scale`
 /// times any element or ancestor `scale` / `live_scale`). `fill[3]` is always 1: a faded slot is
 /// drawn in an isolated layer that applies its opacity. `border[0]` and `border[1]` hold the low

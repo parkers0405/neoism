@@ -243,13 +243,15 @@ impl App {
 /// Installed daemons may predate the liquid-glass cursor.
 fn with_liquid_glass_cursor_fallback(mut descriptors: Vec<ConfigDescriptor>) -> Vec<ConfigDescriptor> {
     let default = json!(crate::config::DEFAULT_LIQUID_GLASS_CURSOR);
+    let description = "Use Liquid Glass for the keyboard cursor and round chat header buttons on supported Macs running macOS 26 or later. Other platforms keep their standard appearance.";
     if let Some(d) = descriptors.iter_mut().find(|d| d.path == "appearance.effects.liquid-glass-cursor") {
         d.default = default;
+        d.description = description.into();
     } else {
         descriptors.push(ConfigDescriptor {
             path: "appearance.effects.liquid-glass-cursor".into(),
             label: "Liquid glass cursor".into(),
-            description: "Use native Liquid Glass for the app-wide keyboard cursor on macOS 26+. Other platforms keep the normal cursor.".into(),
+            description: description.into(),
             value_kind: ConfigValueKind::Boolean,
             default,
             static_suggestions: Vec::new(), runtime_suggestions: Vec::new(), options: Vec::new(),

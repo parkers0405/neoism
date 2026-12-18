@@ -36,6 +36,8 @@ use serde::{Deserialize, Serialize};
 /// Inbound client messages — chrome / web UI -> daemon agent session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AgentClientMessage {
+    /// Resolve the paired host's persistent Neo chat. No client-selected scope or path.
+    OpenNeo { request_id: u64 },
     /// Read a raster image inside this conversation's host-side workspace.
     GetChatImage { session_id: String, source: String, #[serde(default)] accept_base64: bool, #[serde(default)] preview_first: bool },
     // -- Original direct-proxy surface (preserve verbatim) -------------
@@ -558,6 +560,8 @@ pub enum AgentClientMessage {
 /// Outbound server messages — daemon agent session -> chrome.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AgentServerMessage {
+    /// Only the chat identifier crosses the paired connection, never operator metadata.
+    NeoOpened { request_id: u64, session_id: Option<String> },
     /// Bounded image data; an empty payload means unavailable or unauthorized.
     ChatImage { session_id: String, source: String, bytes: Vec<u8>, #[serde(default)] preview: bool },
     /// Only for clients that opted in; avoids a JSON number per byte.

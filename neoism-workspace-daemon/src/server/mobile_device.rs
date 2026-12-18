@@ -1071,6 +1071,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paired_neo_resolves_only_root_chat_over_authenticated_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("agent.json"), r#"{"model":"neoism/stub"}"#).unwrap();
+        let services = neoism_agent_server::standard_services().with_config(Arc::new(
+            neoism_agent_service_api::StandardConfigSourceService::new(dir.path()),
+        ));
+        let db = neoism_agent_server::AppState::open_database_with_services(dir.path().join("agent.db"), services).await.unwrap();
+        let (upstream, upstream_task) = serve(neoism_agent_server::app(db)).await;
+        let mut state = state();
+        state.agent_endpoint = format!("http://{upstream}");
+        let now = Instant::now();
+        let code = state.credentials.lock().mint("secret phrase", now, None).unwrap();
+        let token = state.credentials.lock().claim(&code, "My iPhone".into(), "secret phrase", now).unwrap();
+        let (phone, phone_task) = serve(phone_router(state)).await;
+        let ws = format!("ws://{phone}/mobile-device/session");
+        assert!(matches!(connect_async(ws.as_str()).await, Err(Error::Http(response)) if response.status() == 401));
+        let mut request = ws.into_client_request().unwrap();
+        request.headers_mut().insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        let (mut socket, _) = connect_async(request).await.unwrap();
+        socket.send(Frame::Text(json!({"Workspace":{"request_id":1,"message":{"Hello":{}}}}).to_string().into())).await.unwrap();
+        let _ = socket.next().await.unwrap().unwrap();
+        let _ = socket.next().await.unwrap().unwrap(); // read-only locations
+        let desktop: Value = reqwest::Client::new().post(format!("http://{upstream}/v2/neo/session"))
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let expected = desktop["id"].as_str().unwrap();
+        for i in 1..=2 {
+            let msg = json!({"Agent":{"request_id":2,"message":{"OpenNeo":{"request_id":i}}}});
+            socket.send(Frame::Text(msg.to_string().into())).await.unwrap();
+            let reply = timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
+            let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+            assert_eq!(reply["AgentReply"]["message"], json!({"NeoOpened":{"request_id":i,"session_id":expected}}));
+        }
+        let send = |message: Value| Frame::Text(json!({"Agent":{"request_id":3,"message":message}}).to_string().into());
+        socket.send(send(json!({"SwitchThread":{"session_id":expected}}))).await.unwrap();
+        timeout(Duration::from_secs(20), async {
+            let mut sent = false;
+            let mut streamed = false;
+            loop {
+                let frame = socket.next().await.unwrap().unwrap();
+                let reply: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                let msg = &reply["AgentReply"]["message"];
+                assert!(msg.get("Error").is_none(), "{msg}");
+                if !sent && msg.get("ProviderState").is_some() {
+                    sent = true;
+                    assert_eq!(msg["ProviderState"]["agent"], "neo");
+                    socket.send(send(json!({"SubmitPrompt":{"session_id":expected,"message_id":"mobile-neo-test",
+                        "text":"Hello from mobile", "attachments":[], "mode":"neo", "delivery":"steer"}}))).await.unwrap();
+                }
+                if msg.get("ContentDelta").is_some() { streamed = true; }
+                if streamed && msg.get("SessionIdle").is_some() {
+                    socket.send(send(json!({"GetHistory":{"session_id":expected}}))).await.unwrap();
+                }
+                if let Some(history) = msg["HistoryChunk"]["messages"].as_array() {
+                    assert!(history.iter().any(|m| m["text"] == "Hello from mobile"));
+                    assert!(history.iter().any(|m| m["role"] == "Assistant" && m["text"].as_str().is_some_and(|s| !s.is_empty())));
+                    break;
+                }
+            }
+        }).await.expect("Neo should stream and restore the paired conversation");
+        phone_task.abort();
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
     async fn mobile_chat_image_reads_session_workspace_over_authenticated_socket() {
         use image_rs::ImageEncoder;
         let dir = tempfile::tempdir().unwrap();

@@ -182,7 +182,7 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let (mcp_wait, mcp_changed) = app.mcp_oauth_tick(std::time::Instant::now());
     if let Some(wait) = mcp_wait { wake!("mcp-oauth", wait); }
     let changed = changed | app.poll_workflows();
-    let changed = changed | app.poll_neo();
+    let changed = changed | app.poll_neo(tx);
     let changed = changed | app.poll_skill_attachments();
     let changed = changed | app.poll_personal_skill();
     let (reconnect_wait, reconnect_changed) = app.connection.reconnect_notice(std::time::Instant::now());

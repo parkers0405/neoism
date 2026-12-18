@@ -8,6 +8,7 @@ pub(crate) struct State {
     target: Option<Target>,
     id: Option<String>,
     pending: Option<oneshot::Receiver<Result<Value, String>>>,
+    paired_pending: Option<(u64, std::time::Instant)>,
     workspace: String,
 }
 
@@ -35,10 +36,20 @@ impl App {
             self.open_neo_session(&id);
             return;
         }
-        if self.neo.pending.is_some() {
+        if self.neo.pending.is_some() || self.neo.paired_pending.is_some() {
             // A second click after switching local workspaces is still the same request,
             // but its eventual navigation belongs to the workspace just clicked.
             self.neo.workspace = self.workspace_id.clone();
+            return;
+        }
+        if let Some(device) = target.as_ref().filter(|t| crate::device_pair::is_session(&t.url)) {
+            if url::Url::parse(&device.url).is_ok_and(|url| url.path() == crate::device_pair::WORKSPACE) {
+                return self.neo_error("Neo requires a paired chat connection, not a workspace connection.".into());
+            }
+            if self.connection != crate::app::Connection::Connected {
+                return self.neo_error("Wait for the paired host to reconnect and retry.".into());
+            }
+            self.request_paired_neo();
             return;
         }
         let base = match daemon::root_agent_http_endpoint(target.as_ref()) {
@@ -67,7 +78,40 @@ impl App {
         }
     }
 
-    pub(crate) fn poll_neo(&mut self) -> bool {
+    fn request_paired_neo(&mut self) {
+        let request_id = uuid::Uuid::new_v4().as_u64_pair().0;
+        self.neo.workspace = self.workspace_id.clone();
+        self.neo.paired_pending = Some((request_id, std::time::Instant::now() + std::time::Duration::from_secs(35)));
+        self.send_agent(neoism_protocol::agent::AgentClientMessage::OpenNeo { request_id });
+    }
+
+    pub(super) fn paired_neo_reply(&mut self, request_id: u64, session_id: Option<String>) -> bool {
+        if !self.neo.paired_pending.is_some_and(|(id, _)| id == request_id) { return false; }
+        self.neo.paired_pending = None;
+        if self.daemon.as_ref().and_then(|d| d.http_target()) != self.neo.target { return false; }
+        if let Some(id) = session_id.filter(|id| !id.is_empty()) {
+            self.neo.id = Some(id.clone());
+            if self.workspace_id == self.neo.workspace { self.open_neo_session(&id); }
+        } else if self.workspace_id == self.neo.workspace {
+            self.neo_error("The paired host could not open Neo. Check the host and retry.".into());
+        }
+        true
+    }
+
+    pub(crate) fn poll_neo(&mut self, tx: &mut rune::Tx) -> bool {
+        if let Some((_, deadline)) = self.neo.paired_pending {
+            if self.connection != crate::app::Connection::Connected || self.daemon.as_ref().and_then(|d| d.http_target()) != self.neo.target {
+                self.neo.paired_pending = None;
+            } else if let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) {
+                tx.wake_after(wait);
+            } else {
+                self.neo.paired_pending = None;
+                if self.workspace_id == self.neo.workspace {
+                    self.neo_error("Neo timed out. Update Neoism on the paired host and retry.".into());
+                    return true;
+                }
+            }
+        }
         let Some(pending) = &mut self.neo.pending else { return false; };
         let result = match pending.try_recv() {
             Ok(result) => result,
@@ -105,6 +149,34 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paired_neo_resumes_once_and_ignores_stale_replies() {
+        use neoism_protocol::agent::AgentServerMessage::NeoOpened;
+        let mut app = App::new();
+        let (daemon, requests) = daemon::Daemon::capture_requests();
+        daemon.retarget(Target { url: "wss://phone.test:8443/mobile-device/session".into(), ..Default::default() });
+        app.daemon = Some(daemon.clone());
+        app.connection = crate::app::Connection::Connected;
+        app.open_neo();
+        app.open_neo();
+        let sent = requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, daemon::Family::Agent);
+        let request_id = sent[0].1["OpenNeo"]["request_id"].as_u64().unwrap();
+        assert!(!app.apply_agent(NeoOpened { request_id: request_id ^ 1, session_id: Some("wrong".into()) }));
+        assert!(app.apply_agent(NeoOpened { request_id, session_id: Some("root-neo".into()) }));
+        assert!(app.is_neo());
+        let tab = app.active_tab().id;
+        app.open_neo();
+        assert_eq!(app.active_tab().id, tab);
+        assert!(requests().iter().all(|(_, v)| v.get("OpenNeo").is_none()));
+        daemon.retarget(Target { url: "wss://second.test/mobile-device/session".into(), ..Default::default() });
+        app.open_neo();
+        let request_id = requests()[0].1["OpenNeo"]["request_id"].as_u64().unwrap();
+        daemon.retarget(Target { url: "wss://third.test/mobile-device/session".into(), ..Default::default() });
+        assert!(!app.apply_agent(NeoOpened { request_id, session_id: Some("stale".into()) }));
+        assert!(!app.sessions.contains_key("stale"));
+    }
     #[test]
     fn neo_connection_commands_open_local_pickers_without_sending_prompts() {
         use crate::agent::slash::Kind;

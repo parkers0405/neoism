@@ -100,6 +100,20 @@ impl MobileAgent {
             }
             _ => (),
         }
+        if let Request::OpenNeo { request_id } = message {
+            if self.jobs.len() >= 16 || !local_endpoint(&inner.agent_server) {
+                let _ = inner.tx.send(Reply::NeoOpened { request_id, session_id: None });
+                return Ok(());
+            }
+            self.jobs.spawn(async move {
+                let session_id = tokio::time::timeout(Duration::from_secs(30),
+                    super::http::post_no_body(&inner, "/v2/neo/session")).await.ok().and_then(Result::ok)
+                    .filter(|s| s["sessionRole"] == "neo" && s["sessionScope"] == "root" && s["agent"] == "neo")
+                    .and_then(|s| s["id"].as_str().filter(|id| safe_segment(id)).map(str::to_owned));
+                let _ = inner.tx.send(Reply::NeoOpened { request_id, session_id });
+            });
+            return Ok(());
+        }
         if self.jobs.len() >= 16 { return Err(BUSY); }
         if let Request::McpOauthCallback { name, code, state } = message {
             self.jobs.spawn(handle_mcp_callback(inner, name, code, state));

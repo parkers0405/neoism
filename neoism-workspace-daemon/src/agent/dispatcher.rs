@@ -590,6 +590,10 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             });
         }
 
+        // Workspace peers must never resolve the host's root assistant.
+        AgentClientMessage::OpenNeo { request_id } => {
+            let _ = inner.tx.send(AgentServerMessage::NeoOpened { request_id, session_id: None });
+        }
         AgentClientMessage::Ping => {
             let _ = inner.tx.send(AgentServerMessage::Pong);
         }

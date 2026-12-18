@@ -928,6 +928,9 @@ impl App {
     /// Conservatively request views, except for events explicitly ignored by this dispatch.
     /// Content deltas are paced separately by the inbox drain.
     pub(crate) fn apply_agent(&mut self, mut message: AgentServerMessage) -> bool {
+        if let AgentServerMessage::NeoOpened { request_id, session_id } = message {
+            return self.paired_neo_reply(request_id, session_id);
+        }
         // Older daemons sent these reserved internal notes as user messages.
         // Correct them before turn boundaries, question rails, or bubbles see them.
         match &mut message {

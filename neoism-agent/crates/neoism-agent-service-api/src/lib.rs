@@ -852,6 +852,14 @@ pub trait MemoryService: Send + Sync {
         limit: usize,
     ) -> ServiceFuture<'a, Result<Vec<MemoryEntry>, ServiceError>>;
     fn context_fragments(&self, working_directory: &Path) -> Vec<SystemContextFragment>;
+    /// Local operator context, never a fallback for workspace or hosted sessions.
+    fn personal_context_fragments(&self) -> Vec<SystemContextFragment> {
+        Vec::new()
+    }
+    /// Read the private profile, optionally replacing its entire contents first.
+    fn user_profile(&self, _replacement: Option<&str>) -> Result<String, ServiceError> {
+        Err(ServiceError::new("personal profile unavailable"))
+    }
     fn set_semantic_index(&self, index: Option<Arc<dyn SemanticMemoryIndex>>);
 }
 

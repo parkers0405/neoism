@@ -183,6 +183,7 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let (mcp_wait, mcp_changed) = app.mcp_oauth_tick(std::time::Instant::now());
     if let Some(wait) = mcp_wait { wake!("mcp-oauth", wait); }
     let changed = changed | app.poll_workflows();
+    let changed = changed | app.poll_neo();
     let (reconnect_wait, reconnect_changed) = app.connection.reconnect_notice(std::time::Instant::now());
     if let Some(wait) = reconnect_wait { wake!("reconnect-notice", wait); }
     let changed = changed | reconnect_changed;
@@ -298,6 +299,9 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if edge_scrolling { wake!("edge", std::time::Duration::ZERO); }
     // The live turn's status line animates on live bindings; it rebuilds only on state changes.
     let (busy, activity_changed) = app.tick_activity();
+    if app.chat_first && app.is_neo() && app.tick_neo_lights(clock, busy) && !busy {
+        wake!("neo-avatar", std::time::Duration::from_millis(16));
+    }
     if busy { wake!("activity", std::time::Duration::ZERO); }
     if spinner {
         if status_wait.is_zero() { app.status_tick = Some(status_now); }

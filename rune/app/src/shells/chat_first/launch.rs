@@ -203,6 +203,35 @@ pub fn run() {
                 });
             }),
             ("history", |app| { fixture(app); open_history(app); }),
+            ("neo", |app| {
+                app.ty.size = DEFAULT_FONT_SIZE;
+                app.chat_chrome = Default::default();
+                app.chat_chrome.chat_width_percent = Some(90);
+                app.reload_wallpaper_from(Some(serde_json::json!({})));
+                fixture(app);
+                app.load_fixture("preview-neo", "Neo", r#"[
+                    {"id":"q1","kind":"User","role":"User","author":"Parker","text":"Can you review the release notes while I finish onboarding?"},
+                    {"id":"t1","kind":"Tool","role":"Assistant","tool":"neo_task","title":"Review the release notes","text":"task_id: preview-history-3"},
+                    {"id":"a1","kind":"Assistant","role":"Assistant","text":"I started a separate review session. I’ll let you know what needs attention."},
+                    {"id":"q2","kind":"User","role":"User","author":"Parker","text":"What should I put on the first screen?"},
+                    {"id":"a2","kind":"Assistant","role":"Assistant","text":"Just **Open a workspace**. Let people try a real task before asking them to configure anything."},
+                    {"id":"a3","kind":"Assistant","role":"Assistant","text":"The review is back. The notes are missing the new keyboard shortcut. Want me to add it?"},
+                    {"id":"q3","kind":"User","role":"User","author":"Parker","text":"Yes, keep it short."},
+                    {"id":"t2","kind":"Tool","role":"Assistant","tool":"neo_task","title":"Update release notes","text":"task_id: preview-history-3"},
+                    {"id":"a4","kind":"Assistant","role":"Assistant","text":"Added one line under Shortcuts."}
+                ]"#);
+                app.sessions.get_mut("preview-neo").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+                app.restore_composer_selection();
+                app.threads.retain(|t| t.session_id != "preview-neo");
+                app.neo_lights.player.demo = std::env::var_os("NEOISM_PREVIEW_REACTIONS").is_some();
+                if std::env::var_os("NEOISM_PREVIEW_WORKING").is_some() {
+                    let session = app.sessions.get_mut("preview-neo").unwrap();
+                    session.messages.truncate(7);
+                    session.streaming = true;
+                }
+                app.tabs[app.active].draft.focused = false;
+                if std::env::var_os("NEOISM_PREVIEW_SIDEBAR").is_some() { open_history(app); }
+            }),
             ("chrome-glass-light", |app| { fixture(app); open_history(app); app.pal = crate::ui::theme::palette("neoism_light"); app.chat_chrome.header = super::preferences::HeaderStyle::Theme; }),
             ("chrome-glass-dark", |app| { fixture(app); open_history(app); app.pal = crate::ui::theme::palette("neoism_dark"); app.chat_chrome.header = super::preferences::HeaderStyle::Theme; }),
             ("history-rail", |app| {

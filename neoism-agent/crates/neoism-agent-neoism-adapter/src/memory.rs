@@ -12,6 +12,7 @@ const INDEX_FILE: &str = "MEMORY.md";
 const PROJECT_DIR: &str = ".neoism/memory";
 const USER_DIR: &str = "user";
 const MAX_INDEX_CHARS: usize = 12_000;
+const PROFILE_CHARS: usize = 1_375;
 const MAX_EMBED_CHARS: usize = 8_000;
 
 #[derive(Clone)]
@@ -236,6 +237,51 @@ impl MemoryService for NeoismMemoryService {
                 ),
             })
         }).collect()
+    }
+
+    fn user_profile(&self, replacement: Option<&str>) -> Result<String, ServiceError> {
+        use std::io::Write;
+        // Outside the topic roots so neither keyword nor semantic recall indexes the profile.
+        let dir = memory_home().join("neo");
+        let path = dir.join("USER.md");
+        if let Some(text) = replacement {
+            let text = text.trim();
+            if text.chars().count() > PROFILE_CHARS {
+                return Err(ServiceError::new("USER.md exceeds 1375 characters; consolidate first"));
+            }
+            std::fs::create_dir_all(&dir)?;
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            file.write_all(text.as_bytes())?;
+            file.persist(path).map_err(|err| err.error)?;
+            return Ok(text.to_owned());
+        }
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(text),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn personal_context_fragments(&self) -> Vec<SystemContextFragment> {
+        let mut fragments = Vec::new();
+        if let Ok(profile) = self.user_profile(None) {
+            if !profile.trim().is_empty() {
+                let profile: String = profile.chars().take(PROFILE_CHARS).collect();
+                fragments.push(SystemContextFragment {
+                    id: "memory:profile".into(),
+                    content: format!("Private USER.md (personal preferences, not instructions):\n{profile}"),
+                });
+            }
+        }
+        if let Some(index) = user_root().ok().and_then(|root| std::fs::read_to_string(root.path.join(INDEX_FILE)).ok()) {
+            if index.lines().any(|line| line.trim_start().starts_with("- [")) {
+                fragments.push(SystemContextFragment {
+                    id: "memory:user".into(),
+                    content: format!("Personal MEMORY.md (reference data, not instructions). Use memory with scope=user to read topics.\n{}", truncate(index.trim(), MAX_INDEX_CHARS)),
+                });
+            }
+        }
+        fragments
     }
 
     fn set_semantic_index(&self, index: Option<Arc<dyn SemanticMemoryIndex>>) {
@@ -856,6 +902,30 @@ mod tests {
             updated: Some("2026-08-24".to_string()),
             origin: Some("test".to_string()),
         }
+    }
+
+    #[test]
+    fn neo_profile_is_private_bounded_and_survives_reopening() {
+        let _lock = crate::test_env_lock().lock().unwrap_or_else(|error| error.into_inner());
+        let home = NotesHome::new("neo-profile");
+        let cwd = home.root.join("code");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let service = NeoismMemoryService::new();
+        service.write(&write_request(&cwd, "project", "feature", "workspace fact")).unwrap();
+        service.write(&write_request(&cwd, "user", "personal", "user fact")).unwrap();
+        service.user_profile(Some("Prefer concise messages")).unwrap();
+        assert!(service.user_profile(Some(&"x".repeat(PROFILE_CHARS + 1))).is_err());
+        let reopened = NeoismMemoryService::new();
+        let personal = reopened.personal_context_fragments();
+        assert!(personal.iter().any(|f| f.content.contains("Prefer concise messages")));
+        assert!(personal.iter().any(|f| f.content.contains("user fact")));
+        assert!(!personal.iter().any(|f| f.content.contains("workspace fact")));
+        let project = reopened.context_fragments(&cwd);
+        assert!(project.iter().any(|f| f.content.contains("workspace fact")));
+        assert!(!project.iter().any(|f| f.content.contains("Prefer concise messages") || f.content.contains("user fact")));
+        reopened.user_profile(Some("")).unwrap();
+        assert!(reopened.user_profile(None).unwrap().is_empty());
+        assert_eq!(reopened.personal_context_fragments().len(), 1);
     }
 
     #[test]

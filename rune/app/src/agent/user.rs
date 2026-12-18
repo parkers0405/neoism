@@ -16,7 +16,7 @@ pub(super) const BLUE: u32 = 0x007aff;
 fn avatar_lane(width: f32, s: f32) -> f32 { ((ORB + 16.0) * s).min(width.max(0.0) * 0.4) }
 
 /// Leave an incoming-message gutter on desktop widths; relax it on narrow panes.
-fn max_width(width: f32, s: f32) -> f32 {
+pub(super) fn max_width(width: f32, s: f32) -> f32 {
     let width = width.max(0.0);
     (width * 0.8).max((width - 8.0 * s).max(0.0).min(320.0 * s)).min((width - avatar_lane(width, s)).max(0.0))
 }

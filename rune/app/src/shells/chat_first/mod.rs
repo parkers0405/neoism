@@ -7,6 +7,7 @@ mod navigation;
 mod pairing;
 mod preferences;
 mod view;
+mod studio;
 
 #[cfg(test)]
 mod tests;

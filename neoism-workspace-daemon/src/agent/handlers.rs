@@ -498,6 +498,11 @@ pub(crate) fn thread_summaries_from_sessions(
 }
 
 pub(crate) fn thread_summary_from_session(session: &Value) -> Option<ThreadSummary> {
+    if session.get("sessionRole").and_then(Value::as_str) == Some("neo")
+        || session.get("agent").and_then(Value::as_str) == Some("neo")
+        || session.get("mode").and_then(Value::as_str) == Some("neo") {
+        return None;
+    }
     let session_id = session.get("id").and_then(Value::as_str)?.to_string();
     let title = session
         .get("title")
@@ -2615,6 +2620,19 @@ mod connect_catalog_tests;
 #[cfg(test)]
 mod canonical_route_tests {
     use super::{running_state_message, session_list_path};
+
+    #[test]
+    fn neo_is_hidden_from_thread_lists_by_metadata_not_title() {
+        let sessions = serde_json::json!({"items": [
+            {"id":"role", "sessionRole":"neo"},
+            {"id":"agent", "agent":"neo"},
+            {"id":"mode", "mode":"neo"},
+            {"id":"regular", "title":"Neo"},
+            {"id":"delegate", "neoSessionId":"role"}
+        ]});
+        let threads = super::thread_summaries_from_sessions(&sessions, 24);
+        assert_eq!(threads.iter().map(|t| t.session_id.as_str()).collect::<Vec<_>>(), vec!["regular", "delegate"]);
+    }
 
     #[test]
     fn catalog_activity_survives_parent_idle_and_legacy_busy_snapshots() {

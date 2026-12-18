@@ -275,12 +275,12 @@ pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
         tool(
             ToolOwner::Memory, owner,
             "memory",
-            "Use Neoism Agent's persistent memory. Project memory lives in the declared workspace's .neoism/memory directory and is writable through this tool. Operations are init, list, recall, search, read, and write. Scope defaults to project; prefer recall before repeating project discovery.",
+            "Use Neoism Agent's persistent memory. Project memory lives in the declared workspace's .neoism/memory directory and is writable through this tool. Operations are init, list, recall, search, read, and write. Scope defaults to project except in Neo, which uses user memory; prefer recall before repeating project discovery.",
             json!({
                 "type": "object",
                 "properties": {
                     "operation": { "type": "string", "enum": ["init", "list", "recall", "search", "read", "write"] },
-                    "scope": { "type": "string", "enum": ["auto", "project", "user", "all"], "description": "Defaults to project. Hosted policies may allow only project memory." },
+                    "scope": { "type": "string", "enum": ["auto", "project", "user", "all"], "description": "Defaults to project. Neo uses user scope. Hosted policies may allow only project memory." },
                     "query": { "type": "string" },
                     "path": { "type": "string", "description": "Exact plain path returned by memory list, recall, search, or write. Pass scope separately; do not prefix the path with project: or user:." },
                     "limit": { "type": "integer", "minimum": 1 },
@@ -558,6 +558,13 @@ pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
                 },
                 "additionalProperties": false
             }),
+            stateful_handler,
+        ),
+        tool(
+            ToolOwner::Subagents, owner,
+            "neo_task",
+            "Delegate to a visible top-level Build session. New work requires an explicit absolute directory or registered workspace_id; Neo has no default project. Set session_id to follow up in an owned delegate. Returns immediately; durable completion/error wakes Neo. Use task_result and stop_task for status/cancellation.",
+            json!({"type":"object", "properties": {"description":{"type":"string"}, "prompt":{"type":"string"}, "directory":{"type":"string"}, "workspace_id":{"type":"string"}, "session_id":{"type":"string"}}, "required":["description","prompt"], "anyOf":[{"required":["directory"]},{"required":["workspace_id"]},{"required":["session_id"]}]}),
             stateful_handler,
         ),
         tool(

@@ -303,6 +303,7 @@ impl App {
 
     /// Model, agent and reasoning pickers (also opened from the composer chips).
     pub fn open_selection(&mut self, kind: Kind) {
+        if kind == Kind::Agent && self.is_neo() { return; }
         let selection = self.composer.selection.clone();
         let picker = match kind {
             Kind::Model => {
@@ -536,6 +537,7 @@ impl App {
     }
 
     fn set_agent(&mut self, agent: String) {
+        if self.is_neo() { return; }
         self.composer.selection.agent = agent.clone();
         if let Some(session_id) = self.active_session() { self.agent_send(Client::SetAgent { session_id, agent }); }
         self.remember_composer_selection();
@@ -564,10 +566,11 @@ impl App {
         let TabKind::Agent { session } = &tab.kind else { self.composer.selection_owner = None; return false };
         let owner = (tab.id, session.clone());
         if self.composer.selection_owner.as_ref() == Some(&owner) { return false; }
-        let selection = match session {
+        let mut selection = match session {
             Some(id) => self.sessions.get(id).and_then(|s| s.selection.clone()).unwrap_or_default(),
             None => tab.selection.clone().unwrap_or_else(|| self.composer.defaults.clone()),
         };
+        if session.as_deref().is_some_and(|id| self.is_neo_session(id)) { selection.agent = "neo".into(); }
         let session = session.clone();
         self.composer.selection = selection;
         self.composer.selection_owner = Some(owner);
@@ -1169,15 +1172,17 @@ impl App {
                 true
             }
             Server::ProviderState { session_id, model, provider_id, connection_id, agent, thinking, authoritative, .. } => {
+                let neo = self.is_neo_session(session_id) || agent.as_deref() == Some("neo");
                 let s = self.sessions.entry(session_id.clone()).or_default().selection.get_or_insert_with(Default::default);
                 if let Some(model) = model {
                     let provider = provider_id.clone().unwrap_or_default();
                     s.model = if provider.is_empty() || model.starts_with(&format!("{provider}/")) { model.clone() } else { format!("{provider}/{model}") };
                 }
-                if let Some(agent) = agent { s.agent = agent.clone(); }
+                if neo { s.agent = "neo".into(); } else if let Some(agent) = agent { s.agent = agent.clone(); }
                 if connection_id.is_some() || *authoritative { s.connection_id = connection_id.clone(); }
                 if let Some(thinking) = thinking { s.thinking = thinking.clone(); } else if *authoritative { s.thinking.clear(); }
                 let selection = s.clone();
+                if neo { self.hide_neo_session(session_id); }
                 if self.active_session().as_deref() == Some(session_id.as_str()) {
                     self.composer.selection = selection;
                     self.sync_chips();
@@ -1363,6 +1368,21 @@ pub(crate) fn open_in_browser(url: &str) {
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+
+    #[test]
+    fn neo_agent_mode_cannot_be_changed_by_a_picker_or_command() {
+        let mut app = App::new();
+        app.load_fixture("neo-mode", "Neo", "[]");
+        app.sessions.get_mut("neo-mode").unwrap().selection = Some(Default::default());
+        app.sessions.get_mut("neo-mode").unwrap().selection.as_mut().unwrap().agent = "neo".into();
+        app.composer.selection.agent = "neo".into();
+        app.agent_sent.borrow_mut().clear();
+        app.set_agent("plan".into());
+        app.open_selection(Kind::Agent);
+        assert_eq!(app.composer.selection.agent, "neo");
+        assert!(app.composer.picker.is_none());
+        assert!(app.agent_sent.borrow().is_empty());
+    }
     fn accounts(count: usize) -> Server {
         Server::ConnectConnections { provider: "local".into(), connections: (0..count).map(|i| neoism_protocol::agent::ProviderConnectionInfo {
             provider_id: "local".into(), connection_id: format!("account-{i}"), label: format!("Account {i}"), auth_type: "oauth".into(), is_default: i == 0,

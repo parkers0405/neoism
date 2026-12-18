@@ -17,9 +17,23 @@ pub(super) async fn memory_tool(
         .ok_or_else(|| anyhow::anyhow!("memory service is unavailable"))?;
     let operation = optional_string(&arguments, "operation")
         .ok_or_else(|| anyhow::anyhow!("memory operation is required"))?;
-    let scope = optional_string(&arguments, "scope")
-        .unwrap_or_else(|| service.default_scope_id().to_string());
+    let neo = context.session_scope.as_ref().is_some_and(|info| info.is_neo())
+        && context.state().is_some_and(|state| !state.services().hosted && state.services().workspace_worker.is_none());
+    let scope = if neo {
+        "user".to_owned()
+    } else {
+        optional_string(&arguments, "scope").unwrap_or_else(|| service.default_scope_id().to_string())
+    };
     context.ensure_allowed("memory", &scope)?;
+    if neo && operation == "read" && arguments["path"] == "USER.md" {
+        return Ok(result("User profile", service.user_profile(None)?, json!({"operation":"read","path":"USER.md"})));
+    }
+    if neo && operation == "write" && arguments["fileName"] == "USER.md" {
+        let body = arguments["body"].as_str().or_else(|| arguments["content"].as_str())
+            .ok_or_else(|| anyhow::anyhow!("USER.md requires the complete body; use an empty string to clear it"))?;
+        service.user_profile(Some(body))?;
+        return Ok(result("Profile updated", "USER.md".into(), json!({"operation":"write","path":"USER.md"})));
+    }
     let request = MemoryRequest::new(&context.cwd).with_scope(&scope);
     let limit = usize_arg(&arguments, "limit").unwrap_or(40).max(1);
 

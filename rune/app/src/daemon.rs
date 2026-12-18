@@ -307,6 +307,15 @@ fn discover(target: Option<&Target>) -> Result<Endpoint, String> {
 /// The workspace-scoped Agent proxy used by the desktop SDK. The daemon, not the caller,
 /// resolves the workspace root and attaches the upstream credential and directory header.
 pub(crate) fn agent_http_endpoint(target: Option<&Target>, workspace: &str) -> Result<(url::Url, Option<String>), String> {
+    scoped_agent_http_endpoint(target, Some(workspace))
+}
+
+/// Root operator proxy. Never fall back to a workspace capability for Neo.
+pub(crate) fn root_agent_http_endpoint(target: Option<&Target>) -> Result<(url::Url, Option<String>), String> {
+    scoped_agent_http_endpoint(target, None)
+}
+
+fn scoped_agent_http_endpoint(target: Option<&Target>, workspace: Option<&str>) -> Result<(url::Url, Option<String>), String> {
     let endpoint = discover(target)?;
     let mut url = url::Url::parse(&endpoint.url).map_err(|_| "Invalid daemon address")?;
     let scheme = match url.scheme() { "ws" => "http", "wss" => "https", _ => return Err("Unsupported daemon address".into()) };
@@ -319,7 +328,10 @@ pub(crate) fn agent_http_endpoint(target: Option<&Target>, workspace: &str) -> R
     let base = url.path().trim_end_matches('/');
     let base = base.strip_suffix("/session").unwrap_or(base).to_owned();
     url.set_path(&base);
-    url.path_segments_mut().map_err(|_| "Invalid daemon address")?.pop_if_empty().extend(["agent", "workspaces", workspace]);
+    match workspace {
+        Some(workspace) => { url.path_segments_mut().map_err(|_| "Invalid daemon address")?.pop_if_empty().extend(["agent", "workspaces", workspace]); }
+        None => { url.path_segments_mut().map_err(|_| "Invalid daemon address")?.pop_if_empty().extend(["agent", "system"]); }
+    }
     Ok((url, token))
 }
 

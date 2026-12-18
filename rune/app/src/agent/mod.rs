@@ -3,7 +3,7 @@
 
 pub mod mcp;
 
-mod activity;
+pub(crate) mod activity;
 pub(crate) use activity::flames as activity_flames;
 mod anchor;
 pub mod attach;
@@ -22,6 +22,7 @@ mod project_add;
 mod prose;
 mod resync;
 mod catalog;
+pub(crate) mod neo;
 pub(crate) mod sidebar;
 pub(crate) use sidebar::loader;
 pub(crate) mod table;
@@ -799,6 +800,8 @@ impl App {
     }
 
     pub(crate) fn submit_prompt(&mut self, session_id: &str, text: String) {
+        let mode = if self.is_neo_session(session_id) { Some("neo".to_owned()) }
+            else { Some(self.composer.selection.agent.clone()).filter(|a| !a.is_empty()) };
         let (attachments, echo) = self.take_attachments(session_id);
         let author = self.local_name.clone();
         let turn_at_top = self.turn_at_top;
@@ -840,7 +843,7 @@ impl App {
             text,
             author: Some(author),
             attachments,
-            mode: Some(self.composer.selection.agent.clone()).filter(|a| !a.is_empty()),
+            mode,
             model: Some(self.composer.selection.model.clone()).filter(|m| !m.is_empty()),
             connection_id: self.composer.selection.connection_id.clone(),
             thinking: Some(self.composer.selection.thinking.clone()).filter(|t| !t.is_empty()),
@@ -992,6 +995,7 @@ impl App {
             AgentServerMessage::ProjectSessionPageFailed { catalog_identity, directory, requested_cursor, .. } => self.project_page_failed(&catalog_identity, &directory, requested_cursor),
             AgentServerMessage::ThreadListFailed { .. } => self.thread_paging.loading = false,
             AgentServerMessage::ThreadList { threads, requested_cursor, next_cursor } => {
+                let threads: Vec<_> = threads.into_iter().filter(|t| t.agent.as_deref() != Some("neo")).collect();
                 // A refreshed catalog is newer evidence than a cached activity event. In
                 // particular, recover from a missed idle event instead of keeping its loader
                 // alive forever. Legacy rows without catalog activity do not replace it.

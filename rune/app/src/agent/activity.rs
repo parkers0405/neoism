@@ -84,7 +84,7 @@ pub struct Activity {
     /// Background tasks running when the line was built (it is rebuilt when this changes).
     pub background: usize,
     pub queued: u32,
-    retry_warning: Option<std::rc::Rc<str>>,
+    pub(crate) retry_warning: Option<std::rc::Rc<str>>,
     glyphs: Vec<Glyph>,
     dots: Vec<Dot>,
     time: LiveText,
@@ -238,6 +238,12 @@ impl Activity {
     }
 
     pub fn view(&self, app: &App) -> El {
+        let s = app.ty.scale();
+        let line = if app.is_neo() { crate::ui::neo::typing(app, LINE_H * s) } else { self.work_line(app) };
+        self.status_rows(app, line)
+    }
+
+    fn work_line(&self, app: &App) -> El {
         let p = app.pal;
         let s = app.ty.scale();
         let size = 12.0 * s;
@@ -280,7 +286,12 @@ impl Activity {
             .ml(6.0 * s).grow(1.0).shrink().truncate());
         // Padding, not margin: a virtual row drops its top margin, which slid this line (and its
         // dark glyph shadows) up over the reply's last line.
-        let line = row().w_full().center_y().child(letters).child(dots).child(time).children(step);
+        row().w_full().center_y().child(letters).child(dots).child(time).children(step)
+    }
+
+    fn status_rows(&self, app: &App, line: El) -> El {
+        let p = app.pal;
+        let s = app.ty.scale();
         let warning = self.retry_warning.as_deref().map(|warning| {
             text(warning.to_owned()).key("activity-retry-warning").font(app.ty.sans(13.0, 400.0)).color(rgb(p.red))
                 .w_full().h(LINE_H * s).pl(3.3 * s).truncate()

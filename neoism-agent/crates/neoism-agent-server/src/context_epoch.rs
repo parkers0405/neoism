@@ -241,10 +241,13 @@ async fn observe(
             neoism_agent_builtins::plugin::memory_tools::ID,
         );
     if memory_enabled {
-        for fragment in state
-            .services()
-            .context_fragments(std::path::Path::new(&info.directory))
-        {
+        let services = state.services();
+        let fragments = if info.is_neo() && !services.hosted && services.workspace_worker.is_none() {
+            services.memory.as_ref().map(|m| m.personal_context_fragments()).unwrap_or_default()
+        } else {
+            services.context_fragments(std::path::Path::new(&info.directory))
+        };
+        for fragment in fragments {
             sources.insert(format!("service:{}", fragment.id), json!(fragment.content));
         }
     }

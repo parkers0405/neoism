@@ -91,7 +91,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         .map(|(card_top, area)| (card_top - area[1] - app.activity_row_height() - 6.0).max(0.0));
     // A sub-agent's conversation is read, not written to: no input bar under it.
     let child = app.families.is_child(session_id);
-    let rows_key: RowsKey = (session.map_or(0, |s| s.structure), messages.len(), live_from, activity, app.focused_view);
+    let rows_key: RowsKey = (session.map_or(0, |s| s.structure), messages.len(), live_from, activity, app.focused_view || app.is_neo());
     let items = session.map_or_else(Default::default, |s| s.row_items(rows_key));
     let question_rows = session.map_or_else(Default::default, |s| s.question_rows.borrow().clone());
     // Even a full-width chat needs a left gutter when the question rail is present.
@@ -346,6 +346,7 @@ fn build_row(app: &App, session_id: &str, item: RowItem, tab_id: u64, activity_p
             let key = messages.get(start).map_or_else(String::new, |m| format!("work:{}", m.id));
             tracked(super::focus::work_row(app, session_id, session, start, end), session_id, &key, tab_id)
         }
+        RowItem::Thought(_) if app.is_neo() => el().h(0.0),
         RowItem::Thought(index) => match messages.get(index) {
             Some(message) => tracked(reasoning_row(app, message, true, true), session_id, &format!("msg:{}", message.id), tab_id),
             None => el(),
@@ -902,9 +903,23 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
             let session_id = match &app.active_tab().kind { crate::tabs::TabKind::Agent { session: Some(id) } => id.clone(), _ => String::new() };
             rune::memo(memo_key.clone(), version, || tracked({
             // Pipe tables render as the original's data grid; everything else as markdown.
-            let style = markdown_style(app);
+            let style = if app.is_neo() {
+                markdown_style(app).text(Color::WHITE).muted(Color::WHITE).link(Color::WHITE)
+                    .selection(Color::WHITE.alpha(0.3)).inline_code_bg(Color::BLACK.alpha(0.15))
+            } else { markdown_style(app) };
             // Padding, not margin: a virtual row's top margin is dropped from its measured height.
-            let mut body = col().key(key).w_full().pt(24.0).gap(BLOCK_GAP);
+            let neo = app.is_neo();
+            let scale = app.ty.scale();
+            let pad = 14.0 * scale;
+            let available = timeline_width(app);
+            let width = if neo { (super::user::max_width(available, scale) - 2.0 * pad).max(1.0) } else { available };
+            let mut body = if neo {
+                let compact = message.attachments.is_empty() && message.text.len() < 256 && !message.text.contains(['\n', '`', '|', '[']);
+                let inner = if compact {
+                    (crate::ui::marquee::natural(&message.text, app.ty.chat_body()).ceil() + 4.0 * scale).min(width)
+                } else { width };
+                col().w(inner + 2.0 * pad).px(pad).py(11.0 * scale).radius(22.0 * scale).fill(rgb(super::user::BLUE))
+            } else { col().w_full().pt(24.0) }.gap(BLOCK_GAP);
             // While it streams, new lines land at full ink and the row opens at once: a fade-in
             // and growth spring per update kept the newest line dim and clipped.
             if streaming { body = body.instant_changes(); }
@@ -914,7 +929,7 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
             let look = (app.pal as *const _ as usize, app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits());
             for (n, segment) in segments.into_iter().enumerate() {
                 match segment {
-                    super::table::Segment::Table(rows) => body = body.child(super::table::view(app, &rows, timeline_width(app), &style, format!("table-x:{tab_id}:{}:{n}", message.id), foot, &session_id)),
+                    super::table::Segment::Table(rows) => body = body.child(super::table::view(app, &rows, width, &style, format!("table-x:{tab_id}:{}:{n}", message.id), foot, &session_id)),
                     // Prose is drawn a heading's worth at a time, each piece cached by its own
                     // text: a reply still arriving builds its last piece only (`prose::chunks`).
                     super::table::Segment::Text(text) => {
@@ -936,12 +951,12 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
                                  let piece = match part {
                                      super::gallery::Part::Photos { range, photos } => {
                                          let gallery_key = format!("markdown-gallery:{tab_id}:{}:{n}:{k}:{}", message.id, range.start);
-                                         content = content.child(super::gallery::view(app, &gallery_key, &photos, &images, timeline_width(app)));
+                                         content = content.child(super::gallery::view(app, &gallery_key, &photos, &images, width));
                                          continue;
                                      }
                                      super::gallery::Part::Text(text) => text,
                                  };
-                                 let (rendered, diagrams) = crate::ui::mermaid::prepare(app, piece, &format!("message:{}:{n}:{k}", message.id), timeline_width(app));
+                                 let (rendered, diagrams) = crate::ui::mermaid::prepare(app, piece, &format!("message:{}:{n}:{k}", message.id), width);
                                  let images = images.clone();
                                  let message_id = message.id.clone();
                                  content = content.child(Markdown::new(rendered.into_owned())
@@ -978,13 +993,14 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
                 }
             }
             // Images the reply carries (`render_image_strip` under the text), left-aligned.
-            if let Some(strip) = super::attach::message_strip(app, &message.id, &message.attachments, timeline_width(app)) {
+            if let Some(strip) = super::attach::message_strip(app, &message.id, &message.attachments, width) {
                 body = body.child(row().w_full().child(strip.justify_start()));
             }
             if pdf_links {
-                for card in super::pdf::link_cards(app, &message.id, &message.text, timeline_width(app)) { body = body.child(card); }
+                for card in super::pdf::link_cards(app, &message.id, &message.text, width) { body = body.child(card); }
             }
-            body.child_meta(app, message)
+            if neo { row().key(key).w_full().pt(12.0 * scale).child(body) }
+            else { body.key(key).child_meta(app, message) }
             }, &session_id, &format!("msg:{}", message.id), tab_id))
         }
     }

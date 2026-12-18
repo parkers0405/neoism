@@ -144,7 +144,7 @@ fn header(cx: &Cx, m: &HistoryMessage, spec: Header) -> El {
 fn header_press(m: &HistoryMessage) -> impl Fn(&mut App) + 'static + use<> {
     let id = m.id.clone();
     // Only a Task header with a child id navigates; other headers expand their detail.
-    let task = (m.tool == "task").then(|| crate::agent::family::task_id(&m.detail, &m.text)).flatten();
+    let task = matches!(m.tool.as_str(), "task" | "neo_task").then(|| crate::agent::family::task_id(&m.detail, &m.text)).flatten();
     move |a| match &task {
         Some(session) => a.view_session(session),
         None => a.tools.toggle(&id),
@@ -158,7 +158,7 @@ fn header_title(m: &HistoryMessage) -> String {
         "shell" => "Shell".into(),
         "background_task" => "Background Task".into(),
         "background_task_result" => "Background Task Result".into(),
-        "task" => match m.agent_kind.as_deref().and_then(crate::agent::slash::harness_name) {
+        "task" | "neo_task" => match m.agent_kind.as_deref().and_then(crate::agent::slash::harness_name) {
             Some(name) => format!("{name} · {}", compact_title(&m.title)),
             None => compact_title(&m.title),
         },
@@ -307,7 +307,7 @@ pub fn tool_symbol(tool: &str) -> Icon {
         "grep" | "glob" | "search" | "find" | "rg" | "tool_group" => Icon::Search,
         "edit" | "write" | "apply_patch" | "applypatch" | "patch" | "multiedit" => Icon::Edit,
         "webfetch" | "websearch" => Icon::Globe,
-        "task" => Icon::Branch,
+        "task" | "neo_task" => Icon::Branch,
         "todowrite" | "todoread" => Icon::Checklist,
         _ => Icon::Wrench,
     }

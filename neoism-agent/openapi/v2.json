@@ -6331,6 +6331,10 @@
           "model": {
             "$ref": "#/components/schemas/ModelRef"
           },
+          "neoSessionId": {
+            "readOnly": true,
+            "type": "string"
+          },
           "parentId": {
             "type": "string"
           },
@@ -6344,6 +6348,16 @@
             "type": "array"
           },
           "projectId": {
+            "type": "string"
+          },
+          "sessionRole": {
+            "enum": ["neo"],
+            "readOnly": true,
+            "type": "string"
+          },
+          "sessionScope": {
+            "enum": ["root"],
+            "readOnly": true,
             "type": "string"
           },
           "slug": {
@@ -12994,6 +13008,27 @@
         "tags": [
           "system"
         ]
+      }
+    },
+    "/v2/neo/session": {
+      "post": {
+        "description": "Idempotently get or adopt the root operator's durable personal assistant. No directory, project or workspace binding. Requires root owner capability; workspace/paired credentials are rejected. sessionRole=neo and sessionScope=root; hidden from ordinary catalogs. The directory field is private runtime storage, not task context; projectId is empty.",
+        "operationId": "v2.neo.session",
+        "parameters": [],
+        "responses": {
+          "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Session" } } }, "description": "Root personal assistant session" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
+          "422": { "$ref": "#/components/responses/UnprocessableEntity" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": { "$ref": "#/components/responses/NotImplemented" }
+        },
+        "tags": ["sessions"]
       }
     },
     "/v2/openapi.json": {

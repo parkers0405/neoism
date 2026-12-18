@@ -40,6 +40,7 @@ fn trimmed(directory: &str) -> String { directory.trim_end_matches('/').to_owned
 
 /// A pinned session as the agent server lists it (`thread_summary_from_session`).
 fn pinned_summary(session: &Value) -> Option<ThreadSummary> {
+    if super::neo::session_is_neo(session) { return None; }
     Some(ThreadSummary {
         session_id: session["id"].as_str()?.to_owned(),
         title: session["title"].as_str().unwrap_or("Untitled").to_owned(),
@@ -77,6 +78,13 @@ impl Catalog {
 }
 
 impl App {
+    /// Drop a newly recognized root assistant from every cached ordinary-chat page.
+    pub(crate) fn hide_neo_session(&mut self, id: &str) {
+        self.threads.retain(|t| t.session_id != id);
+        self.catalog.pinned.retain(|t| t.session_id != id);
+        for page in self.catalog.pages.values_mut() { page.threads.retain(|t| t.session_id != id); }
+    }
+
     /// Keep the visible list and its backing rows in sync across page arrivals.
     pub(crate) fn update_thread_metadata(&mut self, id: &str, title: Option<&str>, pinned: Option<bool>) -> bool {
         let update = |thread: &mut ThreadSummary| {
@@ -142,6 +150,7 @@ impl App {
 
     pub(crate) fn apply_project_page(&mut self, identity: &str, directory: &str, requested: Option<String>, threads: Vec<ThreadSummary>, next: Option<String>) {
         if identity != IDENTITY { return; }
+        let threads: Vec<_> = threads.into_iter().filter(|t| t.agent.as_deref() != Some("neo")).collect();
         for thread in &threads {
             if let Some(activity) = &thread.catalog_activity {
                 self.set_streaming(&thread.session_id, activity == "running");

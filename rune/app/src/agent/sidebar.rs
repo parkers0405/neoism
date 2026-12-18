@@ -523,6 +523,14 @@ pub fn conversations(app: &App) -> El {
     sidebar
         .child(header)
         .children(app.chat_first.then(|| crate::shells::chat_first::device_trigger(app)))
+        .child(col().w_full().px(8.0 * s).py(4.0 * s).child(
+            row().key("open-neo").label(app.neo_lights.name.clone()).w_full().h(44.0 * s).px(10.0 * s).gap(10.0 * s).center_y().radius(11.0 * s)
+                .fill(if app.is_neo() { rgb(p.surface) } else { Color::TRANSPARENT })
+                .hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
+                .child(crate::ui::neo::avatar(app, 28.0 * s, app.is_neo() && app.activity.is_some()))
+                .child(text(app.neo_lights.name.clone()).font(app.ty.sans(15.0, 600.0)).color(rgb(p.fg)).shrink().truncate())
+                .on_press(|a: &mut App| { a.conv_query.focused = false; a.open_neo(); })
+        ))
         .child(col().key(list_key.clone()).w_full().grow(1.0).shrink().scroll(ScrollSpec { stick_bottom: false })
             .on_scroll_offset(move |pos| mirror.set((pos.offset[1], pos.max[1], pos.viewport[1])))
             .on_layout_tx(move |a: &mut App, r, tx| {

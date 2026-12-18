@@ -201,7 +201,7 @@ pub fn composer(app: &App, max_w: f32) -> El {
         .animate_edit_layout()
         .key(format!("composer:{}", tab.id))
         .caret(if app.chat_first && !desktop_chat { rgb(p.fg) } else { Color::TRANSPARENT }, crate::ui::cursor::selection(app))
-        .placeholder("Ask anything", rgb(p.dim))
+        .placeholder(if app.is_neo() { format!("Message {}", app.neo_lights.name) } else { "Ask anything".into() }, rgb(p.dim))
         .color(rgb(p.fg)).w_full().min_h(if desktop_chat { (app.ty.size * 1.6).max(26.0) } else { 26.0 })
         .pill_colors(rgb(p.blue).alpha(0.2), Some(rgb(p.blue)))
         .on_layout(move |s: &mut App, rect| {

@@ -62,18 +62,23 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let sidebar_width = if resizable {
         crate::ui::sidebar::width(app, SIDEBAR_KEY, default_sidebar_width, min_sidebar_width, max_sidebar_width)
     } else { default_sidebar_width };
-    let show_git = desktop_chrome && app.git_panel.open;
+    let studio = app.is_neo() && app.neo_lights.open && !pairing && (!side_open || docked);
+    let room = available - if docked { sidebar_width } else { 0.0 };
+    let studio_width = if !studio { 0.0 } else if compact || room < 600.0 { room } else {
+        crate::ui::sidebar::width(app, SIDEBAR_KEY, default_sidebar_width, min_sidebar_width, max_sidebar_width).min(room - 280.0)
+    };
+    let show_git = desktop_chrome && app.git_panel.open && !studio;
     let git_max = crate::ui::sidebar::chrome_max(app).min((available - if docked { sidebar_width } else { 0.0 } - 220.0).max(0.0));
     let git_default = crate::git::WIDTH * app.ty.scale();
     let git_width = if show_git { crate::ui::sidebar::width(app, "git", git_default, 180.0, git_max) } else { 0.0 };
-    let chat_width = (available - git_width - if docked && !pairing { sidebar_width } else { 0.0 }).max(0.0);
+    let chat_width = (available - studio_width - git_width - if docked && !pairing { sidebar_width } else { 0.0 }).max(0.0);
     let workspace_tabs = desktop_chrome && app.chat_chrome.workspace_tabs;
     let content_tabs = desktop_chrome && app.chat_chrome.content_tabs;
     let tabs_visible = workspace_tabs || content_tabs;
     let nav_height = if workspace_tabs && content_tabs { 84.0 } else { HEADER_HEIGHT };
     let titlebar_height = if native_titlebar { chrome.height } else if desktop_chrome { 30.0 } else { 0.0 };
     let header_bottom = top + nav_height + titlebar_height;
-    let has_title = session.is_some() && (!history || docked) && !(desktop_chrome && app.chat_chrome.hide_chat_title);
+    let has_title = session.is_some() && (!history || docked) && (app.is_neo() || !(desktop_chrome && app.chat_chrome.hide_chat_title));
     let show_link = app.server.link.current.is_some() && link != "Connected";
     let title_below_tabs = tabs_visible && (has_title || show_link);
     let title_height = 40.0;
@@ -88,8 +93,16 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         } else { panel.w(sidebar_width) }
     };
     let heading = || col().min_w(0.0).px(12.0).items_center().gap(2.0)
-        .child_if(has_title, || text(app.tab_title(app.active_tab())).key("mobile-chat-title")
-            .max_w(f32::INFINITY).font(app.ty.sans(15.0, 600.0)).color(rgb(header_colors.fg)).truncate())
+        .child_if(has_title, || {
+            let title = text(app.tab_title(app.active_tab())).key("mobile-chat-title")
+                .max_w(f32::INFINITY).font(app.ty.sans(15.0, 600.0)).color(rgb(header_colors.fg)).truncate();
+            if app.is_neo() {
+                row().key("neo-customize").label(format!("Customize {}", app.neo_lights.name)).cursor(rune::Cursor::Pointer)
+                    .on_press(|a: &mut App| { a.neo_lights.rename = None; a.neo_lights.open = !a.neo_lights.open; })
+                    .gap(7.0).center_y().child(crate::ui::neo::avatar(app, 34.0, app.activity.is_some()).key("neo-avatar")
+                    .on_layout(|a: &mut App, rect| { a.rects.insert("neo-avatar".into(), rect); })).child(title.shrink())
+            } else { title }
+        })
         .child_if(show_link, || text(link).font(app.ty.sans(11.0, 550.0)).color(rgb(header_colors.dim)));
     let sidebar_switch = desktop_chrome && side_open;
     let switch_gap = 6.0;
@@ -122,7 +135,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if((files || notes) && !pairing, || sidebar_frame(col().h_full().fill(rgb(p.bg))
             .child(crate::tree::view::view_with_header(app, notes.then(|| notes_header(app))).h(0.0).grow(1.0).shrink())
             .child(sidebar_settings(app))))
-        .child(col().key("mobile-chat-content").h_full().w(chat_width).clip_rounded(0.0)
+        .child_if(!studio || chat_width > 0.0, || col().key("mobile-chat-content").h_full().w(chat_width).clip_rounded(0.0)
             // On a phone, push the full-width chat offscreen rather than crushing its layout.
             .min_w(chat_width)
             .child_if(cfg!(target_os = "ios") && show_wallpaper, || crate::ui::wallpaper::view(app))
@@ -140,11 +153,18 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
             } }.w_full().grow(1.0).shrink())
             .child_if(side_open && !docked && !pairing, || el().key("mobile-close-chats-edge").label("Close sidebar")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(close_history)))
+        .child_if(studio, || super::studio::panel(app, studio_width))
         .child_if(show_git, || crate::ui::sidebar::view(app, "git", crate::git::view(app).fill(rgb(p.bg)), git_default, 180.0, git_max, true));
     if !cfg!(target_os = "ios") { crate::ui::window_cursor::track_caret(app, cx); }
     let shell = col().key("app-shell").w_full().h_full().fill(rgb(p.bg))
         .pt(top).pr(right).pb(bottom).pl(left)
         .on_layout(|a: &mut App, [_, _, w, h]: [f32; 4]| a.window = [w, h]);
+    let shell = if app.is_neo() && std::env::var("NEOISM_REDUCED_MOTION").as_deref() != Ok("1") {
+        shell.on_pointer_move_local(|a: &mut App, p, tx| {
+            a.neo_pointer(p.window_x, p.window_y);
+            tx.live_only();
+        })
+    } else { shell };
     // A screenshot has no text, and the transcript can be active without a focused input.
     let shell = if desktop_chrome && (!side_open || docked) && app.modal.is_none() && app.accepts_chat_image_paste() {
         shell.on_paste_content(|a: &mut App, content, _| a.paste_window_content(content))

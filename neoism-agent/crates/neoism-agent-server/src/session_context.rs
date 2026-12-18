@@ -1842,6 +1842,9 @@ fn context_epoch_update_message(info: &SessionInfo) -> Option<ProviderMessage> {
         .sources
         .iter()
         .filter(|(key, _)| {
+            // Neo's current memory is already included in the system prompt. Do not
+            // replay a second copy in the change log after a profile correction.
+            if info.is_neo() && key.starts_with("service:memory:") { return false; }
             !matches!(key.as_str(), "instructions" | "instructionState" | "instructionUpdates")
         })
         .filter(|(key, value)| epoch.baseline.sources.get(*key) != Some(*value))

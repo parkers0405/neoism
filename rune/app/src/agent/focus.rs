@@ -163,7 +163,8 @@ pub fn work_row(app: &App, session_id: &str, session: &super::Session, start: us
     let key = format!("work:{id}");
     let live = end == session.messages.len() && app.session_live(session_id);
     let open = session.open_turns.contains(&id);
-    let version = (session.structure, end - start, open, live, app.pal as *const _ as usize, app.ty.size.to_bits());
+    let stack = app.is_neo() && session.width < 300.0 * app.ty.scale();
+    let version = (session.structure, end - start, open, live, app.pal as *const _ as usize, app.ty.size.to_bits(), stack);
     rune::memo(key.clone(), version, || {
         let p = app.pal;
         let s = app.ty.scale();
@@ -177,6 +178,9 @@ pub fn work_row(app: &App, session_id: &str, session: &super::Session, start: us
         let mut line = row().key("work-line").h(26.0 * s).px(8.0 * s).ml(-8.0 * s).gap(7.0 * s).radius(7.0 * s).center_y()
             .hover(rgb(p.fg).alpha(0.06)).cursor(rune::Cursor::Pointer)
             .child(arrow);
+        if app.is_neo() {
+            line = line.ml(0.0).h(34.0 * s).px(0.0).hover(rune::Color::TRANSPARENT);
+        }
         if live {
             // Live values, stepped with the activity line: the cached row never rebuilds for them.
             line = line.child(row().items_end()
@@ -189,7 +193,8 @@ pub fn work_row(app: &App, session_id: &str, session: &super::Session, start: us
         }
         let (sid, turn_id, held) = (session_id.to_owned(), id.clone(), key.clone());
         // Padding, not margin: a virtual row's top margin is dropped from its measured height.
-        row().key(key.clone()).w_full().pt(14.0 * s)
+        let mut work = if stack { rune::col() } else { row().center_y().gap(8.0 * s) }
+            .key(key.clone()).w_full().pt(14.0 * s)
             .child(line.on_press_tx(move |a: &mut App, tx: &mut Tx| {
                 let Some(session) = a.sessions.get_mut(&sid) else { return };
                 if !session.open_turns.remove(&turn_id) { session.open_turns.insert(turn_id.clone()); }
@@ -197,7 +202,18 @@ pub fn work_row(app: &App, session_id: &str, session: &super::Session, start: us
                 session.turn_released();
                 // The row stays under the pointer while its turn opens or folds around it.
                 tx.keep_on_screen(held.clone());
-            }))
+            }));
+        if app.is_neo() {
+            // The folded row links to the latest handoff; expanding exposes every task.
+            if let Some(target) = turn.iter().rev().filter(|m| m.tool == "neo_task")
+                .find_map(|m| super::family::task_id(&m.detail, &m.text)) {
+                work = work.child(row().key("neo-open-task").label("Open session").h(34.0 * s).shrink()
+                    .center_y().px(9.0 * s).radius(17.0 * s).hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
+                    .child(text("Open session ↗").font(app.ty.sans(13.0, 500.0)).color(rgb(p.blue)).truncate().shrink())
+                    .on_press(move |a: &mut App| a.open_conversation(&target)));
+            }
+        }
+        work
     })
 }
 

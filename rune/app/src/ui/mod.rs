@@ -14,6 +14,7 @@ pub mod modal;
 pub mod mermaid;
 pub mod wallpaper;
 pub mod orb;
+pub(crate) mod neo;
 pub mod palettes;
 pub mod phone_share;
 pub mod rows;

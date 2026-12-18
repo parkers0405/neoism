@@ -304,6 +304,8 @@ pub struct App {
     /// Rune can still blur the previous frame's input after an action closes its picker.
     pub dismissed_picker_query: rune::TextEdit,
     pub workflows: Option<crate::workflows::Panel>,
+    pub(crate) neo: crate::agent::neo::State,
+    pub(crate) neo_lights: crate::ui::neo::Lights,
     /// The file browser modal (Change Directory, attaching a picture).
     pub browser: Option<crate::browser::Browser>,
     /// The open form (Add / Edit Server, Add system).
@@ -472,6 +474,8 @@ impl App {
             picker: None,
             dismissed_picker_query: rune::TextEdit::new(""),
             workflows: None,
+            neo: Default::default(),
+            neo_lights: Default::default(),
             browser: None,
             form: None,
             server: Default::default(),

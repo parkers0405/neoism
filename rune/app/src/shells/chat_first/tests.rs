@@ -5,6 +5,27 @@ use crate::app::{App, Focus};
 use crate::tabs::TabKind;
 use crate::ui::theme::rgb;
 
+#[test]
+fn neo_handoff_opens_a_regular_chat_even_with_focused_view_disabled() {
+    let mut app = App::new_surface(String::new(), true);
+    fixture(&mut app);
+    app.focused_view = false;
+    app.load_fixture("assistant", "Neo", r#"[
+        {"id":"prompt","kind":"User","role":"User","text":"Check the notes"},
+        {"id":"handoff","kind":"Tool","role":"Assistant","tool":"neo_task","text":"task_id: preview-history-3"},
+        {"id":"reply","kind":"Assistant","role":"Assistant","text":"Checking."}
+    ]"#);
+    app.sessions.get_mut("assistant").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+    let mut rt = rune::Runtime::new(app, root, (390.0, 844.0), rune::Env::default());
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    let (x, y) = rt.find("neo-open-task").expect("folded handoff link");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_session().as_deref(), Some("preview-history-3"));
+    assert!(!rt.state.is_neo());
+}
+
 #[cfg(not(target_os = "ios"))]
 #[test]
 fn header_glass_keeps_sidebar_and_terminal_targets() {

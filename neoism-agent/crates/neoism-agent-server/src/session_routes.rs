@@ -78,6 +78,16 @@ pub(crate) async fn session_create(
     session_create_inner(state, query, headers, claims, body, None).await
 }
 
+pub(crate) async fn neo_session(
+    State(state): State<AppState>,
+    Query(query): Query<InstanceQuery>,
+    headers: HeaderMap,
+    claims: Option<Extension<crate::caller::CallerClaims>>,
+) -> Result<Json<SessionInfo>, ApiError> {
+    let _ = (query, headers);
+    crate::neo::session(&state, claims.as_ref().map(|Extension(claims)| claims)).await.map(Json)
+}
+
 /// Internal-only pending root: preserve the normal claims/quota checks, but
 /// do not announce an empty transcript before the import is hydrated.
 pub(crate) async fn session_create_importing(
@@ -134,10 +144,13 @@ async fn session_create_inner(
         resolve_directory(query.directory, &headers)
     };
     let mut extra = BTreeMap::new();
+    if request.agent.as_deref() == Some("neo") {
+        return Err(ApiError::bad_request("Use POST /v2/neo/session for Neo"));
+    }
     let creating_actor = claims
         .as_ref()
         .map(|Extension(claims)| (claims.subject.clone(), claims.actor_type_label()));
-    if let Some(Extension(claims)) = claims {
+    if let Some(Extension(claims)) = claims.as_ref() {
         if !crate::caller::allows_directory(&claims, &directory) {
             return Err(ApiError::forbidden(
                 "The caller is not authorized for this directory",
@@ -449,6 +462,9 @@ async fn create_session_in_directory_inner(
             .await?
             .ok_or_else(|| ApiError::not_found("Parent session not found"))?;
         let parent_tenant = crate::caller::session_tenant(&parent);
+        if parent.is_neo() {
+            return Err(ApiError::bad_request("Neo work must be delegated to a top-level session with neo_task"));
+        }
         if state
             .services()
             .workspace_worker
@@ -603,6 +619,9 @@ pub(crate) async fn session_delete(
     Path(session_id): Path<String>,
 ) -> Result<Json<bool>, ApiError> {
     let deleted_session = state.inner.store.get_session(&session_id).await?;
+    if deleted_session.as_ref().is_some_and(SessionInfo::is_neo) {
+        return Err(ApiError::forbidden("Neo cannot be deleted through ordinary session mutations"));
+    }
     let execution_root = match deleted_session.as_ref() {
         Some(session) => {
             Some(crate::execution_activity::root_session_id(&state, session).await)
@@ -663,6 +682,15 @@ pub(crate) async fn session_update(
         .await?
         .ok_or_else(|| ApiError::not_found("Session not found"))?;
     let previous_directory = info.directory.clone();
+    if !info.is_neo() && update.agent.as_deref() == Some("neo") {
+        return Err(ApiError::bad_request("Use POST /v2/neo/session for Neo"));
+    }
+    if info.is_neo() && (update.title.as_ref().is_some_and(|title| title != &info.title)
+        || update.agent.as_deref().is_some_and(|agent| agent != "neo")
+        || update.directory.as_ref().is_some_and(|directory| directory != &info.directory)
+        || update.time.is_some()) {
+        return Err(ApiError::forbidden("Neo identity, agent, and workspace are immutable"));
+    }
     if let Some(title) = update.title {
         info.title = title;
     }

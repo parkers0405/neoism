@@ -227,6 +227,7 @@ impl App {
             TabKind::Database { path } | TabKind::Editor { path } => path.rsplit('/').next().unwrap_or(path).to_owned(),
             TabKind::Image { path } => crate::image_viewer::title(path).to_owned(),
             TabKind::Agent { session: None } => "Neoism".into(),
+            TabKind::Agent { session: Some(id) } if self.is_neo_session(id) => self.neo_lights.name.clone(),
             TabKind::Agent { session: Some(id) } => self.threads.iter().find(|t| &t.session_id == id)
                 .map(|t| t.title.clone())
                 .or_else(|| self.families.member(id).map(|m| m.title.clone()))

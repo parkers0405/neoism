@@ -9,7 +9,8 @@ use attachments::Attachments;
 
 pub(super) fn workspace_path(root: &str, source: &str) -> Option<String> {
     let path = Path::new(source);
-    let relative = if path.is_absolute() { path.strip_prefix(root).ok()? } else { path };
+    // A Unix daemon can send a rooted path without a Windows drive prefix.
+    let relative = if path.has_root() { path.strip_prefix(root).ok()? } else { path };
     let mut parts = relative.iter();
     if !matches!(parts.next()?.to_str()?, ".neoism" | ".agent" | ".agents")
         || parts.next()? != "skills" || parts.next()? == ".." || parts.next()? != "SKILL.md" || parts.next().is_some() { return None; }

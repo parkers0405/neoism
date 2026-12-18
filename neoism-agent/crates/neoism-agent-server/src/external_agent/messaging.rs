@@ -387,7 +387,7 @@ fn tool_descriptor() -> Value {
                 "message": {"type": "string", "maxLength": MAX_MESSAGE_BYTES},
                 "wake": {"type": "boolean", "description": "Ask an idle recipient to respond (requires separate permission)"},
                 "idempotency_key": {"type": "string", "maxLength": MAX_KEY_BYTES},
-                "request_reply": {"type": "boolean", "description": "Temporarily disabled. Leave false or omit; receive child results through normal task completion."},
+                "request_reply": {"type": "boolean", "description": "Ask another conversation for a reply. Does not wake it. Omit for your children."},
                 "after": {"type": "string", "description": "Inbox message ID cursor for read"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50},
             },

@@ -376,7 +376,7 @@ pub fn conversations(app: &App) -> El {
         let id = t.session_id.clone();
         // A title cut short slides to show the rest while the pointer is on its row.
         let (title_key, title_w) = (format!("thread:{}", t.session_id), crate::ui::marquee::natural(&t.title, title_font) * 0.86);
-        let open = matches!(&app.active_tab().kind, TabKind::Agent { session: Some(s) }
+        let open = !(app.chat_first && (app.workflows.is_some() || app.skills_page().is_some())) && matches!(&app.active_tab().kind, TabKind::Agent { session: Some(s) }
             if *s == t.session_id || (app.chat_first && app.families.root_of(s) == t.session_id));
         let keyboard = focused && app.conv_header.is_none() && index == app.conv_selected;
         let directory = t.directory.as_deref().unwrap_or_default().trim_end_matches('/');
@@ -484,9 +484,10 @@ pub fn conversations(app: &App) -> El {
             ConvRow::More { directory } => more_row(index, format!("more:{directory}"), if app.catalog.loading(directory) { "Loading\u{2026}".into() } else { "Load more".into() }, directory.clone()),
         });
     }
-    if rows.is_empty() {
-        let note = if app.conv_query.text.trim().is_empty() { "No conversations yet" } else { "No matching conversations" };
-        list = list.child(text(note).font(app.ty.chat_sized(13.0)).color(rgb(p.muted)).ml(12.0 * s).mt(14.0 * s));
+    let query = app.conv_query.text.trim();
+    let show_neo = query.is_empty() || app.neo_lights.name.to_lowercase().contains(&query.to_lowercase());
+    if rows.is_empty() && !show_neo {
+        list = list.child(text("No matching conversations").font(app.ty.chat_sized(13.0)).color(rgb(p.muted)).ml(12.0 * s).mt(14.0 * s));
     }
     let search = rune::text_input(&app.conv_query, app.ty.chat_sized(14.0)).key("conversation-search")
         .caret(rgb(p.fg), crate::ui::cursor::selection(app))
@@ -521,17 +522,19 @@ pub fn conversations(app: &App) -> El {
     let sidebar = col().key("sidebar");
     let sidebar = if app.chat_first { sidebar.min_h(0.0) } else { sidebar.h_full().fill(rgb(p.bg)).border_sides([0.0, 1.0, 0.0, 0.0], rgb(p.border)) };
     sidebar
-        .child(header)
         .children(app.chat_first.then(|| crate::shells::chat_first::device_trigger(app)))
-        .child(col().w_full().px(8.0 * s).py(4.0 * s).child(
+        .child(header)
+        .children((app.chat_first && !cfg!(target_os = "ios") && app.chat_chrome.show_skills).then(|| crate::shells::chat_first::skills::sidebar(app)))
+        .children((app.chat_first && !cfg!(target_os = "ios") && app.chat_chrome.show_automations).then(|| crate::workflows::sidebar(app)))
+        .child(col().key(list_key.clone()).w_full().grow(1.0).shrink().scroll(ScrollSpec { stick_bottom: false })
+            .children(show_neo.then(|| col().w_full().px(8.0 * s).py(4.0 * s).child(
             row().key("open-neo").label(app.neo_lights.name.clone()).w_full().h(44.0 * s).px(10.0 * s).gap(10.0 * s).center_y().radius(11.0 * s)
                 .fill(if app.is_neo() { rgb(p.surface) } else { Color::TRANSPARENT })
                 .hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
                 .child(crate::ui::neo::avatar(app, 28.0 * s, app.is_neo() && app.activity.is_some()))
                 .child(text(app.neo_lights.name.clone()).font(app.ty.sans(15.0, 600.0)).color(rgb(p.fg)).shrink().truncate())
                 .on_press(|a: &mut App| { a.conv_query.focused = false; a.open_neo(); })
-        ))
-        .child(col().key(list_key.clone()).w_full().grow(1.0).shrink().scroll(ScrollSpec { stick_bottom: false })
+            )))
             .on_scroll_offset(move |pos| mirror.set((pos.offset[1], pos.max[1], pos.viewport[1])))
             .on_layout_tx(move |a: &mut App, r, tx| {
                 // Rune drops the viewport when parked; restore the offset captured before its first report.
@@ -938,6 +941,24 @@ mod family_tests {
         assert!(!app.session_live("a"));
         app.apply_agent(runtime(1, "outstanding"));
         assert!(!app.session_live("a"));
+    }
+
+    #[test]
+    fn fork_does_not_list_original_as_working_child() {
+        let mut app = App::new();
+        app.load_fixture("original", "Original", "[]");
+        app.load_fixture("fork", "Fork - Original", "[]");
+        let activity = || M::SubagentUpdate {
+            session_id: "original".into(), status: neoism_protocol::agent::SubagentStatus::Running,
+            title: None, agent: None, current_tool: None, started_at: None,
+            parent_session_id: Some("fork".into()), root_session_id: None,
+            execution_id: None, family_revision: None,
+        };
+        app.apply_agent(activity());
+        app.apply_agent(M::ThreadList { threads: app.threads.clone(), requested_cursor: None, next_cursor: None });
+        app.apply_agent(activity());
+        assert!(app.families.sidebar_children("fork").is_empty());
+        assert_eq!(app.families.root_of("original"), "original");
     }
 
     #[test]

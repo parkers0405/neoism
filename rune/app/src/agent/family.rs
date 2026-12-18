@@ -37,6 +37,7 @@ struct Version {
 
 #[derive(Default)]
 pub struct Families {
+    catalog_roots: std::collections::HashSet<String>,
     parents: HashMap<String, String>,
     roots: HashMap<String, String>,
     rosters: HashMap<String, Vec<Member>>,
@@ -176,6 +177,20 @@ impl Families {
     /// Fold one daemon event into the families. Returns whether anything changed.
     pub fn note(&mut self, message: &AgentServerMessage) -> bool {
         match message {
+            AgentServerMessage::ThreadList { threads, .. } | AgentServerMessage::ProjectSessionPage { threads, .. } => {
+                for thread in threads { self.register_root(&thread.session_id); }
+                false // The caller still needs to apply the page.
+            }
+            AgentServerMessage::SessionProjects { pinned_sessions, .. } => {
+                for info in pinned_sessions {
+                    if let Some(id) = info["id"].as_str() { self.register_root(id); }
+                }
+                false
+            }
+            AgentServerMessage::ThreadForked { session_id, .. } => {
+                self.register_root(session_id);
+                false
+            }
             AgentServerMessage::CatalogFamily { session_id, snapshot } => {
                 let root = snapshot["rootSessionId"].as_str().filter(|r| !r.is_empty()).unwrap_or(session_id).to_owned();
                 let branches = snapshot["branches"].as_array().into_iter().flatten().map(|raw| Branch {
@@ -224,6 +239,19 @@ impl Families {
             }
             _ => false,
         }
+    }
+
+    // A cross-session activity event can precede the root list. Undo its inferred
+    // membership without marking the independent conversation as stopped.
+    fn register_root(&mut self, id: &str) {
+        if self.catalog_roots.contains(id) { return; }
+        self.catalog_roots.insert(id.to_owned());
+        if self.roots.remove(id).is_none() { return; }
+        self.parents.remove(id);
+        self.live.remove(id);
+        self.ended.remove(id);
+        self.stopped.remove(id);
+        for roster in self.rosters.values_mut() { roster.retain(|m| m.id != id); }
     }
 
     fn note_runtime(&mut self, snapshot: &AgentRuntimeSnapshot) -> bool {
@@ -284,7 +312,7 @@ impl Families {
             for id in unlisted { self.mark_stopped(&id, false); }
         }
         for branch in incoming {
-            if branch.id.is_empty() || branch.id == root { continue; }
+            if branch.id.is_empty() || branch.id == root || self.catalog_roots.contains(&branch.id) { continue; }
             let parent = branch.parent.or_else(|| self.parents.get(&branch.id).cloned()).unwrap_or_else(|| root.to_owned());
             self.parents.insert(branch.id.clone(), parent.clone());
             self.roots.insert(branch.id.clone(), root.to_owned());

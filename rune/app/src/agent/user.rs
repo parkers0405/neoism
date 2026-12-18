@@ -69,7 +69,10 @@ pub fn view(app: &App, id: &str, message: &str, attachments: &[neoism_protocol::
     if !message.is_empty() || attachments.is_empty() {
         // A reply leads with what it answers (`> …` lines): shown as an inset chip, then the text.
         let (quoted, message) = split_reply(&message);
-        let mut body = col().max_w(max_w).px(pad).py(PAD_Y * s).gap(8.0 * s).radius(radius).fill(blue);
+        // Keep the tail's square root clear of the lower-left curve, even for a single glyph.
+        let mut body = col().min_w((2.0 * radius).min(max_w)).max_w(max_w)
+            .px(pad).py(PAD_Y * s).gap(8.0 * s).radius(radius).fill(blue);
+        if quoted.is_none() { body = body.items_center(); }
         if let Some(quoted) = quoted {
             // The chip is as wide as its text needs, never wider than the bubble's own text column.
             let inner = (max_w - 2.0 * pad - 20.0 * s).max(1.0);

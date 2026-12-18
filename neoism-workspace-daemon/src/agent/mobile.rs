@@ -153,6 +153,8 @@ impl MobileAgent {
             | Request::ConnectListProviders { .. } => (),
             Request::ConnectListConnections { provider_id } if safe_segment(provider_id) => (),
             Request::GetHistory { session_id, .. } | Request::SwitchThread { session_id }
+            | Request::SetPinned { session_id, .. }
+            | Request::CancelInflight { session_id }
                 if safe_segment(session_id) => (),
             Request::GetChatImage { session_id, source, .. }
                 if safe_segment(session_id) && source.len() <= 4096 => (),
@@ -192,6 +194,14 @@ impl MobileAgent {
                     Request::GetHistory { session_id, cursor, limit } =>
                         handle_get_history(inner, session_id, cursor, limit).await,
                     Request::SwitchThread { session_id } => handle_switch_thread(inner, session_id, false).await,
+                    Request::SetPinned { session_id, pinned } => handle_set_pinned(inner, session_id, pinned).await,
+                    Request::CancelInflight { session_id } => {
+                        // Stop the active reply, not the event subscription or queued prompts.
+                        cancel_inflight(&inner, &session_id);
+                        if super::http::post_no_body(&inner, &format!("/v2/sessions/{session_id}/abort")).await.is_err() {
+                            let _ = inner.tx.send(Reply::Error { message: "Could not stop the response".into() });
+                        }
+                    }
                     Request::SubmitPrompt { session_id, message_id, text, attachments, delivery, model, connection_id, thinking, .. } => {
                         if let Some(choice) = validated_selection(&inner, model, connection_id, thinking, Some(&session_id)).await {
                             handle_submit_prompt(inner, session_id, message_id, text, Some(author), attachments, None, choice.model, choice.connection_id, choice.thinking, delivery).await;
@@ -315,6 +325,49 @@ mod tests {
     use super::*;
     use axum::{routing::{get, post}, Json, Router};
     use tokio::{net::TcpListener, sync::mpsc, time::timeout};
+
+    #[tokio::test]
+    async fn paired_chat_can_pin_and_unpin_on_the_host() {
+        let app = Router::new()
+            .route("/v2/health", get(|| async { Json(json!({"healthy":true,"version":"test","providerCredentialStore":"test"})) }))
+            .route("/v2/sessions/chat/pin", post(|Json(body): Json<Value>| async move {
+                Json(json!({"pinned": body["pinned"].as_bool().unwrap()}))
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let (tx, mut rx) = super::super::reply_queue::channel();
+        let mut agent = MobileAgent::new(endpoint, "Phone".into(), tx);
+        assert_eq!(agent.admit(Request::SetPinned { session_id: "../chat".into(), pinned: true }), Err(DENIED));
+        for pinned in [true, false] {
+            agent.admit(Request::SetPinned { session_id: "chat".into(), pinned }).unwrap();
+            let reply = timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
+            assert!(matches!(reply, Some(Reply::ThreadUpdated { session_id, pinned: Some(value), .. })
+                if session_id == "chat" && value == pinned));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mobile_stop_aborts_only_the_requested_chat_and_keeps_the_queue() {
+        let (stopped, mut calls) = mpsc::unbounded_channel();
+        let app = Router::new()
+            .route("/v2/health", get(|| async { Json(json!({"healthy":true,"version":"test","providerCredentialStore":"test"})) }))
+            .route("/v2/sessions/turn-123/abort", post(move || async move {
+                stopped.send(()).unwrap();
+                Json(true)
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let (tx, _rx) = super::super::reply_queue::channel();
+        let mut agent = MobileAgent::new(endpoint, "Phone".into(), tx);
+        assert_eq!(agent.admit(Request::CancelInflight { session_id: "../other".into() }), Err(DENIED));
+        assert_eq!(agent.admit(Request::ClearQueue { session_id: "turn-123".into() }), Err(DENIED));
+        agent.admit(Request::CancelInflight { session_id: "turn-123".into() }).unwrap();
+        timeout(Duration::from_secs(5), calls.recv()).await.unwrap().unwrap();
+        server.abort();
+    }
 
     #[tokio::test]
     async fn paired_mcp_uses_host_projects_and_host_oauth() {

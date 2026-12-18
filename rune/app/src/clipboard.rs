@@ -25,7 +25,13 @@ impl App {
     /// The text field that holds the keyboard, if any: an overlay's query first, then the
     /// active tab's composer.
     pub fn focused_field_mut(&mut self) -> Option<&mut TextEdit> {
-        if self.workflows.is_some() { return self.workflows.as_mut().map(|panel| &mut panel.query); }
+        if self.skills_page().is_some_and(|p| p.skill_form.is_some()) {
+            return self.composer.picker.as_mut()?.skill_form.as_mut()?.focused();
+        }
+        if self.workflows.as_ref().is_some_and(|panel| panel.editing_draft()) {
+            return self.workflows.as_mut()?.draft_field();
+        }
+        if !self.chat_first && self.workflows.is_some() { return self.workflows.as_mut().map(|panel| &mut panel.query); }
         if self.git_panel.open && self.focus == crate::app::Focus::Details && self.git_panel.message.focused {
             return Some(&mut self.git_panel.message);
         }

@@ -38,12 +38,16 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         TabKind::Agent { session } => session.as_deref(),
         _ => None,
     };
-    let link = if app.daemon.is_none() { "Not paired" } else { match &app.connection {
-        Connection::Connected if app.workspace_ready => "Connected",
-        Connection::Connected | Connection::Connecting => "Connecting",
-        Connection::Reconnecting { .. } => "Reconnecting",
-        Connection::Disconnected(_) => "Retrying",
-    }};
+    let link = if !app.composer.outbox.is_empty() { "Queued until connected" }
+        else if app.server.link.current.is_none() { "" }
+        else if app.daemon.is_none() { "Not paired" }
+        else { match &app.connection {
+            Connection::Connected if app.workspace_ready || app.agent_resync_due => "",
+            Connection::Connected | Connection::Connecting => "Connecting",
+            Connection::Reconnecting { visible: false, .. } => "",
+            Connection::Reconnecting { visible: true, .. } => "Reconnecting",
+            Connection::Disconnected(_) => "Retrying",
+        }};
     let desktop_chrome = !cfg!(target_os = "ios") && !pairing;
     let header_colors = if desktop_chrome { header_palette(app) } else { p };
     let header_fill = rgb(header_colors.bg).alpha(if desktop_chrome && show_wallpaper && app.chat_chrome.header == HeaderStyle::Wallpaper { 0.72 } else { 1.0 });
@@ -78,8 +82,9 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let nav_height = if workspace_tabs && content_tabs { 84.0 } else { HEADER_HEIGHT };
     let titlebar_height = if native_titlebar { chrome.height } else if desktop_chrome { 30.0 } else { 0.0 };
     let header_bottom = top + nav_height + titlebar_height;
-    let has_title = session.is_some() && (!history || docked) && (app.is_neo() || !(desktop_chrome && app.chat_chrome.hide_chat_title));
-    let show_link = app.server.link.current.is_some() && link != "Connected";
+    let chat_visible = app.workflows.is_none() && app.skills_page().is_none();
+    let has_title = chat_visible && session.is_some() && (!history || docked) && (app.is_neo() || !(desktop_chrome && app.chat_chrome.hide_chat_title));
+    let show_link = !link.is_empty();
     let title_below_tabs = tabs_visible && (has_title || show_link);
     let title_height = 40.0;
     let with_sidebar_divider = |panel: El| if title_below_tabs {
@@ -144,6 +149,10 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
             .child(if pairing {
                 let height = app.window[1] - top - bottom - titlebar_height;
                 pairing_view(app, chat_width, height)
+            } else if let Some(picker) = app.skills_page() {
+                super::skills::view(app, picker, chat_width)
+            } else if app.workflows.is_some() {
+                crate::workflows::page(app, chat_width)
             } else { match &app.active_tab().kind {
                 TabKind::Editor { .. } => crate::editor::view(app),
                 TabKind::Image { path } => crate::image_viewer::view(app, path),
@@ -166,7 +175,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         })
     } else { shell };
     // A screenshot has no text, and the transcript can be active without a focused input.
-    let shell = if desktop_chrome && (!side_open || docked) && app.modal.is_none() && app.accepts_chat_image_paste() {
+    let shell = if desktop_chrome && chat_visible && (!side_open || docked) && app.modal.is_none() && app.accepts_chat_image_paste() {
         shell.on_paste_content(|a: &mut App, content, _| a.paste_window_content(content))
     } else { shell };
     shell
@@ -189,7 +198,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(tool && !pairing && app.diag_popup.is_some(), || crate::editor::diag_popup::view(app))
         .child_if(files && !pairing && app.tree_dnd.is_some(), || crate::tree::drag::ghost(app))
         .child_if(history && app.mobile_pairing.devices && !pairing, || device_picker(app, header_bottom, bottom))
-        .child_if(app.settings.is_none() && (!history || !compact) && !pairing, || crate::agent::overlay(app, [top, right, bottom, left]))
+        .child_if(chat_visible && app.settings.is_none() && (!history || !compact) && !pairing, || crate::agent::overlay(app, [top, right, bottom, left]))
         .child_if(app.mobile_composer_menu && (!history || !compact) && !pairing, || crate::agent::mobile_menu(app))
         .child_if(app.project_menu.is_some(), || crate::agent::project_menu(app))
         .child_if(app.project_add.is_some(), || crate::agent::project_add(app))
@@ -212,6 +221,8 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
                 .children(crate::settings::view::chrome_dropdown(app, width))
                 .child_if(app.composer.picker.is_some(), || crate::agent::slash::picker_card(app, [top, right, bottom, left]))
         })
+        .children(crate::workflows::automation_menu(app))
+        .children(crate::workflows::schedule_modal(app))
         .child_if(app.modal.is_some(), || crate::ui::modal::view(app))
         .child_if(app.context.is_some(), || crate::ui::context::menu_view(app))
         .child_if(app.prompt.is_some(), || crate::ui::context::prompt_view(app))
@@ -321,9 +332,16 @@ fn tab_arrows(app: &App, p: &crate::ui::theme::Palette) -> El {
             ("desktop-prev-tab", "Previous tab", Icon::ArrowLeft, back),
             ("desktop-next-tab", "Next tab", Icon::ArrowRight, forward),
         ].into_iter().map(|(key, label, icon, target)| {
+            let next = key == "desktop-next-tab";
+            let page = app.page_arrow(next);
+            let enabled = page.unwrap_or(target.is_some());
+            let label = if page.is_some() { if next { "Forward" } else { "Back" } } else { label };
             let arrow = el().key(key).label(label).w(30.0).h(28.0).radius(7.0).center()
-                .child(crate::ui::feather::view(app, icon, 16.0, p.fg).opacity(if target.is_some() { 0.9 } else { 0.32 }));
-            if let Some(id) = target {
+                .child(crate::ui::feather::view(app, icon, 16.0, p.fg).opacity(if enabled { 0.9 } else { 0.32 }));
+            if !enabled { return arrow; }
+            if page.is_some() {
+                arrow.hover(rgb(p.hover)).cursor(rune::Cursor::Pointer).on_press(move |a: &mut App| a.step_page(next))
+            } else if let Some(id) = target {
                 arrow.hover(rgb(p.hover)).cursor(rune::Cursor::Pointer).on_press(move |a: &mut App| {
                     a.close_prompt_picker();
                     a.select_tab(id);

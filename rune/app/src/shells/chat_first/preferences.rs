@@ -10,6 +10,8 @@ pub(crate) struct DesktopChrome {
     pub content_tabs: bool,
     pub workspace_tabs: bool,
     pub status_bar: bool,
+    pub show_automations: bool,
+    pub show_skills: bool,
     pub hide_chat_title: bool,
     pub input_bar_style: InputBarStyle,
     #[serde(skip_serializing)]
@@ -24,6 +26,8 @@ impl Default for DesktopChrome {
             content_tabs: false,
             workspace_tabs: false,
             status_bar: false,
+            show_automations: true,
+            show_skills: true,
             hide_chat_title: false,
             input_bar_style: InputBarStyle::default(),
             hide_composer_footer: false,

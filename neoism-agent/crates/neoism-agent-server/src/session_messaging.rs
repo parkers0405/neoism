@@ -63,7 +63,7 @@ async fn root(state: &AppState, source: &SessionInfo) -> Result<SessionInfo, Str
     let mut seen = HashSet::new();
     loop {
         if !seen.insert(current.id.clone()) || seen.len() > 32 { return Err("Invalid messaging ancestry".into()); }
-        if crate::caller::session_tenant(&current) != crate::caller::session_tenant(source) || current.directory != source.directory || current.workspace_id != source.workspace_id {
+        if crate::caller::session_tenant(&current) != crate::caller::session_tenant(source) || current.workspace_id != source.workspace_id {
             return Err("Messaging ancestry crosses a tenant or workspace boundary".into());
         }
         let Some(parent) = &current.parent_id else { return Ok(current); };
@@ -94,6 +94,12 @@ async fn enabled(state: &AppState, session: &SessionInfo) -> Result<bool, String
 
 fn result(title: &str, value: Value) -> Result<ToolExecutionResult, String> {
     Ok(ToolExecutionResult { title: title.into(), output: serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?, metadata: Some(value) })
+}
+
+pub(crate) fn can_share(source: &SessionInfo, target: &SessionInfo) -> bool {
+    source.time.archived.is_none() && target.time.archived.is_none()
+        && crate::caller::session_tenant(source) == crate::caller::session_tenant(target)
+        && source.workspace_id == target.workspace_id
 }
 
 pub(crate) async fn execute(state: &AppState, session_id: &str, input: &Value, permissions: &[PermissionRule]) -> Result<ToolExecutionResult, String> {
@@ -163,12 +169,12 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
     if action == "list" {
         ensure_tool_permission(permissions, "session_message", "list").map_err(|e| e.to_string())?;
         let children = state.inner.store.list_child_sessions(session_id).await.map_err(|e| e.to_string())?;
-        let mut related = children.into_iter().filter(|s| s.directory == source.directory && s.workspace_id == source.workspace_id && crate::caller::session_tenant(s) == crate::caller::session_tenant(&source))
+        let mut related = children.into_iter().filter(|s| can_share(&source, s))
             .take(limit).map(|s| json!({"session_id":s.id,"title":s.title.chars().take(200).collect::<String>()})).collect::<Vec<_>>();
         if let Some(parent) = &source.parent_id { related.insert(0, json!({"session_id":parent,"relation":"parent"})); }
         let cross_enabled = enabled(state, &source_root).await?;
         let others = if cross_enabled {
-            state.inner.store.messaging_chats(crate::caller::session_tenant(&source), &source.directory, source.workspace_id.as_deref(), source_root.id.as_str(), limit).await.map_err(|e| e.to_string())?
+            state.inner.store.messaging_chats(&source_root, limit).await.map_err(|e| e.to_string())?
         } else { Vec::new() };
         return result("Message recipients", json!({"session_id":session_id,"cross_chat_enabled":cross_enabled,"related":related,"chats":others}));
     }
@@ -187,16 +193,17 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
     if wake { ensure_tool_permission(permissions, "session_message_wake", target_id).map_err(|e| e.to_string())?; }
     let mut traffic = state.inner.session_messaging.lock().await;
     let target = state.inner.store.get_session(target_id).await.map_err(|e| e.to_string())?.ok_or("Recipient unavailable")?;
-    if crate::caller::session_tenant(&target) != crate::caller::session_tenant(&source) || target.directory != source.directory || target.workspace_id != source.workspace_id || target.time.archived.is_some() {
+    if !can_share(&source, &target) {
         return Err("Recipient unavailable in this tenant and workspace".into());
     }
     let target_root = root(state, &target).await?;
     let source = state.inner.store.get_session(session_id).await.map_err(|e| e.to_string())?.ok_or("Sender unavailable")?;
     let source_root = root(state, &source).await?;
-    if crate::caller::session_tenant(&target) != crate::caller::session_tenant(&source) || target.directory != source.directory || target.workspace_id != source.workspace_id {
+    if !can_share(&source, &target) {
         return Err("Sender changed tenant or workspace during message admission".into());
     }
-    if source_root.id != target_root.id && !(enabled(state, &source_root).await? && enabled(state, &target_root).await?) { return Err("Cross-chat messaging is disabled for one of these chats".into()); }
+    let peers = source_root.id != target_root.id;
+    if peers && !(enabled(state, &source_root).await? && enabled(state, &target_root).await?) { return Err("Cross-chat messaging is disabled for one of these chats".into()); }
     if wake && target.extra.contains_key("externalAgent") { return Err("External recipients must read their inbox or receive a task follow-up; wake is not supported".into()); }
     let key = input.get("idempotency_key").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| Id::ascending(IdKind::Message).to_string());
     if key.is_empty() || key.len() > 128 { return Err("idempotency_key must be 1..128 bytes".into()); }
@@ -215,11 +222,11 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
         if upward {
             return Err("Child-to-parent messaging is temporarily disabled. Do not retry or wait for a messaging reply. Continue within your assigned scope; report results and any unresolved blockers in your final task output.".into());
         }
-        if request_reply {
+        if request_reply && !peers {
             return Err("Child-to-parent messaging is temporarily disabled; do not request a mid-task reply. Send instructions without request_reply and receive results through normal task completion.".into());
         }
     }
-    if request_reply && !downward { return Err("request_reply is only for a parent explicitly asking its child a question".into()); }
+    if request_reply && !peers && !downward { return Err("Reply requests require a separate conversation".into()); }
     let indices = image_indices(input)?;
     if !indices.is_empty() && (target.parent_id.as_ref() != Some(&source.id) || target.extra.contains_key("externalAgent")) {
         return Err("Images can only be sent to a direct built-in child".into());
@@ -228,7 +235,7 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
     let queued = state.inner.store.list_queued_prompt_entries(target_id).await.map_err(|e| e.to_string())?;
     if let Some((prior, _)) = queued.iter().find(|(r, _)| r.message_id.as_ref() == Some(&id)) {
         if prior.no_reply != !wake || prior.parts != parts { return Err("idempotency_key already used with different content".into()); }
-        if request_reply { grant_reply(state, target_id, session_id, id.as_str()).await?; }
+        if request_reply && downward { grant_reply(state, target_id, session_id, id.as_str()).await?; }
         return result("Message already queued", json!({"message_id":id,"target":target_id,"status":"queued"}));
     }
     if let Some(prior) = state.inner.store.get_message(target_id, id.as_str()).await.map_err(|e| e.to_string())? {
@@ -238,7 +245,7 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
             _ => false,
         });
         if !same { return Err("idempotency_key already used with different content".into()); }
-        if request_reply { grant_reply(state, target_id, session_id, id.as_str()).await?; }
+        if request_reply && downward { grant_reply(state, target_id, session_id, id.as_str()).await?; }
         return result("Message already delivered", json!({"message_id":id,"target":target_id,"status":"delivered"}));
     }
     let now = Instant::now();
@@ -253,7 +260,7 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
         if upward { let _ = state.inner.store.release_session_message_reply(session_id, id.as_str()).await; }
         return Err(error.to_string());
     }
-    if request_reply { grant_reply(state, target_id, session_id, id.as_str()).await?; }
+    if request_reply && downward { grant_reply(state, target_id, session_id, id.as_str()).await?; }
     traffic.recent.push_back((now, session_id.into(), target_id.into()));
     crate::session_queue::publish_prompt_queue_changed(state, target_id, "enqueue", Some(&request), Some("steer"), 0).await;
     result("Agent message sent", json!({"message_id":id,"target":target_id,"status":"queued","wake":wake,"sender_continues":true}))
@@ -430,6 +437,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn any_sender_can_reach_an_unrelated_parent_across_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::open_database(dir.path().join("agent.db")).await.unwrap();
+        let parent = session(&state, "/one", None).await;
+        let child = session(&state, "/one", Some(&parent)).await;
+        let mut other = session(&state, "/two", None).await;
+        other.extra.insert("sessionRole".into(), json!("neo"));
+        state.inner.store.update_session(&other).await.unwrap();
+        for s in [&parent, &child, &other] { running(&state, s).await; }
+        for sender in [&parent, &child] {
+            let listed = super::execute(&state, sender.id.as_str(), &json!({"action":"list"}), &grants()).await.unwrap();
+            assert_eq!(listed.metadata.unwrap()["chats"][0]["session_id"], other.id.as_str());
+            super::execute(&state, sender.id.as_str(), &json!({"action":"send", "target":other.id, "message":"Status?", "request_reply":true}), &grants()).await.unwrap();
+            super::execute(&state, other.id.as_str(), &json!({"action":"send", "target":sender.id, "message":"Ready"}), &grants()).await.unwrap();
+            let inbox = super::execute(&state, sender.id.as_str(), &json!({"action":"read"}), &grants()).await.unwrap();
+            assert!(inbox.metadata.unwrap()["messages"][0]["content"].as_str().unwrap().contains("Ready"));
+        }
+        assert!(super::execute(&state, child.id.as_str(), &json!({"action":"send", "target":parent.id, "message":"Blocked"}), &grants()).await.is_err());
+        for s in [&parent, &child, &other] { crate::finish_session_run(&state, s.id.as_str(), "messaging-test-run").await; }
+        state.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cross_chat_defaults_on_and_enforces_tenant_and_workspace_boundaries() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::open_database(dir.path().join("agent.db")).await.unwrap();
@@ -454,11 +484,10 @@ mod tests {
         foreign.extra.insert(crate::caller::TENANT_EXTRA_KEY.into(), json!("another-tenant"));
         foreign.extra.insert("sessionMessaging".into(), json!({"enabled":true}));
         state.inner.store.update_session(&foreign).await.unwrap();
-        let outside = session(&state, "/another-workspace", None).await;
         let mut other_namespace = session(&state, directory, None).await;
         other_namespace.workspace_id = Some("another-workspace-id".into());
         state.inner.store.update_session(&other_namespace).await.unwrap();
-        for target in [foreign.id, outside.id, other_namespace.id] {
+        for target in [foreign.id, other_namespace.id] {
             state.inner.store.configure_session_messaging(target.as_str(), true).await.unwrap();
             assert!(execute(&state, a.id.as_str(), &json!({"action":"send","target":target,"message":"blocked"}), &permissions).await.is_err());
         }

@@ -1,0 +1,348 @@
+use super::*;
+use serde_json::{Value, json};
+mod controls;
+mod schedule;
+pub(crate) use schedule::schedule_modal;
+pub(crate) use controls::automation_menu;
+use controls::{Menu, Options};
+
+const FREQUENCIES: [&str; 7] = ["once", "hourly", "daily", "weekly", "monthly", "cron", "event"];
+const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+#[derive(Clone)]
+pub(super) struct Draft {
+    options: Options,
+    original: Option<Command>,
+    timestamp: Option<TextEdit>,
+    name: TextEdit,
+    prompt: TextEdit,
+    preview_prompt: bool,
+    action: &'static str,
+    shell: TextEdit,
+    code: TextEdit,
+    tools: TextEdit,
+    frequency: &'static str,
+    date: TextEdit,
+    time: TextEdit,
+    timezone: TextEdit,
+    interval: TextEdit,
+    minute: TextEdit,
+    day: TextEdit,
+    cron: TextEdit,
+    weekdays: [bool; 7],
+}
+
+impl Draft {
+    pub(super) fn preview(&mut self,layout:u8) {
+        self.name=TextEdit::new("Release review");
+        self.prompt=TextEdit::new("Review the latest changes and summarize anything that could block the release.");
+        self.frequency="once";
+        self.date=TextEdit::new(&self.options.month.to_string());
+        self.options.existing=true;
+        self.options.session=Some("preview-history-3".into());
+        if layout == 2 { self.open_schedule(); }
+        if layout == 3 { self.options.menu = Some(Menu::Action); }
+    }
+    pub(super) fn operator_only(&self) -> bool { self.action != "Prompt" }
+    pub(super) fn new() -> Self {
+        let options = Options::default();
+        let date = TextEdit::new(&options.month.to_string());
+        Self { options, original: None, timestamp: None, name: TextEdit::default(), prompt: TextEdit::default(), preview_prompt: false, frequency: "once",
+            action: "Prompt", shell: TextEdit::default(), code: TextEdit::default(), tools: TextEdit::default(),
+            date, time: TextEdit::new("09:00"), timezone: TextEdit::new("UTC"),
+            interval: TextEdit::new("1"), minute: TextEdit::new("0"), day: TextEdit::new("1"),
+            cron: TextEdit::new("0 9 * * 1-5"), weekdays: [true, false, false, false, false, false, false] }
+    }
+
+    pub(super) fn existing(d: &Definition, original: Command) -> Option<Self> {
+        let s = &d.schedule;
+        let frequency = *FREQUENCIES.iter().find(|&&f| f == s.frequency)?;
+        let mut draft = Self { original: Some(original), name: TextEdit::new(&d.name), prompt: TextEdit::new(&d.prompt), preview_prompt: !d.prompt.is_empty(), frequency,
+            timestamp: s.at.as_deref().map(TextEdit::new), timezone: TextEdit::new(&s.timezone),
+            interval: TextEdit::new(&s.interval.to_string()), minute: TextEdit::new(&s.minute.unwrap_or(0).to_string()),
+            day: TextEdit::new(&s.month_day.unwrap_or(1).to_string()), ..Self::new() };
+        if let Some(time) = &s.time { draft.time = TextEdit::new(time); }
+        if let Some(date) = &s.date {
+            draft.date = TextEdit::new(date);
+            if let [year,month,day] = date.split('-').collect::<Vec<_>>().as_slice()
+                && let Ok(date) = time::Date::from_calendar_date(year.parse().ok()?, month.parse::<u8>().ok()?.try_into().ok()?, day.parse().ok()?) {
+                draft.options.month = date;
+            }
+        }
+        draft.options.session = d.conversation.as_ref().filter(|v| v["mode"] != "new").and_then(|v| v["sessionId"].as_str()).map(str::to_owned);
+        draft.options.existing = draft.options.session.is_some();
+        draft.options.original_session = draft.options.session.clone();
+        draft.options.locked = d.model.is_some() || d.agent.is_some() || d.directory.is_some();
+        if let Some(cron) = &s.cron { draft.cron = TextEdit::new(cron); }
+        if frequency == "weekly" {
+            draft.weekdays = [false;7];
+            for day in s.weekdays.as_ref()? {
+                let index = DAYS.iter().position(|short| short.eq_ignore_ascii_case(day.get(..3).unwrap_or("")))?;
+                draft.weekdays[index] = true;
+            }
+        }
+        Some(draft)
+    }
+
+    fn definition(&self) -> Result<Value, &'static str> {
+        let name = self.name.text.trim();
+        if name.is_empty() { return Err("Enter a name."); }
+        let id = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty())
+            .collect::<Vec<_>>().join("-").to_ascii_lowercase();
+        let id = self.original.as_ref().map_or(id.as_str(), |cmd| cmd.id.as_str());
+        if self.original.is_none() && (id.is_empty() || id.len() > 80) { return Err("Use a name containing 1 to 80 letters or numbers."); }
+        let mut definition = json!({"id":id,"name":name,"prompt":""});
+        match self.action {
+            "Shell" => {
+                if self.shell.text.trim().is_empty() { return Err("Enter a shell command."); }
+                definition["action"] = json!({"kind":"shell", "command":self.shell.text});
+            }
+            "Code" => {
+                if self.code.text.trim().is_empty() { return Err("Enter code for the automation."); }
+                let tools = self.tools.text.split(',').map(str::trim).filter(|v| !v.is_empty()).collect::<Vec<_>>();
+                definition["action"] = json!({"kind":"compose", "code":self.code.text, "toolIds":tools});
+            }
+            _ => {
+                let prompt = self.prompt.text.trim();
+                if prompt.is_empty() { return Err("Enter a prompt for the agent."); }
+                definition["prompt"] = json!(prompt);
+            }
+        }
+        if self.action == "Prompt" && self.frequency != "event" {
+            if self.options.existing {
+                let id = self.options.session.as_deref().ok_or("Choose an existing conversation.")?;
+                if self.options.original_session.as_deref() != Some(id) { definition["conversation"] = json!({"sessionId":id}); }
+            } else if self.options.original_session.is_some() { definition["conversation"] = Value::Null; }
+        } else if self.options.original_session.is_some() { definition["conversation"] = Value::Null; }
+        if self.frequency == "event" {
+            if self.action != "Prompt" { return Err("Events require a prompt."); }
+            definition["schedule"] = json!({"frequency":"event"});
+            return Ok(definition);
+        }
+        let zone = self.timezone.text.trim();
+        if zone.is_empty() { return Err("Enter a time zone such as UTC."); }
+        let mut schedule = json!({"frequency":self.frequency, "timezone":zone});
+        if self.frequency == "once" && let Some(at) = &self.timestamp {
+            schedule["at"] = json!(at.text.trim());
+            definition["schedule"] = schedule;
+            return Ok(definition);
+        }
+        if !matches!(self.frequency, "once" | "cron") {
+            let interval = self.interval.text.trim().parse::<u32>().ok().filter(|v| *v > 0).ok_or("Interval must be a positive number.")?;
+            schedule["interval"] = json!(interval);
+        }
+        if !matches!(self.frequency, "hourly" | "cron") {
+            let time = self.time.text.trim();
+            if time.len() != 5 || !time.split_once(':').is_some_and(|(h,m)| h.len()==2 && m.len()==2
+                && h.parse::<u8>().is_ok_and(|v| v<24) && m.parse::<u8>().is_ok_and(|v| v<60)) { return Err("Use a 24-hour time like 09:30."); }
+            schedule["time"] = json!(time);
+        }
+        match self.frequency {
+            "weekly" => {
+                let days: Vec<_> = DAYS.iter().zip(self.weekdays).filter(|(_,on)| *on).map(|(day,_)| day.to_lowercase()).collect();
+                if days.is_empty() { return Err("Select at least one weekday."); }
+                schedule["weekdays"] = json!(days);
+            }
+            "monthly" => schedule["monthDay"] = json!(self.day.text.trim().parse::<u8>().ok().filter(|v| (1..=31).contains(v)).ok_or("Use a day from 1 to 31.")?),
+            "hourly" => schedule["minute"] = json!(self.minute.text.trim().parse::<u8>().ok().filter(|v| *v<60).ok_or("Use a minute from 0 to 59.")?),
+            "once" => schedule["date"] = json!(self.date.text.trim()),
+            "cron" => schedule["cron"] = json!(self.cron.text.trim()),
+            _ => {}
+        }
+        definition["schedule"] = schedule;
+        Ok(definition)
+    }
+}
+
+impl Panel {
+    pub(super) fn dismiss_options(&mut self) -> bool {
+        self.draft.as_mut().is_some_and(|d| {
+            if let Some(previous) = d.options.previous.take() { *d = *previous; return true; }
+            d.options.menu.take().is_some()
+        })
+    }
+    pub(crate) fn editing_draft(&self) -> bool { self.draft.is_some() }
+    pub(crate) fn draft_field(&mut self) -> Option<&mut TextEdit> {
+        let d = self.draft.as_mut()?;
+        if d.options.menu == Some(Menu::Chats) && d.options.search.focused { return Some(&mut d.options.search); }
+        if d.timestamp.as_ref().is_some_and(|f| f.focused) { return d.timestamp.as_mut(); }
+        [&mut d.name, &mut d.prompt, &mut d.shell, &mut d.code, &mut d.tools, &mut d.time, &mut d.date, &mut d.timezone, &mut d.interval,
+            &mut d.minute, &mut d.day, &mut d.cron].into_iter().find(|f| f.focused)
+    }
+}
+
+impl App {
+    pub(super) fn cancel_automation(&mut self) {
+        if let Some(panel) = &mut self.workflows && !panel.mutation_pending {
+            panel.draft = None;
+            if std::mem::take(&mut panel.edit_from_list) { panel.inspecting = false; }
+            panel.error = None;
+        }
+    }
+
+    fn save_automation(&mut self) {
+        let Some(panel) = &mut self.workflows else { return };
+        let Some(draft) = &panel.draft else { return };
+        if panel.pending.is_some() || panel.root != self.cwd || self.pending_cd.is_some() { return; }
+        match draft.definition() {
+            Ok(definition) => {
+                let command = draft.original.clone();
+                self.workflow_submit(command, Some(definition));
+            }
+            Err(message) => panel.error = Some(message.into()),
+        }
+    }
+}
+
+fn edit(app: &mut App) -> &mut Draft { app.workflows.as_mut().unwrap().draft.as_mut().unwrap() }
+
+pub(super) fn view(app: &App, panel: &Panel, draft: &Draft, width: f32) -> El {
+    let (p,s) = (app.pal,app.ty.scale());
+    let narrow = width < 535.0*s;
+    let editing = draft.original.is_some();
+    let label = |value: &str| text(value).font(app.ty.sans(12.0,550.0)).color(rgb(p.dim));
+    let field = |name: &'static str, hint: &'static str, value: &TextEdit, get: fn(&mut Draft)->&mut TextEdit| {
+        let input = rune::text_input(value, app.ty.chat_sized(14.0)).key(format!("automation-input:{name}"))
+            .label(name).placeholder(hint, rgb(p.muted)).color(rgb(p.fg)).w_full()
+            .caret(rgb(p.fg), crate::ui::cursor::selection(app))
+            .on_edit(move |a: &mut App| get(edit(a)))
+            .on_input_key(|a: &mut App,e,tx| a.workflows_key(e,tx));
+        if name == "Prompt" {
+            return crate::ui::markdown_field::field(app, name, value, input, draft.preview_prompt, |a, preview| {
+                let d = edit(a);
+                d.preview_prompt = preview;
+                d.prompt.focused = !preview;
+            });
+        }
+        col().min_w(0.0).gap(5.0*s).grow(1.0).shrink().child(label(name))
+            .child(col().w_full().padding(10.0*s).radius(7.0*s).fill(rgb(p.surface))
+                .border(1.0, rgb(if value.focused {p.blue} else {p.border}))
+                .child(if matches!(name,"Code" | "Command") { input.min_h(56.0*s) } else { input }))
+    };
+    let previous = draft.options.previous.as_deref().unwrap_or(draft);
+    let body = match draft.action {
+        "Shell" => field("Command", "Literal shell command", &draft.shell, |d| &mut d.shell),
+        "Code" => field("Code", "Composition script", &draft.code, |d| &mut d.code),
+        _ => field("Prompt", "What should the agent do?", &draft.prompt, |d| &mut d.prompt),
+    };
+    let mut fields = col().gap(12.0*s).min_w(0.0);
+    let name = field("Name", "Daily summary", &draft.name, |d| &mut d.name);
+    if !editing && !narrow {
+        fields = fields.child(row().w_full().gap(12.0*s).child(name).child(controls::action(app,draft).w(118.0*s)));
+    } else {
+        fields = fields.child(name.w_full().grow(0.0));
+        if !editing { fields = fields.child(controls::action(app,draft)); }
+    }
+    fields = fields.child(body.w_full().grow(0.0));
+    if draft.action == "Prompt" && draft.frequency != "event" && !draft.options.locked {
+        fields = fields.child(controls::conversation(app,draft));
+    }
+    if draft.action == "Code" {
+        fields = fields.child(field("Tool IDs", "Exact registry IDs, comma separated", &draft.tools, |d| &mut d.tools).w_full().grow(0.0));
+    }
+    if draft.action != "Prompt" {
+        fields = fields.child(label("Saved as a workspace file. An operator must review and activate it outside this page.").wrap().w_full());
+    }
+    let sections = fields.w_full();
+    let fields = col().key("automation-fields").w_full().grow(1.0).shrink().min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false }).py(10.0*s).child(sections);
+    let saving = panel.mutation_pending;
+    let mut page = col().key("automation-create").min_h(0.0).fill(rgb(p.bg)).padding(if narrow {10.0*s} else {20.0*s}).gap(6.0*s)
+        .child(text(if editing { "Edit Automation" } else { "New Automation" }).font(app.ty.sans(18.0,600.0)).color(rgb(p.fg)))
+        .child(label(&format!("Workspace: {}",panel.root)).truncate()).child(fields.disabled(saving));
+    page = page.child(schedule::summary(app,previous).disabled(saving));
+    if let Some(error) = &panel.error { page = page.child(label(error).color(rgb(p.red)).w_full().wrap()); }
+    page.child(row().w_full().gap(8.0*s).center_y().pt(10.0*s).border_sides([1.0,0.0,0.0,0.0],rgb(p.border))
+        .child(label(if narrow {""} else if editing {"Saving pauses this automation."} else {"Activate separately after review."}).grow(1.0).shrink().truncate())
+        .child(button(app,"Cancel",!saving,App::cancel_automation))
+        .child(button(app,if saving {"Saving…"} else if editing {"Save and pause"} else {"Save paused"},panel.pending.is_none() && app.pending_cd.is_none(),App::save_automation)))
+}
+
+#[test]
+fn conversation_selection_is_scoped_to_prompt_and_reset_explicitly() {
+    let mut draft = Draft::new();
+    draft.name = TextEdit::new("Review");
+    draft.prompt = TextEdit::new("Review commits");
+    assert!(draft.definition().unwrap().get("conversation").is_none());
+    draft.options.existing = true;
+    assert!(draft.definition().is_err());
+    draft.options.session = Some("chat-a".into());
+    assert_eq!(draft.definition().unwrap()["conversation"], json!({"sessionId":"chat-a"}));
+    draft.options.original_session = draft.options.session.clone();
+    assert!(draft.definition().unwrap().get("conversation").is_none());
+    draft.options.session = Some("chat-b".into());
+    assert_eq!(draft.definition().unwrap()["conversation"], json!({"sessionId":"chat-b"}));
+    draft.options.existing = false;
+    assert_eq!(draft.definition().unwrap().get("conversation"), Some(&Value::Null));
+}
+
+#[test]
+fn schedule_switch_does_not_leak_previous_options() {
+    let mut draft = Draft::new();
+    draft.name = TextEdit::new("Weekly digest");
+    draft.prompt = TextEdit::new("Summarize changes.");
+    draft.frequency = "weekly";
+    draft.weekdays = [false;7];
+    assert!(draft.definition().is_err());
+    draft.weekdays[4] = true;
+    assert_eq!(draft.definition().unwrap()["schedule"]["weekdays"],json!(["fri"]));
+    draft.frequency = "cron";
+    let value = draft.definition().unwrap();
+    assert_eq!(value["schedule"],json!({"frequency":"cron","cron":"0 9 * * 1-5","timezone":"UTC"}));
+    assert!(value.get("active").is_none());
+    draft.frequency = "event";
+    assert_eq!(draft.definition().unwrap()["schedule"],json!({"frequency":"event"}));
+    draft.action = "Shell";
+    draft.shell = TextEdit::new("pwd");
+    assert!(draft.definition().is_err());
+    draft.frequency = "daily";
+    let value = draft.definition().unwrap();
+    assert_eq!(value["prompt"], "");
+    assert_eq!(value["action"], json!({"kind":"shell","command":"pwd"}));
+}
+
+#[tokio::test]
+async fn save_posts_only_a_paused_workspace_draft() {
+    use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = daemon::Target { url: format!("ws://{}/session", listener.local_addr().unwrap()),
+        auth_token: Some("test".into()), pairing_token: None };
+    let base = daemon::agent_http_endpoint(Some(&target), "studio").unwrap();
+    let mut draft = Draft::new();
+    draft.name = TextEdit::new("Daily digest");
+    draft.prompt = TextEdit::new("Summarize recent changes.");
+    for editing in [false, true] {
+    if editing {
+        let source: Definition = serde_json::from_value(draft.definition().unwrap()).unwrap();
+        draft = Draft::existing(&source, Command { operation: Operation::Update, id: source.id.clone(),
+            revision: "sha256:original".into(), source: "/studio/.neoism/workflows/daily-digest.md".into(), origin: Some("original-file".into()) }).unwrap();
+        draft.name = TextEdit::new("Renamed digest");
+    }
+    let server = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut headers = vec![];
+        while !headers.ends_with(b"\r\n\r\n") { headers.push(stream.read_u8().await.unwrap()); }
+        let headers = String::from_utf8(headers).unwrap();
+        assert_eq!(headers.lines().next().unwrap(), format!("POST /agent/workspaces/studio/v2/plugins/{PLUGIN}/local-prompt HTTP/1.1"));
+        let length = headers.to_lowercase().lines().find_map(|line| line.strip_prefix("content-length: ")?.parse::<usize>().ok()).unwrap();
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        if editing {
+            assert_eq!(value["operation"], "update");
+            assert_eq!(value["id"], "daily-digest");
+            assert_eq!(value["definition"]["name"], "Renamed digest");
+            assert_eq!(value["definition"]["prompt"], "Summarize recent changes.");
+            assert_eq!(value["revision"], "sha256:original");
+            assert_eq!(value["origin"], "original-file");
+        } else { assert_eq!(value["operation"], "draft"); }
+        assert_eq!(value["definition"]["id"], "daily-digest");
+        assert!(value["definition"].get("active").is_none());
+        let reply = r#"{"id":"daily-digest"}"#;
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}",reply.len()).as_bytes()).await.unwrap();
+    };
+    let save = request(base.clone(), draft.original.clone(), Some(draft.definition().unwrap()));
+    let (_,reply) = tokio::time::timeout(Duration::from_secs(3), async {tokio::join!(server,save)}).await.unwrap();
+    assert!(matches!(reply, Ok(Reply::Drafted(id)) if id=="daily-digest"));
+    }
+}

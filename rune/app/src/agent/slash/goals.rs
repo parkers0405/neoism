@@ -94,7 +94,7 @@ pub(super) fn view(app: &App, composer: [f32; 4], top: f32) -> El {
             let look = (app.pal as *const _ as usize, app.ty.size.to_bits(), app.ty.weight.to_bits(), composer[2].to_bits());
             content = content.child(rune::memo(format!("goal-{name}:{}", app.active_tab().id), (source, look), || {
                 Markdown::new(source.to_owned()).highlights(crate::agent::prose::highlights(source, p))
-                    .reveal(0.0).code_frame(timeline::code_frame(app)).selectable(true)
+                    .reveal(0.0).code_frame(timeline::code_frame(app, "goal".into())).selectable(true)
                     .on_link_tx(|a: &mut App, url: &str, _: &mut Tx| a.open_link(url))
                     .render(&timeline::markdown_style(app))
             }));

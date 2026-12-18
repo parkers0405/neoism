@@ -205,6 +205,75 @@ fn screenshot_paste_sends_the_image_with_or_without_composer_focus() {
     }
 }
 
+fn phone_timeline() -> rune::Runtime<App> {
+    let mut app = App::new_surface(String::new(), true);
+    fixture(&mut app);
+    let messages: Vec<_> = (0..32).map(|i| serde_json::json!({
+        "id":format!("row-{i}"), "kind":"User", "role":"User", "text":format!("Question {i}")
+    })).collect();
+    app.load_fixture("mobile-preview", "History", &serde_json::to_string(&messages).unwrap());
+    app.turn_at_top = false;
+    app.composer.selection.model = "local/one".into();
+    app.connection = crate::app::Connection::Connected;
+    app.workspace_ready = true;
+    let mut rt = rune::Runtime::new(app, root, (390.0, 674.0), rune::Env::default());
+    rt.poll = Some(|a, _, tx| a.conversations_keep_scroll(tx) | a.timeline_away_tick());
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    rt
+}
+
+#[test]
+fn keyboard_tracks_the_last_message_without_moving_a_reader() {
+    let mut rt = phone_timeline();
+    let bounds = |rt: &rune::Runtime<App>, key: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}")).rect
+    };
+    let bottom = |r: [f32; 4]| r[1] + r[3];
+    let resting = bottom(bounds(&rt, "agent-input-card"));
+    rt.touch(1, rune::TouchPhase::Started, 190.0, 310.0, 0.0);
+    rt.frame(1.0 / 60.0);
+    rt.touch(1, rune::TouchPhase::Ended, 190.0, 310.0, 0.05);
+    rt.set_safe_area([0.0, 0.0, 282.0, 0.0]);
+    for _ in 0..60 { rt.frame(1.0 / 60.0); }
+    for inset in [282.0, 256.0, 200.0, 128.0, 64.0, 34.0, 34.0] {
+        rt.set_safe_area([0.0, 0.0, inset, 0.0]);
+        rt.frame(1.0 / 60.0);
+        let card = bounds(&rt, "agent-input-card");
+        assert!((bottom(card) + inset - resting).abs() < 1.0, "card {card:?}, resting {resting}, inset {inset}");
+        let last = bounds(&rt, "msg:row-31");
+        let gap = card[1] - bottom(last);
+        assert!((-0.5..42.0).contains(&gap), "last row {last:?}, card {card:?}, inset {inset}");
+    }
+    rt.update(|_, tx| tx.scroll_to_instant("conversation:mobile-preview", 0.0, 100.0));
+    for _ in 0..20 { rt.frame(1.0 / 60.0); }
+    let before = rt.state.sessions["mobile-preview"].scroll.get().0;
+    for inset in [282.0, 128.0, 34.0] {
+        rt.set_safe_area([0.0, 0.0, inset, 0.0]);
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.sessions["mobile-preview"].scroll.get().0 - before).abs() < 1.0);
+    }
+}
+
+#[test]
+fn local_send_returns_to_latest_even_when_queued() {
+    let mut rt = phone_timeline();
+    for busy in [false, true] {
+        rt.update(|a, tx| {
+            a.sessions.get_mut("mobile-preview").unwrap().streaming = busy;
+            tx.scroll_to_instant("conversation:mobile-preview", 0.0, 100.0);
+        });
+        for _ in 0..8 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.sessions["mobile-preview"].away);
+        rt.update(|a, _| {
+            a.tabs[a.active].draft.replace_text("Follow up");
+            a.submit();
+        });
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        let session = &rt.state.sessions["mobile-preview"];
+        assert!(session.following_bottom.get() && !session.away, "busy={busy}: {:?}", session.scroll.get());
+    }
+}
+
 #[test]
 fn chat_scroll_to_bottom_arrow_is_above_composer_and_resumes_following() {
     for width in [1252.0, 390.0] {
@@ -371,6 +440,189 @@ fn workspace_switch_restores_each_conversation_scroll() {
 }
 
 #[test]
+fn wide_code_swipes_under_a_stationary_header() {
+    let mut app = App::new_surface(String::new(), true);
+    fixture(&mut app);
+    app.load_fixture("graph", "Graph", r#"[{"id":"graph","kind":"Assistant","role":"Assistant","text":"```text\nSTART ---------------------------------------------------------------> END\n```"}]"#);
+    let mut rt = rune::Runtime::new(app, root, (390.0, 844.0), rune::Env::default());
+    rt.frame(0.0);
+    rt.frame(0.016);
+    let rect = |rt: &rune::Runtime<App>, prefix: &str| rt.elements().iter()
+        .find(|e| e.text.as_deref().is_some_and(|s| s.starts_with(prefix))).unwrap().rect;
+    let header = rect(&rt, "text");
+    let [x, y, w, h] = rect(&rt, "START");
+    assert!(w > 390.0 && h < 40.0, "{w} x {h}");
+    rt.touch(1, rune::TouchPhase::Started, 290.0, y + 8.0, 0.02);
+    rt.touch(1, rune::TouchPhase::Moved, 250.0, y + 8.0, 0.04);
+    rt.touch(1, rune::TouchPhase::Moved, 130.0, y + 8.0, 0.08);
+    rt.frame(0.08);
+    assert!(rect(&rt, "START")[0] < x - 30.0);
+    assert_eq!(rect(&rt, "text"), header);
+}
+
+#[test]
+fn page_arrows_round_trip_through_list_and_chat() {
+    for (scene, detail, list) in [
+        (super::skills::edit_scene as fn(&mut App), "skill-form", "skills-page"),
+        (crate::workflows::detail_scene as fn(&mut App), "workflow-detail:daily-summary", "automations-page"),
+    ] {
+        let mut app = App::new_surface(String::new(), true);
+        if list == "automations-page" {
+            fixture(&mut app);
+            open_history(&mut app);
+            crate::workflows::scene(&mut app);
+        }
+        scene(&mut app);
+        let tab = app.active_tab().id;
+        let root_dir = app.cwd.clone();
+        let mut rt = rune::Runtime::new(app, root, (1300.0, 760.0), rune::Env::default());
+        rt.frame(0.0);
+        for (arrow, has_list, has_detail) in [("desktop-prev-tab",true,false),("desktop-prev-tab",false,false),
+            ("desktop-next-tab",true,false),("desktop-next-tab",true,true)] {
+            let [x,y,w,h] = rt.elements().iter().find(|e|e.key.as_deref()==Some(arrow)).unwrap().rect;
+            assert_eq!(rt.state.page_arrow(arrow=="desktop-next-tab"), Some(true), "{arrow} before {list}");
+            rt.pointer_move(x+w/2.0,y+h/2.0);
+            rt.pointer_down(x+w/2.0,y+h/2.0);
+            rt.pointer_up(x+w/2.0,y+h/2.0);
+            for _ in 0..24 { rt.frame(0.016); }
+            let visible = |key: &str| rt.elements().iter().any(|e|e.key.as_deref()==Some(key));
+            assert_eq!(visible(detail),has_detail,"{detail} after {arrow}");
+            if !has_detail { assert_eq!(visible(list),has_list,"{list} after {arrow}"); }
+            assert_eq!(rt.state.active_tab().id,tab);
+            assert_eq!(rt.state.cwd,root_dir);
+        }
+    }
+}
+
+#[test]
+fn skills_page_opens_editor_without_changing_chat_draft() {
+    for personal in [false, true] {
+    let mut app = App::new_surface(String::new(), true);
+    super::skills::scene(&mut app);
+    if personal {
+        use neoism_protocol::agent::{AgentServerMessage, SkillInfo};
+        let path = dirs::home_dir().unwrap().join(".config/neoism/skills/rune-test-personal/SKILL.md");
+        app.apply_slash_event(&AgentServerMessage::SkillCatalog { skills: vec![SkillInfo {
+            name: "rune-test-personal".into(), description: "Personal skill".into(), path: Some(path.display().to_string()),
+        }] });
+    }
+    let cwd = app.cwd.clone();
+    app.tabs[app.active].draft = rune::TextEdit::new("Please check ");
+    let mut rt = rune::Runtime::new(app, root, (1300.0, 710.0), rune::Env::default());
+    rt.frame(0.0);
+    let [x,y,w,h] = rt.elements().iter().find(|e| e.key.as_deref() == Some("skills-row:0")).unwrap().rect;
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("edit-skill:0")));
+    rt.pointer_move(x+w/2.0,y+h/2.0);
+    rt.frame(0.016);
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("edit-skill:0")));
+    rt.touch(1, rune::TouchPhase::Started, x+w/2.0, y+h/2.0, 0.0);
+    rt.touch(1, rune::TouchPhase::Ended, x+w/2.0, y+h/2.0, 0.05);
+    rt.frame(0.016);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("skill-button:Save changes")));
+    assert_eq!(rt.state.cwd, cwd);
+    assert!(rt.state.pending_cd.is_none());
+    let tab = rt.state.active_tab();
+    assert_eq!(tab.draft.text, "Please check ");
+    assert!(tab.pending_prompt.is_none());
+    }
+}
+
+#[test]
+fn automations_inspect_then_create_native_draft() {
+    let mut app = App::new_surface(String::new(), true);
+    fixture(&mut app);
+    open_history(&mut app);
+    app.chat_chrome.show_automations = true;
+    crate::workflows::scene(&mut app);
+    let mut rt = rune::Runtime::new(app, root, (1440.0, 1050.0), rune::Env::default());
+    rt.frame(0.0);
+    let tap = |rt: &mut rune::Runtime<App>, key: &str| {
+        let [x,y,w,h] = rt.elements().iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(||panic!("Missing {key}")).rect;
+        rt.touch(1, rune::TouchPhase::Started, x+w/2.0, y+h/2.0, 0.0);
+        rt.touch(1, rune::TouchPhase::Ended, x+w/2.0, y+h/2.0, 0.05);
+        for _ in 0..24 { rt.frame(0.016); }
+    };
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("edit-automation:0")));
+    for _ in 0..30 { rt.frame(0.016); }
+    for key in ["workflow-row:0", "edit-automation:0"] {
+        let [x,y,w,h] = rt.elements().iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+        rt.pointer_move(x+w/2.0,y+h/2.0);
+        rt.frame(0.016);
+    }
+    let (x,y) = rt.pointer().unwrap();
+    rt.pointer_down(x,y);
+    rt.pointer_up(x,y);
+    rt.frame(0.016);
+    tap(&mut rt, "workflow-button:Cancel");
+    tap(&mut rt, "workflow-row:0");
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("workflow-detail:daily-summary")));
+    tap(&mut rt, "automation-more");
+    tap(&mut rt, "context-row:0");
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("workflow-button:Save and pause")));
+    tap(&mut rt, "workflow-button:Cancel");
+    tap(&mut rt, "automation-more");
+    tap(&mut rt, "context-row:2");
+    assert!(rt.state.context.is_none() && rt.state.modal.is_some());
+    rt.update(|a,_| a.modal = None);
+    rt.frame(0.016);
+    tap(&mut rt, "workflow-button:Back");
+    tap(&mut rt, "add:New Automation");
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("automation-create")));
+    tap(&mut rt, "md-Prompt:Preview");
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref()==Some("automation-input:Prompt")));
+    tap(&mut rt, "md-Prompt:Edit");
+    let prompt_y = |rt: &rune::Runtime<App>| rt.elements().iter().find(|e| e.key.as_deref()==Some("automation-input:Prompt")).unwrap().rect[1];
+    let before = prompt_y(&rt);
+    tap(&mut rt, "select:Action");
+    assert!((prompt_y(&rt) - before).abs() < 1.0);
+    tap(&mut rt, "action:Shell");
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref()==Some("select:Destination")));
+    tap(&mut rt, "select:Action");
+    tap(&mut rt, "action:Prompt");
+    tap(&mut rt, "select:Destination");
+    tap(&mut rt, "Existing conversation");
+    tap(&mut rt, "chat-choice:preview-history-3");
+    tap(&mut rt, "automation-schedule");
+    let day = rt.elements().iter().filter_map(|e| e.key.as_deref()).find(|key| key.starts_with("calendar:")).unwrap().to_owned();
+    tap(&mut rt, &day);
+    tap(&mut rt, "automation-option:weekly");
+    tap(&mut rt, "automation-option:Wed");
+    tap(&mut rt, "schedule-cancel");
+    tap(&mut rt, "automation-schedule");
+    assert!(rt.elements().iter().any(|e| e.key.as_deref()==Some(day.as_str())));
+    tap(&mut rt, "automation-option:weekly");
+    tap(&mut rt, "schedule-apply");
+    tap(&mut rt, "workflow-button:Cancel");
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("workflow-row:0")));
+    assert!(rt.state.active_tab().pending_prompt.is_none());
+}
+
+#[test]
+fn automations_sidebar_opens_in_place_and_respects_visibility() {
+    let mut app = App::new_surface(String::new(), true);
+    fixture(&mut app);
+    open_history(&mut app);
+    app.chat_chrome.show_automations = true;
+    let mut rt = rune::Runtime::new(app, root, (1200.0, 760.0), rune::Env::default());
+    rt.frame(0.0);
+    let [x,y,w,h] = rt.elements().iter().find(|e| e.key.as_deref() == Some("sidebar-automations")).unwrap().rect;
+    rt.touch(1, rune::TouchPhase::Started, x+w/2.0, y+h/2.0, 0.0);
+    rt.touch(1, rune::TouchPhase::Ended, x+w/2.0, y+h/2.0, 0.05);
+    rt.frame(0.016);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("automations-page")));
+    rt.state.chat_chrome.show_automations = false;
+    assert!(rt.state.poll_workflows());
+    assert!(rt.state.workflows.is_none());
+    rt.invalidate();
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    assert!(!rt.elements().iter().any(|e| matches!(e.key.as_deref(), Some("sidebar-automations" | "automations-page"))));
+    rt.update(|a,_| { a.chat_chrome.show_skills = false; a.chat_chrome.show_automations = true; });
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("sidebar-skills")));
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("sidebar-automations")));
+}
+
+#[test]
 fn mobile_project_filter_taps_request_the_selected_project() {
     fn tap(rt: &mut rune::Runtime<App>, key: &str) {
         let [x, y, w, h] = rt.elements().iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
@@ -395,6 +647,10 @@ fn mobile_project_filter_taps_request_the_selected_project() {
         assert_eq!(rt.state.cwd, directory);
         assert!(rt.state.agent_sent.borrow().iter().filter_map(|m| serde_json::from_str::<serde_json::Value>(m).ok())
             .any(|m| m["ListThreads"]["directory"] == directory));
+        rt.state.apply(crate::daemon::Inbound::Disconnected("background".into()));
+        rt.state.apply(crate::daemon::Inbound::Connected { again: true });
+        assert!(!rt.state.conv_all);
+        assert_eq!(rt.state.cwd, directory);
         tap(&mut rt, "project-directory");
         tap(&mut rt, "project-row:all-projects");
         assert!(rt.state.conv_all);
@@ -411,10 +667,12 @@ fn mobile_history_tap_scroll_and_cancel_do_not_open_the_hold_menu() {
         rt.frame(0.0);
         let [x, y, w, h] = rt.elements().iter().find(|e| e.key.as_deref() == Some("thread:preview-history-3")).unwrap().rect;
         let (x, y) = (x + w / 2.0, y + h / 2.0);
+        let neo_y = rt.elements().iter().find(|e| e.key.as_deref() == Some("open-neo")).unwrap().rect[1];
         rt.touch(1, rune::TouchPhase::Started, x, y, 0.0);
         if gesture == "scroll" {
             rt.touch(1, rune::TouchPhase::Moved, x, y - 30.0, 0.05);
             rt.frame(0.55);
+            assert!(rt.elements().iter().find(|e| e.key.as_deref() == Some("open-neo")).unwrap().rect[1] < neo_y);
         }
         rt.touch(1, if gesture == "cancel" { rune::TouchPhase::Cancelled } else { rune::TouchPhase::Ended }, x, y, 0.1);
         rt.frame(0.6);

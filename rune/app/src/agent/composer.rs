@@ -85,6 +85,34 @@ mod interrupt_tests {
     use super::*;
 
     #[test]
+    fn reconnect_sends_wait_for_their_workspace_once_in_order() {
+        use crate::daemon::Inbound;
+        let mut app = App::new_surface(String::new(), true);
+        app.load_fixture("chat", "Chat", "[]");
+        app.composer.selection.model = "local/one".into();
+        app.connection = crate::app::Connection::Connected;
+        app.workspace_ready = true;
+        app.apply(Inbound::Disconnected("wifi".into()));
+        for text in ["one", "two"] {
+            app.tabs[app.active].draft.replace_text(text);
+            app.submit();
+            assert!(app.active_tab().draft.text.is_empty());
+            assert!(app.modal.is_none());
+        }
+        assert!(!app.agent_sent.borrow().iter().any(|m| m.contains("SubmitPrompt")));
+        app.server.link.current = Some(crate::servers::Selection {
+            endpoint: "wss://desk.example.ts.net/mobile-device/session".into(), ..Default::default()
+        });
+        app.apply(Inbound::Connected { again: true });
+        app.apply(Inbound::Connected { again: true });
+        let prompts: Vec<_> = app.agent_sent.borrow().iter().filter_map(|m| {
+            let message: serde_json::Value = serde_json::from_str(m).ok()?;
+            Some(message.get("SubmitPrompt")?["text"].as_str()?.to_owned())
+        }).collect();
+        assert_eq!(prompts, ["one", "two"]);
+    }
+
+    #[test]
     fn mobile_send_uses_desktop_steer_without_stopping_the_stream() {
         let mut app = App::new_surface(String::new(), true);
         app.load_fixture("busy", "Busy chat", "[]");
@@ -109,7 +137,7 @@ mod interrupt_tests {
     }
 
     #[test]
-    fn mobile_stop_tap_matches_escape_with_and_without_queued_steers() {
+    fn mobile_stop_takes_one_tap_with_and_without_queued_steers() {
         for count in [0, 2] {
             let mut app = App::new_surface(String::new(), true);
             app.load_fixture("busy", "Busy chat", "[]");
@@ -119,17 +147,14 @@ mod interrupt_tests {
             });
             let mut rt = rune::Runtime::new(app, |a, _| composer(a, 390.0), (390.0, 300.0), rune::Env::default());
             rt.frame(0.0);
-            for tap in 0..if count == 0 { 2 } else { 1 } {
-                let [x, y, w, h] = rt.elements().iter().find(|e| e.key.as_deref() == Some("composer-send")).unwrap().rect;
-                let at = f64::from(tap) * 0.1;
-                rt.touch(1, rune::TouchPhase::Started, x + w / 2.0, y + h / 2.0, at);
-                rt.touch(1, rune::TouchPhase::Ended, x + w / 2.0, y + h / 2.0, at + 0.01);
-                rt.frame(1.0 / 60.0);
-                let sent = rt.state.agent_sent.borrow();
-                let cancels = sent.iter().filter(|message| message.contains("CancelInflight")).count();
-                assert_eq!(cancels, usize::from(count > 0 || tap == 1));
-                assert_eq!(rt.state.sessions["busy"].queued_prompts, count);
-            }
+            let (x, y) = rt.find("composer-send").unwrap();
+            rt.touch(1, rune::TouchPhase::Started, x, y, 0.0);
+            rt.frame(1.0 / 60.0);
+            rt.touch(1, rune::TouchPhase::Ended, x, y, 0.05);
+            rt.frame(1.0 / 60.0);
+            let sent = rt.state.agent_sent.borrow();
+            assert_eq!(sent.iter().filter(|message| message.contains("CancelInflight")).count(), 1);
+            assert_eq!(rt.state.sessions["busy"].queued_prompts, count);
         }
     }
 
@@ -249,20 +274,24 @@ pub fn composer(app: &App, max_w: f32) -> El {
     let highlighted = streaming || (app.chat_first && has_draft);
     let send_icon_scale = if app.chat_first { 0.9_f32.min(20.0 / app.ty.size) } else { 0.9 };
     let send = el().key("composer-send").label(if stop { "Stop response" } else if streaming { "Queue message" } else { "Send message" })
+        .preserve_focus_on_press(cfg!(target_os = "ios"))
         .w(send_size).h(send_size).radius(if compact { 22.0 } else { 8.0 }).center()
         .fill(if highlighted { rgb(p.fg) } else { rgb(p.muted).alpha(0.6) })
         .child(icon(app, if stop { glyph::STOP } else { glyph::ARROW_UP }, send_icon_scale, if highlighted { rgb(p.bg) } else { rgb(p.fg) }))
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             s.select_tab(tab_id);
-            if s.submit_pending_prompt() { return; }
-            let i = s.active;
-            match s.tabs[i].kind.clone() {
-                TabKind::Agent { session: Some(id) } if s.sessions.get(&id).is_some_and(|x| x.streaming)
-                    && (!s.chat_first || s.tabs[i].draft.text.trim().is_empty()) => {
-                        if s.chat_first { s.interrupt_like_escape(&id); } else { s.stop(&id); }
-                    }
-                _ => if !s.submit_command(tx) { s.submit(); },
+            if stop {
+                if let TabKind::Agent { session: Some(id) } = &s.active_tab().kind
+                    && s.sessions.get(id).is_some_and(|session| session.streaming)
+                {
+                    s.stop(id);
+                }
+                return;
             }
+            #[cfg(target_os = "ios")]
+            tx.blur();
+            if s.submit_pending_prompt() { return; }
+            if !s.submit_command(tx) { s.submit(); }
         });
     let attach = el().key("composer-attach").label(if app.chat_first { "Attach a photo" } else { "Attach an image or PDF" }).w(send_size).h(send_size).radius(8.0).center()
         .fill(if app.composer_attach_hover == Some(tab_id) { rgb(p.hover) } else { rgb(p.hover).alpha(0.0) })
@@ -284,15 +313,16 @@ pub fn composer(app: &App, max_w: f32) -> El {
     let mic = || -> Option<El> {
         #[cfg(target_os = "ios")]
         if app.chat_first {
-            let recording = app.mobile_dictation.is_some();
-            return Some(el().key("composer-mic").role("button").label(if recording { "Finish dictation" } else { "Dictate message" })
-                .w(40.0).h(44.0).radius(20.0).center().hover(rgb(p.hover))
-                .child(text(if recording { "\u{f04db}" } else { "\u{f036c}" }).font(app.ty.icon_sized(17.0)).color(rgb(if recording { p.red } else { p.dim })))
-                .on_press(move |a: &mut App| crate::mobile_dictation::toggle(a, tab_id)));
+            return Some(el().key("composer-mic").role("button").label("Dictate message")
+                .preserve_focus_on_press(true)
+                .w(44.0).h(44.0).radius(22.0).center().hover(rgb(p.hover))
+                .child(text("\u{f036c}").font(app.ty.icon_sized(17.0)).color(rgb(p.dim)))
+                .on_press_tx(move |a: &mut App, tx| crate::mobile_dictation::start(a, tab_id, tx)));
         }
         None
     };
-    let bar = if compact {
+    let recording = app.mobile_dictation.as_ref().and_then(|d| d.bar(app));
+    let bar = if let Some(recording) = recording { recording } else if compact {
         use crate::shells::chat_first::InputBarStyle;
         let inset = if desktop_chat { (app.ty.size * 0.25).max(6.0) } else { 6.0 };
         let single_line_height = (app.ty.size * 1.6).max(send_size) + 2.0 * inset;
@@ -466,13 +496,19 @@ impl App {
         let usage = session.messages.iter().rev().filter_map(|m| m.usage.as_ref()).find(|u| u.input > 0 || u.output > 0 || u.total > 0)?;
         let total = if usage.total > 0 { usage.total } else { usage.input + usage.output };
         let model = self.composer.selection.model.to_lowercase();
-        let limit = session.context_limit.or_else(|| self.composer.context_limit(&model)).or(usage.context_limit.filter(|l| *l > 0));
+        let limit = session.context_limit.filter(|l| *l > 0)
+            .or_else(|| self.composer.context_limit(&model).filter(|l| *l > 0))
+            .or(usage.context_limit.filter(|l| *l > 0));
         let count = match total {
             n if n >= 1_000_000 => format!("{:.1}m", n as f64 / 1_000_000.0),
             n if n >= 10_000 => format!("{:.1}k", n as f64 / 1000.0),
             n => n.to_string(),
         };
-        Some(match limit { Some(limit) => format!("{count} ({}%)", (total as f64 / limit as f64 * 100.0).round() as u64), None => count })
+        Some(match limit {
+            Some(limit) if (total as f64) < limit as f64 / 100.0 => format!("{count} (<1%)"),
+            Some(limit) => format!("{count} ({:.0}%)", total as f64 / limit as f64 * 100.0),
+            None => count,
+        })
     }
 }
 

@@ -3793,18 +3793,19 @@ impl SessionStore {
         Ok(sessions)
     }
 
-    pub(crate) async fn messaging_chats(&self, tenant: &str, directory: &str, workspace: Option<&str>, sender_root: &str, limit: usize) -> anyhow::Result<Vec<Value>> {
+    pub(crate) async fn messaging_chats(&self, source: &SessionInfo, limit: usize) -> anyhow::Result<Vec<Value>> {
+        let tenant = crate::caller::session_tenant(source);
         let rows = self.db.fetch_all(
-            &format!("SELECT s.id FROM sessions s LEFT JOIN session_messaging_settings m ON m.session_id = s.id WHERE COALESCE(m.enabled, 1) = 1 AND s.id != ?4 AND {} AND json_extract(info_json, '$.directory') = ?2 AND json_extract(info_json, '$.parentId') IS NULL AND json_extract(info_json, '$.time.archived') IS NULL ORDER BY updated DESC LIMIT ?3", hosting::tenant_predicate("s", "id", "?1")),
-            vec![text(tenant), text(directory), int(limit as i64), text(sender_root)],
+            &format!("SELECT s.id FROM sessions s LEFT JOIN session_messaging_settings m ON m.session_id = s.id WHERE COALESCE(m.enabled, 1) = 1 AND s.id != ?2 AND {} AND json_extract(info_json, '$.parentId') IS NULL AND json_extract(info_json, '$.time.archived') IS NULL ORDER BY updated DESC LIMIT ?3", hosting::tenant_predicate("s", "id", "?1")),
+            vec![text(tenant), text(source.id.as_str()), int(limit as i64)],
         ).await?;
         let mut chats = Vec::new();
         for row in rows {
             // A hosting association can change the effective tenant/workspace.
             // Never expose catalog entries using the raw storage tenant alone.
             if let Some(session) = self.get_session(&row.get_str("id")?).await? {
-                if crate::caller::session_tenant(&session) == tenant && session.directory == directory && session.workspace_id.as_deref() == workspace {
-                    chats.push(json!({"session_id":session.id, "title":session.title.chars().take(200).collect::<String>()}));
+                if session.parent_id.is_none() && crate::session_messaging::can_share(source, &session) {
+                    chats.push(json!({"session_id":session.id, "title":session.title.chars().take(200).collect::<String>(), "directory":(!session.is_neo()).then_some(&session.directory), "neo":session.is_neo()}));
                 }
             }
         }
@@ -4121,6 +4122,22 @@ impl SessionStore {
     pub(crate) async fn pin_rune_prompt(&self, projection: &crate::workflow::WorkflowProjection, origin: &str) -> anyhow::Result<()> {
         anyhow::ensure!(projection.active && projection.definition.action.is_none());
         self.write_workflow_projection(projection, None, Some(origin)).await
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn save_paused_prompt(&self, projection: &crate::workflow::WorkflowProjection, previous_hash: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!projection.active && !projection.definition.active && projection.definition.action.is_none());
+        // Keep any Rune marker so discovery cannot reactivate the edited source.
+        let changed = self.db.execute(
+            "UPDATE workflows SET source_hash = ?, definition_json = ?, updated = ?, last_scheduled_at = NULL,
+                scheduled_action_approval = NULL, event_epoch = event_epoch + 1
+             WHERE activation_id = ? AND workspace_root = ? AND workflow_id = ? AND source_path = ? AND source_hash = ? AND active = 0",
+            vec![text(&projection.source_hash), text(serde_json::to_string(&projection.definition)?), int(store_i64(projection.updated)),
+                text(&projection.activation_id), text(&projection.workspace_root), text(&projection.workflow_id),
+                text(&projection.source_path), text(previous_hash)],
+        ).await?;
+        anyhow::ensure!(changed == 1, "Paused workflow binding changed");
+        Ok(())
     }
 
     /// The marker survives pause and invalidation, so ordinary source discovery cannot

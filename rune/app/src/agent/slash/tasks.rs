@@ -47,7 +47,7 @@ pub(super) fn view(app: &App, composer: [f32; 4], top: f32) -> El {
                 };
                 let markdown = Markdown::new(todo.content.clone())
                     .highlights(crate::agent::prose::highlights(&todo.content, p))
-                    .reveal(0.0).code_frame(timeline::code_frame(app)).selectable(true)
+                    .reveal(0.0).code_frame(timeline::code_frame(app, "task".into())).selectable(true)
                     .on_link_tx(|a: &mut App, url: &str, _: &mut Tx| a.open_link(url))
                     .render(&timeline::markdown_style(app));
                 row().w_full().gap(10.0 * s)

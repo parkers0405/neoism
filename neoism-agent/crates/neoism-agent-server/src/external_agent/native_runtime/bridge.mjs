@@ -22,7 +22,7 @@ export const TOOL_DESCRIPTION = 'Exchange short messages with related Neoism ses
   'reuse an `idempotency_key` when retrying the same send. ' +
   'Child-to-parent/ancestor sends are temporarily disabled, even when requested. Do not ask for approval, send progress, retry, or wait for parent replies through this channel. ' +
   'Continue within your assigned scope; report results and unresolved blockers in final task output. ' +
-  'Parents may send instructions to children without request_reply; parent-to-parent cross-chat messaging remains available. Use an explicit target. ' +
+  'Any chat may contact unrelated conversations across directories. Reply to sender_session_id with send. Parents may send instructions to children without request_reply. Use an explicit target. ' +
   'action "read": check your inbox for messages sent to you; pass the last seen message_id as `after` to get only newer ones. ' +
   'Read at relevant checkpoints (before starting a major step, before finishing, or when told a reply is coming) rather than polling repeatedly. ' +
   'action "list": sessions you can message. Messaging may be disabled by the user.';
@@ -33,7 +33,7 @@ export const TOOL_SCHEMA = Object.freeze({
     target: { type: 'string', maxLength: MAX_ID_CHARS, description: 'send: recipient session ID; defaults to the parent session' },
     message: { type: 'string', description: 'send: message text, at most 4000 UTF-8 bytes' },
     wake: { type: 'boolean', description: 'send: wake the recipient (default false)' },
-    request_reply: { type: 'boolean', description: 'Temporarily disabled. Leave false or omit; receive child results through normal task completion.' },
+    request_reply: { type: 'boolean', description: 'Ask another conversation for a reply. Does not wake it. Omit for your children.' },
     idempotency_key: { type: 'string', description: 'send: optional 1-128 byte key; repeat it when retrying the same message' },
     after: { type: 'string', maxLength: MAX_ID_CHARS, description: 'read: only messages after this message_id' },
     limit: { type: 'integer', minimum: 1, maximum: 50, description: 'read/list: maximum rows' },

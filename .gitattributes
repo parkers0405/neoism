@@ -10,3 +10,5 @@ rune/vendor/**/*.bin binary
 
 # Display patches are verified byte-for-byte on every build host.
 neoism-frontend/gpuix/native/patches/*.patch text eol=lf
+
+neoism-agent/evals/*.pdf binary

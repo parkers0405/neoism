@@ -26,6 +26,7 @@ pub enum Action {
     CancelConnect,
     /// Remove the server or system awaiting confirmation.
     ConfirmRemove,
+    ConfirmFork,
     ForgetDevice,
     CopyServerInvite,
     CopyDeviceInvite,
@@ -102,7 +103,9 @@ impl App {
         self.device_qr = None;
         self.device_invite = None;
         if action != Action::ForgetDevice { self.mobile_pairing.forgetting = None; }
+        if action != Action::ConfirmFork { self.fork_confirmation = None; }
         match action {
+            Action::ConfirmFork => self.confirm_fork(),
             Action::Close => {},
             Action::DiscardTab(id) => { if let Some(i) = self.tabs.iter().position(|t| t.id == id) { self.close_tab_now(i); } }
             Action::SaveTab(id) => self.save_and_close(id),
@@ -122,6 +125,7 @@ impl App {
         self.device_qr = None;
         self.device_invite = None;
         self.server.confirm = None;
+        self.fork_confirmation = None;
         self.mobile_pairing.forgetting = None;
         if cancels { self.cancel_connect(); }
     }

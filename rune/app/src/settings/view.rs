@@ -174,7 +174,7 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
     };
     if wide {
         let sections = [
-            ("Chat", Category::Layout, "Layout", "mobile-settings-top-chrome", "header style show chat title chat width input bar window show content tabs show workspace tabs show status bar"),
+            ("Chat", Category::Layout, "Layout", "mobile-settings-top-chrome", "header style show chat title chat width input bar window show content tabs show workspace tabs show status bar show skills show automations"),
             ("Chat", Category::Agent, "Models", "mobile-settings-models", "default provider connect"),
             ("Appearance", Category::Themes, "Themes", "mobile-settings-themes", "colors light dark"),
             ("Appearance", Category::Backgrounds, "Backgrounds", "mobile-settings-backgrounds", "wallpaper image"),
@@ -290,6 +290,14 @@ fn layout_preferences(app: &App, settings: &Settings, s: f32, wide: bool) -> El 
                 .on_press(|a: &mut App| { a.chat_chrome.workspace_tabs = !a.chat_chrome.workspace_tabs; a.chat_chrome.save(); }),
             toggle("mobile-layout-status-bar", "Show status bar", "Display workspace status at the bottom of the window.", app.chat_chrome.status_bar)
                 .on_press(|a: &mut App| { a.chat_chrome.status_bar = !a.chat_chrome.status_bar; a.chat_chrome.save(); }),
+            toggle("mobile-layout-skills", "Show skills", "Display Skills in the sidebar.", app.chat_chrome.show_skills)
+                .on_press(|a: &mut App| {
+                    a.chat_chrome.show_skills = !a.chat_chrome.show_skills;
+                    if a.skills_page().is_some() { a.close_prompt_picker(); }
+                    a.chat_chrome.save();
+                }),
+            toggle("mobile-layout-automations", "Show automations", "Display Automations in the sidebar.", app.chat_chrome.show_automations)
+                .on_press(|a: &mut App| { a.chat_chrome.show_automations = !a.chat_chrome.show_automations; a.chat_chrome.save(); }),
         ]));
     col().key("top-chrome-settings-scroll").w_full().h(0.0).grow(1.0).min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false }).child(body)

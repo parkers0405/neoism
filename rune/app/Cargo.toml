@@ -23,6 +23,8 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "e970367bd7d2a51e2
 neoism-protocol = { path = "../../neoism-protocol" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml_ng = "0.10"
+time = "0.3"
 tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 dirs = "6"

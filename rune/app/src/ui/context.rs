@@ -22,6 +22,7 @@ const RADIUS: f32 = 8.0;
 /// What a menu was opened on.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
+    Automation { root: String, source: String, revision: String },
     /// A row of the file or notes tree (`path`), or the tree itself (`None`). `directory` is
     /// where a new file lands: the row when it is a folder, else its folder.
     Tree { notes: bool, path: Option<String>, is_dir: bool, directory: String },
@@ -30,12 +31,13 @@ pub enum Target {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Command { Open, NewFile, NewFolder, Rename, Delete, Pin, RenameChat, DeleteChat, SpellingReplace(usize), SpellingIgnore, SpellingLearn }
+pub enum Command { Open, NewFile, NewFolder, Rename, Delete, Pin, RenameChat, DeleteChat, SpellingReplace(usize), SpellingIgnore, SpellingLearn, Automation(crate::workflows::Operation) }
 
 impl Command {
     fn label(self, target: &Target) -> &str {
         match self {
             Command::Open => "Edit / Open",
+            Command::Automation(op) => op.label(),
             Command::NewFile => "New File",
             Command::NewFolder => "New Folder",
             Command::Rename => "Rename",
@@ -52,6 +54,7 @@ impl Command {
     fn hint(self) -> char {
         match self {
             Command::Open => 'e',
+            Command::Automation(op) => op.label().to_ascii_lowercase().chars().next().unwrap(),
             Command::NewFile => 'n',
             Command::NewFolder => 'f',
             Command::Rename | Command::RenameChat => 'r',
@@ -151,10 +154,22 @@ impl App {
         self.context = Some(Menu { at, target, items: vec![Command::Pin, Command::RenameChat, Command::DeleteChat], selected: 0 });
     }
 
+    pub(crate) fn automation_menu(&mut self, source: String, revision: String, actions: Vec<crate::workflows::Operation>) {
+        let Some(&[x, y, w, h]) = self.rects.get("automation-more") else { return };
+        let at = [(x + w - WIDTH * self.ty.scale()).max(0.0), y + h + 4.0];
+        let target = Target::Automation { root: self.cwd.clone(), source, revision };
+        let items = actions.into_iter().map(Command::Automation).collect();
+        self.context = Some(Menu { at, target, items, selected: 0 });
+    }
+
     fn run_context(&mut self, index: usize) {
         let Some(menu) = self.context.take() else { return };
         let Some(command) = menu.items.get(index).copied() else { return };
         let target = menu.target;
+        if let (Target::Automation { root, source, revision }, Command::Automation(op)) = (&target, command) {
+            self.run_automation_action(root, source, revision, op);
+            return;
+        }
         if let Target::Spelling(word) = &target {
             crate::editor::markdown::spelling::apply(self, word, command);
             return;
@@ -365,6 +380,20 @@ mod tests {
     }
 
     fn key(key: Key) -> KeyEvent { KeyEvent { key, mods: Default::default() } }
+
+    #[test]
+    fn file_shortcuts_prompt_for_the_selected_row() {
+        let mut app = tree_app();
+        app.focus = crate::app::Focus::Sidebar;
+        app.tree.selected = 1;
+        for (letter, command) in [("e", Command::Rename), ("d", Command::Delete), ("a", Command::NewFile)] {
+            assert!(crate::keys::on_key(&mut app, &key(Key::Text(letter.into())), &mut Tx::default()));
+            let prompt = app.prompt.as_ref().unwrap();
+            assert_eq!(prompt.command, command);
+            assert!(matches!(&prompt.target, Target::Tree { notes: false, path: Some(path), .. } if path == "a.md"));
+            app.context_prompt_key(&key(Key::Escape));
+        }
+    }
 
     #[test]
     fn notes_shortcuts_open_captured_dialogs_and_accept_safe_nested_paths() {

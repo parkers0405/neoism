@@ -291,7 +291,7 @@ impl App {
         let _ = tx;
     }
 
-    fn open_skill_picker(&mut self, mention: Option<std::ops::Range<usize>>) {
+    pub(crate) fn open_skill_picker(&mut self, mention: Option<std::ops::Range<usize>>) {
         let mut picker = Picker::loading(Kind::Skill, "Skills");
         picker.query.focused = mention.is_none();
         picker.mention = mention;
@@ -339,6 +339,7 @@ impl App {
         self.composer.configured_default = model.map(str::to_owned);
         self.composer.defaults.model = model.unwrap_or_default().to_owned();
         self.composer.defaults.connection_id = None;
+        if self.is_neo() { self.sync_chips(); }
         if model.is_none() { self.composer.first_model_choice = None; }
         if self.composer.picker.as_ref().is_some_and(|p| p.kind == Kind::Model && p.provider.as_deref() == Some(FAVORITES)) {
             self.select_model_provider(FAVORITES);
@@ -546,7 +547,12 @@ impl App {
 
     pub(super) fn set_thinking(&mut self, thinking: String) {
         self.composer.selection.thinking = thinking.clone();
-        if let Some(session_id) = self.active_session() { self.agent_send(Client::SetThinkingMode { session_id, thinking }); }
+        if let Some(session_id) = self.active_session() {
+            if self.is_neo_session(&session_id) {
+                self.sessions.entry(session_id.clone()).or_default().neo_effort_chosen = true;
+            }
+            self.agent_send(Client::SetThinkingMode { session_id, thinking });
+        }
         self.remember_composer_selection();
         self.sync_chips();
     }
@@ -555,7 +561,13 @@ impl App {
     fn remember_composer_selection(&mut self) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         if let TabKind::Agent { session: Some(id) } = &tab.kind {
-            self.sessions.entry(id.clone()).or_default().selection = Some(self.composer.selection.clone());
+            let session = self.sessions.entry(id.clone()).or_default();
+            let mut selection = self.composer.selection.clone();
+            // Changing models must not pin the current inherited effort.
+            if selection.agent == "neo" && session.inherits_neo_effort() {
+                selection.thinking.clear();
+            }
+            session.selection = Some(selection);
         } else if matches!(tab.kind, TabKind::Agent { session: None }) {
             tab.selection = Some(self.composer.selection.clone());
         }
@@ -585,6 +597,18 @@ impl App {
 
     /// The chip labels: title-cased ids (`Openai/Gpt-6.1-Sol`, `Build`, `Medium`).
     pub(crate) fn sync_chips(&mut self) {
+        // Neo opens as a persistent session even before it has a saved model.
+        if self.composer.selection.agent == "neo" {
+            if self.composer.selection.model.is_empty() {
+                self.composer.selection.model.clone_from(&self.composer.defaults.model);
+            }
+            // Resolve from the raw session on each refresh: ConfigDefaults can arrive
+            // after ProviderState. The picker and outgoing prompts use this same value.
+            let session = self.active_session().and_then(|id| self.sessions.get(&id));
+            if session.is_none_or(|s| s.inherits_neo_effort()) {
+                self.composer.selection.thinking.clone_from(&self.composer.defaults.thinking);
+            }
+        }
         let s = &self.composer.selection;
         self.model = if s.model.is_empty() { "Select model".into() } else { crate::agent::title_case(&s.model) };
         self.agent = crate::agent::title_case(if s.agent.is_empty() { "build" } else { &s.agent });
@@ -605,6 +629,7 @@ impl App {
     /// Run the selected row (or row `index`, when clicked).
     pub fn accept_picker_row(&mut self, index: Option<usize>, tx: &mut Tx) {
         let Some(picker) = self.composer.picker.as_mut() else { return };
+        if picker.skill_form.is_some() { return; }
         if picker.oauth_wait().is_some() { return; }
         if picker.connected() { return self.finish_connection(); }
         if let Some(index) = index { picker.selected = index; }
@@ -615,6 +640,10 @@ impl App {
             return self.submit_entry(kind, text);
         }
         let Some(row) = picker.selected_row().cloned() else { return };
+        if picker.skills_page {
+            self.open_managed_skill(&row.footer);
+            return;
+        }
         match kind {
             Kind::Slash => {
                 let i = self.active;
@@ -803,6 +832,10 @@ impl App {
     /// A picker key from its own query field.
     pub fn picker_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         let Some(picker) = self.composer.picker.as_mut() else { return false };
+        if picker.skill_form.is_some() {
+            if event.key == Key::Escape { self.cancel_skill_form(); return true; }
+            return false;
+        }
         if matches!(picker.kind, Kind::Usage | Kind::Tasks | Kind::Goals | Kind::Context) {
             match event.key {
                 Key::Enter if picker.kind == Kind::Usage => self.open_usage(),
@@ -1155,7 +1188,10 @@ impl App {
             }
             Server::SkillCatalog { skills } => {
                 if let Some(picker) = self.composer.picker.as_mut().filter(|p| p.kind == Kind::Skill) {
-                    picker.replace(skills.iter().map(|s| Row::new(s.name.clone(), s.description.clone(), "skill", s.name.clone())).collect());
+                    picker.replace(skills.iter().map(|s| {
+                        let footer = if picker.skills_page { s.path.as_deref().unwrap_or_default() } else { "skill" };
+                        Row::new(s.name.clone(), s.description.clone(), footer, s.name.clone())
+                    }).collect());
                 }
                 true
             }
@@ -1168,19 +1204,22 @@ impl App {
                 if self.active_session().is_none() && self.tabs.get(self.active).is_some_and(|t| t.selection.is_none()) {
                     self.composer.selection = self.composer.defaults.clone();
                     self.sync_chips();
+                } else if self.is_neo() {
+                    self.sync_chips();
                 }
                 true
             }
             Server::ProviderState { session_id, model, provider_id, connection_id, agent, thinking, authoritative, .. } => {
                 let neo = self.is_neo_session(session_id) || agent.as_deref() == Some("neo");
-                let s = self.sessions.entry(session_id.clone()).or_default().selection.get_or_insert_with(Default::default);
+                let session = self.sessions.entry(session_id.clone()).or_default();
+                let s = session.selection.get_or_insert_with(Default::default);
                 if let Some(model) = model {
                     let provider = provider_id.clone().unwrap_or_default();
                     s.model = if provider.is_empty() || model.starts_with(&format!("{provider}/")) { model.clone() } else { format!("{provider}/{model}") };
                 }
                 if neo { s.agent = "neo".into(); } else if let Some(agent) = agent { s.agent = agent.clone(); }
                 if connection_id.is_some() || *authoritative { s.connection_id = connection_id.clone(); }
-                if let Some(thinking) = thinking { s.thinking = thinking.clone(); } else if *authoritative { s.thinking.clear(); }
+                if let Some(thinking) = thinking { s.thinking = thinking.clone(); } else if *authoritative && !session.neo_effort_chosen { s.thinking.clear(); }
                 let selection = s.clone();
                 if neo { self.hide_neo_session(session_id); }
                 if self.active_session().as_deref() == Some(session_id.as_str()) {
@@ -1630,6 +1669,44 @@ mod selection_tests {
     fn provider(id: &str, provider: &str, model: &str, thinking: Option<&str>) -> Server {
         Server::ProviderState { session_id: id.into(), authoritative: true, provider_id: Some(provider.into()),
             model: Some(model.into()), connection_id: None, agent: Some("build".into()), thinking: thinking.map(str::to_owned), context_limit: Some(200000) }
+    }
+    fn effort_default(level: &str) -> Server {
+        Server::ConfigDefaults { agent: None, model: None, thinking: Some(level.into()), input_help_visible: None, sidebar_visible: None }
+    }
+
+    #[test]
+    fn neo_effort_follows_late_defaults_in_models_and_prompts() {
+        let mut app = App::new();
+        app.sessions.entry("neo".into()).or_default().selection = Some(super::super::Selection { agent: "neo".into(), ..Default::default() });
+        app.open_tab(TabKind::Agent { session: Some("neo".into()) });
+        app.apply_agent(provider("neo", "openai", "gpt-6.3-astra", None));
+        app.set_model("openai/gpt-6.3-astra".into());
+        app.apply_agent(effort_default("max"));
+        app.open_selection(Kind::Model);
+        let s = &app.composer.selection;
+        assert_eq!(catalog::thinking(&s.model, &s.thinking).iter().find(|r| r.current).unwrap().value, "max");
+        assert_eq!(app.effort, "Max");
+        app.submit_prompt("neo", "hello".into());
+        assert!(app.agent_sent.borrow().iter().any(|m| matches!(serde_json::from_str::<Client>(m), Ok(Client::SubmitPrompt { thinking: Some(t), .. }) if t == "max")));
+    }
+
+    #[test]
+    fn neo_effort_preserves_saved_and_local_choices_including_off() {
+        let mut app = App::new();
+        app.sessions.entry("neo".into()).or_default().selection = Some(super::super::Selection { agent: "neo".into(), ..Default::default() });
+        let index = app.open_tab(TabKind::Agent { session: Some("neo".into()) });
+        let tab = app.tabs[index].id;
+        app.apply_agent(provider("neo", "anthropic", "claude-sonnet-5", Some("low")));
+        app.apply_agent(effort_default("medium"));
+        assert_eq!(app.effort, "Low");
+        for choice in ["high", ""] {
+            app.set_thinking(choice.into());
+            app.apply_agent(effort_default("medium"));
+            app.open_tab(TabKind::Agent { session: None });
+            app.apply_agent(provider("neo", "anthropic", "claude-sonnet-5", None));
+            app.select_tab(tab);
+            assert_eq!(app.composer.selection.thinking, choice);
+        }
     }
     #[test]
     fn tab_selection_and_late_provider_replies_remain_session_scoped() {

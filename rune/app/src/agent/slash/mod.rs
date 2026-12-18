@@ -61,6 +61,7 @@ struct ConnectFlow {
 /// Composer state the slash system owns.
 #[derive(Default)]
 pub struct Composer {
+    pub(crate) outbox: Vec<neoism_protocol::agent::AgentClientMessage>,
     pub prompts: super::prompts::Prompts,
     pub picker: Option<Picker>,
     harness_status: agent_connections::Readiness,

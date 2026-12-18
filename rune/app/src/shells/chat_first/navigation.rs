@@ -179,6 +179,7 @@ pub(crate) fn new_chat_tab(app: &mut App) {
 }
 
 fn open_chat_draft(app: &mut App, reuse: bool) {
+    app.close_automations();
     if cfg!(target_os = "ios") { close_history(app); } else {
         app.mobile_pairing.devices = false;
         app.close_project_menu();

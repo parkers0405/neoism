@@ -1,0 +1,16 @@
+GSM8K first 25 questions,Neoism 0.7.181,Hermes 0.23.3,Notes
+Correct,15,12,Last numeric answer compared with gold
+Accuracy,60%,48%,One completed trial per agent per question
+Model calls,55,52,Includes calls on incorrect answers
+Input tokens,130043,493941,Includes cached tokens
+Cached input,24318,300845,MLX reported cache hits
+Generated tokens,4656,6758,256 token limit per call
+Total tokens,134699,500699,73.1% fewer for Neoism
+Total minus cached input,110381,199854,44.8% fewer for Neoism
+Total tokens per correct,8980,41725,All tokens divided by correct answers and rounded
+Questions 1-10 correct,7,5,Original run
+Questions 11-15 correct,3,2,Extension
+Questions 16-20 correct,3,2,Extension
+Questions 21-25 correct,2,3,Extension
+Model,Qwen2.5-3B-Instruct-4bit,Qwen2.5-3B-Instruct-4bit,Shared MLX endpoint and temperature zero
+Scope,Fresh sessions,Alternating order,Not a CRM benchmark or a cost estimate

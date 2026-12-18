@@ -85,11 +85,13 @@ pub(crate) async fn ensure_managed_agent_server_started(
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()?;
+    // The installed app's default port belongs to a different signing domain.
+    let private = std::env::var("NEOISM_DEV_PRIVATE_AGENT").as_deref() == Ok("1");
     let published = published_agent_server();
     for server in published
         .iter()
         .map(String::as_str)
-        .chain(std::iter::once(DEFAULT_AGENT_SERVER))
+        .chain((!private).then_some(DEFAULT_AGENT_SERVER))
     {
         if agent_health_ready(&probe, &format!("{server}{AGENT_SERVER_HEALTH_PATH}")).await {
             if AGENT_SERVER_STARTED.set(()).is_err() {
@@ -118,7 +120,7 @@ pub(crate) async fn ensure_managed_agent_server_started(
     // Agent database or claim a new URL when another owner is still starting.
     // Preserve WouldBlock as a retryable I/O error for the caller.
     let ownership = crate::local_service::lock("agent")?;
-    let preferred = "127.0.0.1:4096".parse()?;
+    let preferred = if private { "127.0.0.1:0" } else { "127.0.0.1:4096" }.parse()?;
     let listener = crate::local_service::bind(preferred, true).await?;
     let address = listener.local_addr()?;
     if AGENT_SERVER_STARTED.get().is_some() {
@@ -858,9 +860,18 @@ impl AgentInner {
         &self,
         request: reqwest::RequestBuilder,
     ) -> reqwest::RequestBuilder {
+        self.authorize_agent_path("", request)
+    }
+
+    fn authorize_agent_path(&self, path: &str, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let authority = self.authority.lock().clone();
         let local = local_bind_target(&self.agent_server).is_some();
         let token = match authority {
+            // Desktop account management belongs to the local agent, not a workflow.
+            AgentAuthority::Operator if local && path.starts_with("/v2/providers")
+                && reqwest::Url::parse(&format!("{}{path}", self.agent_server)).is_ok_and(|url| {
+                    url.path() == "/v2/providers" || url.path().starts_with("/v2/providers/")
+                }) => Some(crate::server::mint_local_agent_credential().unwrap_or_else(|_| "invalid-local-agent-capability".into())),
             AgentAuthority::Operator if local => crate::server::mint_system_agent_credential().ok()
                 .or_else(|| self.agent_server_token.clone()),
             // Never disclose a local operator capability to a remote server.

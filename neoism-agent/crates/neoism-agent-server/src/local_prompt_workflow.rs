@@ -17,15 +17,58 @@ async fn request(state: &crate::AppState, root: PathBuf, body: Body) -> Result<a
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    enum Operation { Activate, History, Pause, Run, Source }
+    enum Operation { Activate, History, Pause, Run, Source, #[serde(skip)] Update(Box<Edit>) }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Command { operation: Operation, id: String, revision: String, source: String, origin: Option<String> }
+    #[derive(Deserialize)]
+    #[serde(tag = "operation", rename_all = "camelCase", deny_unknown_fields)]
+    enum Write {
+        Draft { definition: Box<Draft> },
+        Update { id: String, revision: String, source: String, origin: Option<String>, definition: Box<Edit> },
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Target { #[serde(rename = "sessionId")] session_id: String }
+    // Missing fields default to None; only edits accept an explicit null.
+    fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+        T::deserialize(d).map(Some)
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Draft {
+        #[serde(default, deserialize_with = "present")]
+        conversation: Option<Target>,
+        #[serde(flatten)]
+        definition: workflow::WorkflowDefinition,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Edit {
+        id: String, name: String, prompt: String, schedule: workflow::WorkflowSchedule,
+        #[serde(default, deserialize_with = "present")]
+        conversation: Option<Option<Target>>,
+    }
     const TRIGGER: &str = "rune-manual";
 
     let body = axum::body::to_bytes(body, 8192).await.map_err(|_| ApiError::bad_request("Workflow request exceeds 8 KiB"))?;
-    let command: Command = serde_json::from_slice(&body).map_err(|_| ApiError::bad_request("Invalid prompt workflow request"))?;
+    let command = match serde_json::from_slice::<Command>(&body) {
+        Ok(command) => command,
+        Err(_) => match serde_json::from_slice(&body).map_err(|_| ApiError::bad_request("Invalid prompt workflow request"))? {
+            Write::Draft { definition } => {
+                let Draft { mut definition, conversation } = *definition;
+                definition.conversation = conversation.map(|target| workflow::WorkflowConversation::existing(target.session_id));
+                let id = workflow::draft_local_workflow(state, root, definition).await?;
+                return Ok(axum::Json(json!({"id": id})));
+            }
+            Write::Update { id, revision, source, origin, definition } => {
+                if definition.id != id { return Err(ApiError::bad_request("Workflow ID cannot change")); }
+                Command { operation: Operation::Update(definition), id, revision, source, origin }
+            }
+        },
+    };
     let workspace = root.to_str().ok_or_else(|| ApiError::bad_request("Invalid workspace root"))?.to_owned();
+    let _management = if matches!(command.operation, Operation::Update(_)) { Some(state.inner.management_lock.lock().await) } else { None };
     let guard = state.inner.workflow_reconcile.lock().await;
     let source = workflow::local_prompt_source(state, root.clone(), &command.id).await?;
     if command.revision != format!("sha256:{}", source.source_hash) || command.source != source.source_path {
@@ -65,6 +108,7 @@ async fn request(state: &crate::AppState, root: PathBuf, body: Body) -> Result<a
             source_path: source.source_path, source_hash: source.source_hash, definition: source.definition,
             active: true, activated_at: now, last_scheduled_at: None, updated: now,
         };
+        workflow::check_local_target(state, &root, &projection.definition).await?;
         state.inner.store.pin_rune_prompt(&projection, origin).await?;
         workflow::publish_workflow(state, &projection);
         state.inner.workflow_notify.notify_one();
@@ -72,6 +116,21 @@ async fn request(state: &crate::AppState, root: PathBuf, body: Body) -> Result<a
     }
     if existing.as_ref().is_some_and(|prior| prior.source_hash != source.source_hash) {
         return Err(ApiError::conflict("Stored workflow revision differs from the current source"));
+    }
+    if let Operation::Update(edit) = command.operation {
+        if source.local_origin.is_none() || source.local_origin != command.origin {
+            return Err(ApiError::conflict("Workflow origin changed. Refresh and inspect the source."));
+        }
+        let mut definition = source.definition.clone();
+        definition.name = edit.name;
+        definition.prompt = edit.prompt;
+        definition.schedule = edit.schedule;
+        if let Some(conversation) = edit.conversation {
+            definition.conversation = conversation.map(|target| workflow::WorkflowConversation::existing(target.session_id));
+        }
+        definition.active = false;
+        workflow::update_local_prompt(state, root, source, definition, existing).await?;
+        return Ok(axum::Json(json!({"id": command.id})));
     }
     if matches!(command.operation, Operation::Pause) {
         let mut projection = existing.filter(|prior| prior.active).ok_or_else(|| ApiError::conflict("Workflow is not active"))?;
@@ -96,6 +155,7 @@ async fn request(state: &crate::AppState, root: PathBuf, body: Body) -> Result<a
     if std::path::Path::new(&projection.workspace_root).canonicalize().ok().as_ref() != Some(&root) {
         return Err(ApiError::conflict("Workspace root changed"));
     }
+    workflow::check_local_target(state, &root, &projection.definition).await?;
     if state.inner.store.get_workflow(&projection.activation_id).await?.is_none() {
         state.inner.store.upsert_workflow(&projection).await?;
     }

@@ -397,11 +397,16 @@ impl App {
     /// Move glyphs every frame; the flame textures have their own 16 Hz cache.
     pub fn tick_activity(&mut self) -> (bool, bool) {
         let session = match &self.active_tab().kind { crate::tabs::TabKind::Agent { session: Some(id) } => Some(id.clone()), _ => None };
-        let state = session.as_deref().and_then(|id| self.activity_state(id));
+        let mut state = session.as_deref().and_then(|id| self.activity_state(id));
         let background = session.as_deref().map_or(0, |id| self.background_count(id));
         let queued = session.as_deref().and_then(|id| self.sessions.get(id)).map_or(0, |s| s.queued_prompts);
         let id = session.as_deref().unwrap_or_default();
         let warning = self.sessions.get(id).filter(|_| self.session_live(id)).and_then(|s| s.retry_warning.as_ref());
+        if self.is_neo() && state == Some(State::Generating) && warning.is_none() && queued == 0 && background == 0
+            && self.sessions.get(id).and_then(|s| s.messages.last()).is_some_and(|m|
+                m.kind == HistoryMessageKind::Assistant && (!m.text.trim().is_empty() || !m.attachments.is_empty())) {
+            state = None;
+        }
         // Keep the background clock by family, not in the disposable on-screen activity line.
         // A server snapshot replaces this fallback with the oldest running job's real start.
         let start = if state == Some(State::Background) {

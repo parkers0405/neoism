@@ -4,8 +4,11 @@ mod launch;
 #[cfg(target_os = "ios")]
 mod native_header;
 mod navigation;
+mod page_history;
+pub(crate) use page_history::PageForward;
 mod pairing;
 mod preferences;
+pub(crate) mod skills;
 mod view;
 mod studio;
 

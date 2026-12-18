@@ -106,6 +106,56 @@ impl App {
 mod tests {
     use super::*;
     #[test]
+    fn neo_connection_commands_open_local_pickers_without_sending_prompts() {
+        use crate::agent::slash::Kind;
+        use neoism_protocol::agent::AgentClientMessage as Client;
+        let mut app = App::new();
+        app.chat_first = true;
+        app.open_neo_session("root-neo");
+        for (command, kind) in [("/connect", Kind::Connect), ("/mcp", Kind::Mcp)] {
+            app.agent_sent.borrow_mut().clear();
+            app.tabs[app.active].draft.text = command.into();
+            assert!(app.submit_command(&mut rune::Tx::default()));
+            assert_eq!(app.composer.picker.as_ref().unwrap().kind, kind);
+            let sent = app.agent_sent.borrow();
+            assert_eq!(sent.len(), 1);
+            assert!(matches!(serde_json::from_str::<Client>(&sent[0]).unwrap(),
+                Client::ConnectListProviders { .. } | Client::ShowMcp { .. }));
+        }
+    }
+    #[test]
+    fn typing_hands_off_to_first_visible_reply_during_streaming() {
+        let mut app = App::new();
+        app.neo_lights.reduced = false;
+        app.load_fixture("root-neo", "Neo", r#"[
+            {"id":"q","kind":"User","role":"User","text":"Hello"},
+            {"id":"a","kind":"Assistant","role":"Assistant","text":"Hi","usage":{"input":2717,"output":0,"total":2717}}
+        ]"#);
+        app.neo.id = Some("root-neo".into());
+        let session = app.sessions.get_mut("root-neo").unwrap();
+        session.context_limit = Some(1_000_000);
+        session.streaming = true;
+        let reply = session.messages.pop().unwrap();
+        assert!(app.tick_activity().0);
+        for i in 0..60 { app.tick_neo_lights(i as f64 / 60.0, true); }
+        app.sessions.get_mut("root-neo").unwrap().messages.push(reply);
+        assert!(!app.tick_activity().0);
+        app.tick_neo_lights(1.0, false);
+        assert_eq!(app.neo_lights.arriving.as_deref(), Some("a"));
+        assert_eq!(app.context_label().as_deref(), Some("2717 (<1%)"));
+    }
+    #[test]
+    fn neo_uses_default_until_a_session_model_is_selected() {
+        let mut app = App::new();
+        app.update_default_model(Some("local/one"));
+        app.open_neo_session("root-neo");
+        assert_eq!(app.composer.selection.model, "local/one");
+        assert_ne!(app.model, "Select model");
+        app.composer.selection.model = "local/two".into();
+        app.update_default_model(Some("local/three"));
+        assert_eq!(app.composer.selection.model, "local/two");
+    }
+    #[test]
     fn identity_is_metadata_not_title_or_delegation() {
         for key in ["agent", "mode", "sessionRole"] { assert!(session_is_neo(&serde_json::json!({(key): "neo"}))); }
         assert!(!session_is_neo(&serde_json::json!({"title":"Neo", "neoSessionId":"parent"})));

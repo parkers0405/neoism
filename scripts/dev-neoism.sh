@@ -106,10 +106,18 @@ export XDG_RUNTIME_DIR="$runtime_dir"
 # when this launcher is invoked from one of its terminals.
 unset NEOISM_DAEMON_ADDR NEOISM_DAEMON_SOCKET NEOISM_GPUIX_DAEMON_URL
 unset NEOISM_AGENT_SERVER NEOISM_SERVER NEOISM_DAEMON_TOKEN NEOISM_AGENT_SIGNING_KEY
+export NEOISM_DEV_PRIVATE_AGENT=1
 unset NEOISM_RUNE_NO_DAEMON
+# Resolve provider sign-ins before redirecting chat history to the dev profile.
+if [[ "${NEOISM_DEV_FULL_ISOLATION:-0}" != 1 && -z "${NEOISM_AGENT_AUTH_PATH:-}" ]]; then
+  export NEOISM_AGENT_AUTH_PATH="${XDG_STATE_HOME:-$HOME/.local/state}/neoism-agent/auth.json"
+fi
+if [[ "${NEOISM_DEV_FULL_ISOLATION:-0}" != 1 && -z "${NEOISM_AGENT_MCP_AUTH_PATH:-}" ]]; then
+  export NEOISM_AGENT_MCP_AUTH_PATH="${NEOISM_AGENT_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/neoism}/mcp-auth.json"
+fi
 export XDG_STATE_HOME="${NEOISM_DEV_STATE_HOME:-${state_root}/state-home}"
 export NEOISM_WORKSPACE_REGISTRY="${NEOISM_WORKSPACE_REGISTRY:-${state_root}/workspaces.json}"
 # Rune's existing daemon override uses the legacy prefix even for native launches.
 export NEOISM_GPUIX_WORKSPACE_DAEMON="$target_dir/services/$build_profile/neoism-workspace-daemon"
-export NEOISM_WORKSPACE_UI=1
+if [[ "${NEOISM_CHAT_FIRST:-}" != 1 ]]; then export NEOISM_WORKSPACE_UI=1; fi
 exec "$target_dir/$build_profile/neoism-rune" "$@"

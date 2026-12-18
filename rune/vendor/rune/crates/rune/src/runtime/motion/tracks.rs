@@ -173,6 +173,15 @@ impl<S: 'static> Runtime<S> {
             if axes.x() { moving |= self.step_scroll_x(i, dt); }
             // A horizontal viewport doesn't move vertically, even with content taller than it.
             let overflow = if axes.y() { self.scroll_overflow(i) } else { 0.0 };
+            // A tap can lift just as the keyboard reduces the viewport. Hand a stationary
+            // touch back to the pin against the *old* extent, before computing the new one.
+            if sp.stick_bottom && self.touch.scroll.as_ref().is_some_and(|t| t.id == id && !t.horizontal && !t.dragging)
+                && let Some(st) = self.scrolls.get_mut(&id)
+                && st.coast().abs() <= 1.0 && (st.offset - st.max).abs() <= 0.5
+            {
+                self.touch.scroll = None;
+                st.pin();
+            }
             if let Some(active) = self.step_touch_scroll(id, overflow, dt, false) {
                 moving |= active;
                 continue;

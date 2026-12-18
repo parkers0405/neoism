@@ -93,8 +93,7 @@ pub struct App {
     pub(crate) pairing_copied_until: Option<std::time::Instant>,
     pub(crate) device_qr: Option<String>,
     pub(crate) mobile_backgrounds: crate::settings::mobile_backgrounds::State,
-    #[cfg(target_os = "ios")]
-    pub(crate) mobile_dictation: Option<crate::mobile_dictation::Dictation>,
+    pub(crate) mobile_dictation: Option<Box<crate::mobile_dictation::Dictation>>,
     pub workspaces: Vec<crate::workspace::Entry>,
     pub workspace_active: usize,
     /// Window-wide round-robin cursor; deliberately not swapped with workspace state.
@@ -232,7 +231,8 @@ pub struct App {
     /// The reply being answered in particular: its conversation, and its opening words.
     pub reply_to: Option<(String, String)>,
     /// A fork asked of the daemon and not yet answered.
-    pub fork_pending: Option<std::time::Instant>,
+    pub fork_confirmation: Option<(String, String)>,
+    pub fork_pending: Option<(String, std::time::Instant)>,
     /// The conversations panel's keyboard stop above the list (New chat or the directory row).
     pub conv_header: Option<crate::agent::ConvHeader>,
     /// The conversations panel's project dropdown, while open.
@@ -306,6 +306,8 @@ pub struct App {
     pub workflows: Option<crate::workflows::Panel>,
     pub(crate) neo: crate::agent::neo::State,
     pub(crate) neo_lights: crate::ui::neo::Lights,
+    pub automation_cache: Option<crate::workflows::Panel>,
+    pub(crate) page_forward: crate::shells::chat_first::PageForward,
     /// The file browser modal (Change Directory, attaching a picture).
     pub browser: Option<crate::browser::Browser>,
     /// The open form (Add / Edit Server, Add system).
@@ -413,7 +415,6 @@ impl App {
             pairing_copied_until: None,
             device_qr: None,
             mobile_backgrounds: Default::default(),
-            #[cfg(target_os = "ios")]
             mobile_dictation: None,
             #[cfg(target_os = "macos")]
             launch_documents: None,
@@ -476,6 +477,8 @@ impl App {
             workflows: None,
             neo: Default::default(),
             neo_lights: Default::default(),
+            automation_cache: None,
+            page_forward: Default::default(),
             browser: None,
             form: None,
             server: Default::default(),
@@ -512,6 +515,7 @@ impl App {
             thread_paging: Default::default(),
             finished: Default::default(),
             reply_to: None,
+            fork_confirmation: None,
             fork_pending: None,
             conv_header: None,
             project_menu: None,
@@ -616,11 +620,10 @@ impl App {
                     self.reset_paired_tree();
                     // The isolated chat socket does not register or switch daemon workspaces.
                     self.server.link.adopt = None;
-                    self.conv_all = true;
+                    if !self.agent_resync_due { self.conv_all = true; }
                     self.workspace_ready = true;
                     if !cfg!(target_os = "ios") { self.list_dir(Sidebar::Files, ""); }
-                    self.agent_connected();
-                    if std::mem::take(&mut self.agent_resync_due) { self.agent_resync(true); }
+                    self.workspace_chat_ready();
                     return;
                 }
                 self.register_workspace();
@@ -649,6 +652,7 @@ impl App {
                 if let Ok(typed) = serde_json::from_value(message) { self.apply_search(typed); }
             }
             Inbound::Reply { family, message, request_id } if family == "Files" => {
+                if self.skill_file_reply(request_id, &message) { return; }
                 if self.paired_file_reply(request_id, &message) { return; }
                 if self.root_probe_reply(request_id, &message) { return; }
                 if let Some(error) = message["Error"]["message"].as_str()

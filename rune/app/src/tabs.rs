@@ -138,6 +138,7 @@ impl App {
     }
 
     pub(crate) fn open_tab_with_terminal_command(&mut self, kind: TabKind, command: Option<(&'static str, &'static [&'static str])>) -> usize {
+        self.close_automations();
         if self.chat_first && !(matches!(kind, TabKind::Agent { .. }) || (!cfg!(target_os = "ios")
             && matches!(kind, TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Terminal | TabKind::GitDiff))) { return self.active; }
         let id = self.next_tab;
@@ -240,7 +241,7 @@ impl App {
         let text = self.expanded_composer_text(index).trim().to_owned();
         if self.chat_first && matches!(self.tabs[index].kind, TabKind::Agent { .. }) {
             if text.is_empty() || self.tabs[index].pending_prompt.is_some() { return; }
-            if !matches!(self.connection, crate::app::Connection::Connected) || !self.workspace_ready {
+            if !self.recovering_chat() && (!matches!(self.connection, crate::app::Connection::Connected) || !self.workspace_ready) {
                 self.modal = Some(crate::ui::modal::Modal::notice("Not connected", "Your message is still in the composer. Connect to a Neoism host before sending."));
                 return;
             }

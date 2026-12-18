@@ -98,9 +98,16 @@ impl<S: 'static> Runtime<S> {
         self.titlebar.insets
     }
 
-    #[cfg(target_os = "ios")]
-    pub(crate) fn set_safe_area(&mut self, insets: [f32; 4]) -> bool {
+    /// Set the host's safe-area insets in points (top, right, bottom, left), including
+    /// any docked keyboard. Returns whether the next frame needs a new layout.
+    pub fn set_safe_area(&mut self, insets: [f32; 4]) -> bool {
         if self.safe_area == insets { return false; }
+        if insets[2] != self.safe_area[2] {
+            // UIKit's dismissal is already sampled at presentation time. Don't spring
+            // toward each sample or hold the freed space for a second scroll animation.
+            self.pending.relayout |= insets[2] < self.safe_area[2];
+            self.pending.follow_edge();
+        }
         self.safe_area = insets;
         self.dirty = true;
         true

@@ -1,6 +1,8 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Speech/Speech.h>
 #import <UIKit/UIKit.h>
+#import <stdatomic.h>
+#import <math.h>
 
 typedef void (*DictationReply)(void *, const char *, const char *);
 
@@ -18,6 +20,8 @@ typedef void (*DictationReply)(void *, const char *, const char *);
 @end
 
 static NeoismDictation *active;
+// One active tap. Only the normalized energy crosses from audio to UI.
+static _Atomic(float) inputLevel;
 
 @implementation NeoismDictation
 - (void)stopAudio {
@@ -75,8 +79,18 @@ static NeoismDictation *active;
     self.request = request;
     request.shouldReportPartialResults = YES;
     request.requiresOnDeviceRecognition = self.recognizer.supportsOnDeviceRecognition;
+    atomic_store_explicit(&inputLevel, 0, memory_order_relaxed);
     [input installTapOnBus:0 bufferSize:1024 format:format block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
         [request appendAudioPCMBuffer:buffer];
+        const float *samples = buffer.floatChannelData ? buffer.floatChannelData[0] : NULL;
+        if (!samples || !buffer.frameLength) return;
+        float energy = 0;
+        for (AVAudioFrameCount i = 0; i < buffer.frameLength; ++i) {
+            float x = samples[i * buffer.stride];
+            energy += x * x;
+        }
+        float db = 10.f * log10f(fmaxf(energy / buffer.frameLength, 1e-10f));
+        atomic_store_explicit(&inputLevel, fminf(1, fmaxf(0, (db + 52) / 40)), memory_order_relaxed);
     }];
     self.tapInstalled = YES;
     if (![self.engine startAndReturnError:nil]) { [self complete:@"Could not start the microphone."]; return; }
@@ -121,3 +135,9 @@ void neoism_mobile_dictate(void *context, DictationReply reply) {
 }
 
 void neoism_mobile_dictate_finish(void) { [active finish]; }
+void neoism_mobile_dictate_cancel(void) { [active cancelOnBackground]; }
+
+float neoism_mobile_dictate_level(void) {
+    if (!active.task || active.stopping) return -1;
+    return UIAccessibilityIsReduceMotionEnabled() ? 0 : atomic_load_explicit(&inputLevel, memory_order_relaxed);
+}

@@ -34,7 +34,13 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     // The image preview is modal over everything.
     if app.image_preview_key(event, tx) { return true; }
     if app.modal.is_some() { return crate::ui::modal::keys(app, event, tx); }
-    if app.workflows.is_some() { return shortcut(app, event, tx); }
+    if app.workflows.is_some() {
+        if !app.chat_first { return shortcut(app, event, tx); }
+        if app.project_menu.is_none() && app.settings.is_none() && app.picker.is_none() && app.project_add.is_none()
+            && !app.conv_query.focused && app.context.is_none() && app.prompt.is_none() {
+            return app.workflows_key(event, tx) || shortcut(app, event, tx);
+        }
+    }
     if app.prompt.is_some() { return app.context_prompt_key(event); }
     if app.context.is_some() { return app.context_key(event); }
     if app.form.is_some() { return app.form_key(event, tx); }
@@ -260,7 +266,7 @@ fn tree_key(app: &mut App, event: &KeyEvent) -> bool {
         Key::Left => app.tree_collapse(),
         Key::Escape => app.focus = Focus::Content,
         Key::Text(t) => match t.as_str() {
-            "e" | "d" | "a" if app.sidebar == Some(crate::app::Sidebar::Notes) => {
+            "e" | "d" | "a" => {
                 use crate::ui::context::Command;
                 app.tree_prompt(match t.as_str() { "e" => Command::Rename, "d" => Command::Delete, _ => Command::NewFile });
             }

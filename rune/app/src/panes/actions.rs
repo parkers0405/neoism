@@ -23,6 +23,9 @@ impl App {
 
     /// Show a tab (by id) in its pane and focus that pane.
     pub fn select_tab(&mut self, tab: u64) {
+        if self.active_tab().id != tab || self.skills_page().is_some() || self.workflows.is_some() {
+            self.close_automations();
+        }
         self.layout.select(tab);
         self.show_focused_pane();
     }

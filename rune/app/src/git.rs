@@ -622,7 +622,7 @@ pub(super) fn prose(app: &App, key: String, source: &str) -> El {
     let look = (app.pal as *const _ as usize, app.ty.size.to_bits(), app.ty.weight.to_bits());
     rune::memo(key, (source, look), || {
         Markdown::new(source.trim().to_owned())
-            .reveal(0.0).code_frame(crate::agent::timeline::code_frame(app)).selectable(true)
+            .reveal(0.0).code_frame(crate::agent::timeline::code_frame(app, "git".into())).selectable(true)
             .on_link_tx(|a: &mut App, url: &str, _: &mut Tx| a.open_link(url))
             .render(&crate::agent::timeline::markdown_style(app))
     })

@@ -119,6 +119,8 @@ pub struct Picker {
     /// First visible row of the scrolled window.
     pub top: usize,
     pub loading: bool,
+    pub skills_page: bool,
+    pub(crate) skill_form: Option<crate::shells::chat_first::skills::Form>,
     pub activity: Option<Activity>,
     /// Model picker: the provider whose models are listed (`None` = providers screen).
     pub provider: Option<String>,
@@ -150,7 +152,7 @@ impl Picker {
         query.focused = kind != Kind::Slash;
         let mut picker = Picker {
             kind, title: title.into(), placeholder: "Search".into(), query, rows: Vec::new(), search: None, filtered: Vec::new(),
-            selected: 0, top: 0, loading: false, activity: None, provider: None, last_provider: None,
+            selected: 0, top: 0, loading: false, skills_page: false, skill_form: None, activity: None, provider: None, last_provider: None,
             limit: std::cell::Cell::new(MAX_ROWS), wheel: 0.0, dragged: false, mounted_model_scroll: None,
             usage: super::usage::Usage::default(), usage_error: None, usage_scroll: 0.0,
             usage_max_scroll: std::cell::Cell::new(0.0),

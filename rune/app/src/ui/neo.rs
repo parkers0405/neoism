@@ -9,7 +9,7 @@ pub(crate) const FACES: [&str; 16] = ["Neutral", "Attentive", "Surprised", "Exci
 pub(crate) const COLORS: [(&str, u32); 8] = [("Cream",0xf4f1eb),("Butter",0xffdd79),("Peach",0xffa576),("Rose",0xffa6c4),("Lilac",0xbca4ff),("Sky",0x86c6ff),("Mint",0x7ee3c1),("Lime",0xbbe879)];
 pub(crate) const SPEEDS: [&str; 3] = ["Slow", "Normal", "Fast"];
 
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct Look {
     pub shape: usize, pub face: usize, pub color: usize, pub speed: usize,
@@ -75,6 +75,8 @@ pub(crate) struct Lights {
     lids: [[Live<f32>; 8]; 2],
     large: Pose,
     dots: [Live<[f32; 2]>; 3],
+    morph: Morph,
+    pub(crate) arriving: Option<String>,
     gaze: [f32; 2],
 }
 
@@ -89,6 +91,7 @@ impl Default for Lights {
             small: Pose::default(), large: Pose::default(),
             lids: std::array::from_fn(|_| std::array::from_fn(|i| Live::new(if i==6 {1.0} else {0.0}))),
             reduced: std::env::var("NEOISM_REDUCED_MOTION").as_deref() == Ok("1"),
+            morph: Morph::new(), arriving: None,
             dots: std::array::from_fn(|_| Live::new([0.0; 2])), gaze: [0.0; 2] }
     }
 }
@@ -99,6 +102,10 @@ impl App {
         let attention = self.has_prompt() || self.activity.as_ref().is_some_and(|a| a.retry_warning.is_some());
         let background = self.activity.as_ref().is_some_and(|a| a.background > 0);
         let cue = reactions::cue(self);
+        let reply = if self.neo_lights.working && !busy {
+            self.active_session().and_then(|id| self.sessions.get(&id)).and_then(|s| s.messages.last())
+                .filter(|m| m.kind == neoism_protocol::agent::HistoryMessageKind::Assistant).map(|m| m.id.clone())
+        } else { None };
         let l = &mut self.neo_lights;
         let dt = (clock - l.last.replace(clock).unwrap_or(clock)) as f32;
         let speed = [0.68, 1.0, 1.45][l.look.speed];
@@ -107,10 +114,22 @@ impl App {
             l.did_work = l.working && !busy && !attention && (0.0..=0.5).contains(&dt);
             l.elapsed = if dt > 0.5 || dt < 0.0 { 2.0 } else { 0.0 };
         }
+        if busy && !l.working {
+            // Old memoized replies keep their own settled bindings.
+            l.morph.set(0.0);
+            l.morph = Morph::new();
+            l.arriving = None;
+        } else if l.working && !busy {
+            l.arriving = reply;
+        }
         l.working = busy;
         l.attention = attention;
         l.elapsed += dt.clamp(0.0,0.08)*speed;
         let age = l.elapsed;
+        let target = if busy { 1.0 } else { 0.0 };
+        let step = dt.clamp(0.0, 0.08) * speed / 0.32;
+        let progress = l.morph.progress;
+        l.morph.set(progress + (target - progress).clamp(-step, step));
         let t = (clock * speed as f64).rem_euclid(120.0) as f32;
         let ease = 1.0 - (-12.0 * dt.clamp(0.0,0.1)).exp();
         let target = if busy && !attention { 1.0 } else { 0.0 };
@@ -179,14 +198,68 @@ impl App {
     }
 }
 
-pub(crate) fn typing(app: &App, height: f32) -> El {
-    let animate = std::env::var("NEOISM_REDUCED_MOTION").as_deref() != Ok("1");
-    let mut bubble = rune::row().label(format!("{} working",app.neo_lights.name)).center_y().gap(5.0).px(14.0).h(height);
-    for offset in &app.neo_lights.dots {
-        let dot = el().w(6.0).h(6.0).radius(3.0).fill(super::theme::rgb(app.pal.muted));
-        bubble = bubble.child(if animate { dot.live_offset(offset) } else { dot });
+struct Morph {
+    progress: f32,
+    face: Live<f32>,
+    dots: Live<f32>,
+    alpha: Live<f32>,
+    inverse: Live<f32>,
+}
+
+impl Morph {
+    fn new() -> Self {
+        Self { progress: 0.0, face: Live::new(1.0), dots: Live::new(0.01), alpha: Live::new(0.0), inverse: Live::new(1.0) }
     }
-    rune::row().child(bubble)
+
+    fn set(&mut self, progress: f32) {
+        self.progress = progress;
+        let p = progress * progress * (3.0 - 2.0 * progress);
+        let alpha = ((p - 0.25) * 2.0).clamp(0.0, 1.0);
+        self.alpha.set(alpha);
+        self.inverse.set(1.0 - alpha);
+        self.face.set(1.0 - 0.92 * p);
+        self.dots.set(0.08 + 0.92 * p);
+    }
+}
+
+pub(crate) fn typing(app: &App, height: f32) -> El {
+    rune::row().h(height).center_y().label(format!("{} working",app.neo_lights.name))
+        .child(message_avatar(app, true, true, false))
+}
+
+pub(crate) fn reply_avatar(app: &App, id: &str, transition: bool, streaming: bool) -> El {
+    let face = message_avatar(app, transition, false, streaming);
+    if app.neo_lights.reduced { return face; }
+    let s = app.ty.scale();
+    let hop = Live::new([0.0, 0.0]);
+    let pop = Live::new(1.0);
+    let spring = rune::Spring::new(0.23, 0.23);
+    el().key(format!("neo-portrait:{id}")).w(28.0*s).h(28.0*s)
+        .cursor(rune::Cursor::Pointer).label(format!("Bounce {}", app.neo_lights.name))
+        .child(el().w(28.0*s).h(28.0*s).live_offset(hop.smooth(spring)).live_scale(pop.smooth(spring)).child(face))
+        .on_press_tx(move |_: &mut App, tx: &mut rune::Tx| {
+            tx.live_only();
+            hop.pulse([0.0, -7.0*s], [0.0, 0.0], std::time::Duration::from_millis(135));
+            pop.pulse(1.13, 1.0, std::time::Duration::from_millis(95));
+        })
+}
+
+fn message_avatar(app: &App, transition: bool, working: bool, streaming: bool) -> El {
+    let lights = &app.neo_lights;
+    let s = app.ty.scale();
+    let size = 28.0 * s;
+    let face = if streaming { avatar(app, size, true) } else { portrait(app, size, lights.look, true) };
+    if !transition || (lights.reduced && !working) { return face; }
+    let mut dots = rune::row().w(size).h(size).center().gap(4.0 * s);
+    for offset in &lights.dots {
+        let dot = el().w(6.0*s).h(6.0*s).radius(3.0*s).fill(super::theme::rgb(COLORS[lights.look.color].1));
+        dots = dots.child(if lights.reduced { dot } else { dot.live_offset(offset) });
+    }
+    if lights.reduced { return dots; }
+    let m = &lights.morph;
+    el().w(size).h(size)
+        .child(el().absolute(0.0,0.0).w(size).h(size).live_scale(&m.face).live_opacity(&m.inverse).child(face))
+        .child(dots.absolute(0.0,0.0).live_scale(&m.dots).live_opacity(&m.alpha))
 }
 
 fn silhouette(look: Look) -> String {
@@ -224,7 +297,7 @@ pub(crate) fn portrait(app: &App, size: f32, look: Look, animate: bool) -> El {
     let lights = &app.neo_lights;
     if !animate || lights.reduced { return layer(silhouette(look) + &eye(look,0,6) + &eye(look,1,6)); }
     let pose = if size > 80.0 { &lights.large } else { &lights.small };
-    let mut eyes = el().w(size).h(size).absolute(0.0,0.0).live_offset(&pose.eyes).live_opacity(&lights.player.eyes);
+    let mut eyes = el().w(size).h(size).absolute(0.0,0.0).live_offset(&pose.eyes);
     for (side, levels) in lights.lids.iter().enumerate() {
         for (step, opacity) in levels.iter().enumerate() {
             eyes = eyes.child(layer(eye(look,side,step)).absolute(0.0,0.0).live_opacity(opacity));
@@ -236,8 +309,7 @@ pub(crate) fn portrait(app: &App, size: f32, look: Look, animate: bool) -> El {
 pub(crate) fn avatar(app: &App, size: f32, working: bool) -> El {
     let active = app.is_neo();
     let attention = active && (app.has_prompt() || app.activity.as_ref().is_some_and(|a| a.retry_warning.is_some()));
-    let mut look = app.neo_lights.look;
-    if attention { look.face = 2; }
+    let look = app.neo_lights.look;
     let mut face = portrait(app,size,look,active);
     if attention {
         face = face.child(el().absolute(size*0.75,size*0.07).w(size*0.19).h(size*0.19)
@@ -245,7 +317,7 @@ pub(crate) fn avatar(app: &App, size: f32, working: bool) -> El {
     }
     let state = if attention { "needs attention" } else if working { "working" } else { "idle" };
     if active && !app.neo_lights.reduced {
-        face = app.neo_lights.player.view(face, size, look);
+        face = app.neo_lights.player.view(face, size);
     }
     face.label(format!("{} {state}",app.neo_lights.name))
 }

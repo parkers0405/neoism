@@ -82,6 +82,17 @@ pub(crate) struct WorkflowConversation {
     notify_on: Vec<WorkflowConversationNotice>,
 }
 
+impl WorkflowConversation {
+    #[cfg(unix)]
+    pub(crate) fn existing(session_id: String) -> Self {
+        Self { mode: WorkflowConversationMode::Existing, session_id: Some(session_id), notify_on: Vec::new() }
+    }
+
+    fn is_existing(&self) -> bool {
+        self.mode == WorkflowConversationMode::Existing
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 enum WorkflowConversationMode {
@@ -2010,9 +2021,16 @@ pub(crate) async fn local_workspace_catalog(state: &AppState, root: PathBuf) -> 
             let projection = persisted.iter().find(|item| item.workspace_root == root.to_string_lossy()
                 && item.workflow_id == source.definition.id && item.definition.action.is_none()
                 && item.source_path == source.source_path);
+            // A notification destination is not a prompt destination.
+            let mut definition = json!(source.definition);
+            if let Some(target) = source.definition.conversation.as_ref().filter(|c| c.is_existing()) {
+                definition["conversation"] = json!({"sessionId": target.session_id});
+            } else if let Some(fields) = definition.as_object_mut() {
+                fields.remove("conversation");
+            }
             json!({ "active": projection.map(|item| item.active).unwrap_or(source.definition.active),
                 "activationID": projection.map(|item| item.activation_id.as_str()), "writable": false,
-                "definition": source.definition, "sourcePath": source.source_path, "sourceHash": source.source_hash,
+                "definition": definition, "sourcePath": source.source_path, "sourceHash": source.source_hash,
                 "sourceOrigin": source.local_origin, "canActivate": rune_schedule_eligible(&source.definition) })
         }).collect::<Vec<_>>();
         Ok(json!({ "workflows": workflows, "diagnostics": catalog.diagnostics }))
@@ -2086,15 +2104,194 @@ async fn rune_dispatch_allowed(state: &AppState, projection: &WorkflowProjection
 
 #[cfg(unix)]
 async fn scan_local_workflows(state: &AppState, root: PathBuf) -> Result<WorkflowCatalog, ApiError> {
+    scan_local_with_draft(state, root, None).await
+}
+
+#[cfg(unix)]
+pub(crate) async fn draft_local_workflow(
+    state: &AppState, root: PathBuf, definition: WorkflowDefinition,
+) -> Result<String, ApiError> {
+    if definition.active || definition.directory.is_some() || definition.permissions.is_some()
+        || definition.skill.is_some() || definition.agent.is_some()
+    {
+        return Err(ApiError::bad_request("Local drafts must be paused workspace-root workflows without permission, agent or skill overrides"));
+    }
+    validate_definition(&definition).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    check_local_target(state, &root, &definition).await?;
+    let bytes = workflow_markdown(&definition).map_err(|_| ApiError::bad_request("Invalid workflow source"))?;
+    let workspace = root.to_str().ok_or_else(|| ApiError::bad_request("Invalid workspace root"))?;
+    let id = definition.id;
+    let _management = state.inner.management_lock.lock().await;
+    let _reconcile = state.inner.workflow_reconcile.lock().await;
+    if state.inner.store.get_workflow(&activation_id(workspace, &id)).await?.is_some() {
+        return Err(ApiError::conflict("Workflow ID is already bound"));
+    }
+    scan_local_with_draft(state, root, Some((id.clone(), bytes))).await?;
+    Ok(id)
+}
+
+#[cfg(unix)]
+fn local_exclusions(installation: neoism_agent_service_api::ConfigSnapshot) -> Vec<PathBuf> {
+    installation.discovery_roots.into_iter()
+        .filter(|r| r.scope == neoism_agent_service_api::ConfigDiscoveryScope::Installation)
+        .map(|r| r.path.canonicalize().unwrap_or(r.path)).collect()
+}
+
+#[cfg(unix)]
+async fn scan_local_with_draft(
+    state: &AppState, root: PathBuf, draft: Option<(String, Vec<u8>)>,
+) -> Result<WorkflowCatalog, ApiError> {
     let config = state.services().config.clone();
+    let creating = draft.is_some();
     tokio::task::spawn_blocking(move || {
-        let installation = config.snapshot(&neoism_agent_service_api::ConfigSnapshotRequest::installation())?;
-        let excluded = installation.discovery_roots.into_iter()
-            .filter(|r| r.scope == neoism_agent_service_api::ConfigDiscoveryScope::Installation)
-            .map(|r| r.path.canonicalize().unwrap_or(r.path)).collect::<Vec<_>>();
-        local_workflow_sources(&root, &excluded)
+        let excluded = local_exclusions(config.snapshot(&neoism_agent_service_api::ConfigSnapshotRequest::installation())?);
+        let catalog = local_workflow_sources(&root, &excluded, draft.as_ref())?;
+        if let Some((id, bytes)) = draft {
+            publish_local_draft(&root, &id, &bytes)?;
+        }
+        Ok::<_, anyhow::Error>(catalog)
     }).await.map_err(|_| ApiError::internal("Workflow catalog scan failed"))?
-        .map_err(|_| ApiError::internal("Could not read local workflow catalog"))
+        .map_err(|_| if creating { ApiError::conflict("Workflow already exists or cannot be created safely") }
+            else { ApiError::internal("Could not read local workflow catalog") })
+}
+
+// Unlike general management, never create through a path-based create_dir_all.
+// Pin each parent, then atomically publish a complete file without replacing any entry.
+#[cfg(unix)]
+fn publish_local_draft(root: &FsPath, id: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::{io, os::{fd::{AsRawFd, FromRawFd}, unix::fs::MetadataExt}};
+    let mut parent = open_shell_path(root, true)?;
+    let device = parent.metadata()?.dev();
+    for component in [c".neoism", c"workflows"] {
+        // SAFETY: parent is live and component is a fixed NUL-terminated basename.
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), component.as_ptr(), 0o700) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::AlreadyExists { return Err(error.into()); }
+        }
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        // SAFETY: same as mkdirat; successful openat transfers a new fd.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), component.as_ptr(), flags) };
+        if fd < 0 { return Err(io::Error::last_os_error().into()); }
+        parent = unsafe { fs::File::from_raw_fd(fd) };
+        if parent.metadata()?.dev() != device { bail!("cross-device workflow directory"); }
+    }
+    publish_local_file(&root.join(".neoism/workflows"), parent, &format!("{id}.md"), bytes, None)
+}
+
+// Caller holds management then reconcile, as for drafts. Fence scheduled claims before
+// publishing: an I/O failure can leave the old workflow paused, never the edit active.
+#[cfg(unix)]
+pub(crate) async fn update_local_prompt(
+    state: &AppState, root: PathBuf, source: WorkflowSource, definition: WorkflowDefinition,
+    mut existing: Option<WorkflowProjection>,
+) -> Result<(), ApiError> {
+    validate_definition(&definition).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    check_local_target(state, &root, &definition).await?;
+    let bytes = workflow_markdown(&definition).map_err(|_| ApiError::bad_request("Invalid workflow source"))?;
+    let path = PathBuf::from(&source.source_path);
+    let saved = parse_source_text(&path, std::str::from_utf8(&bytes).map_err(|_| ApiError::bad_request("Invalid source"))?)
+        .map_err(|_| ApiError::bad_request("Invalid workflow source"))?;
+    if bytes.len() > 128 * 1024 || saved.definition.active || saved.definition.action.is_some()
+        || saved.definition.id != source.definition.id || !path.starts_with(&root) {
+        return Err(ApiError::bad_request("Invalid paused workflow edit"));
+    }
+    if let Some(prior) = existing.as_mut().filter(|prior| prior.active) {
+        prior.updated = now_millis();
+        if !state.inner.store.set_workflow_active(&prior.activation_id, false, prior.updated).await? {
+            return Err(ApiError::conflict("Workflow binding changed"));
+        }
+        prior.active = false;
+        publish_workflow(state, prior);
+        state.inner.workflow_notify.notify_one();
+    }
+    let config = state.services().config.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let directory = path.parent().context("Missing workflow directory")?;
+        let name = path.file_name().and_then(|s| s.to_str()).context("Invalid workflow filename")?;
+        let parent = open_shell_path(directory, true)?;
+        let excluded = local_exclusions(config.snapshot(&neoism_agent_service_api::ConfigSnapshotRequest::installation())?);
+        publish_local_file(directory, parent, name, &bytes, Some((&root, &excluded, &source)))
+    }).await.map_err(|_| ApiError::internal("Workflow write failed"))?
+        .map_err(|_| ApiError::conflict("Workflow changed or cannot be replaced safely"))?;
+    if let Some(mut prior) = existing {
+        prior.definition = saved.definition;
+        let previous_hash = std::mem::replace(&mut prior.source_hash, saved.source_hash);
+        prior.last_scheduled_at = None;
+        prior.updated = now_millis();
+        state.inner.store.save_paused_prompt(&prior, &previous_hash).await?;
+        publish_workflow(state, &prior);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn publish_local_file(
+    directory: &FsPath, parent: fs::File, name: &str, bytes: &[u8],
+    replace: Option<(&FsPath, &[PathBuf], &WorkflowSource)>,
+) -> anyhow::Result<()> {
+    use std::{ffi::CString, io, os::{fd::{AsRawFd, FromRawFd}, unix::fs::{MetadataExt, PermissionsExt}}};
+    let device = parent.metadata()?.dev();
+    let dir = parent.as_raw_fd();
+    let temp = CString::new(format!(".{}.tmp", Id::ascending(IdKind::Event)))?;
+    let target = CString::new(name)?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: directory and both basename C strings remain live through cleanup.
+    let fd = unsafe { libc::openat(dir, temp.as_ptr(), flags, 0o600 as libc::c_int) };
+    if fd < 0 { return Err(io::Error::last_os_error().into()); }
+    // SAFETY: fd is newly owned above.
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    let result = (|| -> anyhow::Result<()> {
+        let original_stamp = if replace.is_some() {
+            let original = open_shell_path(&directory.join(name), false)?.metadata()?;
+            let staged = file.metadata()?;
+            if !original.is_file() || original.nlink() != 1 || original.dev() != device
+                || original.uid() != staged.uid() || original.gid() != staged.gid()
+                || original.mode() & 0o7000 != 0 || original.mode() & 0o200 == 0 { bail!("unsafe workflow permissions"); }
+            file.set_permissions(fs::Permissions::from_mode(original.mode() & 0o777))?;
+            Some(local_file_stamp(&original))
+        } else { None };
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if let Some((root, excluded, expected)) = replace {
+            let mut catalog = local_workflow_sources(root, excluded, None)?;
+            let current = catalog.workflows.remove(&expected.definition.id).context("Missing or ambiguous workflow")?;
+            if current.source_path != expected.source_path || current.source_hash != expected.source_hash
+                || current.local_origin != expected.local_origin { bail!("workflow changed"); }
+        }
+        let current = open_shell_path(directory, true)?.metadata()?;
+        let staged = open_shell_path(&directory.join(temp.to_str()?), false)?.metadata()?;
+        if current.dev() != device || current.ino() != parent.metadata()?.ino()
+            || staged.dev() != device || staged.ino() != file.metadata()?.ino() || staged.nlink() != 1 {
+            bail!("workflow directory or staged file changed");
+        }
+        if let Some(stamp) = original_stamp {
+            let current = open_shell_path(&directory.join(name), false)?.metadata()?;
+            if current.nlink() != 1 || local_file_stamp(&current) != stamp { bail!("workflow replaced"); }
+            if let Some((root, _, expected)) = replace {
+                let workspace = open_shell_path(root, true)?.metadata()?;
+                let config = open_shell_path(directory.parent().context("Missing config directory")?, true)?.metadata()?;
+                if expected.local_origin.as_deref() != Some(&local_origin(&workspace, &config, &parent.metadata()?, &current)) {
+                    bail!("workflow identity changed");
+                }
+            }
+        }
+        // SAFETY: both names are live basenames relative to the pinned directory.
+        let status = unsafe {
+            if replace.is_some() { libc::renameat(dir, temp.as_ptr(), dir, target.as_ptr()) }
+            else { libc::linkat(dir, temp.as_ptr(), dir, target.as_ptr(), 0) }
+        };
+        if status != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(())
+    })();
+    // SAFETY: unlink only the staging basename in the same directory.
+    if (replace.is_none() || result.is_err()) && unsafe { libc::unlinkat(dir, temp.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    result?;
+    parent.sync_all()?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2105,7 +2302,20 @@ pub(crate) async fn local_prompt_source(state: &AppState, root: PathBuf, id: &st
 }
 
 #[cfg(unix)]
-fn local_workflow_sources(root: &FsPath, excluded: &[PathBuf]) -> anyhow::Result<WorkflowCatalog> {
+fn local_origin(workspace: &fs::Metadata, config: &fs::Metadata, parent: &fs::Metadata, file: &fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let origin = format!("{:?}:{:?}", [workspace.dev(), workspace.ino(), config.dev(), config.ino(), parent.dev(), parent.ino()], local_file_stamp(file));
+    format!("{:x}", Sha256::digest(origin.as_bytes()))
+}
+
+#[cfg(unix)]
+fn local_file_stamp(m: &fs::Metadata) -> [u64; 6] {
+    use std::os::unix::fs::MetadataExt;
+    [m.dev(), m.ino(), m.ctime() as u64, m.ctime_nsec() as u64, m.mtime() as u64, m.mtime_nsec() as u64]
+}
+
+#[cfg(unix)]
+fn local_workflow_sources(root: &FsPath, excluded: &[PathBuf], draft: Option<&(String, Vec<u8>)>) -> anyhow::Result<WorkflowCatalog> {
     use std::{io::Read, os::unix::fs::MetadataExt};
     const MAX_SOURCES: usize = 256;
     const MAX_SOURCE_BYTES: u64 = 128 * 1024;
@@ -2114,8 +2324,18 @@ fn local_workflow_sources(root: &FsPath, excluded: &[PathBuf]) -> anyhow::Result
     // Only direct files in fixed project directories. No arbitrary config search
     // roots, ancestor traversal, symlinks, hard links, special files or cross-device reads.
     let workspace = open_shell_path(root, true)?.metadata()?;
-    let mut count = 0;
-    let mut bytes = 0;
+    let mut count = usize::from(draft.is_some());
+    let mut bytes = draft.map_or(0, |(_, bytes)| bytes.len());
+    if let Some((id, data)) = draft {
+        let directory = root.join(".neoism/workflows");
+        if excluded.iter().any(|path| directory.starts_with(path) || path.starts_with(&directory)) {
+            bail!("installation workflow directory");
+        }
+        let source = parse_source_text(&directory.join(format!("{id}.md")), std::str::from_utf8(data)?)?;
+        if source.definition.id != *id || source.definition.active || bytes as u64 > MAX_SOURCE_BYTES {
+            bail!("invalid paused source");
+        }
+    }
     let mut duplicates = std::collections::HashSet::new();
     for config in [".neoism", ".agent"] {
         for name in ["workflow", "workflows"] {
@@ -2141,17 +2361,16 @@ fn local_workflow_sources(root: &FsPath, excluded: &[PathBuf]) -> anyhow::Result
                 match parse_source_text(&path, &raw) {
                     Ok(mut source) => {
                         let final_md = file.metadata()?;
-                        let stamp = |m: &fs::Metadata| [m.dev(), m.ino(), m.ctime() as u64, m.ctime_nsec() as u64, m.mtime() as u64, m.mtime_nsec() as u64];
-                        if stamp(&md) != stamp(&final_md) || final_md.nlink() != 1 { continue; }
+                        if local_file_stamp(&md) != local_file_stamp(&final_md) || final_md.nlink() != 1 { continue; }
                         let current = open_shell_path(&path, false).and_then(|file| file.metadata());
-                        if !current.is_ok_and(|current| current.nlink() == 1 && stamp(&current) == stamp(&final_md)) { continue; }
+                        if !current.is_ok_and(|current| current.nlink() == 1 && local_file_stamp(&current) == local_file_stamp(&final_md)) { continue; }
                         let parent = dir.metadata()?;
                         let current_parent = open_shell_path(&directory, true).and_then(|dir| dir.metadata());
                         if !current_parent.is_ok_and(|current| (current.dev(), current.ino()) == (parent.dev(), parent.ino())) { continue; }
                         let config_dir = open_shell_path(&root.join(config), true)?.metadata()?;
-                        let origin = format!("{:?}:{:?}", [workspace.dev(), workspace.ino(), config_dir.dev(), config_dir.ino(), parent.dev(), parent.ino()], stamp(&final_md));
-                        source.local_origin = Some(format!("{:x}", Sha256::digest(origin.as_bytes())));
+                        source.local_origin = Some(local_origin(&workspace, &config_dir, &parent, &final_md));
                         let id = source.definition.id.clone();
+                        if draft.is_some_and(|(pending, _)| pending == &id) { bail!("duplicate workflow ID"); }
                         if duplicates.contains(&id) || catalog.workflows.insert(id.clone(), source).is_some() {
                             duplicates.insert(id.clone());
                             catalog.workflows.remove(&id);
@@ -3163,6 +3382,29 @@ async fn conversation_target(
     {
         return Err(ApiError::forbidden("Conversation targets require a local workspace workflow"));
     }
+    local_conversation_session(state, root, id).await
+}
+
+#[cfg(unix)]
+pub(crate) async fn check_local_target(state: &AppState, root: &FsPath, definition: &WorkflowDefinition) -> Result<(), ApiError> {
+    if let Some(target) = definition.conversation.as_ref().filter(|c| c.is_existing()) {
+        if !rune_schedule_eligible(definition) {
+            return Err(ApiError::bad_request("Existing chats require an eligible workspace-root prompt schedule"));
+        }
+        let id = target.session_id.as_deref().ok_or_else(|| ApiError::bad_request("Missing conversation.sessionId"))?;
+        require_builtin_chat(local_conversation_session(state, root, id).await?)?;
+    }
+    Ok(())
+}
+
+fn require_builtin_chat(session: SessionInfo) -> Result<SessionInfo, ApiError> {
+    if session.extra.contains_key("externalAgent") {
+        return Err(ApiError::bad_request("Workflow wakes require a built-in Neoism chat"));
+    }
+    Ok(session)
+}
+
+async fn local_conversation_session(state: &AppState, root: &FsPath, id: &str) -> Result<SessionInfo, ApiError> {
     let session = state.inner.store.get_session(id).await?
         .filter(|session| crate::caller::session_tenant(session) == "local"
             && session.parent_id.is_none() && session.time.archived.is_none())
@@ -3266,15 +3508,11 @@ async fn execute_run_inner(
     extra.insert("workflowScheduledAt".to_string(), json!(run.scheduled_at));
     extra.insert("workflowTrigger".to_string(), json!(run.trigger));
     let wake = projection.definition.conversation.as_ref()
-        .filter(|conversation| conversation.mode == WorkflowConversationMode::Existing);
+        .filter(|conversation| conversation.is_existing());
     let target = if let Some(conversation) = wake {
         let id = conversation.session_id.as_deref()
             .ok_or_else(|| ApiError::bad_request("Missing conversation.sessionId"))?;
-        let session = conversation_target(state, projection, id).await?;
-        if session.extra.contains_key("externalAgent") {
-            return Err(ApiError::bad_request("Workflow wakes require a built-in Neoism chat"));
-        }
-        Some(session)
+        Some(require_builtin_chat(conversation_target(state, projection, id).await?)?)
     } else {
         None
     };
@@ -3999,6 +4237,95 @@ mod tests {
         assert_eq!(source.definition.id, "daily-review");
         assert_eq!(source.definition.prompt, "Review the workspace.");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_workflow_existing_chat_manual_scheduled_and_isolation() {
+        use axum::{body::Body, http::StatusCode};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("workspace");
+        let inbox = root.join("inbox");
+        fs::create_dir_all(&inbox).unwrap();
+        let state = AppState::open_database(base.join("state.db")).await.unwrap();
+        let create = |dir: &str| CreateSessionRequest {
+            parent_id: None, title: Some(dir.into()), agent: None,
+            model: Some(ModelRef { provider_id: "neoism".into(), id: "stub".into(), connection_id: None, variant: None }),
+            permission: None, workspace_id: None, external_provider: None, external_options: None,
+        };
+        let chat = crate::session_routes::create_session_in_directory(&state, inbox.to_str().unwrap(), create("Inbox"), BTreeMap::new()).await.unwrap();
+        let outside = crate::session_routes::create_session_in_directory(&state, base.to_str().unwrap(), create("Other"), BTreeMap::new()).await.unwrap();
+        let post = |body: Value| crate::local_prompt_workflow::handle(&state, root.clone(), Body::from(body.to_string()));
+        let target = json!({"sessionId":chat.id});
+        let mut def = json!({"id":"report","name":"Report","prompt":"Report changes","schedule":{"frequency":"daily"}});
+        for (value, status) in [
+            (Value::Null, StatusCode::BAD_REQUEST),
+            (json!({"sessionId":chat.id,"mode":"existing"}), StatusCode::BAD_REQUEST),
+            (json!({"sessionId":outside.id}), StatusCode::NOT_FOUND),
+            (target.clone(), StatusCode::OK),
+        ] {
+            def["conversation"] = value;
+            assert_eq!(post(json!({"operation":"draft","definition":def})).await.status(), status);
+        }
+        let command = |source: &WorkflowSource, op: &str| json!({"operation":op,"id":"report","source":source.source_path,
+            "revision":format!("sha256:{}",source.source_hash),"origin":source.local_origin});
+        for change in [None, Some(Value::Null), Some(target.clone())] {
+            let source = local_prompt_source(&state, root.clone(), "report").await.unwrap();
+            let mut edit = command(&source, "update");
+            edit["definition"] = def.clone();
+            if let Some(value) = &change {
+                edit["definition"]["conversation"] = value.clone();
+            } else {
+                edit["definition"].as_object_mut().unwrap().remove("conversation");
+            }
+            assert_eq!(post(edit).await.status(), StatusCode::OK);
+            let catalog = local_workspace_catalog(&state, root.clone()).await.unwrap();
+            assert_eq!(catalog["workflows"][0]["definition"]["conversation"], change.unwrap_or_else(|| target.clone()));
+        }
+        let source = local_prompt_source(&state, root.clone(), "report").await.unwrap();
+        assert_eq!(post(command(&source, "activate")).await.status(), StatusCode::OK);
+        let id = activation_id(root.to_str().unwrap(), "report");
+        let projection = state.inner.store.get_workflow(&id).await.unwrap().unwrap();
+        let (epoch, _) = state.inner.store.rune_prompt_pin(&id).await.unwrap().unwrap();
+        let mut invalid = command(&source, "update");
+        invalid["definition"] = def;
+        invalid["definition"]["conversation"] = json!({"sessionId":outside.id});
+        assert_eq!(post(invalid).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(post(command(&source, "run")).await.status(), StatusCode::OK);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let runs = state.inner.store.list_workflow_runs(&id, 1).await.unwrap();
+                if runs[0].finished_at.is_some() {
+                    assert_eq!(runs[0].status, "completed", "{:?}", runs[0].error);
+                    assert_eq!(runs[0].session_id.as_deref(), Some(chat.id.as_str()));
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        let before = state.inner.store.list_context_messages(chat.id.as_str()).await.unwrap().len();
+        assert!(before >= 2);
+        for moved in [false, true] {
+            let run = new_run(&projection, now_millis(), RUNE_SCHEDULED_PROMPT);
+            assert!(state.inner.store.claim_scheduled_rune_prompt(&run, &projection.definition.concurrency, epoch).await.unwrap());
+            if moved {
+                fs::rename(&inbox, base.join("moved")).unwrap();
+                std::os::unix::fs::symlink(&base, &inbox).unwrap();
+            }
+            execute_prompt_run(state.clone(), projection.clone(), run.clone(), Some(epoch)).await;
+            let result = state.inner.store.get_workflow_run(&run.id).await.unwrap().unwrap();
+            if moved {
+                assert_eq!(result.status, "failed");
+                assert!(result.session_id.is_none());
+            } else {
+                assert_eq!(result.status, "completed", "{:?}", result.error);
+                assert_eq!(result.session_id.as_deref(), Some(chat.id.as_str()));
+                assert!(state.inner.store.list_context_messages(chat.id.as_str()).await.unwrap().len() >= before + 2);
+            }
+        }
+        assert_eq!(post(command(&source, "run")).await.status(), StatusCode::NOT_FOUND);
+        assert!(state.inner.store.list_context_messages(outside.id.as_str()).await.unwrap().is_empty());
     }
 
     #[tokio::test]

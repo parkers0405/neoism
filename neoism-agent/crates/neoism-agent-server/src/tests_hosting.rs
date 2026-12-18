@@ -2,6 +2,217 @@ use super::*;
 
 #[cfg(unix)]
 #[tokio::test]
+async fn local_workflow_draft_is_scoped_paused_and_create_only() {
+    use neoism_agent_service_api::daemon_credential::{issue, DaemonCredentialClaims, LOCAL_PROMPT_WORKFLOW_PATH, LOCAL_WORKFLOW_CATALOG_PATH};
+    use std::{fs, os::unix::fs::symlink};
+    let _guard = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let outside = root.join("outside");
+    fs::create_dir(&workspace).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let previous = std::env::var_os("NEOISM_DAEMON_TOKEN");
+    std::env::set_var("NEOISM_DAEMON_TOKEN", "draft-test-key");
+    let state = AppState::open_database(root.join("agent.db")).await.unwrap();
+    match previous {
+        Some(value) => std::env::set_var("NEOISM_DAEMON_TOKEN", value),
+        None => std::env::remove_var("NEOISM_DAEMON_TOKEN"),
+    }
+    let router = app(state.clone());
+    let now = (now_millis() / 1000) as i64;
+    let path = workspace.to_str().unwrap();
+    let sign = |claims| issue(&claims, b"draft-test-key").unwrap();
+    let manage = sign(DaemonCredentialClaims::local_prompt_workflow("workspace", path.into(), now, 60).unwrap());
+    let read = sign(DaemonCredentialClaims::local_workflow_catalog("workspace", path.into(), now, 60).unwrap());
+    let send = |token: &str, body: Option<Value>| {
+        let mut req = match body {
+            Some(body) => request(Method::POST, LOCAL_PROMPT_WORKFLOW_PATH, Some(body)),
+            None => request(Method::GET, LOCAL_WORKFLOW_CATALOG_PATH, None),
+        };
+        for (key, value) in [("authorization", format!("Bearer {token}")), ("x-neoism-directory", path.into()), ("x-neoism-workspace-id", "workspace".into())] {
+            req.headers_mut().insert(key, value.parse().unwrap());
+        }
+        router.clone().oneshot(req)
+    };
+    let prompt = json!({"operation":"draft", "definition":{
+        "id":"review", "name":"Review", "prompt":"Review changes", "schedule":{"frequency":"daily", "time":"09:00"}
+    }});
+    let post = |body: Value| send(&manage, Some(body));
+    assert_eq!(send(&read, Some(prompt.clone())).await.unwrap().status(), StatusCode::FORBIDDEN);
+    for (key, value) in [
+        ("active", json!(true)), ("id", json!("../escape")), ("directory", json!(outside)),
+        ("permissions", json!({"bash":"allow"})), ("prompt", json!("")),
+        ("schedule", json!({"frequency":"event","time":"09:00"})), ("approval", json!(true)),
+    ] {
+        let mut invalid = prompt.clone();
+        invalid["definition"][key] = value;
+        assert_eq!(post(invalid).await.unwrap().status(), StatusCode::BAD_REQUEST, "{key}");
+    }
+    let mut extra = prompt.clone();
+    extra["source"] = json!(outside);
+    assert_eq!(post(extra).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let config = workspace.join(".neoism");
+    let sources = config.join("workflows");
+    symlink(&outside, &config).unwrap();
+    assert_eq!(post(prompt.clone()).await.unwrap().status(), StatusCode::CONFLICT);
+    assert!(!outside.join("workflows").exists());
+    fs::remove_file(&config).unwrap();
+    fs::create_dir(&config).unwrap();
+    symlink(&outside, &sources).unwrap();
+    assert_eq!(post(prompt.clone()).await.unwrap().status(), StatusCode::CONFLICT);
+    assert!(!outside.join("review.md").exists());
+    fs::remove_file(&sources).unwrap();
+    fs::remove_dir(&config).unwrap();
+
+    let mut event = prompt.clone();
+    event["definition"]["id"] = json!("notice");
+    event["definition"]["schedule"] = json!({"frequency":"event"});
+    let direct = |id: &str, action: Value| {
+        let mut body = prompt.clone();
+        body["definition"]["id"] = json!(id);
+        body["definition"]["prompt"] = json!("");
+        body["definition"]["action"] = action;
+        body
+    };
+    let shell = direct("shell", json!({"kind":"shell","command":"pwd"}));
+    let code = direct("code", json!({"kind":"compose","code":"return 1;","toolIds":["docs"]}));
+    let mut invalid = shell.clone();
+    invalid["definition"]["schedule"] = json!({"frequency":"event"});
+    assert_eq!(post(invalid).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    for mut body in [event.clone(), shell.clone(), code.clone()] {
+        body["definition"]["conversation"] = json!({"sessionId":"ses_test"});
+        assert_eq!(post(body).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+    for body in [prompt.clone(), event, shell, code] {
+        let response = post(body.clone()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{body}");
+        let result: Value = response_json(response).await;
+        assert_eq!(result, json!({"id":body["definition"]["id"]}));
+    }
+    let catalog: Value = response_json(send(&read, None).await.unwrap()).await;
+    let workflows = catalog["workflows"].as_array().unwrap();
+    // Direct actions remain invisible to the prompt-only read credential.
+    assert_eq!(workflows.len(), 2);
+    assert_eq!(catalog["diagnostics"], json!([]));
+    for id in ["shell", "code"] {
+        let path = sources.join(format!("{id}.md"));
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("active: false"));
+        let mut update = json!({"operation":"update", "id":id, "source":path, "revision":"sha256:test", "origin":null, "definition":prompt["definition"]});
+        update["definition"]["id"] = json!(id);
+        assert_eq!(post(update).await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(fs::read_to_string(path).unwrap(), raw);
+    }
+    for entry in workflows {
+        assert_eq!(entry["definition"]["active"], false);
+        assert_eq!(entry["active"], false);
+    }
+    assert!(state.inner.store.list_workflows().await.unwrap().is_empty());
+    assert!(crate::workflow::local_prompt_source(&state, workspace.clone(), "shell").await.is_err());
+    let file = sources.join("review.md");
+    let original = fs::read(&file).unwrap();
+    let mut changed = prompt.clone();
+    changed["definition"]["prompt"] = json!("replace");
+    assert_eq!(post(changed.clone()).await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(fs::read(&file).unwrap(), original);
+    let other = workspace.join(".agent/workflow");
+    fs::create_dir_all(&other).unwrap();
+    fs::rename(&file, other.join("different.md")).unwrap();
+    assert_eq!(post(changed.clone()).await.unwrap().status(), StatusCode::CONFLICT);
+    fs::remove_file(other.join("different.md")).unwrap();
+    symlink(outside.join("missing"), &file).unwrap();
+    assert_eq!(post(changed).await.unwrap().status(), StatusCode::CONFLICT);
+    assert!(file.is_symlink() && !outside.join("missing").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_workflow_update_preserves_identity_and_fences_activation() {
+    use neoism_agent_service_api::daemon_credential::{issue, DaemonCredentialClaims, LOCAL_PROMPT_WORKFLOW_PATH};
+    use std::{fs, os::unix::fs::{symlink, MetadataExt, PermissionsExt}};
+    let _guard = env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let sources = workspace.join(".agent/workflow");
+    fs::create_dir_all(&sources).unwrap();
+    let file = sources.join("different.md");
+    let raw = "---\nid: review\nname: Review\nagent: reviewer\npermissions:\n  bash: deny\nschedule:\n  frequency: daily\n  time: '09:00'\n---\nReview changes\n";
+    fs::write(&file, raw).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    let original = file.metadata().unwrap();
+    let previous = std::env::var_os("NEOISM_DAEMON_TOKEN");
+    std::env::set_var("NEOISM_DAEMON_TOKEN", "update-test-key");
+    let state = AppState::open_database(root.join("agent.db")).await.unwrap();
+    match previous {
+        Some(value) => std::env::set_var("NEOISM_DAEMON_TOKEN", value),
+        None => std::env::remove_var("NEOISM_DAEMON_TOKEN"),
+    }
+    let router = app(state.clone());
+    let path = workspace.to_str().unwrap();
+    let claims = DaemonCredentialClaims::local_prompt_workflow("workspace", path.into(), (now_millis() / 1000) as i64, 60).unwrap();
+    let token = issue(&claims, b"update-test-key").unwrap();
+    let post = |body: Value| {
+        let mut req = request(Method::POST, LOCAL_PROMPT_WORKFLOW_PATH, Some(body));
+        for (key, value) in [("authorization", format!("Bearer {token}")), ("x-neoism-directory", path.into()), ("x-neoism-workspace-id", "workspace".into())] {
+            req.headers_mut().insert(key, value.parse().unwrap());
+        }
+        router.clone().oneshot(req)
+    };
+    let source = crate::workflow::local_prompt_source(&state, workspace.clone(), "review").await.unwrap();
+    let mut update = json!({"operation":"activate","id":"review","source":file,"revision":format!("sha256:{}",source.source_hash),"origin":source.local_origin});
+    assert_eq!(post(update.clone()).await.unwrap().status(), StatusCode::OK);
+    let id = crate::workflow::activation_id(path, "review");
+    let epoch = state.inner.store.rune_prompt_pin(&id).await.unwrap().unwrap().0;
+    update["operation"] = json!("update");
+    update["definition"] = json!({"id":"review","name":"Edited","prompt":"New prompt","schedule":{"frequency":"daily","time":"10:00"}});
+    for (key, value) in [("source", json!(root.join("other.md"))), ("revision", json!("sha256:bad")), ("origin", Value::Null), ("origin", json!("other"))] {
+        let mut bad = update.clone();
+        bad[key] = value;
+        assert_eq!(post(bad).await.unwrap().status(), StatusCode::CONFLICT);
+    }
+    for (key, value) in [("id", json!("other")), ("prompt", json!("")), ("agent", json!("other")), ("active", json!(false)), ("action", json!({"kind":"shell","command":"pwd"}))] {
+        let mut bad = update.clone();
+        bad["definition"][key] = value;
+        assert_eq!(post(bad).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+    assert!(state.inner.store.get_workflow(&id).await.unwrap().unwrap().active);
+    assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+    let result: Value = response_json(post(update.clone()).await.unwrap()).await;
+    assert_eq!(result, json!({"id":"review"}));
+    assert_ne!(file.metadata().unwrap().ino(), original.ino());
+    assert_eq!(file.metadata().unwrap().mode(), original.mode());
+    let saved = crate::workflow::local_prompt_source(&state, workspace.clone(), "review").await.unwrap();
+    assert_eq!(saved.source_path, source.source_path);
+    let def = json!(saved.definition);
+    assert_eq!(def["agent"], "reviewer");
+    assert_eq!(def["permissions"]["bash"], "deny");
+    assert_eq!(def["name"], "Edited");
+    assert_eq!(def["prompt"], "New prompt");
+    assert_eq!(def["schedule"]["time"], "10:00");
+    assert_eq!(def["active"], false);
+    let prior = state.inner.store.get_workflow(&id).await.unwrap().unwrap();
+    assert!(!prior.active && prior.last_scheduled_at.is_none());
+    assert_eq!(prior.source_hash, saved.source_hash);
+    assert!(state.inner.store.rune_prompt_pin(&id).await.unwrap().unwrap().0 > epoch);
+    assert_eq!(post(update.clone()).await.unwrap().status(), StatusCode::CONFLICT);
+    update["revision"] = json!(format!("sha256:{}",saved.source_hash));
+    update["origin"] = json!(saved.local_origin);
+    let outside = root.join("outside.md");
+    fs::rename(&file, &outside).unwrap();
+    let contents = fs::read(&outside).unwrap();
+    fs::write(&file, &contents).unwrap();
+    assert_eq!(post(update.clone()).await.unwrap().status(), StatusCode::CONFLICT);
+    fs::remove_file(&file).unwrap();
+    symlink(&outside, &file).unwrap();
+    assert_eq!(post(update).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert!(file.is_symlink());
+    assert_eq!(fs::read(outside).unwrap(), contents);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn local_workflow_catalog_is_exact_signed_and_read_only() {
     use neoism_agent_service_api::daemon_credential::{issue, DaemonCredentialClaims, LOCAL_WORKFLOW_CATALOG_PATH as PATH};
     let _guard = env_lock();

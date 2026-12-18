@@ -13,7 +13,7 @@ pub(crate) async fn http_get_json(
             break;
         }
         let response = inner
-            .authorize_agent_request(inner.agent_http.get(&url).timeout(remaining))
+            .authorize_agent_path(path, inner.agent_http.get(&url).timeout(remaining))
             .send()
             .await;
         let transient = match &response {
@@ -119,7 +119,7 @@ pub(crate) async fn http_post_json(
     wait_for_local_agent_server(inner).await?;
     let url = format!("{}{}", inner.agent_server, path);
     let resp = inner
-        .authorize_agent_request(
+        .authorize_agent_path(path,
             inner
                 .agent_http
                 .post(&url)
@@ -153,7 +153,7 @@ pub(crate) async fn http_patch_json(
     wait_for_local_agent_server(inner).await?;
     let url = format!("{}{}", inner.agent_server, path);
     let resp = inner
-        .authorize_agent_request(
+        .authorize_agent_path(path,
             inner
                 .agent_http
                 .patch(&url)
@@ -189,7 +189,7 @@ pub(crate) async fn http_put_json(
     wait_for_local_agent_server(inner).await?;
     let url = format!("{}{}", inner.agent_server, path);
     let resp = inner
-        .authorize_agent_request(
+        .authorize_agent_path(path,
             inner
                 .agent_http
                 .put(&url)
@@ -219,7 +219,7 @@ pub(crate) async fn http_delete(inner: &AgentInner, path: &str) -> Result<(), St
     wait_for_local_agent_server(inner).await?;
     let url = format!("{}{}", inner.agent_server, path);
     let resp = inner
-        .authorize_agent_request(
+        .authorize_agent_path(path,
             inner
                 .agent_http
                 .delete(&url)

@@ -38,7 +38,7 @@ pub struct Scroller {
     vel: f32,
     /// Trackpad: direct movement not yet applied and continuously decaying velocity.
     pending: f32,
-    /// Native transcript momentum reported by the OS but not yet placed.
+    /// Native momentum reported by the OS but not yet placed.
     release: f32,
     coast: f32,
     clock: Option<f64>,
@@ -191,8 +191,7 @@ impl Scrollers {
         let mut remapped = *e;
         remapped.dx = 0.0;
         remapped.dy = delta;
-        self.wheel(key, &remapped, notch_px, source);
-        tx.wake_after(std::time::Duration::ZERO);
+        take(self, key, &remapped, notch_px, source, tx);
     }
 
     /// This frame's steps of owned views.
@@ -255,7 +254,7 @@ pub fn handle(app_scrollers: &mut Scrollers, key: &str, e: &WheelEvent, notch_px
 /// `handle` for a view whose handler changed state the view reads (it re-runs).
 pub fn take(app_scrollers: &mut Scrollers, key: &str, e: &WheelEvent, notch_px: f32, source: Source, tx: &mut Tx) -> bool {
     #[cfg(target_os = "macos")]
-    if key.starts_with("conversation:") {
+    if key.starts_with("conversation:") || app_scrollers.across.contains(key) {
         if !e.momentum && (e.phase == rune::GesturePhase::Began || e.dy != 0.0) {
             if let Some(s) = app_scrollers.views.get_mut(key) { s.release = 0.0; }
         } else if e.precise && e.momentum && e.dy != 0.0 && e.dx.abs() <= e.dy.abs() {
@@ -279,6 +278,27 @@ mod tests {
     use super::*;
 
     fn source(offset: f32) -> Source { Rc::new(move || (offset, 10_000.0)) }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn table_momentum_matches_transcript_frame_for_frame() {
+        let mut views = Scrollers::default();
+        let mut tx = Tx::default();
+        views.own("table");
+        views.own("conversation:test");
+        let mut event = WheelEvent::new(-10.0, 0.0).precise(true);
+        event.momentum = true;
+        views.sideways("table", &event, event.dx, 60.0, source(500.0), &mut tx);
+        event.dy = event.dx;
+        event.dx = 0.0;
+        take(&mut views, "conversation:test", &event, 60.0, source(500.0), &mut tx);
+        for frame in 0..5 {
+            views.step(frame as f64 / 120.0, &mut tx);
+            let moves = views.take_moves();
+            assert_eq!(moves.len(), 2);
+            assert_eq!(moves[0].to, moves[1].to);
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

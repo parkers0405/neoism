@@ -267,6 +267,7 @@ impl App {
                 .unwrap_or_else(|| root.clone())
         };
         self.cwd = root;
+        if self.skills_page().is_some() { self.load_skills_page(); }
         self.reset_git_panel();
         self.tree = Default::default();
         self.notes = Default::default();
@@ -593,6 +594,7 @@ impl App {
             return;
         }
         self.workflows = None;
+        if self.skills_page().is_some() { self.close_prompt_picker(); }
         let old = self.workspace_active;
         self.workspaces[old].title = self.workspace_name.clone();
         let mut incoming = self.workspaces[index]
@@ -749,8 +751,7 @@ impl App {
             if let Some(DirectoryChange::Starting { path, project_filter }) = self.pending_cd.take_if(|pending| matches!(pending, DirectoryChange::Starting { .. })) {
                 self.change_directory_inner(&path, project_filter);
             }
-            self.agent_connected();
-            if std::mem::take(&mut self.agent_resync_due) { self.agent_resync(true); }
+            self.workspace_chat_ready();
             if !cfg!(target_os = "ios") && !self.paired_chat_device() {
                 self.terminals_connected();
                 self.watch_git();

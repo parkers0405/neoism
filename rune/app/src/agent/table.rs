@@ -194,6 +194,8 @@ pub fn view(app: &App, rows: &[Vec<String>], width: f32, style: &MarkdownStyle, 
         .on_wheel(move |a: &mut App, e: WheelEvent, tx: &mut Tx| {
             // The wheel is turning over this table: its bar shows, whatever hover says.
             a.table_active = Some((wheel_key.clone(), std::time::Instant::now()));
+            // Stop the previous glide even before there's enough motion to pick an axis.
+            if e.precise && !e.momentum && e.phase == rune::GesturePhase::Began { a.scrollers.stop(&wheel_key); }
             let Some((sideways, e)) = a.table_gesture.wheel(&wheel_key, e, std::time::Instant::now()) else {
                 tx.live_only();
                 return true;

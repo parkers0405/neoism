@@ -159,7 +159,7 @@ mod tests {
         let mut rt = Runtime::new(app, |a, _| {
             let source = a.active_buffer().unwrap().doc.text_for_disk();
             let (source, diagrams) = prepare(a, &source, "test", 600.0);
-            let code = crate::agent::timeline::code_frame(a);
+            let code = crate::agent::timeline::code_frame(a, "mermaid".into());
             col().w_full().h_full().scroll(rune::ScrollSpec { stick_bottom: false }).child(Markdown::new(source.into_owned())
                 .code_frame(move |body, frame| diagrams.get(&frame.index).cloned().unwrap_or_else(|| code(body, frame)))
                 .render(&crate::agent::timeline::markdown_style(a)))

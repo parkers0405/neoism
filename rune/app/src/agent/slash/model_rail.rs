@@ -15,13 +15,24 @@ pub(super) fn chat_anchor(app: &App, [x, y, w, h]: [f32; 4], safe_left: f32, saf
 }
 
 pub(super) fn view(app: &App, connecting: bool, height: f32) -> El {
+    sections(app, connecting, height, None)
+}
+
+pub(super) fn tabs(app: &App, connecting: bool, width: f32) -> El {
+    sections(app, connecting, 44.0 * app.ty.scale(), Some(width))
+}
+
+fn sections(app: &App, connecting: bool, height: f32, horizontal: Option<f32>) -> El {
     let (p, s) = (app.pal, app.ty.scale());
     let top = (8.0 * s).min(height * 0.1);
     let slot = ((height - 2.0 * top) / 2.0).min(32.0 * s);
-    let mut tabs = rune::col().key("model-section-rail").w(width(s)).pt(top).px(5.0 * s);
+    let mut tabs = if let Some(w) = horizontal {
+        rune::row().w(w).h(height).center_y().px(8.0 * s)
+    } else { rune::col().w(width(s)).pt(top).px(5.0 * s) }.key("model-section-rail");
     for (connect, label, key) in [(false, "Models", "model-section:model"), (true, "Connect", "model-section:connect")] {
         let selected = connecting == connect;
-        tabs = tabs.child(rune::row().key(key).w_full().h(slot).center().radius(6.0 * s)
+        let button = if let Some(w) = horizontal { rune::row().w((w - 16.0*s) / 2.0).h(34.0*s) } else { rune::row().w_full().h(slot) };
+        tabs = tabs.child(button.key(key).center().radius(6.0 * s)
             .role("button").label(label).checked(selected).cursor(rune::Cursor::Pointer)
             .fill(rgb(p.fg).alpha(if selected { 0.09 } else { 0.0 })).hover(rgb(p.fg).alpha(0.07))
             .on_press(move |a: &mut App| {
@@ -35,7 +46,7 @@ pub(super) fn view(app: &App, connecting: bool, height: f32) -> El {
                     a.composer.card_modal = modal;
                 }
             })
-            .child(text(label).font(sans(11.0 * s, if selected { 600.0 } else { 500.0 })).color(rgb(if selected { p.fg } else { p.dim }))));
+            .child(text(label).font(sans(if horizontal.is_some() { 13.0*s } else { 11.0*s }, if selected { 600.0 } else { 500.0 })).color(rgb(if selected { p.fg } else { p.dim }))));
     }
     tabs
 }

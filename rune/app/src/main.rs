@@ -31,7 +31,6 @@ mod link_dispatch;
 mod mobile_photo;
 mod device_pair;
 mod mobile_qr;
-#[cfg(target_os = "ios")]
 mod mobile_dictation;
 #[cfg(target_os = "macos")]
 mod open_documents;
@@ -184,6 +183,8 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if let Some(wait) = mcp_wait { wake!("mcp-oauth", wait); }
     let changed = changed | app.poll_workflows();
     let changed = changed | app.poll_neo();
+    let changed = changed | app.poll_skill_attachments();
+    let changed = changed | app.poll_personal_skill();
     let (reconnect_wait, reconnect_changed) = app.connection.reconnect_notice(std::time::Instant::now());
     if let Some(wait) = reconnect_wait { wake!("reconnect-notice", wait); }
     let changed = changed | reconnect_changed;
@@ -192,7 +193,7 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let changed = changed | (app.chat_first && crate::shells::chat_first::poll_pairing(app)) | app.poll_background_import();
     let changed = changed | crate::ui::phone_share::poll(app, tx);
     #[cfg(target_os = "ios")]
-    let changed = changed | crate::mobile_dictation::poll(app);
+    let changed = changed | crate::mobile_dictation::poll(app, tx);
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     let changed = changed | mobile_qr::poll(app);
     #[cfg(target_os = "ios")]

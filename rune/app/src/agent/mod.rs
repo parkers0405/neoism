@@ -19,7 +19,7 @@ mod header;
 mod history;
 mod projects;
 mod project_add;
-mod prose;
+pub(crate) mod prose;
 mod resync;
 mod catalog;
 pub(crate) mod neo;
@@ -190,6 +190,8 @@ pub struct Session {
     retry_warning: Option<std::rc::Rc<str>>,
     pub compacting: bool,
     pub selection: Option<slash::Selection>,
+    /// A local Neo effort choice includes the empty Off/None slider stop.
+    pub neo_effort_chosen: bool,
     /// First message of a turn that streamed while open here; its tool and thinking rows stay
     /// visible. Reloaded history shows finished turns as prompt, answer and footer only.
     pub live_from: Option<usize>,
@@ -203,6 +205,10 @@ pub struct Session {
 }
 
 impl Session {
+    fn inherits_neo_effort(&self) -> bool {
+        !self.neo_effort_chosen && self.selection.as_ref().is_none_or(|s| s.thinking.is_empty())
+    }
+
     /// GPUiX `session-todos.ts` semantics: do not revive work after a clear.
     pub fn session_todos(&self) -> &[TodoItem] {
         if let Some(todos) = &self.todos { return todos; }
@@ -463,16 +469,32 @@ impl App {
 
     /// "Fork" under an answer: a new conversation holding this one up to that answer.
     pub fn fork_at(&mut self, session_id: &str, message_id: &str) {
+        use crate::ui::modal::{Action, Button, Modal};
+        if self.fork_pending.is_some() || self.modal.is_some() { return; }
+        self.fork_confirmation = Some((session_id.to_owned(), message_id.to_owned()));
+        self.modal = Some(Modal {
+            title: "Fork this chat?".into(),
+            body: "Open a new chat with a copy of the history through this message. The original stays unchanged. No agent will start.".into(),
+            buttons: vec![
+                Button { label: "Cancel".into(), key: "Esc".into(), action: Action::Close },
+                Button { label: "Create fork".into(), key: String::new(), action: Action::ConfirmFork },
+            ],
+            selected: 0,
+        });
+    }
+
+    pub fn confirm_fork(&mut self) {
+        let Some((session_id, message_id)) = self.fork_confirmation.take() else { return; };
         if self.fork_pending.is_some() { return; }
-        self.send_agent(AgentClientMessage::ForkThread { session_id: session_id.to_owned(), message_id: Some(message_id.to_owned()) });
-        self.fork_pending = Some(std::time::Instant::now());
+        self.send_agent(AgentClientMessage::ForkThread { session_id: session_id.clone(), message_id: Some(message_id) });
+        self.fork_pending = Some((session_id, std::time::Instant::now()));
     }
 
     /// A daemon that predates forking never answers the request: say so rather than leave the
     /// button looking dead. Returns how long is left to wait.
     pub fn fork_tick(&mut self) -> Option<std::time::Duration> {
         const WAIT: std::time::Duration = std::time::Duration::from_secs(4);
-        let waited = self.fork_pending?.elapsed();
+        let waited = self.fork_pending.as_ref()?.1.elapsed();
         if waited < WAIT { return Some(WAIT - waited); }
         self.fork_pending = None;
         self.modal = Some(crate::ui::modal::Modal::notice("Fork is not available yet",
@@ -486,6 +508,14 @@ impl App {
             && self.threads.iter().any(|t| !matches!(self.activity_of(t), "idle" | "permission") || self.sessions.get(&t.session_id).is_some_and(|s| s.compacting))
     }
 
+    pub(crate) fn workspace_chat_ready(&mut self) {
+        self.agent_connected();
+        if std::mem::take(&mut self.agent_resync_due) { self.agent_resync(true); }
+        for message in std::mem::take(&mut self.composer.outbox) {
+            self.send_agent(message);
+        }
+    }
+
     pub(crate) fn agent_connected(&mut self) {
         self.refresh_threads();
         if let Some(daemon) = &self.daemon {
@@ -495,6 +525,7 @@ impl App {
     }
 
     pub fn open_conversation(&mut self, session_id: &str) {
+        self.close_automations();
         crate::shells::chat_first::select_chat_from_history(self);
         // Opening a finished conversation reads it.
         self.finished.remove(session_id);
@@ -785,10 +816,23 @@ impl App {
         }
     }
 
+    pub(crate) fn recovering_chat(&self) -> bool {
+        matches!(self.connection, crate::app::Connection::Reconnecting { .. }) || self.agent_resync_due
+    }
+
+    fn send_or_queue_prompt(&mut self, message: AgentClientMessage) {
+        // Only hold new submissions. Replaying a write that might have reached the host risks a second turn.
+        if self.recovering_chat() {
+            self.composer.outbox.push(message);
+        } else {
+            self.send_agent(message);
+        }
+    }
+
     /// The first prompt of a new conversation waits for `ThreadCreated`, then submits.
     pub fn create_thread(&mut self, index: usize, text: String) {
         self.tabs[index].pending_prompt = Some(text);
-        self.send_agent(AgentClientMessage::CreateThread {
+        self.send_or_queue_prompt(AgentClientMessage::CreateThread {
             title: None,
             directory: self.new_chat_directory(),
             agent: Some(self.composer.selection.agent.clone()).filter(|a| !a.is_empty()),
@@ -831,13 +875,22 @@ impl App {
             created_at: 0,
         };
         // Idle sends keep their immediate bubble. Busy prompts wait for consumption.
-        if !session.streaming && session.queued_prompts == 0 {
+        let idle = !session.streaming && session.queued_prompts == 0;
+        if idle {
             session.messages.push(echo.clone());
             session.activity_reveal = Some((message_id.clone(), None));
             if turn_at_top { session.open_turn(&message_id); }
         }
+        // A local send resumes following, even for a steer with no immediate bubble.
+        // The optional turn-at-top mode already owns the scroll for a new turn.
+        if self.chat_first && !(idle && turn_at_top) {
+            self.scrollers.stop(&format!("conversation:{session_id}"));
+            session.forget_rows();
+            session.kept_scroll = None;
+            session.restoring = 1;
+        }
         session.pending_prompts.insert(message_id.clone(), echo);
-        self.send_agent(AgentClientMessage::SubmitPrompt {
+        self.send_or_queue_prompt(AgentClientMessage::SubmitPrompt {
             session_id: session_id.into(),
             message_id,
             text,
@@ -984,10 +1037,12 @@ impl App {
             AgentServerMessage::ChatImage { session_id, source, bytes, preview: true } => self.apply_chat_preview(&session_id, &source, bytes),
             AgentServerMessage::ChatImage { session_id, source, bytes, preview: false } => self.apply_chat_image(&session_id, &source, bytes),
             AgentServerMessage::ChatImageBase64 { .. } => {} // Normalized on the socket thread.
-            AgentServerMessage::ThreadForked { session_id, .. } => {
-                self.fork_pending = None;
+            AgentServerMessage::ThreadForked { session_id, source_session_id } => {
                 self.refresh_threads();
-                self.open_conversation(&session_id);
+                if self.fork_pending.as_ref().is_some_and(|(source, _)| source == &source_session_id) {
+                    self.fork_pending = None;
+                    self.open_conversation(&session_id);
+                }
             }
             AgentServerMessage::SessionProjects { catalog_identity, items, pinned_sessions, .. } => self.apply_session_projects(&catalog_identity, items, pinned_sessions),
             AgentServerMessage::SessionProjectsChanged => if self.conversations_dashboard() { self.refresh_catalog(); },
@@ -1563,6 +1618,22 @@ mod message_lookup_tests {
 
     fn texts(app: &App) -> Vec<(&str, &str)> {
         app.sessions["indexed"].messages.iter().map(|m| (m.id.as_str(), m.text.as_str())).collect()
+    }
+
+    #[test]
+    fn fork_requires_explicit_confirmation() {
+        use crate::ui::modal::Action;
+        let mut app = App::new();
+        app.fork_at("source", "message");
+        assert!(app.fork_pending.is_none());
+        let modal = app.modal.as_ref().unwrap();
+        let default = modal.buttons[modal.selected].action;
+        assert_eq!(default, Action::Close);
+        app.run_modal_action(default);
+        assert!(app.fork_pending.is_none());
+        app.fork_at("other", "message");
+        app.run_modal_action(Action::ConfirmFork);
+        assert_eq!(app.fork_pending.as_ref().unwrap().0, "other");
     }
 
     #[test]

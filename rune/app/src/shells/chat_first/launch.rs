@@ -56,6 +56,32 @@ pub fn run() {
             ("backgrounds", |app| { fixture(app); open_history(app); open_settings(app); app.settings.as_mut().unwrap().category = crate::settings::Category::Backgrounds; }),
             ("composer-menu", |app| { fixture(app); app.mobile_composer_menu = true; }),
             ("chat", fixture),
+            ("wide-code", |app| {
+                fixture(app);
+                app.chat_chrome.chat_width_percent = None;
+                app.chat_chrome.workspace_tabs = false;
+                app.chat_chrome.content_tabs = false;
+                app.chat_chrome.status_bar = false;
+                app.ty.size = 15.0;
+                app.ty.weight = 450.0;
+                app.reload_wallpaper_from(Some(serde_json::json!({})));
+                app.load_fixture("wide-code", "Message delivery", r#"[{"id":"diagram","kind":"Assistant","role":"Assistant","text":"Here's how a message reaches your agent:\n\n```text\n     +------------------+\n     |      iPhone      |\n     +------------------+\n               |\n               v\n     +------------------+\n     |    Connected?    |--- No ---> [ Queue until online ]\n     +------------------+\n               | Yes\n               v\n     +------------------+\n     | Workspace server |\n     +------------------+\n               |\n               v\n     +------------------+\n     |      Agent       |\n     +------------------+\n```"}]"#);
+            }),
+            ("automations", automations),
+            ("skills", super::skills::scene),
+            ("skill-new", |a| { super::skills::scene(a); a.new_skill(); }),
+            ("skill-edit", super::skills::edit_scene),
+            ("automation-detail", |app| { automations(app); crate::workflows::detail_scene(app); }),
+            ("automation-edit", |app| { automations(app); crate::workflows::edit_scene(app); }),
+            ("automation-new", |app| { automations(app); app.draft_automation(); }),
+            ("automation-split", |app| { automations(app); crate::workflows::design_scene(app,0); }),
+            ("automation-dropdown", |app| { automations(app); crate::workflows::design_scene(app,3); }),
+            ("automation-dropdown-phone", |app| { automations(app); super::close_history(app); crate::workflows::design_scene(app,3); }),
+            ("automation-stacked", |app| { automations(app); crate::workflows::design_scene(app,1); }),
+            ("automation-compact", |app| { automations(app); crate::workflows::design_scene(app,2); }),
+            ("dictation-dark", |app| { fixture(app); crate::mobile_dictation::preview(app, "neoism_dark"); }),
+            ("dictation-light", |app| { fixture(app); crate::mobile_dictation::preview(app, "neoism_light"); }),
+            ("chat-fork", |app| { fixture(app); app.fork_at("preview", "question"); }),
             ("chat-context", context_fixture),
             ("chat-context-open", |app| { context_fixture(app); app.toggle_context_panel(); }),
             ("chat-title-hidden", |app| {
@@ -228,6 +254,8 @@ pub fn run() {
                     let session = app.sessions.get_mut("preview-neo").unwrap();
                     session.messages.truncate(7);
                     session.streaming = true;
+                } else if std::env::var_os("NEOISM_PREVIEW_STREAMING").is_some() {
+                    app.sessions.get_mut("preview-neo").unwrap().streaming = true;
                 }
                 app.tabs[app.active].draft.focused = false;
                 if std::env::var_os("NEOISM_PREVIEW_SIDEBAR").is_some() { open_history(app); }
@@ -253,8 +281,16 @@ pub fn run() {
             }),
             ("history-menu", |app| { fixture(app); open_history(app); app.open_chat_context("preview-history-3", [100.0, 280.0]); }),
             ("links", |app| { fixture(app); app.load_fixture("mobile-links", "Website links", r#"[{"id":"links","kind":"Assistant","role":"Assistant","text":"Open [Example](https://example.com) in the in-app browser."}]"#); }),
+            ("short-bubble", |app| { fixture(app); app.load_fixture("short-bubble", "Short bubble", r#"[{"id":"u1","role":"User","kind":"User","text":"hi"}]"#); }),
             ("timeline-pdf", |app| { fixture(app); crate::agent::pdf::scene(app); }),
             ("assistant-gallery", |app| { fixture(app); crate::agent::gallery::scene(app); }),
+            ("neo-gallery", |app| {
+                fixture(app);
+                crate::agent::gallery::scene(app);
+                app.sessions.get_mut("assistant-gallery").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+                app.neo_lights.look.shape = 6;
+                app.neo_lights.look.color = 6;
+            }),
             ("agent-messages", |app| {
                 fixture(app);
                 app.chat_chrome = DesktopChrome::default();
@@ -322,10 +358,13 @@ pub fn run() {
                     ].into_iter().map(|(id, name)| ModelInfo { id: id.into(), name: name.into(), context_limit: None }).collect() }],
                     catalog_status: None, request_id: None,
                 });
-                app.composer.selection.model = "anthropic/claude-sonnet-5".into();
                 app.update_default_model(Some("anthropic/claude-opus-4-6"));
-                app.composer.selection.thinking = "high".into();
-                app.sync_chips();
+                // Exercise Neo's inherited effort instead of preselecting the slider.
+                app.composer.defaults.thinking = "high".into();
+                app.apply_agent(AgentServerMessage::ProviderState {
+                    session_id: "mobile-preview".into(), authoritative: true, provider_id: Some("anthropic".into()),
+                    model: Some("claude-sonnet-5".into()), connection_id: None, agent: Some("neo".into()), thinking: None, context_limit: None,
+                });
                 app.open_selection(crate::agent::slash::Kind::Model);
             }),
             ("systems", |app| { fixture(app); open_history(app); preview_system(app); }),
@@ -434,6 +473,13 @@ fn context_fixture(app: &mut App) {
     }], catalog_status: None, request_id: None });
     app.composer.selection.model = "openai/gpt-6.1-sol".into();
     app.tabs[app.active].draft.focused = false;
+}
+
+fn automations(app: &mut App) {
+    fixture(app);
+    open_history(app);
+    app.chat_chrome.show_automations = true;
+    crate::workflows::scene(app);
 }
 
 pub(super) fn fixture(app: &mut App) {

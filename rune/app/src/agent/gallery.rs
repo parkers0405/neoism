@@ -8,6 +8,34 @@ pub(super) struct Photo {
     pub caption: String,
 }
 
+pub(super) fn separate_photos(source: &str) -> (std::borrow::Cow<'_, str>, Vec<Photo>) {
+    let mut photos = Vec::new();
+    let mut text = String::new();
+    let mut cursor = 0;
+    let mut alt = String::new();
+    let mut image = None;
+    for (event, range) in Parser::new(source).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Image { dest_url, title, .. }) if image.is_none() => {
+                image = Some((range, dest_url, title));
+                alt.clear();
+            }
+            Event::Text(s) | Event::Code(s) if image.is_some() => alt.push_str(&s),
+            Event::End(TagEnd::Image) => {
+                if let Some((span, url, title)) = image.take() {
+                    text.push_str(&source[cursor..span.start]);
+                    cursor = span.end;
+                    photos.push(Photo { source: url.into_string(), caption: if title.is_empty() { std::mem::take(&mut alt) } else { title.into_string() } });
+                }
+            }
+            _ => (),
+        }
+    }
+    if photos.is_empty() { return (source.into(), photos); }
+    text.push_str(&source[cursor..]);
+    (text.into(), photos)
+}
+
 #[derive(Debug)]
 pub(super) enum Part<'a> {
     Text(&'a str),
@@ -111,6 +139,15 @@ pub(crate) fn scene(app: &mut crate::app::App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neo_separates_single_and_inline_photos_but_preserves_examples() {
+        let (text, photos) = separate_photos("![A](a)\n\nSee ![B](b) and `![C](c)`");
+        assert_eq!(text.trim(), "See  and `![C](c)`");
+        assert_eq!(photos.len(), 2);
+        assert_eq!(photos[1].caption, "B");
+        assert!(separate_photos("![A](a)").0.is_empty());
+    }
 
     #[test]
     fn consecutive_images_group_without_swallowing_prose_or_captions() {

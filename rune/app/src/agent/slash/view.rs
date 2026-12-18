@@ -139,7 +139,7 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
         let usable_w = app.window[0] - safe_left - safe_right;
         let w = ((if palette { 460.0 } else if show_rail { 820.0 } else { 760.0 }) * s).min((usable_w - if palette { 24.0 } else { 48.0 }).max(1.0));
         [safe_left + (usable_w - w) / 2.0, (app.window[1] - safe_bottom).min((app.window[1] * 0.78).max(200.0)), w, 0.0]
-    } else if show_rail && !directory { model_rail::chat_anchor(app, composer, safe_left, safe_right) } else { composer };
+    } else if (show_rail && !directory) || (palette && app.window[0] < 600.0) { model_rail::chat_anchor(app, composer, safe_left, safe_right) } else { composer };
     let [cx, cy, card_w, _] = composer;
     let oauth = picker.oauth_wait();
     let connected = picker.connected();
@@ -228,6 +228,9 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
         let header_w = cw;
         let back = show_rail && header_w > 320.0 * s;
         let x = if back { 104.0 } else { 16.0 } * s;
+        if show_rail && app.chat_first && app.window[0] < 600.0 {
+            header = header.child(model_rail::tabs(app, true, cw - 44.0*s).absolute(0.0, 0.0));
+        } else {
         header = header
             .child_if(show_rail, || rune::row().key("model-section:model").label("Back to Models").center_y().gap(5.0 * s)
                 .h(30.0 * s).px(6.0 * s).radius(6.0 * s).hover(rgb(p.hover)).absolute(8.0 * s, 7.0 * s)
@@ -239,8 +242,9 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
                     a.open_selection(Kind::Model);
                 }))
             .child(text(if cw < 250.0 * s { "Providers".to_owned() } else { picker.title.clone() }).font(sans(16.0 * s, 650.0)).color(rgb(p.fg)).truncate()
-                .w((header_w - x - 60.0 * s).max(1.0)).absolute(if show_rail && !back { 42.0 * s } else { x }, 11.0 * s))
-            .child(el().key("picker-close").label("Close providers").center().w(30.0 * s).h(30.0 * s).radius(7.0 * s).hover(rgb(p.hover))
+                .w((header_w - x - 60.0 * s).max(1.0)).absolute(if show_rail && !back { 42.0 * s } else { x }, 11.0 * s));
+        }
+        header = header.child(el().key("picker-close").label("Close providers").center().w(30.0 * s).h(30.0 * s).radius(7.0 * s).hover(rgb(p.hover))
                 .absolute(header_w - 40.0 * s, 7.0 * s).child(crate::ui::feather::view(app, crate::ui::feather::Icon::Close, 16.0, p.dim))
                 .on_press(|a: &mut App| a.close_prompt_picker()));
     } else {
@@ -527,7 +531,9 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
         let w = (820.0 * s).min((width - 48.0).max(1.0));
         [safe_left + (width - w) / 2.0, app.window[1] - safe_bottom, w, 0.0]
     } else { model_rail::chat_anchor(app, composer, safe_left, safe_right) };
-    let rail_w = model_rail::width(s);
+    let compact = app.chat_first && app.window[0] < 600.0;
+    let tabs_h = if compact { 44.0*s } else { 0.0 };
+    let rail_w = if compact { 0.0 } else { model_rail::width(s) };
     let cw = (card_w - rail_w).max(1.0);
     let top = if modal { safe_top + 24.0 } else { picker_top(app, safe_top) };
     let usable_bottom = app.window[1] - safe_bottom - 12.0;
@@ -539,11 +545,11 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
             if (*y - edge).abs() < 1.0 { edge = y + h; }
         }
         let below = edge + 6.0 * s;
-        let minimum = (SEARCH_H + MODEL_H) * s + footer_h;
+        let minimum = (SEARCH_H + if compact { 2.0 * MODEL_H + 8.0 } else { MODEL_H }) * s + footer_h + tabs_h;
         let above_space = anchored_bottom - top;
         let below_space = usable_bottom - below;
         if above_space.max(below_space) < minimum {
-            // Keep at least one model reachable when the keyboard crowds both sides.
+            // Allow the picker to overlap the composer when the keyboard crowds both sides.
             (top, (top + minimum).min(usable_bottom), false)
         } else if below_space > above_space {
             (below, usable_bottom, true)
@@ -551,14 +557,14 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
             (top, anchored_bottom, false)
         }
     } else { (top, anchored_bottom, false) };
-    let list_space = bottom - top - SEARCH_H * s - footer_h;
+    let list_space = bottom - top - SEARCH_H * s - footer_h - tabs_h;
     let fit = ((list_space - 8.0 * s) / (MODEL_H * s)).floor().max(2.0) as usize;
     let visible = fit.min(if modal { 11 } else { 7 });
     let list_h = visible as f32 * MODEL_H * s + 8.0 * s;
     let list_h = list_h.min(list_space.max(0.0));
     picker.limit.set(((list_h - 8.0 * s) / (MODEL_H * s)).floor().max(1.0) as usize);
     let body_h = SEARCH_H * s + list_h;
-    let height = body_h + footer_h;
+    let height = body_h + footer_h + tabs_h;
     let favorites = app.favorite_models();
     let y = if app.chat_first && modal { (top + (bottom - top - height) / 2.0).max(top) }
         else if modal { ((app.window[1] - height) / 2.0).max(top) }
@@ -728,10 +734,11 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
         .on_drag(swallow_drag)
         .on_wheel(|_: &mut App, _, tx: &mut Tx| { tx.live_only(); true })
         .child(rune::col().w(cw).h(height)
+            .child_if(compact, || model_rail::tabs(app, false, cw))
             .child(rune::row().w(cw).h(body_h).child(strip).child(rune::col().w(list_w).h(body_h).child(search).child(list))
                 .child_if(!app.chat_first, || side))
             .children(footer))
-        .child(model_rail::view(app, false, height));
+        .child_if(!compact, || model_rail::view(app, false, height));
     if app.chat_first { return chat_picker_layer().child(chat_picker_scrim(app, modal)).child(card.absolute(cx, y)); }
     let scrim = el().key("prompt-picker-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(if modal { Color::BLACK.alpha(0.4) } else { Color::TRANSPARENT })
@@ -841,7 +848,7 @@ pub(super) fn query_row(app: &App, picker: &Picker, width: f32) -> El {
         };
     }
     let hint = picker.kind == Kind::ConnectLabel && picker.query.text.is_empty();
-    let placeholder = if picker.kind == Kind::Connect && width < 160.0 * s { "Search" } else { &picker.placeholder };
+    let placeholder = if matches!(picker.kind, Kind::Connect | Kind::Model) && width < 160.0 * s { "Search" } else { &picker.placeholder };
     let mut input = rune::text_input(&picker.query, sans(if hint { 13.0 } else { 16.0 } * s, 400.0))
         // Keys through this field (list arrows, wheel-free navigation) commit animated: without
         // it Rune lands every change in the commit at once, cutting the slides mid-list.

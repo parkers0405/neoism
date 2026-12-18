@@ -1,0 +1,225 @@
+use super::*;
+use crate::daemon::{Daemon, Family};
+use rune::{Key, TextEdit};
+use serde_json::{Value, json};
+use std::path::Path;
+mod attachments;
+mod personal;
+use attachments::Attachments;
+
+pub(super) fn workspace_path(root: &str, source: &str) -> Option<String> {
+    let path = Path::new(source);
+    let relative = if path.is_absolute() { path.strip_prefix(root).ok()? } else { path };
+    let mut parts = relative.iter();
+    if !matches!(parts.next()?.to_str()?, ".neoism" | ".agent" | ".agents")
+        || parts.next()? != "skills" || parts.next()? == ".." || parts.next()? != "SKILL.md" || parts.next().is_some() { return None; }
+    Some(relative.to_str()?.to_owned())
+}
+
+enum Step { Load, Check, Create, Reserve(usize), Copy(usize), Write }
+
+#[derive(Default)]
+pub(crate) struct Form {
+    root: String,
+    path: String,
+    name: TextEdit,
+    description: TextEdit,
+    instructions: TextEdit,
+    preview: bool,
+    files: Attachments,
+    metadata: serde_yaml_ng::Mapping,
+    original: Option<String>,
+    pending: Option<(u64, Step)>,
+    local_io: Option<personal::Job>,
+    output: Vec<u8>,
+    error: Option<String>,
+}
+
+impl Form {
+    pub(crate) fn busy(&self) -> bool { self.pending.is_some() || self.local_io.is_some() || self.files.reading() }
+    pub(crate) fn focused(&mut self) -> Option<&mut TextEdit> {
+        [&mut self.name, &mut self.description, &mut self.instructions].into_iter().find(|e| e.focused)
+    }
+
+    pub(super) fn load(&mut self, path: &str, source: &str) -> Result<(), String> {
+        let normalized = source.replace("\r\n", "\n");
+        let (yaml, body) = normalized.strip_prefix("---\n").and_then(|s| s.split_once("\n---\n"))
+            .ok_or("This skill has no editable YAML header.")?;
+        let metadata: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(yaml).map_err(|e| e.to_string())?;
+        self.name = TextEdit::new(metadata.get("name").and_then(|v| v.as_str()).ok_or("Missing skill name.")?);
+        self.description = TextEdit::new(metadata.get("description").and_then(|v| v.as_str()).unwrap_or_default());
+        self.instructions = TextEdit::new(self.files.parse(body).trim_end_matches('\n'));
+        self.preview = !self.instructions.text.is_empty();
+        self.metadata = metadata;
+        self.original = Some(source.to_owned());
+        self.path = path.into();
+        Ok(())
+    }
+
+    fn prepare(&mut self) -> Result<(), String> {
+        let name = self.name.text.trim();
+        if name.is_empty() || self.description.text.trim().is_empty() || self.instructions.text.trim().is_empty() {
+            return Err("Enter a name, description, and instructions.".into());
+        }
+        if self.original.is_none() {
+            if name.len() > 80 || !name.as_bytes()[0].is_ascii_alphanumeric() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_')) {
+                return Err("Use a short skill name like code-review, without spaces or slashes.".into());
+            }
+            self.path = format!(".neoism/skills/{name}/SKILL.md");
+        }
+        self.metadata.insert("name".into(),name.into());
+        self.metadata.insert("description".into(),self.description.text.trim().into());
+        let yaml = serde_yaml_ng::to_string(&self.metadata).map_err(|e| e.to_string())?;
+        self.output = format!("---\n{}---\n{}\n",yaml.trim_start_matches("---\n"),self.instructions.text.trim_end_matches('\n')).into_bytes();
+        self.files.append_links(&mut self.output)?;
+        Ok(())
+    }
+
+    fn send(&mut self, daemon: Option<&Daemon>, step: Step) {
+        let Some(daemon) = daemon else { self.error = Some("Connect to the workspace to manage skills.".into()); return };
+        let message = match step {
+            Step::Load | Step::Check => json!({"ReadFile":{"path":self.path}}),
+            Step::Create => json!({"CreateFile":{"dir":self.path.trim_end_matches("/SKILL.md"),"name":"SKILL.md"}}),
+            Step::Reserve(i) => {
+                let path = self.attachment_path(i);
+                let (dir,name) = path.rsplit_once('/').unwrap();
+                json!({"CreateFile":{"dir":dir,"name":name}})
+            }
+            Step::Copy(i) => json!({"WriteFile":{"path":self.attachment_path(i),"bytes":self.files.items[i].bytes}}),
+            Step::Write => json!({"WriteFile":{"path":self.path,"bytes":self.output}}),
+        };
+        self.error = None;
+        self.pending = Some((daemon.request(Family::Files,message,Some(self.root.clone())),step));
+    }
+
+    pub(super) fn view(&self, app: &App, width: f32) -> El {
+        let (s,p) = (app.ty.scale(),app.pal);
+        let editing = !self.path.is_empty() && (self.original.is_some() || self.output.is_empty());
+        let busy = self.busy();
+        let field = |label: &'static str, hint: &'static str, value: &TextEdit, get: fn(&mut Form)->&mut TextEdit| {
+            let input = rune::text_input(value,app.ty.chat_sized(14.0)).key(format!("skill-input:{label}"))
+                .label(label).w_full().color(rgb(p.fg)).placeholder(hint,rgb(p.muted))
+                .caret(rgb(p.fg),crate::ui::cursor::selection(app))
+                .on_edit(move |a: &mut App| match a.composer.picker.as_mut().and_then(|p| p.skill_form.as_mut()) {
+                    Some(form) => get(form), None => &mut a.dismissed_picker_query,
+                })
+                .on_input_key(|a: &mut App,e,_| { if e.key == Key::Escape { a.cancel_skill_form(); true } else { false } });
+            if label == "Instructions" {
+                return crate::ui::markdown_field::field(app, label, value, input, self.preview, |a, preview| {
+                    if let Some(f) = a.composer.picker.as_mut().and_then(|p| p.skill_form.as_mut()) {
+                        f.preview = preview;
+                        f.instructions.focused = !preview;
+                    }
+                });
+            }
+            col().w_full().gap(5.0*s)
+                .child(text(label).font(app.ty.sans(12.0,550.0)).color(rgb(p.dim)))
+                .child(col().w_full().padding(10.0*s).radius(7.0*s).fill(rgb(p.surface))
+                    .border(1.0,rgb(if value.focused {p.blue} else {p.border}))
+                    .child(input))
+        };
+        let button = |label: &'static str, press: fn(&mut App)| el().key(format!("skill-button:{label}")).label(label)
+            .h(28.0*s).px(9.0*s).center().radius(6.0*s).fill(rgb(p.surface)).hover(rgb(p.hover)).cursor(Cursor::Pointer)
+            .child(text(label).font(app.ty.sans(12.0,500.0)).color(rgb(p.fg))).on_press(press);
+        let mut page = col().key("skill-form").min_h(0.0).fill(rgb(p.bg)).padding(if width < 535.0*s {10.0*s} else {20.0*s}).gap(6.0*s)
+            .child(text(if editing { "Edit Skill" } else { "New Skill" }).font(app.ty.sans(18.0,600.0)).color(rgb(p.fg)))
+            .child(text(if Path::new(&self.path).is_absolute() { format!("Personal skill: {}",self.path) } else { format!("Workspace: {}",self.root) }).font(app.ty.chat_sized(12.0)).color(rgb(p.dim)).truncate());
+        let unavailable = editing && self.original.is_none();
+        let mut fields = col().key("skill-fields").w_full().grow(1.0).shrink().min_h(0.0).gap(12.0*s).py(10.0*s)
+            .scroll(ScrollSpec {stick_bottom:false});
+        if !unavailable {
+            fields = fields.child(field("Name","code-review",&self.name,|f| &mut f.name))
+                .child(field("Description","When should the agent use this skill?",&self.description,|f| &mut f.description))
+                .child(field("Instructions","Describe the steps in Markdown…",&self.instructions,|f| &mut f.instructions))
+                .child(self.files.view(app));
+        } else if busy { fields = fields.child(text("Loading skill…").font(app.ty.chat_sized(13.0)).color(rgb(p.dim))); }
+        page = page.child(fields.disabled(busy));
+        if let Some(error) = &self.error { page = page.child(text(error.clone()).font(app.ty.chat_sized(12.0)).color(rgb(p.red)).wrap().w_full()); }
+        page.child(row().w_full().pt(10.0*s).gap(8.0*s).border_sides([1.0,0.0,0.0,0.0],rgb(p.border))
+            .child(el().grow(1.0)).child(button("Cancel",App::cancel_skill_form).disabled(self.saving()))
+            .child(button(if editing {"Save changes"} else {"Create skill"},App::save_skill).disabled(busy || unavailable)))
+    }
+}
+
+impl App {
+    pub(crate) fn new_skill(&mut self) {
+        self.page_forward = Default::default();
+        if let Some(picker) = self.composer.picker.as_mut().filter(|p| p.skills_page) {
+            picker.query.focused = false;
+            picker.skill_form = Some(Form { root: self.cwd.clone(), ..Default::default() });
+        }
+    }
+
+    pub(super) fn edit_skill(&mut self, path: &str) {
+        self.new_skill();
+        if let Some(form) = self.composer.picker.as_mut().and_then(|p| p.skill_form.as_mut()) {
+            form.path = path.into();
+            if Path::new(path).is_absolute() { form.start_personal_io(self.waker.clone(), false); }
+            else { form.send(self.daemon.as_ref(), Step::Load); }
+        }
+    }
+
+    pub(crate) fn cancel_skill_form(&mut self) {
+        if let Some(picker) = self.composer.picker.as_mut() {
+            if picker.skill_form.as_ref().is_some_and(Form::saving) { return; }
+            picker.skill_form = None;
+            picker.query.focused = true;
+        }
+    }
+
+    fn save_skill(&mut self) {
+        let local = self.server.link.current.as_ref().is_none_or(|s| s.is_local());
+        let Some(form) = self.composer.picker.as_mut().and_then(|p| p.skill_form.as_mut()) else { return };
+        if form.busy() || form.root != self.cwd || self.pending_cd.is_some() { return; }
+        let personal = Path::new(&form.path).is_absolute();
+        if personal && (!local || form.original.is_none()) { return; }
+        if let Err(error) = form.prepare() { form.error = Some(error); return; }
+        if personal { form.start_personal_io(self.waker.clone(), true); return; }
+        form.send(self.daemon.as_ref(), if form.original.is_some() { Step::Check } else { Step::Create });
+    }
+
+    pub(crate) fn skill_file_reply(&mut self, id: u64, message: &Value) -> bool {
+        let Some(form) = self.composer.picker.as_mut().and_then(|p| p.skill_form.as_mut()) else { return false };
+        if !form.pending.as_ref().is_some_and(|(request,_)| *request == id) { return false; }
+        let (_,step) = form.pending.take().unwrap();
+        if self.cwd != form.root { self.cancel_skill_form(); return true; }
+        if let Some(error) = message["Error"]["message"].as_str() { form.error = Some(error.into()); return true; }
+        match step {
+            Step::Load | Step::Check if message["FileContent"]["path"] == form.path => {
+                let Some(source) = serde_json::from_value::<Vec<u8>>(message["FileContent"]["bytes"].clone()).ok().and_then(|b| String::from_utf8(b).ok()) else {
+                    form.error = Some("Expected a UTF-8 skill file.".into()); return true;
+                };
+                if matches!(step,Step::Load) { form.error = form.load(&form.path.clone(), &source).err(); }
+                else if form.original.as_ref() != Some(&source) { form.error = Some("The skill changed on disk. Reopen it before saving.".into()); }
+                else { form.copy_next(self.daemon.as_ref()); }
+            }
+            Step::Create if message["FileCreated"]["path"] == form.path => {
+                form.original = Some(String::new());
+                form.copy_next(self.daemon.as_ref());
+            }
+            Step::Reserve(i) if message["FileCreated"]["path"] == form.attachment_path(i) => {
+                form.send(self.daemon.as_ref(),Step::Copy(i));
+            }
+            Step::Copy(i) if message["FileWritten"]["path"] == form.attachment_path(i) => {
+                form.files.items[i].bytes = None;
+                form.copy_next(self.daemon.as_ref());
+            }
+            Step::Write if message["FileWritten"]["path"] == form.path => self.load_skills_page(),
+            _ => form.error = Some("Unexpected workspace response.".into()),
+        }
+        true
+    }
+}
+
+#[test]
+fn edits_preserve_skill_metadata_and_stay_in_workspace() {
+    let mut form = Form::default();
+    let path = workspace_path("/repo", "/repo/.neoism/skills/review/SKILL.md").unwrap();
+    assert!(workspace_path("/repo", "/other/.neoism/skills/review/SKILL.md").is_none());
+    assert!(workspace_path("/repo", ".neoism/skills/../SKILL.md").is_none());
+    form.load(&path,"---\nname: review\ndescription: Review changes\nlicense: MIT\n---\nRead the diff.").unwrap();
+    form.instructions = TextEdit::new("Review tests.");
+    form.prepare().unwrap();
+    let saved = String::from_utf8(form.output).unwrap();
+    assert!(saved.contains("license: MIT") && saved.ends_with("Review tests.\n"));
+}

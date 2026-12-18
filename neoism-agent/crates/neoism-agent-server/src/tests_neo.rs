@@ -17,12 +17,10 @@ fn neo_tool_surface_is_session_specific() {
     assert!(crate::tool_selection::tool_allowed_for_session("task", &session));
     assert!(crate::tool_selection::tool_allowed_for_session("bash", &session));
     session.extra.insert("sessionRole".into(), json!("neo"));
-    for tool in ["neo_task", "task_result", "stop_task", "question", "memory"] {
+    for tool in ["neo_task", "task_result", "stop_task", "question", "memory", "execute", "compose", "websearch", "bash", "apply_patch", "read", "edit", "write"] {
         assert!(crate::tool_selection::tool_allowed_for_session(tool, &session));
     }
-    for tool in ["task", "bash", "apply_patch", "read", "edit", "write"] {
-        assert!(!crate::tool_selection::tool_allowed_for_session(tool, &session));
-    }
+    assert!(!crate::tool_selection::tool_allowed_for_session("task", &session));
 }
 
 #[tokio::test]

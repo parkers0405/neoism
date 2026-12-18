@@ -5,7 +5,8 @@ use serde_json::Value;
 
 pub(crate) fn tool_allowed_for_session(tool: &str, session: &neoism_agent_core::SessionInfo) -> bool {
     if session.is_neo() {
-        matches!(tool, "neo_task" | "task_result" | "stop_task" | "question" | "memory")
+        // Root sessions delegate to an explicit workspace, not a nested child.
+        tool != "task"
     } else {
         tool != "neo_task"
     }

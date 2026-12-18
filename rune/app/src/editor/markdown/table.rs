@@ -123,6 +123,7 @@ fn wheel(app: &mut App, path: &str, start: usize, event: WheelEvent, tx: &mut Tx
     let Some(scroll) = app.buffers.get(path).and_then(|b| b.markdown_cache.tables.borrow().get(&start).cloned()) else { return false };
     if scroll.source.get().1 <= 0.0 { return app.editor_wheel(path, event, tx); }
     app.table_active = Some((scroll.key.clone(), std::time::Instant::now()));
+    if event.precise && !event.momentum && event.phase == rune::GesturePhase::Began { app.scrollers.stop(&scroll.key); }
     let Some((horizontal, event)) = app.table_gesture.wheel(&scroll.key, event, std::time::Instant::now()) else { tx.live_only(); return true };
     if !horizontal { return app.editor_wheel(path, event, tx); }
     app.scrollers.stop(&super::super::view::scroll_key(&app.workspace_id, path));

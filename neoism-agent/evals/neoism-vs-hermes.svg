@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="960" viewBox="0 0 1440 960" font-family="Helvetica Neue, Arial, sans-serif" fill="#f4f7fc">
+  <title>Neoism wins this GSM8K sample: 7 versus 5 correct, using 75.6% fewer total tokens</title>
+  <rect width="1440" height="960" fill="#101521"/>
+  <path d="M72 74h14l12-26h-14zm21 0h14l12-26h-14zm21 0h14l12-26h-14z" fill="#b8fa77"/>
+  <g font-size="23" font-weight="bold" letter-spacing="2" fill="#bfc9dc">
+    <text x="158" y="70">NEOISM VS HERMES</text><text x="1368" y="70" text-anchor="end">GSM8K / 10 QUESTIONS</text>
+  </g>
+  <text x="68" y="185" font-size="92" font-weight="bold" letter-spacing="-3"><tspan fill="#b8fa77">Neoism</tspan> wins this round.</text>
+  <text x="72" y="248" font-size="38">Two more correct answers with 75.6% fewer total tokens.</text>
+  <rect x="72" y="306" width="1296" height="388" rx="24" fill="#1c2434"/>
+  <g fill="#bfc9dc" font-size="21" font-weight="bold" letter-spacing="1.5">
+    <text x="112" y="368">AGENT</text><text x="372" y="368">CORRECT</text><text x="642" y="368">TOTAL TOKENS</text><text x="1326" y="368" text-anchor="end">TOKENS / CORRECT</text>
+  </g>
+  <path d="M112 400H1328M112 537H1328" stroke="#394457" stroke-width="2"/>
+  <g font-size="42" font-weight="bold" fill="#b8fa77">
+    <text x="112" y="483">Neoism</text><text x="372" y="483">7 / 10</text><text x="642" y="466">49,313</text><text x="1326" y="483" text-anchor="end">7,045</text>
+    <rect x="642" y="486" width="88" height="15" rx="7"/>
+  </g>
+  <g font-size="42" font-weight="bold" fill="#ffb283">
+    <text x="112" y="624">Hermes</text><text x="372" y="624">5 / 10</text><text x="642" y="607">201,729</text><text x="1326" y="624" text-anchor="end">40,346</text>
+    <rect x="642" y="627" width="360" height="15" rx="7"/>
+  </g>
+  <text x="72" y="763" font-size="32" font-weight="bold">Both made 21 model calls. Neoism sent less input.</text>
+  <text x="72" y="814" font-size="29" fill="#d3dcec">Excluding cached input, Neoism still used 44.5% fewer tokens (43,963 vs 79,254).</text>
+  <g fill="#aebbd2" font-size="23">
+    <text x="72" y="878">First 10 GSM8K test questions, one run each. Qwen2.5-3B-Instruct 4-bit, scored by final number.</text>
+    <text x="72" y="916">MLX totals include cached input, generated tokens and failed attempts. Token counts are not prices.</text>
+  </g>
+</svg>

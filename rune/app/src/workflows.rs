@@ -4,6 +4,11 @@ use rune::{Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, tex
 use serde::Deserialize;
 use std::time::Duration;
 use tokio::sync::oneshot;
+mod dashboard;
+mod automations;
+mod create;
+pub(crate) use create::{automation_menu, schedule_modal};
+pub(crate) use automations::{page, sidebar};
 
 const PLUGIN: &str = "dev.neoism.workflows";
 const LIST: &str = "workflow-list";
@@ -25,6 +30,10 @@ struct Diagnostic {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Workflow {
+    #[serde(skip)]
+    project: Option<String>,
+    #[serde(skip)]
+    last: Option<RunSummary>,
     definition: Definition,
     source_path: String,
     active: bool,
@@ -38,11 +47,11 @@ struct Workflow {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub enum Operation { Activate, History, Pause, Run, Source }
+pub enum Operation { Activate, History, Pause, Run, Source, Update }
 
 impl Operation {
-    fn label(self) -> &'static str {
-        match self { Self::Activate => "Activate", Self::History => "History", Self::Pause => "Pause", Self::Run => "Run now", Self::Source => "Open source" }
+    pub(crate) fn label(self) -> &'static str {
+        match self { Self::Activate => "Activate", Self::History => "History", Self::Pause => "Pause", Self::Run => "Run now", Self::Source => "Open source", Self::Update => "Edit" }
     }
 }
 
@@ -50,12 +59,23 @@ impl Operation {
 struct Command { operation: Operation, id: String, revision: String, source: String, origin: Option<String> }
 
 #[derive(Deserialize)]
-struct RunSummary { id: String, status: String, created: u64 }
+#[serde(rename_all = "camelCase")]
+struct RunSummary { id: String, status: String, created: u64, finished_at: Option<u64> }
 
-enum Reply { Catalog(Catalog), History(String, Vec<RunSummary>), Activated(String, String), Paused(String), Accepted(String), Source(String) }
+impl RunSummary {
+    fn summary(&self) -> String {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+        let minutes = now.saturating_sub(self.created as u128) / 60_000;
+        let age = match minutes { 0 => "just now".into(), 1..=59 => format!("{minutes}m ago"), 60..=1439 => format!("{}h ago", minutes / 60), _ => format!("{}d ago", minutes / 1440) };
+        format!("{} · {age}", self.status)
+    }
+}
+
+enum Reply { Catalog(Catalog), History(String, Vec<RunSummary>), Activated(String, String), Paused(String), Accepted(String), Source(String), Drafted(String) }
 
 #[derive(Deserialize)]
 struct Definition {
+    conversation: Option<serde_json::Value>,
     id: String,
     name: String,
     prompt: String,
@@ -74,6 +94,7 @@ struct Model { provider_id: String, id: String }
 #[serde(rename_all = "camelCase")]
 struct Schedule {
     frequency: String,
+    #[serde(default = "default_interval")]
     interval: u32,
     timezone: String,
     cron: Option<String>,
@@ -84,6 +105,8 @@ struct Schedule {
     month_day: Option<u32>,
     minute: Option<u32>,
 }
+
+fn default_interval() -> u32 { 1 }
 
 impl Schedule {
     fn label(&self) -> String {
@@ -101,28 +124,40 @@ impl Schedule {
 
 impl Workflow {
     fn status(&self) -> &'static str {
+        if self.project.is_some() { return "Read-only"; }
         if self.active { "Active" }
         else if self.activation_id.is_some() { "Paused" }
         else { "Inactive" }
     }
 }
 
-#[cfg(test)]
 async fn fetch_catalog(base: (url::Url, Option<String>)) -> Result<Catalog, String> {
     match fetch(base, None).await? { Reply::Catalog(catalog) => Ok(catalog), _ => unreachable!() }
 }
 
 async fn fetch(base: (url::Url, Option<String>), command: Option<Command>) -> Result<Reply, String> {
+    request(base, command, None).await
+}
+
+async fn request(base: (url::Url, Option<String>), command: Option<Command>, draft: Option<serde_json::Value>) -> Result<Reply, String> {
         let (mut url, token) = base;
         if !matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")) {
             return Err("Workflows are available only on the local daemon.".into());
         }
         let mut path = url.path_segments_mut().map_err(|_| "Invalid workflow endpoint")?;
-        path.extend(["v2", "plugins", PLUGIN, if command.is_some() { "local-prompt" } else { "local-catalog" }]);
+        path.extend(["v2", "plugins", PLUGIN, if command.is_some() || draft.is_some() { "local-prompt" } else { "local-catalog" }]);
         drop(path);
         let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(125)).build().map_err(|_| "Could not start the workflow client")?;
-        let mut request = if let Some(command) = &command {
+        let mut request = if let Some(definition) = &draft {
+            let mut payload = match &command {
+                Some(cmd) if cmd.operation == Operation::Update && definition["id"] == cmd.id => serde_json::to_value(cmd).map_err(|_| "Invalid workflow update")?,
+                Some(_) => return Err("Invalid workflow update".into()),
+                None => serde_json::json!({"operation":"draft"}),
+            };
+            payload["definition"] = definition.clone();
+            client.post(url).header("content-type", "application/json").body(payload.to_string())
+        } else if let Some(command) = &command {
             client.post(url).header("content-type", "application/json").body(serde_json::to_vec(command).map_err(|_| "Invalid workflow request")?)
         } else { client.get(url) };
         if let Some(token) = token { request = request.bearer_auth(token); }
@@ -148,6 +183,10 @@ async fn fetch(base: (url::Url, Option<String>), command: Option<Command>) -> Re
             return Err(format!("{}: {}", status.as_u16(), message.trim().chars().take(350).collect::<String>()));
         }
         let invalid = || "Invalid response from the Workflows API.".to_owned();
+        if let Some(definition) = draft {
+            let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| invalid())?;
+            return value["id"].as_str().filter(|id| definition["id"] == *id).map(|id| Reply::Drafted(id.into())).ok_or_else(invalid);
+        }
         let Some(command) = command else { return serde_json::from_slice(&body).map(Reply::Catalog).map_err(|_| invalid()); };
         let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| invalid())?;
         match command.operation {
@@ -161,6 +200,15 @@ async fn fetch(base: (url::Url, Option<String>), command: Option<Command>) -> Re
 }
 
 pub struct Panel {
+    forward_detail: bool,
+    forward_draft: Option<Box<create::Draft>>,
+    hover: Option<usize>,
+    edit_from_list: bool,
+    reopen: Option<String>,
+    draft: Option<create::Draft>,
+    last_runs: Option<oneshot::Receiver<Vec<(usize, RunSummary)>>>,
+    all: bool,
+    inspecting: bool,
     workspace: String,
     root: String,
     pub query: TextEdit,
@@ -175,8 +223,32 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub(crate) fn can_step(&self, forward: bool) -> bool {
+        !self.mutation_pending && (!forward || self.forward_detail || self.forward_draft.is_some())
+    }
+
+    pub(crate) fn step_inside(&mut self, forward: bool) -> bool {
+        if forward {
+            if self.forward_detail {
+                self.forward_detail = false;
+                self.inspecting = true;
+            } else {
+                self.inspecting = self.inspecting || self.edit_from_list;
+                self.draft = self.forward_draft.take().map(|d| *d);
+            }
+        } else if let Some(draft) = self.draft.take() {
+            self.forward_draft = Some(Box::new(draft));
+            if self.edit_from_list { self.inspecting = false; }
+        } else if self.inspecting {
+            self.inspecting = false;
+            self.forward_detail = true;
+        } else { return false; }
+        true
+    }
+
     fn new(app: &App) -> Self {
-        Self { workspace: app.workspace_id.clone(), root: app.cwd.clone(), query: TextEdit::default(),
+        Self { forward_detail: false, forward_draft: None, hover: None, edit_from_list: false, reopen: None, draft: None, last_runs: None, all: app.chat_first && app.conversations_dashboard(), inspecting: false,
+            workspace: app.workspace_id.clone(), root: app.cwd.clone(), query: TextEdit::default(),
             catalog: None, selected: 0, pending: None, mutation_pending: false, confirmation: None, history: None, notice: None, error: None }
     }
 
@@ -190,9 +262,9 @@ impl Panel {
     fn apply(&mut self, reply: Result<Catalog, String>) {
         match reply {
             Ok(catalog) => {
-                let previous = self.matching().get(self.selected).map(|w| w.definition.id.clone());
+                let previous = self.matching().get(self.selected).map(|w| (w.project.clone(), w.definition.id.clone()));
                 self.catalog = Some(catalog);
-                self.selected = self.matching().iter().position(|w| Some(&w.definition.id) == previous.as_ref()).unwrap_or(0);
+                self.selected = self.matching().iter().position(|w| previous.as_ref().is_some_and(|(project,id)| project == &w.project && id == &w.definition.id)).unwrap_or(0);
             }
             Err(error) => self.error = Some(error),
         }
@@ -201,13 +273,20 @@ impl Panel {
     fn command(&self, operation: Operation) -> Option<Command> {
         let matching = self.matching();
         let workflow = matching.get(self.selected)?;
+        if workflow.project.is_some() { return None; }
         Some(Command { operation, id: workflow.definition.id.clone(), revision: format!("sha256:{}", workflow.source_hash.as_deref()?), source: workflow.source_path.clone(), origin: workflow.source_origin.clone() })
     }
 }
 
 impl App {
     pub fn open_workflows(&mut self) {
-        self.workflows = Some(Panel::new(self));
+        self.page_forward = Default::default();
+        let mut panel = Panel::new(self);
+        if self.chat_first && !self.server.remote() && let Some(old) = self.automation_cache.take()
+            && old.workspace == panel.workspace && old.root == panel.root && old.all == panel.all {
+            panel.catalog = old.catalog;
+        }
+        self.workflows = Some(panel);
         self.workflow_request();
     }
 
@@ -216,6 +295,16 @@ impl App {
     }
 
     fn workflow_send(&mut self, command: Option<Command>) {
+        self.workflow_submit(command, None);
+    }
+
+    fn workflow_submit(&mut self, command: Option<Command>, draft: Option<serde_json::Value>) {
+        let all = self.workflows.as_ref().is_some_and(|p| p.all) && command.is_none() && draft.is_none();
+        let roots = if all && !self.server.remote() {
+            self.project_rows().into_iter().filter_map(|r| r.value.strip_prefix("project:").map(str::to_owned))
+                .filter(|path| path != &self.cwd).collect()
+        } else { Vec::new() };
+        let desktop = self.chat_first;
         let Some(panel) = &mut self.workflows else { return };
         if panel.pending.is_some() || panel.workspace != self.workspace_id || panel.root != self.cwd { return; }
         panel.error = None;
@@ -231,20 +320,47 @@ impl App {
         let target = daemon.http_target();
         let workspace = panel.workspace.clone();
         let wake = self.waker.clone();
-        let mutation = command.as_ref().is_some_and(|command| matches!(command.operation, Operation::Activate | Operation::Pause | Operation::Run));
+        let mutation = draft.is_some() || command.as_ref().is_some_and(|command| matches!(command.operation, Operation::Activate | Operation::Pause | Operation::Run));
         let (mut send, receive) = oneshot::channel();
+        let (mut summaries, last_runs) = oneshot::channel();
+        if desktop && command.is_none() && !mutation { panel.last_runs = Some(last_runs); }
         match std::thread::Builder::new().name("rune-workflows".into()).spawn(move || {
+            let mut history = None;
             let result = daemon::agent_http_endpoint(target.as_ref(), &workspace).and_then(|base| {
                 let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Could not start the workflow client")?;
                 runtime.block_on(async {
-                    if mutation { return fetch(base, command).await; }
+                    if mutation { return request(base, command, draft).await; }
                     tokio::select! {
-                        result = fetch(base, command) => result,
+                        result = async {
+                            if !desktop || command.is_some() { return fetch(base, command).await; }
+                            let mut catalog = match fetch_catalog(base.clone()).await {
+                                Ok(catalog) => catalog,
+                                Err(message) if !roots.is_empty() => Catalog {
+                                    workflows: vec![], diagnostics: vec![Diagnostic { source_path: "Current workspace".into(), message }],
+                                },
+                                Err(message) => return Err(message),
+                            };
+                            history = Some((base, automations::history_commands(&catalog)));
+                            dashboard::append(&mut catalog, roots).await;
+                            Ok(Reply::Catalog(catalog))
+                        } => result,
                         () = send.closed() => Err("Workflow request cancelled.".into()),
                     }
                 })
             });
-            if send.send(result).is_ok() && let Some(wake) = wake { wake(); }
+            if send.send(result).is_err() { return; }
+            if let Some(wake) = &wake { wake(); }
+            if let Some((base, commands)) = history && !commands.is_empty()
+                && let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                runtime.block_on(async {
+                    tokio::select! {
+                        runs = automations::last_runs(commands, base) => {
+                            if summaries.send(runs).is_ok() && let Some(wake) = wake { wake(); }
+                        }
+                        () = summaries.closed() => {}
+                    }
+                });
+            }
         }) {
             Ok(_) => { panel.pending = Some(receive); panel.mutation_pending = mutation; },
             Err(_) => panel.error = Some("Could not start the workflow worker.".into()),
@@ -252,12 +368,37 @@ impl App {
     }
 
     pub fn poll_workflows(&mut self) -> bool {
+        if self.chat_first && let Some(panel) = &self.workflows {
+            if !self.chat_chrome.show_automations && !panel.mutation_pending {
+                self.workflows = None;
+                return true;
+            }
+            if self.pending_cd.is_none() && self.workspace_ready && panel.workspace == self.workspace_id
+                && (panel.root != self.cwd || panel.all != self.conversations_dashboard()) {
+                self.open_workflows();
+                return true;
+            }
+        }
         let Some(panel) = &mut self.workflows else { return false };
         if panel.workspace != self.workspace_id || panel.root != self.cwd {
             self.workflows = None;
             return true;
         }
-        let Some(pending) = &mut panel.pending else { return false };
+        let Some(pending) = &mut panel.pending else {
+            let Some(rx) = &mut panel.last_runs else { return false };
+            match rx.try_recv() {
+                Ok(rows) => {
+                    panel.last_runs = None;
+                    if let Some(catalog) = &mut panel.catalog {
+                        for (i, run) in rows { catalog.workflows[i].last = Some(run); }
+                    }
+                    return true;
+                }
+                Err(oneshot::error::TryRecvError::Closed) => panel.last_runs = None,
+                Err(_) => {}
+            }
+            return false;
+        };
         let reply = match pending.try_recv() {
             Ok(reply) => reply,
             Err(oneshot::error::TryRecvError::Empty) => return false,
@@ -266,7 +407,30 @@ impl App {
         panel.pending = None;
         let mutation = std::mem::take(&mut panel.mutation_pending);
         match reply {
-            Ok(Reply::Catalog(catalog)) => { panel.history = None; panel.apply(Ok(catalog)); }
+            Ok(Reply::Drafted(id)) => {
+                let direct = panel.draft.as_ref().is_some_and(|draft| draft.operator_only());
+                panel.draft = None;
+                if panel.inspecting {
+                    panel.last_runs = None;
+                    panel.catalog = None;
+                    panel.selected = 0;
+                    panel.inspecting = false;
+                    panel.reopen = Some(id.clone());
+                }
+                self.workflow_request();
+                if let Some(panel) = &mut self.workflows { panel.notice = Some(if direct {
+                    format!("Saved .neoism/workflows/{id}.md for operator review. Not active.")
+                } else { format!("Saved {id} as a paused automation.") }); }
+            }
+            Ok(Reply::Catalog(catalog)) => {
+                panel.history = None;
+                panel.apply(Ok(catalog));
+                if let Some(id) = panel.reopen.take() && let Some(index) = panel.matching().iter()
+                    .position(|w| w.project.is_none() && w.definition.id == id) {
+                    self.inspect_automation(index);
+                    if let Some(panel) = &mut self.workflows { panel.notice = Some("Changes saved. Automation paused.".into()); }
+                }
+            }
             Ok(Reply::History(id, runs)) => panel.history = Some((id, runs)),
             Ok(Reply::Activated(id, activation)) => {
                 if let Some(workflow) = panel.catalog.as_mut().and_then(|c| c.workflows.iter_mut().find(|w| w.definition.id == id)) {
@@ -286,18 +450,42 @@ impl App {
                     self.open_file(&path, None);
                 } else { panel.error = Some("Invalid workspace source path".into()); }
             }
-            Err(error) => panel.error = Some(if mutation { format!("{error} Refresh or check History before retrying.") } else { error }),
+            Err(error) => panel.error = Some(if mutation && panel.draft.is_none() { format!("{error} Check History before retrying.") } else { error }),
         }
         true
     }
 
     fn close_workflows(&mut self) {
-        if self.workflows.as_ref().is_none_or(|panel| !panel.mutation_pending) { self.workflows = None; }
+        if self.workflows.as_ref().is_some_and(|panel| panel.mutation_pending) { return; }
+        if let Some(mut panel) = self.workflows.take() && self.chat_first && panel.catalog.is_some() {
+            panel.pending = None;
+            panel.last_runs = None;
+            panel.history = None;
+            panel.draft = None;
+            self.automation_cache = Some(panel);
+        }
+    }
+
+    pub(crate) fn run_automation_action(&mut self, root: &str, source: &str, revision: &str, op: Operation) {
+        let Some(panel) = &self.workflows else { return };
+        if panel.inspecting && panel.root == root && self.cwd == root && self.pending_cd.is_none()
+            && panel.command(op).is_some_and(|cmd| cmd.source == source && cmd.revision == revision) {
+            self.workflow_operation(op);
+        }
     }
 
     fn workflow_operation(&mut self, operation: Operation) {
         let Some(panel) = self.workflows.as_mut().filter(|panel| panel.pending.is_none()) else { return };
         let Some(command) = panel.command(operation) else { return };
+        if operation == Operation::Update {
+            if !panel.inspecting { return; }
+            panel.forward_draft = None;
+            panel.forward_detail = false;
+            panel.draft = create::Draft::existing(&panel.matching()[panel.selected].definition, command);
+            panel.error = panel.draft.is_none().then(|| "This schedule cannot be edited here.".into());
+            panel.notice = None;
+            return;
+        }
         if !matches!(operation, Operation::Activate | Operation::Pause | Operation::Run) { self.workflow_send(Some(command)); return; }
         let label = operation.label();
         let name = panel.matching()[panel.selected].definition.name.clone();
@@ -321,9 +509,16 @@ impl App {
     pub fn workflows_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if event.mods.ctrl || event.mods.alt || event.mods.logo || event.mods.cmd { return false; }
         let Some(panel) = &mut self.workflows else { return false };
+        if panel.draft.is_some() {
+            if event.key == Key::Escape && panel.dismiss_options() { return true; }
+            if event.key == Key::Escape { self.cancel_automation(); return true; }
+            return false;
+        }
         match event.key {
+            Key::Escape if panel.inspecting => { panel.step_inside(false); }
+            Key::Enter if self.chat_first && !panel.inspecting => { let index = panel.selected; self.inspect_automation(index); }
             Key::Escape => self.close_workflows(),
-            Key::Up | Key::Down => {
+            Key::Up | Key::Down if !panel.inspecting => {
                 let count = panel.matching().len();
                 panel.selected = if event.key == Key::Up { panel.selected.saturating_sub(1) }
                     else { (panel.selected + 1).min(count.saturating_sub(1)) };
@@ -399,44 +594,7 @@ pub fn view(app: &App) -> El {
         .child(row().mx(8.0 * s).mt(8.0 * s).h(30.0 * s).px(8.0 * s).center_y().radius(6.0 * s).fill(rgb(p.surface)).child(filter))
         .child(list);
 
-    let mut detail = col().h_full().grow(1.0).shrink().min_w(0.0).padding(12.0 * s);
-    if let Some(w) = matching.get(panel.selected) {
-        let d = &w.definition;
-        let mut info = col().key(format!("workflow-detail:{}", d.id)).w_full().grow(1.0).shrink().min_h(0.0).gap(8.0 * s)
-            .padding(12.0 * s).radius(8.0 * s).border(1.0, rgb(p.border)).scroll(ScrollSpec { stick_bottom: false })
-            .child(text(d.name.clone()).font(app.ty.sans(17.0, 600.0)).color(rgb(p.fg)).wrap().w_full())
-            .child(caption(format!("{} · {}", d.id, w.status())))
-            .child(caption(format!("Schedule   {}", d.schedule.label())))
-            .child(caption(format!("Source   {}", display_source(&panel.root, &w.source_path))))
-            .child(caption(format!("Directory   {}", d.directory.as_deref().unwrap_or("Workspace root"))));
-        if let Some(agent) = &d.agent { info = info.child(caption(format!("Agent   {agent}"))); }
-        if let Some(skill) = &d.skill { info = info.child(caption(format!("Skill   {skill}"))); }
-        if let Some(model) = &d.model { info = info.child(caption(format!("Model   {}/{}", model.provider_id, model.id))); }
-        info = info.child(col().w_full().gap(4.0 * s).pt(8.0 * s).border_sides([1.0, 0.0, 0.0, 0.0], rgb(p.border))
-            .child(text("Prompt").font(app.ty.sans(12.0, 600.0)).color(rgb(p.dim)))
-            .child(text(d.prompt.clone()).font(app.ty.chat_sized(13.0)).color(rgb(p.fg)).wrap().w_full()));
-        if let Some((_, runs)) = panel.history.as_ref().filter(|(id, _)| id == &d.id) {
-            info = info.child(caption("Rune run history".into()));
-            if runs.is_empty() { info = info.child(caption("No Rune runs recorded.".into())); }
-            for run in runs {
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
-                let minutes = now.saturating_sub(run.created as u128) / 60_000;
-                let time = match minutes { 0 => "just now".into(), 1..=59 => format!("{minutes}m ago"), 60..=1439 => format!("{}h ago", minutes / 60), _ => format!("{}d ago", minutes / 1440) };
-                info = info.child(caption(format!("{} · {}\n{}", run.status, time, run.id)));
-            }
-        }
-        detail = detail.child(info);
-        if w.source_hash.is_some() {
-            let action = |operation: Operation, enabled| button(app, operation.label(), !busy && enabled, move |a| a.workflow_operation(operation));
-            detail = detail.child(row().gap(6.0 * s).mt(8.0 * s)
-                .child(action(Operation::History, true)).child(action(Operation::Source, true))
-                .child(if w.active && w.activation_id.is_some() { action(Operation::Pause, true) }
-                    else { action(Operation::Activate, w.can_activate && w.source_origin.is_some()) })
-                .child(action(Operation::Run, d.directory.is_none() && d.skill.is_none())));
-        }
-    } else {
-        detail = detail.child(caption(if panel.catalog.is_some() { "Select a workflow to inspect it." } else { "Workflow details will appear here." }.into()));
-    }
+    let detail = detail(app, panel);
     let (message, color) = match (busy, &panel.error) {
         (true, _) => ("Loading workflows…".into(), p.dim),
         (_, Some(message)) => (message.clone(), p.red),
@@ -455,6 +613,70 @@ pub fn view(app: &App) -> El {
         .fill(Color::BLACK.alpha(0.35)).on_press(|a: &mut App| a.close_workflows()).child(card)
 }
 
+fn detail(app: &App, panel: &Panel) -> El {
+    let (p, s) = (app.pal, app.ty.scale());
+    let busy = panel.pending.is_some();
+    let matching = panel.matching();
+    let caption = |value: String| text(value).font(app.ty.chat_sized(12.0)).color(rgb(p.dim)).wrap().w_full();
+    let mut detail = col().grow(1.0).shrink().min_h(0.0).min_w(0.0).padding(12.0 * s);
+    if let Some(w) = matching.get(panel.selected) {
+        let d = &w.definition;
+        let mut title = row().w_full().center_y().child(text(d.name.clone()).font(app.ty.sans(17.0, 600.0)).color(rgb(p.fg)).wrap().grow(1.0).shrink().min_w(0.0));
+        if app.chat_first && let Some(command) = panel.command(Operation::Source) {
+            let mut actions = vec![Operation::Update, Operation::Source];
+            if w.active && w.activation_id.is_some() { actions.push(Operation::Pause); }
+            else if w.can_activate && w.source_origin.is_some() { actions.push(Operation::Activate); }
+            if d.directory.is_none() && d.skill.is_none() { actions.push(Operation::Run); }
+            title = title.child(el().key("automation-more").label("Automation actions").role("button")
+                .w(32.0*s).h(26.0*s).radius(6.0*s).center().hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
+                .child(text("•••").font(app.ty.sans(14.0,600.0)).color(rgb(p.dim)))
+                .on_layout(|a: &mut App, rect| { a.rects.insert("automation-more".into(), rect); })
+                .on_press(move |a: &mut App| a.automation_menu(command.source.clone(), command.revision.clone(), actions.clone())).disabled(busy));
+        }
+        let mut info = col().key(format!("workflow-detail:{}", d.id)).w_full().grow(1.0).shrink().min_h(0.0).gap(8.0 * s)
+            .padding(12.0 * s).radius(8.0 * s).border(1.0, rgb(p.border)).scroll(ScrollSpec { stick_bottom: false })
+            .child(title)
+            .child(caption(format!("{} · {}", d.id, w.status())))
+            .child(caption(format!("Schedule   {}", d.schedule.label())))
+            .child(caption(format!("Source   {}", display_source(w.project.as_deref().unwrap_or(&panel.root), &w.source_path))))
+            .child(caption(format!("Directory   {}", d.directory.as_deref().or(w.project.as_deref()).unwrap_or("Workspace root"))));
+        if let Some(root) = &w.project {
+            info = info.child(caption(format!("Open {root} to edit, run, or view history.")));
+        }
+        if let Some(agent) = &d.agent { info = info.child(caption(format!("Agent   {agent}"))); }
+        if let Some(id) = d.conversation.as_ref().filter(|v| v["mode"] != "new").and_then(|v| v["sessionId"].as_str()) {
+            let title = app.threads.iter().find(|t| t.session_id == id).map_or(id, |t| t.title.as_str());
+            info = info.child(caption(format!("Conversation   {title}")));
+        }
+        if let Some(skill) = &d.skill { info = info.child(caption(format!("Skill   {skill}"))); }
+        if let Some(model) = &d.model { info = info.child(caption(format!("Model   {}/{}", model.provider_id, model.id))); }
+        info = info.child(col().w_full().gap(4.0 * s).pt(8.0 * s).border_sides([1.0, 0.0, 0.0, 0.0], rgb(p.border))
+            .child(text("Prompt").font(app.ty.sans(12.0, 600.0)).color(rgb(p.dim)))
+            .child(crate::ui::markdown_field::rendered(app, "workflow-detail", &d.prompt)));
+        if let Some((_, runs)) = panel.history.as_ref().filter(|(id, _)| id == &d.id) {
+            info = info.child(caption("Run history".into()));
+            if runs.is_empty() { info = info.child(caption("No runs recorded.".into())); }
+            for run in runs {
+                let duration = run.finished_at.and_then(|end| end.checked_sub(run.created))
+                    .map(|ms| format!(" · {:.1}s", ms as f64 / 1000.0)).unwrap_or_default();
+                info = info.child(caption(format!("{}{duration}\n{}", run.summary(), run.id)));
+            }
+        }
+        detail = detail.child(info);
+        if !app.chat_first && w.source_hash.is_some() {
+            let action = |operation: Operation, enabled| button(app, operation.label(), !busy && enabled, move |a| a.workflow_operation(operation));
+            detail = detail.child(row().gap(6.0 * s).mt(8.0 * s)
+                .child(action(Operation::History, true)).child(action(Operation::Source, true))
+                .child(if w.active && w.activation_id.is_some() { action(Operation::Pause, true) }
+                    else { action(Operation::Activate, w.can_activate && w.source_origin.is_some()) })
+                .child(action(Operation::Run, d.directory.is_none() && d.skill.is_none())));
+        }
+    } else {
+        detail = detail.child(caption(if panel.catalog.is_some() { "Select a workflow to inspect it." } else { "Workflow details will appear here." }.into()));
+    }
+    detail
+}
+
 const FIXTURE: &str = r#"{
     "workflows": [
     {"definition":{"id":"daily-summary","name":"Daily summary","agent":"build","prompt":"Summarize yesterday’s changes and draft a short handoff for the team. Do not modify files.","schedule":{"frequency":"daily","interval":1,"time":"09:00","timezone":"America/New_York"}},"active":true,"activationID":"daily-summary-activation","sourcePath":".neoism/workflows/daily-summary.md","sourceHash":"fixture-daily"},
@@ -465,12 +687,60 @@ const FIXTURE: &str = r#"{
 pub fn scene(app: &mut App) {
     let mut panel = Panel::new(app);
     panel.apply(Ok(serde_json::from_str(FIXTURE).expect("workflow scene")));
+    if app.chat_first {
+        let catalog = panel.catalog.as_mut().unwrap();
+        for (id, name, frequency, interval) in [("issue-triage", "Issue triage", "event", 1), ("build-check", "Build check", "hourly", 2)] {
+            catalog.workflows.push(serde_json::from_value(serde_json::json!({
+                "definition": {"id": id, "name": name, "prompt": "Review changes and summarize any issues.",
+                    "schedule": {"frequency": frequency, "interval": interval, "timezone": "UTC"}},
+                "sourcePath": format!(".neoism/workflows/{id}.md"), "active": false
+            })).unwrap());
+        }
+    }
     app.workflows = Some(panel);
+}
+
+pub fn detail_scene(app: &mut App) {
+    app.inspect_automation(0);
+    if let Some(panel) = &mut app.workflows {
+        panel.error = None;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        panel.history = Some(("daily-summary".into(), vec![RunSummary {
+            id: "daily-summary-001".into(), status: "Completed".into(), created: now-300_000, finished_at: Some(now-287_500),
+        }]));
+    }
+}
+
+pub fn design_scene(app: &mut App, layout: u8) {
+    app.draft_automation();
+    app.workflows.as_mut().unwrap().draft.as_mut().unwrap().preview(layout);
+}
+
+pub fn edit_scene(app: &mut App) {
+    detail_scene(app);
+    app.workflow_operation(Operation::Update);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspect_other_project_in_place() {
+        let mut app = App::new_surface(String::new(), true);
+        scene(&mut app);
+        let cwd = app.cwd.clone();
+        let panel = app.workflows.as_mut().unwrap();
+        panel.catalog.as_mut().unwrap().workflows[1].project = Some("/projects/other".into());
+        panel.history = Some(("weekly-review".into(), vec![]));
+        app.inspect_automation(1);
+        assert_eq!(app.cwd, cwd);
+        assert!(app.pending_cd.is_none());
+        let panel = app.workflows.as_ref().unwrap();
+        assert!(panel.inspecting && panel.selected == 1);
+        assert!(panel.history.is_none() && panel.pending.is_none());
+        assert!(panel.command(Operation::Run).is_none());
+    }
 
     #[tokio::test]
     async fn workspace_proxy_contract() {

@@ -106,14 +106,18 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     // (With a fixed 200 pt the row sat 41 pt above the pinned line: a band of nothing between
     // the reply and "Crafting".)
     let foot = transcript_foot(app, tab_id);
-    let rest_gap = if app.chat_first { 12.0 } else { REST_GAP };
+    // Keep the last bubble and its moving portrait above the composer's fade.
+    let rest_gap = if app.is_neo() { 28.0 * app.ty.scale() } else if app.chat_first { 12.0 } else { REST_GAP };
     let rows = col().key(format!("timeline:{session_id}")).w_full().pl(left_pad).pr(rows_pad).pt(if app.chat_first { 12.0 } else { 16.0 })
         .pb(if activity { foot } else { foot + rest_gap }).gap(0.0);
     // A just-sent message rests at the top of the view: room for that, whatever the reply
     // under it has come to so far (`turn.rs`). No floor at all otherwise.
     let rows = match session.and_then(|s| s.turn_floor()) { Some(floor) => rows.min_h(floor), None => rows };
+    let mut growth = rune::GrowthSpec::default();
+    // The stream mask otherwise fades the whole bottom edge, including Neo's face.
+    if app.is_neo() { growth.edge = rune::edge::NO_MASK; }
     let rows = rows
-        .growth(rune::GrowthSpec::default())
+        .growth(growth)
         .virtual_rows(items.len(), 120.0,
             move |a: &App, i| row_key(a, &key_id, key_items[i]).into(),
             move |a: &App, i| build_row(a, &build_id, build_items[i], tab_id, activity_pin.is_some()))
@@ -711,32 +715,38 @@ fn code_slabs(app: &App, id: &str, source: &str, arriving: bool, revision: impl 
         at = (range.end + 1).min(shown.len());
         line += count;
     }
-    col().w_full().radius(14.0).fill(rgb(p.surface).alpha(0.35)).border(1.0, rgb(p.border)).clip_rounded(14.0)
+    code_surface(&p)
         .child(row().w_full().h(38.0).pl(22.0).pr(12.0).center_y().justify_between().fill(rgb(p.surface).alpha(0.55))
             .child(text(language.unwrap_or("text").to_owned()).font(ty.small()).color(rgb(p.yellow)))
             .child(copy_button(&p, ty, code.to_owned())))
-        .child(row().w_full().px(22.0).py(12.0).child(slabs))
+        .child(code_viewport(id, slabs, app.window[0] < 600.0))
+}
+
+fn code_viewport(id: &str, body: El, compact: bool) -> El {
+    el().key(format!("code-x:{id}")).w_full().scroll_x()
+        .child(row().w_full().px(if compact { 10.0 } else { 22.0 }).py(12.0).child(body))
 }
 
 /// Code blocks: a header with the language and Copy, then numbered lines (`reference/06`).
-pub(crate) fn code_frame(app: &App) -> impl Fn(El, &CodeFrame<'_>) -> El + 'static {
+pub(crate) fn code_frame(app: &App, scope: String) -> impl Fn(El, &CodeFrame<'_>) -> El + 'static {
     let p = *app.pal;
     let ty = app.ty;
+    let compact = app.window[0] < 600.0;
     move |code: El, frame: &CodeFrame<'_>| {
         let lines = frame.source.trim_end_matches('\n').lines().count().max(1);
-        let mut numbers = col().pr(18.0).items_end();
+        let mut numbers = col().pr(if compact { 8.0 } else { 18.0 }).items_end();
         for n in 1..=lines {
             numbers = numbers.child(text(n.to_string()).font(ty.body()).color(rgb(p.muted)));
         }
         let source = frame.source.to_owned();
         code_surface(&p)
             .child(code_header(&p, ty, frame.language.unwrap_or("text"), source))
-            .child(row().w_full().px(22.0).py(12.0).child(numbers).child(code.grow(1.0)))
+            .child(code_viewport(&format!("{scope}:{}", frame.index), row().child(numbers).child(code), compact))
     }
 }
 
-fn diagram_frame(app: &App, frames: std::collections::HashMap<usize, El>) -> impl Fn(El, &CodeFrame<'_>) -> El + 'static {
-    let code = code_frame(app);
+fn diagram_frame(app: &App, frames: std::collections::HashMap<usize, El>, scope: String) -> impl Fn(El, &CodeFrame<'_>) -> El + 'static {
+    let code = code_frame(app, scope);
     move |body, frame| {
         if let Some(diagram) = frames.get(&frame.index) { return diagram.clone(); }
         code(body, frame)
@@ -745,7 +755,7 @@ fn diagram_frame(app: &App, frames: std::collections::HashMap<usize, El>) -> imp
 
 /// Shared with editable Markdown. Keep the card chrome and native Copy feedback identical.
 pub(crate) fn code_surface(p: &crate::ui::theme::Palette) -> El {
-    col().w_full().radius(14.0).fill(rgb(p.surface).alpha(0.35)).border(1.0, rgb(p.border)).clip_rounded(14.0)
+    col().w_full().radius(14.0).fill(rgb(p.surface).alpha(0.9)).border(1.0, rgb(p.border)).clip_rounded(14.0)
 }
 
 pub(crate) fn code_header(p: &crate::ui::theme::Palette, ty: crate::ui::theme::Type, language: &str, source: String) -> El {
@@ -823,7 +833,7 @@ fn reasoning_row(app: &App, message: &HistoryMessage, streaming: bool, newest_on
         let block = rune::memo(format!("reasoning:{}:{index}", message.id), (piece, look, arriving), || {
             let (rendered, diagrams) = crate::ui::mermaid::prepare(app, piece, &format!("reasoning:{}:{index}", message.id), timeline_width(app));
             Markdown::new(rendered.into_owned()).streaming(arriving).reveal(0.0)
-                .code_frame(diagram_frame(app, diagrams)).selectable(true)
+                .code_frame(diagram_frame(app, diagrams, format!("reasoning:{}:{index}", message.id))).selectable(true)
                 .on_link_tx(|a: &mut App, url: &str, _: &mut Tx| a.open_link(url))
                 .render(&style).selection_group(false)
         });
@@ -901,7 +911,9 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
             let tab_id = app.active_tab().id;
             let memo_key = format!("assistant:{tab_id}:{}", message.id);
             let session_id = match &app.active_tab().kind { crate::tabs::TabKind::Agent { session: Some(id) } => id.clone(), _ => String::new() };
-            rune::memo(memo_key.clone(), version, || tracked({
+            let portrait = app.is_neo().then_some(app.neo_lights.look);
+            let arriving = app.neo_lights.arriving.as_deref() == Some(message.id.as_str());
+            rune::memo(memo_key.clone(), (version, portrait, arriving), || tracked({
             // Pipe tables render as the original's data grid; everything else as markdown.
             let style = if app.is_neo() {
                 markdown_style(app).text(Color::WHITE).muted(Color::WHITE).link(Color::WHITE)
@@ -910,21 +922,34 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
             // Padding, not margin: a virtual row's top margin is dropped from its measured height.
             let neo = app.is_neo();
             let scale = app.ty.scale();
-            let pad = 14.0 * scale;
+            let pad = 12.0 * scale;
             let available = timeline_width(app);
             let width = if neo { (super::user::max_width(available, scale) - 2.0 * pad).max(1.0) } else { available };
+            let mut strip = super::attach::message_strip(app, &message.id, &message.attachments, width);
+            let (mut text, photos) = if neo && message.text.contains("![") {
+                super::gallery::separate_photos(&message.text)
+            } else { (std::borrow::Cow::Borrowed(message.text.as_str()), Vec::new()) };
+            if neo && strip.is_some() {
+                text = super::attach::display_attachment_text(&text, message.attachments.iter().any(|a| a.mime.starts_with("image/")), message.attachments.iter().any(super::pdf::is_pdf)).into();
+            }
+            let plain = text.trim();
+            let compact = neo && !pdf_links && text.len() < 256
+                && !plain.contains(['\n', '`', '|', '[', '*', '_', '~', '<', '>', '\\', ':', '#'])
+                && !plain.starts_with(['-', '+']) && !plain.contains("www.")
+                && !plain.starts_with(|c: char| c.is_ascii_digit());
             let mut body = if neo {
-                let compact = message.attachments.is_empty() && message.text.len() < 256 && !message.text.contains(['\n', '`', '|', '[']);
-                let inner = if compact {
-                    (crate::ui::marquee::natural(&message.text, app.ty.chat_body()).ceil() + 4.0 * scale).min(width)
-                } else { width };
-                col().w(inner + 2.0 * pad).px(pad).py(11.0 * scale).radius(22.0 * scale).fill(rgb(super::user::BLUE))
+                let bubble = col().px(pad).py(9.0 * scale).radius(20.0 * scale).fill(rgb(super::user::BLUE));
+                if compact {
+                    bubble.max_w(width + 2.0 * pad).child(rune::text(plain.to_owned()).max_w(width)
+                        .font(app.ty.chat_body()).color(Color::WHITE).wrap_anywhere()
+                        .selectable(true).selection_color(Color::WHITE.alpha(0.3)))
+                } else { bubble.w(width + 2.0 * pad) }
             } else { col().w_full().pt(24.0) }.gap(BLOCK_GAP);
             // While it streams, new lines land at full ink and the row opens at once: a fade-in
             // and growth spring per update kept the newest line dim and clipped.
             if streaming { body = body.instant_changes(); }
             // Leading newlines from the stream would open the reply with blank lines.
-            let segments = super::table::segments(message.text.trim_start_matches(['\n', '\r']));
+            let segments = if compact { Vec::new() } else { super::table::segments(text.trim_start_matches(['\n', '\r'])) };
             let last_segment = segments.len().saturating_sub(1);
             let look = (app.pal as *const _ as usize, app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits());
             for (n, segment) in segments.into_iter().enumerate() {
@@ -941,7 +966,7 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
                             let arriving = streaming && n == last_segment && k == last_piece;
                             let block = if cut == prose::Cut::Code {
                                 // Its slabs are memos of their own, keyed by what each draws.
-                                code_slabs(app, &format!("code:{n}:{k}"), piece, arriving, revision.0)
+                                code_slabs(app, &format!("code:{tab_id}:{}:{n}:{k}", message.id), piece, arriving, revision.0)
                             } else {
                               let diagram_version = if crate::ui::mermaid::contains_fence(piece) { diagrams } else { (0, 0) };
                               rune::memo(format!("md:{n}:{k}"), (piece, look, arriving, revision.0, diagram_version), || {
@@ -974,7 +999,7 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
                                 // Words land at full ink: a per-word fade kept the newest line half
                                 // transparent the whole time a reply streamed.
                                 .reveal(0.0)
-                                 .code_frame(diagram_frame(app, diagrams))
+                                 .code_frame(diagram_frame(app, diagrams, format!("{tab_id}:{}:{n}:{k}", message.id)))
                                 .selectable(true)
                                 // Links show a hand and open on click: web links in the browser, file
                                 // links (`path`, `path:12`, `path#L12`, `file://…`) in the editor.
@@ -992,15 +1017,27 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
                     }
                 }
             }
-            // Images the reply carries (`render_image_strip` under the text), left-aligned.
-            if let Some(strip) = super::attach::message_strip(app, &message.id, &message.attachments, width) {
-                body = body.child(row().w_full().child(strip.justify_start()));
-            }
             if pdf_links {
                 for card in super::pdf::link_cards(app, &message.id, &message.text, width) { body = body.child(card); }
             }
-            if neo { row().key(key).w_full().pt(12.0 * scale).child(body) }
-            else { body.key(key).child_meta(app, message) }
+            if portrait.is_some() {
+                if strip.is_some() || !photos.is_empty() {
+                    let mut stack = col().items_start().gap(8.0 * scale);
+                    if let Some(media) = strip.take() { stack = stack.child(media); }
+                    if !photos.is_empty() {
+                        let images = app.message_images(&message.id, &message.text);
+                        stack = stack.child(super::gallery::view(app, &format!("neo-gallery:{tab_id}:{}", message.id), &photos, &images, width));
+                    }
+                    if !plain.is_empty() { stack = stack.child(body); }
+                    body = stack;
+                }
+                let reply = row().key(key).w_full().items_end().pt(10.0 * scale).gap(8.0 * scale)
+                    .child(crate::ui::neo::reply_avatar(app, &message.id, arriving, streaming)).child(body);
+                if streaming { reply.instant_changes() } else { reply }
+            } else {
+                if let Some(strip) = strip { body = body.child(row().w_full().child(strip.justify_start())); }
+                body.key(key).child_meta(app, message)
+            }
             }, &session_id, &format!("msg:{}", message.id), tab_id))
         }
     }

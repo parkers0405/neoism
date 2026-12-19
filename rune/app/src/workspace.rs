@@ -618,6 +618,7 @@ impl App {
             return;
         }
         // This user's cursor leaves the workspace they are switching away from.
+        self.cancel_paired_neo();
         self.presence_leave();
         self.editor_hidden();
         self.conversations_hidden();

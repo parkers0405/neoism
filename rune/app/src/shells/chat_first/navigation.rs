@@ -23,6 +23,7 @@ pub(crate) fn open_history(app: &mut App) {
 }
 
 pub(crate) fn close_history(app: &mut App) {
+    app.cancel_paired_neo();
     if let Some(sidebar @ (Sidebar::Files | Sidebar::Conversations)) = app.sidebar {
         app.chat_sidebar_last = sidebar;
     }
@@ -162,6 +163,7 @@ pub(crate) fn desktop_shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> 
 pub(super) fn compact_width(width: f32) -> bool { width < 640.0 }
 
 pub(crate) fn select_chat_from_history(app: &mut App) {
+    app.cancel_paired_neo();
     if !app.chat_first { return; }
     if compact_width(app.window[0]) { close_history(app); }
     else {
@@ -179,6 +181,7 @@ pub(crate) fn new_chat_tab(app: &mut App) {
 }
 
 fn open_chat_draft(app: &mut App, reuse: bool) {
+    app.cancel_paired_neo();
     app.close_automations();
     if cfg!(target_os = "ios") { close_history(app); } else {
         app.mobile_pairing.devices = false;
@@ -200,6 +203,7 @@ fn open_chat_draft(app: &mut App, reuse: bool) {
 }
 
 pub(super) fn open_settings(app: &mut App) {
+    app.cancel_paired_neo();
     app.mobile_pairing.devices = false;
     app.close_project_menu();
     app.conv_query.focused = false;

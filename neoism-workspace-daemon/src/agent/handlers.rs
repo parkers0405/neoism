@@ -331,6 +331,7 @@ pub(crate) async fn handle_project_sessions(
 ) {
     // Exact requested directory, never the daemon cwd, and exactly five chats.
     let path = project_session_list_path(&directory, cursor.as_deref());
+    let activity_generation = inner.activity_evidence.begin_list();
     let message = match http_get_json(&inner, &path).await {
         Ok(value) => {
             let mut threads = thread_summaries_from_sessions(&value, 5);
@@ -364,7 +365,7 @@ pub(crate) async fn handle_project_sessions(
             message: error.to_string(),
         },
     };
-    let _ = inner.tx.send(message);
+    inner.activity_evidence.publish_page(&inner.tx, activity_generation, message);
 }
 
 pub(crate) async fn handle_list_threads(
@@ -569,6 +570,7 @@ pub(crate) fn thread_summary_from_session(session: &Value) -> Option<ThreadSumma
         updated_at,
         message_count: 0,
         busy: catalog_activity.as_deref() == Some("running"),
+        neo_completed: session["neoCompleted"] == true,
         catalog_activity,
         pinned,
     })

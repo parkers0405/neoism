@@ -5665,6 +5665,24 @@ impl SessionStore {
         }
     }
 
+    /// Match the persisted task generation, not just the session owner. A later
+    /// human prompt on the same root must supersede any historical delegation.
+    pub(crate) async fn latest_neo_completion(&self, session_id: &str) -> anyhow::Result<bool> {
+        let row = self.db.fetch_optional(
+            "SELECT 1 AS matched FROM sessions s WHERE s.id = ?
+             AND json_extract(s.info_json, '$.neoSessionId') IS NOT NULL
+             AND json_extract(s.info_json, '$.subtaskNotifyOnIdle') IS NULL
+             AND json_extract(s.info_json, '$.subtaskCompletions[#-1].status') = 'completed'
+             AND json_extract(s.info_json, '$.subtaskCompletions[#-1].generation') = (
+                 SELECT id FROM messages WHERE session_id = s.id
+                 AND json_extract(message_json, '$.info.role') = 'user'
+                 ORDER BY position DESC LIMIT 1
+             )",
+            vec![text(session_id)],
+        ).await?;
+        Ok(row.is_some())
+    }
+
     /// Title repair needs the first user turn, not every tool/result payload in
     /// the conversation. The session/position index stops at the first match.
     pub(crate) async fn first_user_message(&self, session_id: &str) -> anyhow::Result<Option<MessageWithParts>> {

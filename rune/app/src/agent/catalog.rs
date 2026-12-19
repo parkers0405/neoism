@@ -51,6 +51,7 @@ fn pinned_summary(session: &Value) -> Option<ThreadSummary> {
         updated_at: session["time"]["updated"].as_u64().unwrap_or(0),
         message_count: 0,
         catalog_activity: session["catalogActivity"].as_str().map(str::to_owned),
+        neo_completed: session["neoCompleted"] == true,
         busy: false,
         pinned: true,
     })
@@ -154,7 +155,7 @@ impl App {
         for thread in &threads {
             if let Some(activity) = &thread.catalog_activity {
                 self.set_streaming(&thread.session_id, activity == "running");
-                self.note_activity(&thread.session_id, activity);
+                self.note_activity(&thread.session_id, activity, thread.neo_completed);
             }
         }
         if requested.is_none() { self.catalog.pending = self.catalog.pending.saturating_sub(1); }
@@ -291,25 +292,66 @@ mod tests {
     fn a_conversation_that_finishes_off_screen_is_unread_until_opened() {
         let mut app = App::new();
         // Nothing is marked from history: idle with no work seen before it.
-        app.note_activity("old", "idle");
+        app.note_activity("old", "idle", false);
         assert!(app.finished.is_empty());
-        app.note_activity("a", "running");
-        app.note_activity("a", "permission");
-        app.note_activity("a", "idle");
+        app.note_activity("a", "running", false);
+        app.note_activity("a", "permission", false);
+        app.note_activity("a", "idle", false);
         assert!(app.finished.is_empty(), "an approval answered is not a finish");
-        app.note_activity("a", "running");
-        app.note_activity("a", "idle");
+        app.note_activity("a", "running", false);
+        app.note_activity("a", "idle", false);
         assert!(app.finished.contains("a"));
-        app.note_activity("a", "running");
+        app.note_activity("a", "running", false);
         assert!(app.finished.is_empty(), "working again clears it");
-        app.note_activity("a", "background");
-        app.note_activity("a", "idle");
+        app.note_activity("a", "background", false);
+        app.note_activity("a", "idle", false);
         app.open_conversation("a");
         assert!(app.finished.is_empty(), "opening it reads it");
     }
 
     fn thread(id: &str, directory: &str, at: u64) -> ThreadSummary {
         serde_json::from_value(serde_json::json!({"session_id": id, "title": id, "directory": directory, "updated_at": at})).unwrap()
+    }
+
+    #[test]
+    fn neo_completion_clears_only_the_delegated_finish_without_opening_it() {
+        use neoism_protocol::agent::AgentServerMessage as M;
+        for paired in [false, true] {
+            let mut app = App::new_surface(String::new(), true);
+            if paired {
+                app.server.link.current = Some(crate::servers::Selection {
+                    endpoint: "wss://host.example/mobile-device/session".into(), ..Default::default()
+                });
+            }
+            app.load_fixture("visible", "Active", "[]");
+            app.threads.push(thread("task", "/project", 10));
+            let event = |activity: &str, neo_completed| M::CatalogActivity {
+                session_id: "task".into(), activity: activity.into(), neo_completed,
+            };
+            app.apply_agent(event("running", false));
+            assert!(app.sidebar_running());
+            app.apply_agent(event("idle", true));
+            assert!(!app.finished.contains("task"));
+            app.apply_agent(event("running", false));
+            app.apply_agent(event("idle", false));
+            assert!(app.finished.contains("task"), "manual or unconfirmed result");
+            app.finished.insert("other".into());
+            let mut task = thread("task", "/project", 10);
+            task.catalog_activity = Some("idle".into());
+            task.neo_completed = true;
+            if paired { app.apply_project_page(IDENTITY, "/project", None, vec![task], None); }
+            else { app.apply_agent(M::ThreadList { threads: vec![task], requested_cursor: None, next_cursor: None }); }
+            assert!(!app.finished.contains("task"), "late confirmation repairs an old badge");
+            assert!(app.finished.contains("other"));
+            app.apply_agent(event("permission", true));
+            assert_eq!(app.thread_activity["task"], "permission");
+            assert!(!app.neo_completed.contains("task"));
+            app.apply_agent(event("background", false));
+            app.apply_agent(event("idle", false));
+            assert!(app.finished.contains("task"));
+            assert_eq!(app.active_session().as_deref(), Some("visible"));
+            assert!(!app.sessions.contains_key("task"));
+        }
     }
 
     #[test]

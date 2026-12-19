@@ -317,6 +317,7 @@ async fn recv_marker_for_session(
                 );
             }
             PtyServerMessage::Ack
+            | PtyServerMessage::HarnessStatuses { .. }
             | PtyServerMessage::PtyClosed { .. }
             | PtyServerMessage::Error { .. } => {}
         }

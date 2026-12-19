@@ -11,6 +11,12 @@ pub(crate) struct CatalogSessionInfo {
     #[serde(flatten)]
     pub info: SessionInfo,
     pub catalog_activity: CatalogActivity,
+    pub neo_completed: bool,
+}
+
+async fn neo_completed(state: &AppState, root: &SessionInfo, activity: &CatalogActivity) -> bool {
+    matches!(activity, CatalogActivity::Idle) && root.parent_id.is_none() && root.task_parent_id().is_some()
+        && state.inner.store.latest_neo_completion(root.id.as_str()).await.unwrap_or(false)
 }
 
 impl std::ops::Deref for CatalogSessionInfo {
@@ -189,7 +195,7 @@ impl CatalogProjection {
                 authorized_root(state, root.clone(), directory, claims).await?
             {
                 events.push(self.family_event(state, &root, false).await?);
-                events.push(self.activity_event(state, root.id.as_str()).await?);
+                events.push(self.activity_event(state, &root).await?);
             }
         }
         Ok(events)
@@ -253,8 +259,9 @@ impl CatalogProjection {
     async fn activity_event(
         &self,
         state: &AppState,
-        root: &str,
+        info: &SessionInfo,
     ) -> anyhow::Result<neoism_agent_core::EventPayload> {
+        let root = info.id.as_str();
         let family = self
             .membership
             .get(root)
@@ -263,7 +270,7 @@ impl CatalogProjection {
         let activity = activity(state, root, &family).await?;
         Ok(neoism_agent_core::EventPayload::new(
             neoism_agent_core::event_type::SESSION_CATALOG_ACTIVITY,
-            serde_json::json!({"sessionID": root, "activity": activity}),
+            serde_json::json!({"sessionID": root, "activity": activity, "neoCompleted": neo_completed(state, info, &activity).await}),
         ))
     }
 
@@ -395,7 +402,7 @@ impl CatalogProjection {
                 .or_default()
                 .insert(source);
         }
-        let projected = self.activity_event(state, &root_id).await?;
+        let projected = self.activity_event(state, &root).await?;
         let mut events = Vec::new();
         if lifecycle
             && info
@@ -404,6 +411,7 @@ impl CatalogProjection {
         {
             let mut value = serde_json::to_value(root)?;
             value["catalogActivity"] = projected.properties["activity"].clone();
+            value["neoCompleted"] = projected.properties["neoCompleted"].clone();
             event.properties["info"] = value;
             events.push(event);
         }
@@ -442,7 +450,8 @@ pub(crate) async fn project_one(
 ) -> anyhow::Result<CatalogSessionInfo> {
     let family = state.inner.store.catalog_family_members(info.id.as_str()).await?;
     let catalog_activity = activity(state, info.id.as_str(), &family).await?;
-    Ok(CatalogSessionInfo { info, catalog_activity })
+    let neo_completed = neo_completed(state, &info, &catalog_activity).await;
+    Ok(CatalogSessionInfo { info, catalog_activity, neo_completed })
 }
 
 /// Rows are independent read-only projections (family walk + runtime

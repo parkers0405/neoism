@@ -25,7 +25,10 @@ pub(super) fn separate_photos(source: &str) -> (std::borrow::Cow<'_, str>, Vec<P
                 if let Some((span, url, title)) = image.take() {
                     text.push_str(&source[cursor..span.start]);
                     cursor = span.end;
-                    photos.push(Photo { source: url.into_string(), caption: if title.is_empty() { std::mem::take(&mut alt) } else { title.into_string() } });
+                    let caption = if alt.is_empty() { title.into_string() }
+                        else if title.is_empty() || title.as_ref() == alt { std::mem::take(&mut alt) }
+                        else { format!("{alt} — {title}") };
+                    photos.push(Photo { source: url.into_string(), caption });
                 }
             }
             _ => (),
@@ -147,6 +150,34 @@ mod tests {
         assert_eq!(photos.len(), 2);
         assert_eq!(photos[1].caption, "B");
         assert!(separate_photos("![A](a)").0.is_empty());
+        assert_eq!(separate_photos("![Town](town.png \"Sunset\")").1[0].caption, "Town — Sunset");
+    }
+
+    #[test]
+    fn neo_photo_keeps_its_preview_name_but_only_draws_it_on_failure() {
+        use crate::app::App;
+        for neo in [false, true] {
+            let mut app = App::new_surface(String::new(), true);
+            app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+            scene(&mut app);
+            if neo { app.sessions.get_mut("assistant-gallery").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into(); }
+            let mut rt = rune::Runtime::new(app, |a: &App, _: &mut rune::Cx<App>| {
+                let source = &a.sessions["assistant-gallery"].messages[0].text;
+                let (_, photos) = separate_photos(source);
+                let images = a.markdown_images(source);
+                rune::col().child(view(a, "loaded", &photos[..1], &images, 300.0))
+                    .child(view(a, "missing", &photos[1..2], &Default::default(), 300.0))
+            }, (390.0, 844.0), rune::Env::default());
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+            let visible = |s: &str| rt.elements().iter().any(|e| e.text.as_deref() == Some(s));
+            assert_eq!(visible("Town"), !neo);
+            assert!(visible("Image unavailable") && visible("Woodland"));
+            let (x, y) = rt.find("photo-stack:loaded").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.attach.preview.as_ref().unwrap().name, "Town");
+        }
     }
 
     #[test]

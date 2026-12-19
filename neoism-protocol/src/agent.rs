@@ -918,6 +918,9 @@ pub enum AgentServerMessage {
     CatalogActivity {
         session_id: String,
         activity: String,
+        /// Only true for an idle root whose latest prompt was a successful Neo task.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        neo_completed: bool,
     },
 
     // -- Edit proposals -----------------------------------------------
@@ -1265,6 +1268,8 @@ pub struct ThreadSummary {
     /// Whole-family catalog activity: idle, running, background, or permission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_activity: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub neo_completed: bool,
     /// Legacy running flag; `catalog_activity` is authoritative when present.
     #[serde(default)]
     pub busy: bool,

@@ -36,6 +36,8 @@ struct Device {
     workspace_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile: Option<ChatProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    neo_look: Option<crate::ui::neo::Look>,
 }
 
 #[derive(serde::Deserialize)]
@@ -45,12 +47,36 @@ struct PendingClaim { reply: crate::device_pair::Reply<ClaimReply>, name: String
 
 impl App {
     /// The selected host's palette is scoped to its credential, not the sender's identity.
-    pub(crate) fn paired_chat_profile(&self) -> Option<&ChatProfile> {
+    fn paired_device_index(&self) -> Option<usize> {
         let current = self.server.link.current.as_ref()?;
         if !crate::device_pair::is_session(&current.endpoint) { return None; }
-        self.mobile_pairing.saved.iter().find(|device| {
+        self.mobile_pairing.saved.iter().position(|device| {
             device.endpoint == current.endpoint && current.auth_token.as_deref() == Some(device.token.as_str())
-        })?.profile.as_ref()
+        })
+    }
+
+    pub(crate) fn paired_chat_profile(&self) -> Option<&ChatProfile> {
+        self.mobile_pairing.saved[self.paired_device_index()?].profile.as_ref()
+    }
+
+    pub(crate) fn device_neo_look(&self) -> Option<crate::ui::neo::Look> {
+        self.mobile_pairing.saved[self.paired_device_index()?].neo_look
+    }
+
+    pub(super) fn save_device_neo_look(&mut self, look: Option<crate::ui::neo::Look>) {
+        if let Err(error) = self.save_device_neo_look_at(look, &devices_path()) {
+            self.modal = Some(crate::ui::modal::Modal::notice("Could not save appearance", &error.to_string()));
+        }
+    }
+
+    fn save_device_neo_look_at(&mut self, look: Option<crate::ui::neo::Look>, path: &std::path::Path) -> std::io::Result<()> {
+        let index = self.paired_device_index().ok_or(std::io::ErrorKind::NotConnected)?;
+        let mut updated = self.mobile_pairing.saved.clone();
+        updated[index].neo_look = look;
+        save_devices_at(&updated, path)?;
+        self.mobile_pairing.saved = updated;
+        self.neo_lights.apply_device_look(look);
+        Ok(())
     }
 }
 
@@ -273,7 +299,7 @@ fn normalize_invite(input: &str, password: &str) -> Result<crate::fast_servers::
 
 fn parse_invite(input: &str, password: &str) -> Result<Device, String> {
     let join = normalize_invite(input, password)?;
-    Ok(Device { name: join.name, endpoint: join.endpoint, token: join.token.ok_or("Enter the host password or use the desktop pairing QR.")?, profile: None, workspace_root: None })
+    Ok(Device { name: join.name, endpoint: join.endpoint, token: join.token.ok_or("Enter the host password or use the desktop pairing QR.")?, profile: None, workspace_root: None, neo_look: None })
 }
 
 pub(crate) fn poll_pairing(app: &mut App) -> bool {
@@ -285,7 +311,7 @@ pub(crate) fn poll_pairing(app: &mut App) -> bool {
                 let endpoint = if workspace_root.is_some() {
                     claim.endpoint.replacen(crate::device_pair::SESSION, crate::device_pair::WORKSPACE, 1)
                 } else { claim.endpoint };
-                let device = Device { name: claim.name, endpoint, token: reply.token, profile: claim.profile, workspace_root };
+                let device = Device { name: claim.name, endpoint, token: reply.token, profile: claim.profile, workspace_root, neo_look: None };
                 let selection = device.selection();
                 app.mobile_pairing.pending = Some(device);
                 app.connect_server(selection);
@@ -325,6 +351,6 @@ fn open_systems(app: &mut App) {
 }
 
 pub(super) fn preview_system(app: &mut App) {
-    app.mobile_pairing.saved.push(Device { name: "Studio / neoism".into(), endpoint: "wss://example.com/session".into(), token: String::new(), profile: None, workspace_root: None });
+    app.mobile_pairing.saved.push(Device { name: "Studio / neoism".into(), endpoint: "wss://example.com/session".into(), token: String::new(), profile: None, workspace_root: None, neo_look: None });
     open_systems(app);
 }

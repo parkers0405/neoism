@@ -482,7 +482,7 @@ mod tests {
             properties: json!({"status": {"type": "retry", "attempt": attempt, "message": "Provider is overloaded"}}),
         };
         let warning = |app: &App| app.activity.as_ref().and_then(|a| a.retry_warning.clone());
-        app.apply_agent(M::CatalogActivity { session_id: "retry".into(), activity: "running".into() });
+        app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "retry".into(), activity: "running".into() });
         app.apply_agent(retry(2));
         app.tick_activity();
         let normal_height = app.activity_row_height();
@@ -509,7 +509,7 @@ mod tests {
         assert!(warning(&app).is_some());
         app.apply_agent(M::SessionIdle { session_id: "retry".into() });
         app.apply_agent(retry(4)); // A late retry cannot resurrect a cancelled turn.
-        app.apply_agent(M::CatalogActivity { session_id: "retry".into(), activity: "running".into() });
+        app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "retry".into(), activity: "running".into() });
         app.tick_activity();
         assert!(warning(&app).is_none());
     }
@@ -524,7 +524,7 @@ mod tests {
             let thread: ThreadSummary = serde_json::from_value(json!({
                 "session_id": "remote", "title": "Remote run", "catalog_activity": "running", "busy": true
             })).unwrap();
-            if catalog_event { app.apply_agent(M::CatalogActivity { session_id: "remote".into(), activity: "running".into() }); }
+            if catalog_event { app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "remote".into(), activity: "running".into() }); }
             else { app.apply_agent(M::ThreadList { threads: vec![thread], requested_cursor: None, next_cursor: None }); }
             assert!(!app.sessions.contains_key("remote"));
             app.open_conversation("remote");
@@ -543,7 +543,7 @@ mod tests {
                 parent_message_id: None, kind: ContentKind::Text, text: "Still writing".into() });
             app.tick_activity();
             assert_eq!(app.activity.as_ref().map(|a| a.state), Some(State::Generating));
-            app.apply_agent(M::CatalogActivity { session_id: "remote".into(), activity: "idle".into() });
+            app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "remote".into(), activity: "idle".into() });
             // A late semantic event must not resurrect a turn the catalog ended.
             app.apply_agent(M::StreamingState { session_id: "remote".into(), state: neoism_protocol::agent::StreamingState::Thinking, label: None });
             app.tick_activity();
@@ -572,7 +572,7 @@ mod tests {
         use neoism_protocol::agent::{AgentServerMessage as M, BackgroundJobRuntime};
         for snapshot in [false, true] {
             let mut app = App::new();
-            app.apply_agent(M::CatalogActivity { session_id: "background".into(), activity: "background".into() });
+            app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "background".into(), activity: "background".into() });
             app.open_conversation("background");
             if snapshot {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
@@ -595,7 +595,7 @@ mod tests {
     fn background_timer_follows_current_jobs_and_ignores_stale_snapshots() {
         use neoism_protocol::agent::{AgentServerMessage as M, BackgroundJobRuntime};
         let mut app = App::new();
-        app.apply_agent(M::CatalogActivity { session_id: "background".into(), activity: "background".into() });
+        app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "background".into(), activity: "background".into() });
         app.open_conversation("background");
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
         let update = |revision, age| M::BackgroundTasksUpdated { session_id: "background".into(), epoch: "jobs".into(), revision,
@@ -611,10 +611,10 @@ mod tests {
         app.tick_activity();
         assert_eq!(app.activity.as_ref().unwrap().turn, current);
         app.apply_agent(M::BackgroundTasksUpdated { session_id: "background".into(), epoch: "jobs".into(), revision: 3, tasks: vec![] });
-        app.apply_agent(M::CatalogActivity { session_id: "background".into(), activity: "idle".into() });
+        app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "background".into(), activity: "idle".into() });
         app.tick_activity();
         assert!(app.activity.is_none());
-        app.apply_agent(M::CatalogActivity { session_id: "background".into(), activity: "background".into() });
+        app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "background".into(), activity: "background".into() });
         app.tick_activity();
         assert!(app.activity.as_ref().unwrap().turn > current, "a later run gets a fresh fallback clock");
     }
@@ -625,7 +625,7 @@ mod tests {
         for catalog_event in [false, true] {
             let mut app = App::new();
             if catalog_event {
-                app.apply_agent(M::CatalogActivity { session_id: "restored".into(), activity: "background".into() });
+                app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "restored".into(), activity: "background".into() });
             } else {
                 app.apply_agent(M::ThreadList { threads: vec![serde_json::from_value(serde_json::json!({
                     "session_id": "restored", "title": "Background work", "catalog_activity": "background"
@@ -646,7 +646,7 @@ mod tests {
             assert_eq!(app.activity.as_ref().unwrap().state, State::Background);
             assert_eq!(app.activity.as_ref().unwrap().background, 1);
             app.apply_agent(M::BackgroundTasksUpdated { session_id: "restored".into(), epoch: "jobs".into(), revision: 2, tasks: vec![] });
-            app.apply_agent(M::CatalogActivity { session_id: "restored".into(), activity: "idle".into() });
+            app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "restored".into(), activity: "idle".into() });
             app.tick_activity();
             assert!(app.activity.is_none(), "finished work clears the restored indicator");
         }
@@ -657,7 +657,7 @@ mod tests {
         use neoism_protocol::agent::{AgentRuntimeSnapshot, AgentServerMessage as M, BackgroundJobRuntime};
         let mut app = App::new();
         app.load_fixture("restored", "Restored conversation", "[]");
-        app.apply_agent(M::CatalogActivity { session_id: "restored".into(), activity: "background".into() });
+        app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "restored".into(), activity: "background".into() });
         app.apply_agent(M::RuntimeSnapshot {
             session_id: "restored".into(),
             snapshot: AgentRuntimeSnapshot {
@@ -687,7 +687,7 @@ mod tests {
         app.tick_activity();
         assert!(app.activity_pinned);
 
-        app.apply_agent(M::CatalogActivity { session_id: "restored".into(), activity: "idle".into() });
+        app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "restored".into(), activity: "idle".into() });
         app.tick_activity();
         assert!(app.activity.is_none());
         assert!(!app.activity_pinned, "completed work cannot leave a pinned indicator behind");

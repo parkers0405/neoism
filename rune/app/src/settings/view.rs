@@ -259,7 +259,7 @@ fn layout_preferences(app: &App, settings: &Settings, s: f32, wide: bool) -> El 
     let input_style = INPUT_BAR_OPTIONS.iter().find(|(_, _, style)| *style == app.chat_chrome.input_bar_style)
         .map_or("Single line", |(_, label, _)| *label);
     let neo_placement = NEO_PLACEMENT_OPTIONS.iter().find(|(_, _, placement)| *placement == app.chat_chrome.neo_placement)
-        .map_or("Above bubble", |(_, label, _)| *label);
+        .map_or("Attached footer", |(_, label, _)| *label);
     let preference = |label: &'static str, detail: &'static str, control: El| {
         row().w_full().px(if wide { 16.0 } else { 12.0 }).py(12.0).gap(12.0).center_y()
             .child(col().grow(1.0).shrink().gap(4.0)

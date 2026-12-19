@@ -228,6 +228,7 @@ pub struct App {
     pub thread_paging: crate::agent::ThreadPaging,
     /// Conversations that finished while off screen and have not been opened since.
     pub finished: std::collections::HashSet<String>,
+    pub neo_completed: std::collections::HashSet<String>,
     /// The reply being answered in particular: its conversation, and its opening words.
     pub reply_to: Option<(String, String)>,
     /// A fork asked of the daemon and not yet answered.
@@ -514,6 +515,7 @@ impl App {
             catalog: Default::default(),
             thread_paging: Default::default(),
             finished: Default::default(),
+            neo_completed: Default::default(),
             reply_to: None,
             fork_confirmation: None,
             fork_pending: None,

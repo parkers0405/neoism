@@ -556,6 +556,7 @@ impl State {
         std::mem::swap(&mut self.databases, &mut app.databases);
         std::mem::swap(&mut self.splash, &mut app.splash);
         std::mem::swap(&mut self.link, &mut app.server.link);
+        if app.neo_lights.follows_host() { app.neo_lights.apply_device_look(app.device_neo_look()); }
         std::mem::swap(&mut self.collab, &mut app.collab);
     }
 }

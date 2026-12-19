@@ -986,7 +986,7 @@ fn app_spec() -> AppSpec<App> {
                 s.load_fixture("root-a", "Refactor the frame scheduler", "[]");
                 s.load_fixture("root-b", "Why does the tree flicker on resize", "[]");
                 s.sidebar = Some(app::Sidebar::Conversations);
-                s.apply_agent(M::CatalogActivity { session_id: "root-a".into(), activity: "running".into() });
+                s.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "root-a".into(), activity: "running".into() });
                 let branch = |id: &str, parent: &str, status: &str, title: &str, agent: &str, pending: bool| serde_json::json!({
                     "sessionId": id, "parentSessionId": parent, "status": status, "title": title, "agent": agent, "permissionPending": pending });
                 let family = |revision: u64, last: &str| M::CatalogFamily { session_id: "root-a".into(), snapshot: serde_json::json!({
@@ -1011,7 +1011,7 @@ fn app_spec() -> AppSpec<App> {
             ("streaming-retry", |s| {
                 use neoism_protocol::agent::AgentServerMessage as M;
                 s.load_fixture("fixture-retry", "Provider retry", include_str!("../fixtures/code-timeline.json"));
-                s.apply_agent(M::CatalogActivity { session_id: "fixture-retry".into(), activity: "running".into() });
+                s.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "fixture-retry".into(), activity: "running".into() });
                 s.apply_agent(M::SessionEvent { session_id: "fixture-retry".into(), kind: "session.status".into(),
                     properties: serde_json::json!({"status": {"type": "retry", "attempt": 3, "message": "Provider is overloaded"}}) });
             }),
@@ -1027,14 +1027,14 @@ fn app_spec() -> AppSpec<App> {
             ("optimistic-send", |s| {
                 s.load_fixture("fixture-send", "Optimistic send", "[]");
                 s.submit_prompt("fixture-send", "Show my message before Crafting appears.".into());
-                s.apply_agent(neoism_protocol::agent::AgentServerMessage::CatalogActivity {
+                s.apply_agent(neoism_protocol::agent::AgentServerMessage::CatalogActivity { neo_completed: false,
                     session_id: "fixture-send".into(), activity: "running".into(),
                 });
             }),
             ("background-restored", |s| {
                 use neoism_protocol::agent::{AgentRuntimeSnapshot, AgentServerMessage as M, BackgroundJobRuntime};
                 s.load_fixture("fixture-background", "Restored background work", include_str!("../fixtures/tools-timeline.json"));
-                s.apply_agent(M::CatalogActivity { session_id: "fixture-background".into(), activity: "background".into() });
+                s.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "fixture-background".into(), activity: "background".into() });
                 s.apply_agent(M::RuntimeSnapshot {
                     session_id: "fixture-background".into(),
                     snapshot: AgentRuntimeSnapshot {
@@ -1048,7 +1048,7 @@ fn app_spec() -> AppSpec<App> {
             }),
             ("background-attaching", |s| {
                 use neoism_protocol::agent::AgentServerMessage as M;
-                s.apply_agent(M::CatalogActivity { session_id: "fixture-background".into(), activity: "background".into() });
+                s.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "fixture-background".into(), activity: "background".into() });
                 s.open_conversation("fixture-background");
                 s.apply_agent(M::HistoryChunk { session_id: "fixture-background".into(), messages: vec![], next_cursor: None });
             }),
@@ -1099,7 +1099,7 @@ fn app_spec() -> AppSpec<App> {
             }),
             ("remote-activity", |s| {
                 use neoism_protocol::agent::AgentServerMessage as M;
-                s.apply_agent(M::CatalogActivity { session_id: "remote-run".into(), activity: "running".into() });
+                s.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "remote-run".into(), activity: "running".into() });
                 s.open_conversation("remote-run");
                 s.apply_agent(M::HistoryChunk { session_id: "remote-run".into(), next_cursor: None,
                     messages: serde_json::from_value(serde_json::json!([

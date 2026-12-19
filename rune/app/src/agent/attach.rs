@@ -688,17 +688,21 @@ pub(super) fn photo_stack(app: &App, message_id: &str, gallery: Vec<Preview>, de
     let count = gallery.len();
     let selected = app.attach.stacks.get(message_id).copied().unwrap_or(0) % count;
     let name = gallery[selected].name.clone();
+    let neo_photo = caption && app.is_neo();
+    let unavailable = |i: usize| decoded[i].as_ref().is_none_or(|image| image.error().is_some());
+    let show_caption = caption && !name.is_empty() && (!neo_photo || unavailable(selected));
     let size = (MESSAGE_THUMB * s).min((max_w - 28.0 * s).max(1.0));
     let height = if count == 1 {
         decoded[0].as_ref().and_then(|image| image.size()).map(|[w, h]| (size * h as f32 / w.max(1) as f32).clamp(size * 0.5, size * 1.3)).unwrap_or(size)
     } else { size };
     let mut stack = el().key(format!("photo-stack:{message_id}")).w(size + 28.0 * s).h(height + 28.0 * s);
+    if neo_photo && !name.is_empty() { stack = stack.label(name.clone()); }
     for depth in (0..count.min(3)).rev() {
         let index = (selected + depth) % count;
         let image = el().w(size).h(height).radius(14.0 * s).clip_rounded(14.0 * s).fill(rgb(app.pal.surface));
         let image = match &decoded[index] {
-            Some(handle) => image.child(el().w(size).h(height).pixels_fit(handle.pixels(), rune::SurfaceFit::Fill)),
-            None => image.center().child(text("Image unavailable").font(app.ty.sized(11.0)).color(rgb(app.pal.muted))),
+            Some(handle) if !neo_photo || !unavailable(index) => image.child(el().w(size).h(height).pixels_fit(handle.pixels(), rune::SurfaceFit::Fill)),
+            _ => image.center().child(text("Image unavailable").font(app.ty.sized(11.0)).color(rgb(app.pal.muted))),
         };
         stack = stack.child(image.rotate(if depth == 0 { 0.0 } else if depth == 1 { -0.075 } else { 0.09 })
             .absolute((14.0 + depth as f32 * 2.0) * s, (14.0 - depth as f32 * 3.0) * s));
@@ -723,7 +727,7 @@ pub(super) fn photo_stack(app: &App, message_id: &str, gallery: Vec<Preview>, de
     if count > 1 {
         photos = photos.child(text(format!("{} / {}", selected + 1, count)).font(app.ty.sized(10.0)).color(rgb(app.pal.muted)));
     }
-    if caption && !name.is_empty() {
+    if show_caption {
         photos = photos.child(text(name).font(app.ty.sized(11.0)).color(rgb(app.pal.muted)).max_w(size).wrap());
     }
     photos

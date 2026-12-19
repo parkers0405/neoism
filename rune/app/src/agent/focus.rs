@@ -162,8 +162,6 @@ pub(super) struct Handoff {
     target: String,
     title: String,
     status: &'static str,
-    turn: String,
-    open: bool,
 }
 
 fn handoff(app: &App, messages: &[HistoryMessage], start: usize, end: usize) -> Option<Handoff> {
@@ -186,6 +184,9 @@ fn handoff(app: &App, messages: &[HistoryMessage], start: usize, end: usize) -> 
         Some("running") => "Running",
         Some("background") => "In background",
         Some("permission") => "Needs permission",
+        // The current badge is only a fallback. A later dispatch or a notice
+        // for this call below supersedes it, including non-success outcomes.
+        Some("idle") if app.neo_completed.contains(&target) => "Completed",
         Some("idle") => "Idle",
         _ => "Delegated",
     };
@@ -200,20 +201,20 @@ fn handoff(app: &App, messages: &[HistoryMessage], start: usize, end: usize) -> 
         if let Some(result) = m.text.split("\n---\n").find_map(|part| {
             let header = part.split("\n\n").next()?;
             if super::family::task_id(header, "").as_ref() != Some(&target) { return None; }
-            header.lines().find_map(|line| line.strip_prefix("status: "))
+            Some(header.lines().find_map(|line| line.strip_prefix("status:")).unwrap_or_default())
         }) {
             status = match result.trim() {
                 "completed" => "Completed",
                 "failed" | "error" => "Failed",
                 "cancelled" | "canceled" => "Cancelled",
-                _ => "Finished",
+                _ => "Delegated",
             };
             break;
         }
     }
     if matches!(task.status.as_str(), "error" | "failed") { status = "Failed"; }
     if matches!(task.status.as_str(), "cancelled" | "canceled") { status = "Cancelled"; }
-    Some(Handoff { target, title: title.to_owned(), status, turn: String::new(), open: false })
+    Some(Handoff { target, title: title.to_owned(), status })
 }
 
 // Keep the activity with the first answer after the call, or the preamble if
@@ -228,9 +229,7 @@ pub(super) fn linked(session: &super::Session, app: &App, index: usize) -> Vec<H
         if messages[i].tool != "neo_task" { continue; }
         let anchor = (i+1..end).find(reply).or_else(|| (start..i).rev().find(reply)).unwrap_or(start);
         if anchor != index { continue; }
-        if let Some(mut task) = handoff(app, messages, i, i+1) {
-            task.turn = messages[start].id.clone();
-            task.open = session.open_turns.contains(&task.turn);
+        if let Some(task) = handoff(app, messages, i, i+1) {
             tasks.retain(|t: &Handoff| t.target != task.target);
             tasks.push(task);
         }
@@ -238,47 +237,41 @@ pub(super) fn linked(session: &super::Session, app: &App, index: usize) -> Vec<H
     tasks
 }
 
-pub(super) fn activity(app: &App, session_id: &str, tasks: &[Handoff], placement: crate::shells::chat_first::NeoPlacement, width: f32) -> El {
+pub(super) fn activity(app: &App, tasks: &[Handoff], placement: crate::shells::chat_first::NeoPlacement, width: f32) -> El {
     use crate::shells::chat_first::NeoPlacement::*;
     let s = app.ty.scale();
     let footer = placement == Footer;
     let below = placement == Below;
     let stack = width < 230.0 * s;
     let mut lines = rune::col().w_full().px(if footer { 13.0 } else { 5.0 } * s);
-    if footer { lines = lines.fill(rgb(0x0064d7)).corners([0.0, 0.0, 18.0*s, 18.0*s]); }
+    let incoming = super::timeline::incoming(app.pal);
+    if footer { lines = lines.fill(rgb(incoming.surface)).corners([0.0, 0.0, 18.0*s, 18.0*s]); }
     for (n, task) in tasks.iter().enumerate() {
-        let ink = if footer { rune::Color::WHITE } else if below { rgb(app.pal.dim) } else { rgb(app.pal.fg) };
-        let link = if footer { rune::Color::WHITE } else { rgb(app.pal.blue) };
+        let ink = if footer { rgb(incoming.ink) } else if below { rgb(app.pal.dim) } else { rgb(app.pal.fg) };
+        let accent = if footer { incoming.link } else { app.pal.blue };
+        let link = rgb(accent);
         let live = matches!(task.status, "Running" | "In background");
         let investigating = task.title.to_lowercase().starts_with("investigat");
-        let label = if live && investigating { "Investigating" } else if live { task.title.as_str() } else { task.status };
-        let label = if live && !investigating && label == "Delegated task" { task.status } else { label };
-        let mut toggle = row().key(format!("neo-task-details:{n}")).label(format!("{}: {}. Toggle details", task.title, task.status))
-            .center_y().gap(5.0*s).h(34.0*s).max_w((width - if stack { 26.0*s } else { 146.0*s }).max(1.0)).cursor(rune::Cursor::Pointer);
+        let label = if live && investigating { "Investigating" } else if live && task.title != "Delegated task" { task.title.as_str() }
+            else { task.status };
+        let mut status = row().label(format!("{}: {}", task.title, task.status))
+            .center_y().gap(5.0*s).h(34.0*s).max_w((width - if stack { 26.0*s } else { 146.0*s }).max(1.0));
         if live {
-            toggle = toggle.child(super::sidebar::loader(app, if footer { 0xffffff } else { app.pal.blue }).key("neo-task-loader"));
-        }
-        if task.open || !live {
-            toggle = toggle.child(crate::ui::feather::view(app, if task.open { crate::ui::feather::Icon::Down } else { crate::ui::feather::Icon::Right }, 11.0*s, if footer { 0xffffff } else { app.pal.dim }));
+            status = status.child(super::sidebar::loader(app, accent).key("neo-task-loader"));
         }
         let font = app.ty.sans(if below { 12.0 } else { 13.0 }, 600.0);
-        let (sid, turn, target) = (session_id.to_owned(), task.turn.clone(), task.target.clone());
+        let target = task.target.clone();
         let spinner = live.then(|| app.tools.handoff_spinner.clone());
         let mut line = if stack { rune::col().items_start() } else { row().center_y().gap(6.0*s) }.w_full()
-            .child(toggle.child(text(label.to_owned()).font(font).color(ink).truncate().shrink())
-                .on_press_tx(move |a: &mut App, tx: &mut Tx| {
-                    let _mounted = &spinner;
-                    let Some(session) = a.sessions.get_mut(&sid) else { return };
-                    if !session.open_turns.remove(&turn) { session.open_turns.insert(turn.clone()); }
-                    session.structure += 1;
-                    session.turn_released();
-                    tx.keep_on_screen(format!("neo-task-details:{n}"));
-                }));
+            .child(status.child(text(label.to_owned()).font(font).color(ink).truncate().shrink()));
         if !stack { line = line.child(if footer { rune::el().grow(1.0) } else { text("·").font(font).color(ink.alpha(0.5)) }); }
         let key = if n == 0 { "neo-open-task".into() } else { format!("neo-open-task:{n}") };
         lines = lines.child(line.child(row().key(key).label("Open session").h(34.0*s).center_y().cursor(rune::Cursor::Pointer)
             .child(text("Open session ↗").font(font).color(link))
-            .on_press(move |a: &mut App| a.open_conversation(&target))));
+            .on_press(move |a: &mut App| {
+                let _mounted = &spinner;
+                a.open_conversation(&target);
+            })));
     }
     lines.instant_changes().transition(rune::Transition::none())
 }
@@ -289,19 +282,12 @@ pub fn work_row(app: &App, session_id: &str, session: &super::Session, start: us
     let Some(turn) = session.messages.get(start..end).filter(|turn| !turn.is_empty()) else { return rune::el() };
     let id = turn[0].id.clone();
     let key = format!("work:{id}");
-    if app.is_neo() && turn.iter().any(|m| m.tool == "neo_task" && super::family::task_id(&m.detail, &m.text).is_some()) {
-        let mut slot = rune::col().key(key).w_full().instant_changes().transition(rune::Transition::none());
-        if !turn.iter().any(written) {
-            let tasks = linked(session, app, start);
-            slot = slot.child(activity(app, session_id, &tasks, crate::shells::chat_first::NeoPlacement::Above, session.width));
-        }
-        return slot;
-    }
     let live = end == session.messages.len() && app.session_live(session_id);
     let open = session.open_turns.contains(&id);
-    let stack = app.is_neo() && session.width < 300.0 * app.ty.scale();
-    let version = (session.structure, end - start, open, live, app.pal as *const _ as usize, app.ty.size.to_bits(), stack);
-    rune::memo(key.clone(), version, || {
+    let neo = app.is_neo();
+    let stack = neo && session.width < 300.0 * app.ty.scale();
+    let version = (session.structure, end - start, open, live, app.pal as *const _ as usize, app.ty.size.to_bits(), neo, stack);
+    let summary_row = rune::memo(key.clone(), version, || {
         let p = app.pal;
         let s = app.ty.scale();
         let summary = Summary::of(turn);
@@ -314,7 +300,7 @@ pub fn work_row(app: &App, session_id: &str, session: &super::Session, start: us
         let mut line = row().key("work-line").h(26.0 * s).px(8.0 * s).ml(-8.0 * s).gap(7.0 * s).radius(7.0 * s).center_y()
             .hover(rgb(p.fg).alpha(0.06)).cursor(rune::Cursor::Pointer)
             .child(arrow);
-        if app.is_neo() {
+        if neo {
             line = line.ml(0.0).h(34.0 * s).px(0.0).hover(rune::Color::TRANSPARENT);
         }
         if live {
@@ -323,7 +309,8 @@ pub fn work_row(app: &App, session_id: &str, session: &super::Session, start: us
                 .child(text(lead).font(app.ty.sans(13.0, 600.0)).live_text_color(&app.work_ink))
                 .child(text("...").font(app.ty.sans(13.0, 600.0)).live_text(&app.work_dots).live_text_color(&app.work_ink)));
         } else if !lead.is_empty() { line = line.child(text(lead).font(app.ty.sans(13.0, 600.0)).color(rgb(p.dim))); }
-        line = line.child(text(summary.label()).font(app.ty.sans(13.0, 400.0)).color(rgb(p.muted)));
+        let label = if neo && !lead.is_empty() { format!("· {}", summary.label()) } else { summary.label() };
+        line = line.child(text(label).font(app.ty.sans(13.0, 400.0)).color(rgb(p.muted)));
         if summary.failed > 0 {
             line = line.child(text(format!("\u{b7} {} failed", summary.failed)).font(app.ty.sans(13.0, 400.0)).color(rgb(p.red).alpha(0.9)));
         }
@@ -339,7 +326,16 @@ pub fn work_row(app: &App, session_id: &str, session: &super::Session, start: us
                 // The row stays under the pointer while its turn opens or folds around it.
                 tx.keep_on_screen(held.clone());
             }))
-    })
+    });
+    // Until there is a reply to attach to, keep the link reachable below the disclosure.
+    if neo && !turn.iter().any(written) && turn.iter().any(|m| m.tool == "neo_task") {
+        let tasks = linked(session, app, start);
+        if !tasks.is_empty() {
+            return rune::col().w_full().instant_changes().child(summary_row)
+                .child(activity(app, &tasks, crate::shells::chat_first::NeoPlacement::Above, session.width));
+        }
+    }
+    summary_row
 }
 
 #[cfg(test)]
@@ -364,16 +360,25 @@ mod tests {
         assert_eq!((task.title.as_str(), task.target.as_str()), ("Investigate launch time", "child"));
         assert_eq!(status(&app, &history), "Delegated");
         for (activity, expected) in [("running", "Running"), ("permission", "Needs permission"), ("background", "In background"), ("idle", "Idle")] {
-            let frame = serde_json::to_vec(&M::CatalogActivity { session_id: "child".into(), activity: activity.into() }).unwrap();
+            let frame = serde_json::to_vec(&M::CatalogActivity { session_id: "child".into(), activity: activity.into(), neo_completed: false }).unwrap();
             assert!(app.apply_inbound(crate::daemon::Inbound::Agent(Box::new(serde_json::from_slice(&frame).unwrap()))));
             assert_eq!(status(&app, &history), expected);
         }
         history.push(message("notice", "System", "Subagent finished.\ntask_id: different\nstatus: completed"));
         assert_eq!(status(&app, &history), "Idle");
-        for (result, expected) in [("completed", "Completed"), ("error", "Failed"), ("cancelled", "Cancelled")] {
+        app.neo_completed.insert("child".into());
+        assert_eq!(status(&app, &history), "Completed");
+        history.push(history[0].clone());
+        assert_eq!(status(&app, &history), "Delegated");
+        assert_eq!(handoff(&app, &history, 2, 3).unwrap().status, "Completed");
+        history.pop();
+        for (result, expected) in [("completed", "Completed"), ("error", "Failed"), ("cancelled", "Cancelled"), ("unknown", "Delegated")] {
             history[1].text = format!("Subagent finished.\ntask_id: child\nstatus: {result}\n\n<task_result>");
             assert_eq!(status(&app, &history), expected);
         }
+        history.truncate(1);
+        history[0].status = "failed".into();
+        assert_eq!(status(&app, &history), "Failed");
     }
 
     fn message(id: &str, kind: &str, text: &str) -> HistoryMessage {

@@ -3,11 +3,17 @@ use crate::ui::{feather::{self, Icon}, neo::*, theme::rgb};
 use rune::{El, col, el, row, text};
 
 fn update(app: &mut App, change: impl FnOnce(&mut Look)) {
+    if app.paired_chat_device() || app.neo_lights.follows_host() {
+        let mut look = app.neo_lights.look;
+        change(&mut look);
+        return app.save_device_neo_look(Some(look));
+    }
     change(&mut app.neo_lights.look);
     if let Err(err) = app.neo_lights.save() { eprintln!("Cannot save Neo avatar: {err}"); }
 }
 
 fn save_name(app: &mut App) {
+    if app.paired_chat_device() || app.neo_lights.follows_host() { return; }
     let state = &mut app.neo_lights;
     let Some(edit) = &state.rename else { return; };
     let name = edit.text.trim();
@@ -76,7 +82,14 @@ pub(super) fn panel(app: &App, width: f32) -> El {
     }
     if state.reduced { body = body.child(label(app,"Reduced motion is on",false)); }
     let font = app.ty.sans(14.0,600.0);
-    let name = if let Some(edit) = &state.rename {
+    let paired = app.paired_chat_device() || state.follows_host();
+    let name = if paired {
+        row().w_full().h(44.0).center().gap(12.0)
+            .child(text(state.name.clone()).font(font).color(rgb(p.fg)).truncate().shrink())
+            .children(app.device_neo_look().is_some().then(|| row().key("neo-use-host").h(44.0).center()
+                .cursor(rune::Cursor::Pointer).child(text("Use host look").font(font).color(rgb(p.blue)))
+                .on_press(|a: &mut App| a.save_device_neo_look(None))))
+    } else if let Some(edit) = &state.rename {
         row().grow(1.0).shrink().center_y().child(rune::text_input(edit,font).key("neo-name-input").label("Display name")
             .single_line().grow(1.0).shrink().color(rgb(p.fg)).caret(rgb(p.fg),crate::ui::cursor::selection(app))
             .on_edit(|a: &mut App| a.neo_lights.rename.as_mut().expect("editing name"))
@@ -98,6 +111,7 @@ pub(super) fn panel(app: &App, width: f32) -> El {
     };
     col().key("neo-studio").w(width).h_full().fill(rgb(p.bg)).border(1.0,rgb(p.border))
         .child(row().w_full().h(50.0).px(12.0).center_y()
+            .children(paired.then(|| text("Appearance on this device").font(font).color(rgb(p.fg)).truncate().shrink()))
             .child(el().grow(1.0))
             .child(row().key("neo-close").label(if state.rename.is_some() { "Cancel rename" } else { "Close studio" }).center().w(44.0).h(44.0).cursor(rune::Cursor::Pointer)
                 .child(feather::view(app,Icon::Close,18.0,p.fg)).on_press(|a: &mut App| {

@@ -482,10 +482,13 @@ impl App {
     /// Record a conversation's activity. One that goes from working to idle while it is not
     /// the conversation on screen is finished and unread until it is opened; working again
     /// clears that. Only changes seen from here on count: nothing is marked from history.
-    pub(crate) fn note_activity(&mut self, session_id: &str, activity: &str) {
+    pub(crate) fn note_activity(&mut self, session_id: &str, activity: &str, neo_completed: bool) {
+        let auto_read = activity == "idle" && neo_completed;
+        if auto_read { self.neo_completed.insert(session_id.to_owned()); }
+        else { self.neo_completed.remove(session_id); }
         let was_working = matches!(self.thread_activity.get(session_id).map(String::as_str), Some("running" | "background"));
         let viewed = matches!(&self.active_tab().kind, TabKind::Agent { session: Some(s) } if s == session_id);
-        if activity != "idle" {
+        if activity != "idle" || auto_read {
             self.finished.remove(session_id);
         } else if was_working && !viewed && !self.families.is_child(session_id) {
             self.finished.insert(session_id.to_owned());
@@ -950,7 +953,7 @@ impl App {
         session.loaded = true;
         self.threads.push(ThreadSummary {
             session_id: session_id.into(), title: title.into(), directory: Some(self.cwd.clone()), model: None, agent: None,
-            external_provider: None, updated_at: 0, message_count: 0, catalog_activity: None, busy: false, pinned: false,
+            external_provider: None, updated_at: 0, message_count: 0, catalog_activity: None, neo_completed: false, busy: false, pinned: false,
             ..serde_json::from_value(json!({"session_id": session_id, "title": title})).unwrap()
         });
         self.open_tab(TabKind::Agent { session: Some(session_id.into()) });
@@ -967,6 +970,7 @@ impl App {
         if let AgentServerMessage::NeoAppearance(avatar) = message {
             if !self.paired_chat_device() { return false; }
             self.neo_lights.set_paired(Some(avatar));
+            self.neo_lights.apply_device_look(self.device_neo_look());
             return true;
         }
         if let AgentServerMessage::NeoOpened { request_id, session_id } = message {
@@ -1101,7 +1105,7 @@ impl App {
                 for thread in &threads {
                     if let Some(activity) = &thread.catalog_activity {
                         self.set_streaming(&thread.session_id, activity == "running");
-                        self.note_activity(&thread.session_id, activity);
+                        self.note_activity(&thread.session_id, activity, thread.neo_completed);
                     }
                 }
                 let paging = &mut self.thread_paging;
@@ -1327,10 +1331,10 @@ impl App {
                 if let Some(session) = self.sessions.get_mut(&session_id) { session.status = label; }
             }
             // The daemon reports a conversation's turn as catalog activity (`running` / `idle`).
-            AgentServerMessage::CatalogActivity { session_id, activity } => {
+            AgentServerMessage::CatalogActivity { session_id, activity, neo_completed } => {
                 if self.sessions.contains_key(&session_id) { self.set_streaming(&session_id, activity == "running"); }
                 // Every conversation's, loaded or not: the sidebar shows which are at work.
-                self.note_activity(&session_id, &activity);
+                self.note_activity(&session_id, &activity, neo_completed);
             }
             // A part was withdrawn (a retried step): its row goes.
             AgentServerMessage::PartRemoved { session_id, part_id } => {
@@ -1355,6 +1359,7 @@ impl App {
                 // What the old catalog said was running is only still running if the new one
                 // says so again.
                 self.thread_activity.clear();
+                self.neo_completed.clear();
                 for session in self.sessions.values_mut() { session.set_retry_warning(None); }
                 for thread in &mut self.threads {
                     thread.catalog_activity = None;
@@ -2225,7 +2230,7 @@ mod cache_tests {
         // Ignored events on either side must not mask a legitimate visible change.
         let mut queue = inbox.lock().unwrap();
         queue.extend(ignored().into_iter().map(inbound));
-        queue.push_back(inbound(AgentServerMessage::CatalogActivity { session_id: "s".into(), activity: "running".into() }));
+        queue.push_back(inbound(AgentServerMessage::CatalogActivity { neo_completed: false, session_id: "s".into(), activity: "running".into() }));
         queue.extend(ignored().into_iter().map(inbound));
         drop(queue);
         assert!(app.drain_current());

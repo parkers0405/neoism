@@ -848,6 +848,20 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
     reply_row(app, message, streaming, Vec::new())
 }
 
+pub(super) struct Incoming {
+    pub surface: u32,
+    pub ink: u32,
+    pub link: u32,
+}
+
+pub(super) fn incoming(p: &crate::ui::theme::Palette) -> Incoming {
+    if crate::ui::theme::is_dark(p.bg) {
+        Incoming { surface: 0x262628, ink: 0xffffff, link: 0x85c4ff }
+    } else {
+        Incoming { surface: 0xe9e9eb, ink: 0x151517, link: 0x0056b3 }
+    }
+}
+
 fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<super::focus::Handoff>) -> El {
     use crate::shells::chat_first::NeoPlacement;
     let p = app.pal;
@@ -929,16 +943,19 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
             let placement = (!tasks.is_empty()).then_some(app.chat_chrome.neo_placement);
             rune::memo(memo_key.clone(), (version, portrait, arriving, fade, placement, &tasks), || tracked({
             // Pipe tables render as the original's data grid; everything else as markdown.
-            let style = if app.is_neo() {
-                markdown_style(app).text(Color::WHITE).muted(Color::WHITE).link(Color::WHITE)
-                    .selection(Color::WHITE.alpha(0.3)).inline_code_bg(Color::BLACK.alpha(0.15))
+            let neo = portrait.is_some();
+            let incoming = incoming(app.pal);
+            let ink = rgb(incoming.ink);
+            let selection = rgb(incoming.link).alpha(0.25);
+            let style = if neo {
+                markdown_style(app).text(ink).muted(ink).link(rgb(incoming.link))
+                    .selection(selection).inline_code_bg(ink.alpha(0.08))
             } else { markdown_style(app) };
             // Padding, not margin: a virtual row's top margin is dropped from its measured height.
-            let neo = app.is_neo();
             let scale = app.ty.scale();
             let pad = 12.0 * scale;
             let available = timeline_width(app);
-            let width = if neo { (super::user::max_width(available, scale) - 2.0 * pad).max(1.0) } else { available };
+            let width = if neo { (super::user::neo_column(available, scale) - 2.0 * pad).max(1.0) } else { available };
             let mut strip = super::attach::message_strip(app, &message.id, &message.attachments, width);
             let (mut text, photos) = if neo && source.contains("![") {
                 super::gallery::separate_photos(source)
@@ -954,11 +971,14 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                 && !plain.starts_with(['-', '+']) && !plain.contains("www.")
                 && !plain.starts_with(|c: char| c.is_ascii_digit());
             let mut body = if neo {
-                let bubble = col().px(pad).py(9.0 * scale).radius(20.0 * scale).fill(rgb(super::user::BLUE));
+                let bubble = col().px(pad).py(9.0 * scale).radius(20.0 * scale).fill(rgb(incoming.surface));
                 if compact {
-                    bubble.max_w(width + 2.0 * pad).child(rune::text(plain.to_owned()).max_w(width)
-                        .font(app.ty.chat_body()).color(Color::WHITE).wrap_anywhere()
-                        .selectable(true).selection_color(Color::WHITE.alpha(0.3)))
+                    let bubble = if rune::text::measure(plain, &[], app.ty.chat_body(), None).0 > width {
+                        bubble.w(width + 2.0 * pad)
+                    } else { bubble.max_w(width + 2.0 * pad) };
+                    bubble.child(rune::text(plain.to_owned()).max_w(width)
+                        .font(app.ty.chat_body()).color(ink).wrap_anywhere()
+                        .selectable(true).selection_color(selection))
                 } else { bubble.w(width + 2.0 * pad) }
             } else { col().w_full().pt(24.0) }.gap(BLOCK_GAP);
             // The row opens at once. Fade only appended glyphs, never the block or its layout.
@@ -1036,13 +1056,16 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
             if portrait.is_some() {
                 if fade { body = body.fade_appends(0.30); }
                 let bubble_width = width + 2.0 * pad;
-                let activity = |choice| super::focus::activity(app, &session_id, &tasks, choice, bubble_width);
+                let activity = |choice| super::focus::activity(app, &tasks, choice, bubble_width);
                 if footer {
                     let radius = 20.0 * scale;
                     body = col().w(bubble_width).child(body.corners([radius, radius, 0.0, 0.0]))
-                        .child(el().w_full().h(0.5 * scale).fill(rgb(0x3498ff)))
+                        .child(el().w_full().h(0.5 * scale).fill(ink.alpha(0.22)))
                         .child(activity(NeoPlacement::Footer));
                 }
+                body = col().max_w(bubble_width)
+                    .child(super::user::reply_tail(scale, rgb(incoming.surface)).key("neo-reply-tail"))
+                    .child(body);
                 if strip.is_some() || !photos.is_empty() {
                     let mut stack = col().items_start().gap(8.0 * scale);
                     if let Some(media) = strip.take() { stack = stack.child(media); }
@@ -1053,10 +1076,10 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                     if !plain.is_empty() || footer { stack = stack.child(body); }
                     body = stack;
                 }
-                let mut reply = row().w_full().items_end().gap(8.0 * scale)
+                let mut reply = row().w_full().items_end().gap(crate::ui::neo::REPLY_GAP * scale)
                     .child(crate::ui::neo::reply_avatar(app, &message.id, arriving, streaming)).child(body);
                 if let Some(choice @ (NeoPlacement::Above | NeoPlacement::Below)) = placement {
-                    let line = row().w_full().pl(36.0 * scale).child(col().w(bubble_width).child(activity(choice)));
+                    let line = row().w_full().pl(crate::ui::neo::REPLY_LANE * scale).child(col().w(bubble_width).child(activity(choice)));
                     reply = if choice == NeoPlacement::Above { col().w_full().child(line).child(reply) }
                         else { col().w_full().child(reply).child(line) };
                 }
@@ -1216,6 +1239,44 @@ mod send_tests {
     }
 
     #[test]
+    fn neo_incoming_contrast_tracks_theme_switches() {
+        let mut app = App::new();
+        let luma = |hex| { let c = rgb(hex); 0.2126*c.r + 0.7152*c.g + 0.0722*c.b };
+        for (theme, expected) in [("neoism_light", 0xe9e9eb), ("neoism_dark", 0x262628), ("neoism_light", 0xe9e9eb)] {
+            app.pal = crate::ui::theme::palette(theme);
+            let colors = incoming(app.pal);
+            assert_eq!(colors.surface, expected);
+            let bg = luma(colors.surface);
+            for hex in [colors.ink, colors.link] {
+                let fg = luma(hex);
+                assert!((fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5, "{theme}: {hex:x}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_neo_replies_point_toward_the_avatar() {
+        for neo in [false, true] {
+            let mut app = App::new_surface(String::new(), true);
+            app.load_fixture("s", "Chat", r#"[{"id":"a","kind":"Assistant","role":"Assistant","text":"Hi"}]"#);
+            if neo { app.sessions.get_mut("s").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into(); }
+            let mut rt = rune::Runtime::new(app, |a: &App, _: &mut Cx<App>| {
+                let s = &a.sessions["s"];
+                message_row(a, &s.messages[0], s.streaming)
+            }, (390.0, 844.0), rune::Env::new(true, 1.0));
+            for streaming in [true, false] {
+                rt.update(|a, tx| { a.sessions.get_mut("s").unwrap().streaming = streaming; tx.instant(); });
+                rt.frame(0.016);
+                assert_eq!(rt.find("neo-reply-tail").is_some(), neo);
+                if neo {
+                    let (x, _) = rt.find("neo-reply-tail").unwrap();
+                    assert!(x > rt.find("neo-portrait:a").unwrap().0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn neo_markdown_finishes_its_fade_through_metadata_and_idle() {
         use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
         let mut app = App::new_surface(String::new(), true);
@@ -1266,7 +1327,7 @@ mod send_tests {
         let before = rt.elements().iter().find(|e| e.text.as_deref() == Some("A smoothly sent message")).unwrap().rect;
         rt.update(|a, _| {
             let reserved = a.activity_row_height();
-            a.apply_agent(M::CatalogActivity { session_id: "send".into(), activity: "running".into() });
+            a.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "send".into(), activity: "running".into() });
             a.tick_activity();
             assert!((a.activity_row_height() - reserved).abs() < 0.001, "acknowledgement must use the optimistic status reservation");
         });

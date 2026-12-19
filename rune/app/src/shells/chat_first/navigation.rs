@@ -163,6 +163,8 @@ pub(crate) fn desktop_shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> 
 pub(super) fn compact_width(width: f32) -> bool { width < 640.0 }
 
 pub(crate) fn select_chat_from_history(app: &mut App) {
+    app.neo_lights.open = false;
+    app.neo_lights.rename = None;
     app.cancel_paired_neo();
     if !app.chat_first { return; }
     if compact_width(app.window[0]) { close_history(app); }
@@ -181,6 +183,8 @@ pub(crate) fn new_chat_tab(app: &mut App) {
 }
 
 fn open_chat_draft(app: &mut App, reuse: bool) {
+    app.neo_lights.open = false;
+    app.neo_lights.rename = None;
     app.cancel_paired_neo();
     app.close_automations();
     if cfg!(target_os = "ios") { close_history(app); } else {

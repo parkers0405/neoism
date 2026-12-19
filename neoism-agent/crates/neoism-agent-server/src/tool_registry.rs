@@ -275,21 +275,21 @@ pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
         tool(
             ToolOwner::Memory, owner,
             "memory",
-            "Use Neoism Agent's persistent memory. Project memory lives in the declared workspace's .neoism/memory directory and is writable through this tool. Operations are init, list, recall, search, read, and write. Scope defaults to project except in Neo, which uses user memory; prefer recall before repeating project discovery.",
+            "Use persistent memory. Default: project (.neoism/memory); prefer recall before repeating project discovery. Topic writes require name and description. In local Neo only (user scope), read USER.md before updating a confirmed standing preference or correction; write with fileName=USER.md and the complete body (max 1375 characters), without topic metadata.",
             json!({
                 "type": "object",
                 "properties": {
                     "operation": { "type": "string", "enum": ["init", "list", "recall", "search", "read", "write"] },
                     "scope": { "type": "string", "enum": ["auto", "project", "user", "all"], "description": "Defaults to project. Neo uses user scope. Hosted policies may allow only project memory." },
                     "query": { "type": "string" },
-                    "path": { "type": "string", "description": "Exact plain path returned by memory list, recall, search, or write. Pass scope separately; do not prefix the path with project: or user:." },
+                    "path": { "type": "string", "description": "Local Neo: USER.md for the private profile (not listed or searchable). For topics use the exact returned path without a scope prefix." },
                     "limit": { "type": "integer", "minimum": 1 },
                     "name": { "type": "string" },
                     "description": { "type": "string" },
                     "type": { "type": "string", "description": "project, feedback, bug, feature, reference, perf, preference, workflow, or personal" },
                     "body": { "type": "string" },
                     "content": { "type": "string" },
-                    "fileName": { "type": "string" },
+                    "fileName": { "type": "string", "description": "Topic filename or, in local Neo only, USER.md to replace the profile. An empty profile body clears it only on explicit request." },
                     "created": { "type": "string" },
                     "updated": { "type": "string" },
                     "origin": { "type": "string" }
@@ -674,6 +674,20 @@ fn tool(
         handler,
         state: None,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn neo_memory_schema_distinguishes_profile_from_topics() {
+    let tools = definitions(ToolOwner::Memory);
+    let memory = tools.iter().find(|tool| tool.id == "memory").unwrap();
+    assert_eq!(memory.parameters["required"], serde_json::json!(["operation"]));
+    let fields = &memory.parameters["properties"];
+    for field in ["path", "fileName"] {
+        assert!(fields[field]["description"].as_str().unwrap().contains("USER.md"));
+    }
+    assert_eq!(fields["body"]["type"], "string");
+    assert!(memory.description.contains("Topic writes require name and description"));
 }
 
 #[cfg(test)]

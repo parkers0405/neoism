@@ -735,7 +735,7 @@ mod family_tests {
         app.load_fixture("root", "Finished conversation", "[]");
         app.threads[0].catalog_activity = Some("running".into());
         app.threads[0].busy = true;
-        app.apply_agent(M::CatalogActivity { session_id: "root".into(), activity: "running".into() });
+        app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "root".into(), activity: "running".into() });
         app.agent_sent.borrow_mut().clear();
         app.apply_agent(M::SessionIdle { session_id: "root".into() });
         app.apply_agent(M::StreamingState { session_id: "root".into(), state: neoism_protocol::agent::StreamingState::Working, label: None });
@@ -748,10 +748,10 @@ mod family_tests {
 
         app.threads[0].catalog_activity = Some("running".into());
         app.threads[0].busy = true;
-        app.apply_agent(M::CatalogActivity { session_id: "root".into(), activity: "running".into() });
+        app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "root".into(), activity: "running".into() });
         app.apply_agent(M::CatalogReset { directory: None });
         assert!(!app.sidebar_running(), "reset must not fall back to a stale thread row");
-        app.apply_agent(M::CatalogActivity { session_id: "root".into(), activity: "running".into() });
+        app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "root".into(), activity: "running".into() });
         assert!(app.sidebar_running(), "fresh catalog activity must still start the loader");
     }
 
@@ -784,7 +784,7 @@ mod family_tests {
 
         // Foreground work takes precedence even when a background job really is running.
         for activity in ["running", "permission", "background", "idle"] {
-            app.apply_agent(M::CatalogActivity { session_id: "release".into(), activity: activity.into() });
+            app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "release".into(), activity: activity.into() });
             assert_eq!(app.activity_of(&app.threads[0]), activity);
         }
         app.apply_agent(jobs(2, vec![]));
@@ -797,7 +797,7 @@ mod family_tests {
     fn refreshed_catalog_stops_a_completed_chat_despite_stale_tool_states() {
         let mut app = App::new();
         app.load_fixture("root", "Stash Changes and Update", "[]");
-        app.apply_agent(M::CatalogActivity { session_id: "root".into(), activity: "running".into() });
+        app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "root".into(), activity: "running".into() });
         assert!(app.sidebar_running());
         assert!(app.session_live("root"));
 
@@ -821,7 +821,7 @@ mod family_tests {
         assert!(!app.session_live("root"));
 
         // Genuine new work still starts normally, including its timeline activity.
-        app.apply_agent(M::CatalogActivity { session_id: "root".into(), activity: "running".into() });
+        app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "root".into(), activity: "running".into() });
         assert!(app.sidebar_running());
         assert!(app.session_live("root"));
         assert!(app.activity_state("root").is_some());
@@ -845,7 +845,7 @@ mod family_tests {
         app.apply_agent(family(2, ["outstanding", "outstanding", "completed", "outstanding"]));
         assert_eq!(shape(&app).len(), 6, "a sub-agent seen to finish stays a moment");
         assert!(app.families.next_expiry().is_some());
-        app.apply_agent(M::CatalogActivity { session_id: "root".into(), activity: "running".into() });
+        app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "root".into(), activity: "running".into() });
         assert_eq!(app.activity_of(&app.threads[0]), "running");
         assert_eq!(app.activity_of(&app.threads[1]), "idle");
         assert!(app.sidebar_running());
@@ -881,7 +881,7 @@ mod family_tests {
         app.apply_agent(M::BackgroundTasksUpdated { session_id: "root".into(), epoch: "jobs".into(), revision: 2, tasks: vec![] });
         assert_eq!(app.background_count("root"), 0);
         // The catalog starting over forgets what it said was running.
-        app.apply_agent(M::CatalogActivity { session_id: "root".into(), activity: "running".into() });
+        app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "root".into(), activity: "running".into() });
         app.apply_agent(M::CatalogReset { directory: None });
         assert_eq!(app.activity_of(&app.threads[0]), "idle");
         assert!(!app.families.working_now("a"));

@@ -6,6 +6,91 @@ use crate::tabs::TabKind;
 use crate::ui::theme::rgb;
 
 #[test]
+fn neo_sent_text_wraps_inside_the_reply_gutter_and_short_text_hugs_the_right() {
+    for width in [320.0, 375.0, 390.0, 440.0, 768.0, 1200.0] {
+        let mut app = App::new_surface(String::new(), true);
+        super::launch::neo_wrap(&mut app);
+        let scale = app.ty.scale();
+        let mut rt = rune::Runtime::new(app, root, (width, 960.0), rune::Env::default());
+        for _ in 0..30 { rt.frame(1.0/60.0); }
+        let nodes = rt.elements();
+        let bounds = |prefix: &str| nodes.iter().find(|e| e.text.as_deref().is_some_and(|t| t.starts_with(prefix))).unwrap().rect;
+        let [x, _, w, h] = bounds("yes keep");
+        let [sx, _, sw, sh] = bounds("Thanks");
+        // Both speakers use the same horizontal text inset at these widths.
+        for reply in ["The agent", "I’ll keep"] {
+            let [left, _, len, _] = bounds(reply);
+            assert!(x >= left - 1.0 && left + len <= width, "{width}: {x} vs {left}");
+            if h > sh {
+                assert!((x - left).abs() < 1.0 && (x + w - left - len).abs() < 1.0,
+                    "{width}: wrapped text columns differ: {x} + {w} vs {left} + {len}");
+            }
+        }
+        assert!((x + w - sx - sw).abs() < 1.0 && x + w + 12.0 * scale < width, "{width}: {x} {w} {sx} {sw}");
+        assert!(sw < w && (width > 440.0 || h > sh));
+    }
+}
+
+#[test]
+fn phone_neo_avatar_touch_opens_paired_studio_and_returns_to_draft() {
+    use neoism_protocol::agent::AgentServerMessage::NeoAppearance;
+    let mut app = App::new_surface(String::new(), true);
+    fixture(&mut app);
+    app.server.link.current = Some(crate::servers::Selection {
+        endpoint: "wss://desk.invalid/mobile-device/session#pin".into(), ..Default::default()
+    });
+    app.load_fixture("assistant", "Neo", "[]");
+    app.sessions.get_mut("assistant").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+    app.tabs[app.active].draft.text = "keep me".into();
+    assert!(app.apply_agent(NeoAppearance(Default::default())));
+    let mut rt = rune::Runtime::new(app, root, (390.0, 844.0), rune::Env::default());
+    for _ in 0..10 { rt.frame(1.0 / 60.0); }
+    for (i, key) in ["neo-avatar", "neo-close", "mobile-chat-title"].iter().enumerate() {
+        let (x, y) = rt.find(key).unwrap();
+        let t = i as f64;
+        rt.touch(1, rune::TouchPhase::Started, x, y, t);
+        rt.touch(1, rune::TouchPhase::Ended, x, y, t + 0.05);
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        assert_eq!(rt.find("neo-studio").is_some(), i != 1, "tap {key}");
+        assert!(rt.find("neo-rename").is_none());
+        assert_eq!(rt.state.active_tab().draft.text, "keep me");
+        assert!(rt.state.is_neo());
+    }
+    super::new_chat(&mut rt.state);
+    assert!(!rt.state.neo_lights.open);
+}
+
+#[test]
+fn neo_ordinary_activity_keeps_the_turn_disclosure() {
+    let mut app = App::new_surface(String::new(), true);
+    fixture(&mut app);
+    app.focused_view = true;
+    app.load_fixture("assistant", "Neo", r#"[
+        {"id":"prompt","kind":"User","role":"User","text":"Check the notes"},
+        {"id":"call","kind":"Tool","role":"Assistant","tool":"bash","title":"List notes","text":"notes.txt","status":"completed"},
+        {"id":"reply","kind":"Assistant","role":"Assistant","text":"Found notes."}
+    ]"#);
+    let session = app.sessions.get_mut("assistant").unwrap();
+    session.selection.get_or_insert_with(Default::default).agent = "neo".into();
+    session.streaming = true;
+    let mut rt = rune::Runtime::new(app, root, (390.0, 844.0), rune::Env::default());
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Working")));
+    rt.state.sessions.get_mut("assistant").unwrap().streaming = false;
+    rt.invalidate();
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    for label in ["Worked", "· 1 step"] {
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(label)));
+    }
+    let (x, y) = rt.find("work-line").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sessions["assistant"].open_turns.contains("prompt"));
+    assert!(rt.find("neo-open-task").is_none());
+}
+
+#[test]
 fn neo_placement_links_are_independent_of_disclosure_and_each_other() {
     use super::NeoPlacement::*;
     use neoism_protocol::agent::AgentServerMessage::CatalogActivity;
@@ -28,7 +113,7 @@ fn neo_placement_links_are_independent_of_disclosure_and_each_other() {
                 {"id":"reply","kind":"Assistant","role":"Assistant","text":"Checking both projects."}
             ]"#);
             app.sessions.get_mut("assistant").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
-            let activity = |value: &str| CatalogActivity { session_id: "preview-history-3".into(), activity: value.into() };
+            let activity = |value: &str| CatalogActivity { session_id: "preview-history-3".into(), activity: value.into(), neo_completed: false };
             app.apply_agent(activity("running"));
             let mut rt = rune::Runtime::new(app, root, if paired { (390.0, 844.0) } else { (1180.0, 850.0) }, rune::Env::default());
             let settle = |rt: &mut rune::Runtime<App>| for _ in 0..30 { rt.frame(1.0 / 60.0); };
@@ -40,19 +125,38 @@ fn neo_placement_links_are_independent_of_disclosure_and_each_other() {
             };
             settle(&mut rt);
             assert!(rt.find("neo-task-loader").is_some(), "{placement:?} paired={paired}");
+            assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Investigating")));
             assert!(rt.state.running_tools());
             let y = rt.find("neo-open-task").unwrap().1;
             let reply = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("Checking both projects.")).unwrap().rect;
             assert_eq!(y < reply[1], placement == Above);
-            click(&mut rt, "neo-task-details:0");
-            assert!(rt.state.sessions["assistant"].open_turns.contains("prompt"), "{placement:?} paired={paired} {:?} {:?} {:?}", rt.state.active_session(), rt.find("neo-task-details:0"), rt.find("neo-open-task"));
+            let elements = rt.elements();
+            let rect = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+            let [x, top, _, h] = rect("neo-reply-tail");
+            let [ax, ay, aw, ah] = rect("neo-portrait:reply");
+            let scale = rt.state.ty.scale();
+            assert!((x - (ax + aw + 5.0 * scale)).abs() < 1.0);
+            assert!((top + h - (ay + ah + 5.0 * scale)).abs() < 1.0);
+            assert_eq!(top + h > y, placement != Below);
+            assert!(rt.find("work-line").unwrap().1 < reply[1]);
+            assert_eq!(elements.iter().filter(|e| e.text.as_deref() == Some("· 2 steps")).count(), 1);
+            click(&mut rt, "work-line");
+            assert!(rt.state.sessions["assistant"].open_turns.contains("prompt"));
             assert_eq!(rt.state.active_session().as_deref(), Some("assistant"));
-            click(&mut rt, "neo-task-details:0");
+            click(&mut rt, "work-line");
             rt.state.apply_agent(activity("idle"));
             rt.invalidate();
             settle(&mut rt);
             assert!(rt.find("neo-task-loader").is_none());
             assert!(!rt.state.running_tools());
+            assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Idle")));
+            rt.state.neo_completed.insert("preview-history-3".into());
+            rt.invalidate();
+            settle(&mut rt);
+            assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Completed")));
+            click(&mut rt, "work-line");
+            assert!(rt.state.sessions["assistant"].open_turns.contains("prompt"));
+            click(&mut rt, "work-line");
             click(&mut rt, if paired { "neo-open-task:1" } else { "neo-open-task" });
             assert_eq!(rt.state.active_session().as_deref(), Some(if paired { "preview-history-2" } else { "preview-history-3" }));
             assert!(!rt.state.is_neo());
@@ -69,11 +173,18 @@ fn neo_handoff_opens_a_regular_chat_even_with_focused_view_disabled() {
     app.load_fixture("assistant", "Neo", r#"[
         {"id":"prompt","kind":"User","role":"User","text":"Check the notes"},
         {"id":"handoff","kind":"Tool","role":"Assistant","tool":"neo_task","text":"task_id: preview-history-3"},
-        {"id":"reply","kind":"Assistant","role":"Assistant","text":"Checking."}
+        {"id":"reply","kind":"Assistant","role":"Assistant","text":"Checking."},
+        {"id":"notice","kind":"System","role":"Assistant","text":"Subagent finished.\ntask_id: preview-history-3\nstatus: completed"}
     ]"#);
     app.sessions.get_mut("assistant").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
     let mut rt = rune::Runtime::new(app, root, (390.0, 844.0), rune::Env::default());
     for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    for label in ["Worked", "· 1 step", "Completed", "Open session ↗"] {
+        assert_eq!(rt.elements().iter().filter(|e| e.text.as_deref() == Some(label)).count(), 1, "{label}");
+    }
+    let reply = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("Checking.")).unwrap().rect;
+    assert!(rt.find("work-line").unwrap().1 < reply[1]);
+    assert!(rt.find("neo-open-task").unwrap().1 > reply[1] + reply[3]);
     let (x, y) = rt.find("neo-open-task").expect("folded handoff link");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);

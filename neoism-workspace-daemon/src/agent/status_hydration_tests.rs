@@ -53,7 +53,7 @@ async fn catalog_activity_during_list_wins_but_later_list_can_recover_missed_eve
                         "properties":{"sessionID":"root", "activity":live}
                     }));
                     assert!(matches!(rx.recv().await.unwrap(), AgentServerMessage::CatalogActivity {
-                        session_id, activity
+                        session_id, activity, ..
                     } if session_id == "root" && activity == live));
                 }
                 release.notify_one();
@@ -84,14 +84,14 @@ fn catalog_activity_newer_list_wins_per_row_over_older_response() {
     let old = evidence.begin_list();
     let new = evidence.begin_list();
     let newer = handlers::thread_summaries_from_sessions(&json!({"items":[
-        {"id":"root", "catalogActivity":"idle"},
+        {"id":"root", "catalogActivity":"idle", "neoCompleted":true},
         {"id":"other", "catalogActivity":"running"}
     ]}), 24);
     evidence.publish_list(&tx, new, newer, None, None);
     let _ = rx.try_recv().unwrap();
     let older = handlers::thread_summaries_from_sessions(&json!({"items":[
         {"id":"root", "catalogActivity":"running"},
-        {"id":"other", "catalogActivity":"idle"},
+        {"id":"other", "catalogActivity":"idle", "neoCompleted":true},
         {"id":"older-page-only", "catalogActivity":"permission"}
     ]}), 24);
     evidence.publish_list(&tx, old, older, Some("page".into()), None);
@@ -102,6 +102,7 @@ fn catalog_activity_newer_list_wins_per_row_over_older_response() {
         let row = threads.iter().find(|row| row.session_id == id).unwrap();
         assert_eq!(row.catalog_activity.as_deref(), Some(expected));
         assert_eq!(row.busy, expected == "running");
+        assert_eq!(row.neo_completed, id == "root");
     }
     assert_eq!(requested_cursor.as_deref(), Some("page"));
 }

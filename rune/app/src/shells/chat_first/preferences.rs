@@ -45,7 +45,7 @@ pub(crate) enum HeaderStyle { #[default] Theme, Black, Wallpaper }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum NeoPlacement { #[default] Above, Below, Footer }
+pub(crate) enum NeoPlacement { Above, Below, #[default] Footer }
 
 #[derive(Clone, Copy, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -80,9 +80,9 @@ impl DesktopChrome {
 
 #[test]
 fn neo_placement_defaults_and_round_trips() {
-    assert_eq!(DesktopChrome::default().neo_placement, NeoPlacement::Above);
+    assert_eq!(DesktopChrome::default().neo_placement, NeoPlacement::Footer);
     let mut chrome: DesktopChrome = serde_json::from_str(r#"{"chat_width_percent":75}"#).unwrap();
-    assert_eq!(chrome.neo_placement, NeoPlacement::Above);
+    assert_eq!(chrome.neo_placement, NeoPlacement::Footer);
     for placement in [NeoPlacement::Above, NeoPlacement::Below, NeoPlacement::Footer] {
         chrome.neo_placement = placement;
         let saved = serde_json::to_vec(&chrome).unwrap();

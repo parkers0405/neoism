@@ -10,7 +10,7 @@ use crate::app::Sidebar;
 fn desktop_launches_locally_and_switching_systems_keeps_history_visible() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mobile-devices.json");
-    let remote = Device { name: "Studio".into(), endpoint: "wss://studio.invalid/session".into(), token: "fixture".into(), profile: None, workspace_root: None };
+    let remote = Device { name: "Studio".into(), endpoint: "wss://studio.invalid/session".into(), token: "fixture".into(), profile: None, workspace_root: None, neo_look: None };
     save_devices_at(std::slice::from_ref(&remote), &path).unwrap();
     let mut app = App::new_surface("/local".into(), true);
     app.chat_chrome.workspace_tabs = false;
@@ -58,7 +58,7 @@ fn forget_system_cancels_safely_and_drops_only_the_confirmed_saved_connection() 
     let mut app = App::new_surface(String::new(), true);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("mobile-devices.json");
-    let device = |host: &str| Device { name: "Studio".into(), endpoint: format!("wss://{host}.invalid/session"), token: host.into(), profile: None, workspace_root: None };
+    let device = |host: &str| Device { name: "Studio".into(), endpoint: format!("wss://{host}.invalid/session"), token: host.into(), profile: None, workspace_root: None, neo_look: None };
     let first = device("one");
     let other = device("two");
     app.mobile_pairing.saved = vec![first.clone(), other.clone()];
@@ -107,7 +107,7 @@ fn desktop_workspace_replaces_the_scoped_entry_and_reopens_the_granted_folder() 
         {"name":"Studio","endpoint":"wss://desk.invalid/mobile-device/session#pin","token":"old"}
     ]"#).unwrap();
     let full = Device { name: "Studio".into(), endpoint: "wss://desk.invalid/mobile-device/workspace#pin".into(),
-        token: "new".into(), profile: None, workspace_root: Some("/host/project".into()) };
+        token: "new".into(), profile: None, workspace_root: Some("/host/project".into()), neo_look: None };
     remember_device_at(&mut saved, full.clone(), &path).unwrap();
     assert_eq!(saved.len(), 1);
     let mut app = App::new_surface(String::new(), true);
@@ -119,6 +119,37 @@ fn desktop_workspace_replaces_the_scoped_entry_and_reopens_the_granted_folder() 
     let current = app.server.link.current.as_ref().unwrap();
     assert!(current.pairing_token.is_none());
     assert_eq!(current.auth_token.as_deref(), Some("new"));
+}
+
+#[test]
+fn paired_look_is_local_to_the_credential_and_reset_uses_latest_host() {
+    use neoism_protocol::agent::AgentServerMessage::NeoAppearance;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mobile-devices.json");
+    let mut app = App::new_surface(String::new(), true);
+    let host: Device = serde_json::from_str(r#"{"name":"Studio","endpoint":"wss://desk.invalid/mobile-device/session#pin","token":"one"}"#).unwrap();
+    app.server.link.current = Some(host.selection());
+    app.mobile_pairing.saved.push(host);
+    let local = app.neo_lights.look;
+    app.apply_agent(NeoAppearance(Default::default()));
+    let mut look = app.neo_lights.look;
+    look.shape = 6;
+    app.save_device_neo_look_at(Some(look), &path).unwrap();
+    app.mobile_pairing.saved = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut host = neoism_protocol::agent::NeoAvatar::default();
+    host.name = "Sky".into();
+    host.look.shape = 3;
+    app.apply_agent(NeoAppearance(host.clone()));
+    assert_eq!(app.neo_lights.name, "Sky");
+    assert_eq!(app.neo_lights.look, look);
+    assert!(app.neo_lights.save().is_err());
+    app.server.link.current.as_mut().unwrap().auth_token = Some("other".into());
+    assert!(app.device_neo_look().is_none());
+    app.server.link.current.as_mut().unwrap().auth_token = Some("one".into());
+    app.save_device_neo_look_at(None, &path).unwrap();
+    assert_eq!(app.neo_lights.look, host.look);
+    app.neo_lights.set_paired(None);
+    assert_eq!(app.neo_lights.look, local);
 }
 
 #[test]

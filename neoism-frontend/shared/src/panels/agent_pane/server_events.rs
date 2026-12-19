@@ -641,6 +641,7 @@ pub fn apply_agent_event_to_pane_with_history_kind(
         AgentServerMessage::CatalogActivity {
             session_id,
             activity,
+            ..
         } => {
             if let Ok(activity) =
                 serde_json::from_value(serde_json::Value::String(activity))

@@ -170,6 +170,16 @@ async fn neo_task_explicit_workspaces_complete_into_one_root_outbox() {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         }).await.expect("delegate completion in another workspace must wake the root Neo");
+        let catalog = || async {
+            let row = state.inner.store.catalog_session(&session_id).await.unwrap().unwrap();
+            crate::catalog_activity::project_one(&state, row).await.unwrap().neo_completed
+        };
+        assert!(catalog().await, "successful delegated generation survives outbox delivery");
+        crate::session_prompt::append_prompt(&state, &session_id, serde_json::from_value(json!({
+            "author":"Neo", "model":{"providerId":"neoism", "modelId":"stub"},
+            "parts":[{"type":"text", "text":"Say hello"}]
+        })).unwrap(), false).await.unwrap();
+        assert!(!catalog().await, "a human continuation supersedes the original task");
     }
     assert_eq!(crate::neo::session(&state, None).await.unwrap().id, neo.id);
     assert_eq!(state.inner.store.list_task_sessions(neo.id.as_str()).await.unwrap().len(), 2);

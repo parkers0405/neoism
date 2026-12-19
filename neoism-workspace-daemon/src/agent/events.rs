@@ -10,7 +10,7 @@ pub(crate) struct CatalogActivityEvidence {
 #[derive(Default)]
 struct CatalogActivityState {
     generation: u64,
-    activities: HashMap<String, (u64, Option<String>, bool)>,
+    activities: HashMap<String, (u64, Option<String>, bool, bool)>,
 }
 
 impl CatalogActivityEvidence {
@@ -27,32 +27,37 @@ impl CatalogActivityEvidence {
         &self,
         tx: &AgentReplySender,
         generation: u64,
-        mut threads: Vec<ThreadSummary>,
+        threads: Vec<ThreadSummary>,
         requested_cursor: Option<String>,
         next_cursor: Option<String>,
     ) {
+        self.publish_page(tx, generation, AgentServerMessage::ThreadList { threads, requested_cursor, next_cursor });
+    }
+
+    pub(crate) fn publish_page(&self, tx: &AgentReplySender, generation: u64, mut message: AgentServerMessage) {
+        let threads = match &mut message {
+            AgentServerMessage::ThreadList { threads, .. } | AgentServerMessage::ProjectSessionPage { threads, .. } => threads,
+            _ => { let _ = tx.send(message); return; }
+        };
         let mut state = self.state.lock();
-        for thread in &mut threads {
-            if let Some((observed, activity, busy)) =
+        for thread in threads {
+            if let Some((observed, activity, busy, neo_completed)) =
                 state.activities.get(&thread.session_id)
             {
                 if *observed > generation {
                     thread.catalog_activity = activity.clone();
                     thread.busy = *busy;
+                    thread.neo_completed = *neo_completed;
                     continue;
                 }
             }
             state.activities.insert(
                 thread.session_id.clone(),
-                (generation, thread.catalog_activity.clone(), thread.busy),
+                (generation, thread.catalog_activity.clone(), thread.busy, thread.neo_completed),
             );
         }
         // Validation/overlay and publication must be atomic with live forwarding.
-        let _ = tx.send(AgentServerMessage::ThreadList {
-            threads,
-            requested_cursor,
-            next_cursor,
-        });
+        let _ = tx.send(message);
     }
 
     pub(crate) fn forward(&self, tx: &AgentReplySender, event: Value) {
@@ -68,7 +73,7 @@ impl CatalogActivityEvidence {
                     let generation = state.generation;
                     state.activities.insert(
                         session_id.to_owned(),
-                        (generation, Some(activity.to_owned()), activity == "running"),
+                        (generation, Some(activity.to_owned()), activity == "running", properties["neoCompleted"] == true),
                     );
                 }
             }
@@ -437,6 +442,7 @@ fn forward_catalog_event(tx: &AgentReplySender, event: Value) {
                 let _ = tx.send(AgentServerMessage::CatalogActivity {
                     session_id: session_id.to_owned(),
                     activity: activity.to_owned(),
+                    neo_completed: properties["neoCompleted"] == true,
                 });
             }
         }
@@ -1432,13 +1438,13 @@ mod tests {
                 &tx,
                 normalize_v2_event(json!({
                     "type": "session.catalog.activity",
-                    "data": {"sessionID": "another-root", "activity": activity}
+                    "data": {"sessionID": "another-root", "activity": activity, "neoCompleted": activity == "idle"}
                 })),
             );
             assert!(
                 matches!(rx.try_recv().unwrap(), AgentServerMessage::CatalogActivity {
-                session_id, activity: received
-            } if session_id == "another-root" && received == activity)
+                session_id, activity: received, neo_completed
+            } if session_id == "another-root" && received == activity && neo_completed == (activity == "idle"))
             );
         }
         forward_catalog_event(

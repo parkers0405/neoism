@@ -15,6 +15,10 @@ pub(super) const BLUE: u32 = 0x007aff;
 
 fn avatar_lane(width: f32, s: f32) -> f32 { ((ORB + 16.0) * s).min(width.max(0.0) * 0.4) }
 
+pub(super) fn neo_column(width: f32, s: f32) -> f32 {
+    (width - 2.0 * crate::ui::neo::REPLY_LANE * s).max(1.0)
+}
+
 /// Leave an incoming-message gutter on desktop widths; relax it on narrow panes.
 pub(super) fn max_width(width: f32, s: f32) -> f32 {
     let width = width.max(0.0);
@@ -38,15 +42,25 @@ fn tail_edges(right: f32, bottom: f32, s: f32, t: f32) -> [[f32; 2]; 2] {
     ]
 }
 
-/// The tail patch replacing the capsule's lower-right quadrant, in a canvas whose origin is
-/// `(right - 22 s, bottom - 22 s)`.
 pub(super) fn tail(s: f32, color: Color) -> El {
+    tail_patch(s, color, false)
+}
+
+pub(super) fn reply_tail(s: f32, color: Color) -> El {
+    tail_patch(s, color, true).pin(Some(-3.0 * s), None, None, Some(-5.0 * s))
+}
+
+/// Reflect the same lower-corner patch toward the speaker's avatar.
+fn tail_patch(s: f32, color: Color, left: bool) -> El {
     const STEPS: usize = 32;
     let (w, h) = (25.0 * s, 27.0 * s);
     let (right, bottom) = (22.0 * s, 22.0 * s);
     let mut points = vec![[0.0, 0.0]];
     points.extend((0..=STEPS).map(|i| tail_edges(right, bottom, s, i as f32 / STEPS as f32)[0]));
     points.extend((0..=STEPS).rev().map(|i| tail_edges(right, bottom, s, i as f32 / STEPS as f32)[1]));
+    if left {
+        for point in &mut points { point[0] = w - point[0]; }
+    }
     canvas(Shape::new().view_box(w, h).fill(points, color)).w(w).h(h)
 }
 
@@ -56,9 +70,11 @@ pub fn view(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f3
     let (id, message, attachments, author) = (entry.id.as_str(), entry.text.as_str(), entry.attachments.as_slice(), entry.author.as_deref());
     let s = app.ty.scale();
     let blue = crate::ui::theme::rgb(BLUE);
-    let lane = avatar_lane(width, s);
-    let max_w = max_width(width, s);
-    let pad = pad_x(width, s);
+    let personal = app.is_neo();
+    let (lane, max_w) = if personal {
+        (crate::ui::neo::REPLY_LANE * s, neo_column(width, s))
+    } else { (avatar_lane(width, s), max_width(width, s)) };
+    let pad = pad_x(width, s).min(max_w * 0.2);
     let radius = 22.0 * s;
     let strip = super::attach::message_strip(app, id, attachments, max_w.max(1.0));
     let message = if strip.is_some() {
@@ -78,7 +94,12 @@ pub fn view(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f3
         // Keep the tail's square root clear of the lower-left curve, even for a single glyph.
         let mut body = col().min_w((2.0 * radius).min(max_w)).max_w(max_w)
             .px(pad).py(PAD_Y * s).gap(8.0 * s).radius(radius).fill(blue);
-        if quoted.is_none() { body = body.items_center(); }
+        let font = app.ty.chat_sized(FONT).lh(LINE_H * s);
+        let inner_width = (max_w - 2.0 * pad).max(1.0);
+        let wrapped = personal && (quoted.is_some() || message.contains('\n')
+            || rune::text::measure(&message, &[], font, None).0 > inner_width);
+        if wrapped { body = body.w(max_w); }
+        else if quoted.is_none() { body = body.items_center(); }
         if let Some(quoted) = quoted {
             // The chip is as wide as its text needs, never wider than the bubble's own text column.
             let inner = (max_w - 2.0 * pad - 20.0 * s).max(1.0);
@@ -86,15 +107,15 @@ pub fn view(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f3
                 .child(text(quoted).max_w(inner).font(app.ty.chat_sized(FONT * 0.93).lh(LINE_H * 0.95 * s)).color(Color::WHITE.alpha(0.78)).wrap_anywhere().max_lines(3)));
         }
         let body = body
-            .child(text(message).max_w((max_w - 2.0 * pad).max(1.0))
-            .font(app.ty.chat_sized(FONT).lh(LINE_H * s)).color(Color::WHITE).wrap_anywhere()
+            .child(text(message).max_w(inner_width)
+            .font(font).color(Color::WHITE).wrap_anywhere()
             // White over the blue bubble: the accent highlight would vanish into it.
             .selectable(true).selection_color(Color::WHITE.alpha(0.3)));
         content = content.child(col().max_w(max_w)
             .child(tail(s, blue).pin(None, None, Some(-3.0 * s), Some(-5.0 * s)))
             .child(body));
     }
-    let orb = (ORB * s).min(lane * 0.7);
+    let orb = if personal { crate::ui::neo::REPLY_AVATAR * s } else { (ORB * s).min(lane * 0.7) };
     let (name, portrait) = if neo {
         (app.neo_lights.name.as_str(), crate::ui::neo::portrait(app, orb, app.neo_lights.look, false))
     } else {

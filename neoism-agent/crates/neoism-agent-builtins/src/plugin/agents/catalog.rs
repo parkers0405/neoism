@@ -237,6 +237,23 @@ mod tests {
     }
 
     #[test]
+    fn neo_memory_cue_is_scoped_to_direct_standing_preferences() {
+        let catalog = AgentCatalog::from_config(&AgentConfigDocument::default());
+        let prompt = catalog.get("neo").unwrap().prompt.unwrap();
+        for cue in [
+            "directly stated or corrected a standing preference",
+            "update USER.md this turn",
+            "not user confirmation",
+            "Never store secrets, guesses, one-offs or temporary task state",
+            "before editing",
+            "Confirm only successful changes",
+        ] {
+            assert!(prompt.contains(cue), "missing Neo guidance: {cue}");
+        }
+        assert!(!catalog.get("build").unwrap().prompt.unwrap().contains("USER.md"));
+    }
+
+    #[test]
     fn native_prompts_are_product_neutral() {
         let catalog = AgentCatalog::from_config(&AgentConfigDocument::default());
         let prompts = ["build", "plan", "general", "explore"]

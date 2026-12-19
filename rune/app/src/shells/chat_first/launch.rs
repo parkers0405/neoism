@@ -223,12 +223,13 @@ pub fn run() {
             }),
             ("queued", |app| {
                 fixture(app);
-                app.apply_agent(neoism_protocol::agent::AgentServerMessage::CatalogActivity { session_id: "mobile-preview".into(), activity: "running".into() });
+                app.apply_agent(neoism_protocol::agent::AgentServerMessage::CatalogActivity { neo_completed: false, session_id: "mobile-preview".into(), activity: "running".into() });
                 app.apply_agent(neoism_protocol::agent::AgentServerMessage::QueueUpdate {
                     session_id: "mobile-preview".into(), count: 2, preview: None, started_at: None,
                 });
             }),
             ("history", |app| { fixture(app); open_history(app); }),
+            ("neo-wrap", neo_wrap),
             ("neo", |app| {
                 app.ty.size = DEFAULT_FONT_SIZE;
                 app.chat_chrome = Default::default();
@@ -247,12 +248,25 @@ pub fn run() {
                     {"id":"a4","kind":"Assistant","role":"Assistant","text":"Added one line under Shortcuts."}
                 ]"#);
                 app.sessions.get_mut("preview-neo").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+                if std::env::var_os("NEOISM_PREVIEW_PAIRED_STUDIO").is_some() {
+                    app.neo_lights.set_paired(Some(Default::default()));
+                    app.neo_lights.open = true;
+                }
                 app.restore_composer_selection();
                 app.threads.retain(|t| t.session_id != "preview-neo");
+                if let Ok(theme) = std::env::var("NEOISM_PREVIEW_NEO_THEME") {
+                    app.pal = crate::ui::theme::palette(&theme);
+                    let session = app.sessions.get_mut("preview-neo").unwrap();
+                    session.messages[4].text = "Just **Open a workspace**. Try `⌘O` or see the [guide](https://example.org).".into();
+                    session.messages[1].text = "task_id: preview-history-2".into();
+                    app.note_activity("preview-history-2", "running", false);
+                    app.note_activity("preview-history-3", "idle", true);
+                }
                 app.neo_lights.player.demo = std::env::var_os("NEOISM_PREVIEW_REACTIONS").is_some();
                 if std::env::var_os("NEOISM_PREVIEW_WORKING").is_some() {
                     let session = app.sessions.get_mut("preview-neo").unwrap();
-                    session.messages.truncate(7);
+                    // The themed preview keeps the linked review and its reply together.
+                    session.messages.truncate(if std::env::var_os("NEOISM_PREVIEW_NEO_THEME").is_some() { 3 } else { 7 });
                     session.streaming = true;
                 } else if std::env::var_os("NEOISM_PREVIEW_STREAMING").is_some() {
                     app.sessions.get_mut("preview-neo").unwrap().streaming = true;
@@ -378,7 +392,7 @@ pub fn run() {
             }),
             ("crafting", |app| {
                 fixture(app);
-                app.apply_agent(neoism_protocol::agent::AgentServerMessage::CatalogActivity { session_id: "mobile-preview".into(), activity: "running".into() });
+                app.apply_agent(neoism_protocol::agent::AgentServerMessage::CatalogActivity { neo_completed: false, session_id: "mobile-preview".into(), activity: "running".into() });
             }),
         ],
         ..AppSpec::new("Neoism", WINDOW_SIZE, init, root)
@@ -480,6 +494,23 @@ fn automations(app: &mut App) {
     open_history(app);
     app.chat_chrome.show_automations = true;
     crate::workflows::scene(app);
+}
+
+pub(super) fn neo_wrap(app: &mut App) {
+    fixture(app);
+    app.ty.size = DEFAULT_FONT_SIZE;
+    app.chat_chrome = Default::default();
+    app.chat_chrome.chat_width_percent = Some(90);
+    app.reload_wallpaper_from(Some(serde_json::json!({})));
+    app.load_fixture("wrap", "Neo", r#"[
+        {"id":"a1","kind":"Assistant","role":"Assistant","text":"The agent is testing the busiest part of the game. I asked it to measure frame times before changing anything, so we can tell which fixes actually help."},
+        {"id":"u1","kind":"User","role":"User","text":"yes keep pushing that agent to do whats best to optimize the game"},
+        {"id":"a2","kind":"Assistant","role":"Assistant","text":"I’ll keep the agent focused on smoother gameplay. It can compare each change against the same scene and check that the visuals still look right."},
+        {"id":"u2","kind":"User","role":"User","text":"Thanks"}
+    ]"#);
+    app.sessions.get_mut("wrap").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+    app.restore_composer_selection();
+    app.tabs[app.active].draft.focused = false;
 }
 
 pub(super) fn fixture(app: &mut App) {

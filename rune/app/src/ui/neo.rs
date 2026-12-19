@@ -24,7 +24,7 @@ fn checked(mut avatar: NeoAvatar) -> NeoAvatar {
 impl Lights {
     pub(crate) fn set_paired(&mut self, avatar: Option<NeoAvatar>) -> Option<NeoAvatar> {
         let previous = self.local.take().map(|local| {
-            let old = NeoAvatar { name: std::mem::replace(&mut self.name, local.name), look: self.look };
+            let old = NeoAvatar { name: std::mem::replace(&mut self.name, local.name), look: self.host_look };
             self.look = local.look;
             old
         });
@@ -32,11 +32,19 @@ impl Lights {
             let avatar = checked(avatar);
             self.local = Some(NeoAvatar { name: std::mem::replace(&mut self.name, avatar.name), look: self.look });
             self.look = avatar.look;
+            self.host_look = avatar.look;
         }
         previous
     }
 
     pub(crate) fn follows_host(&self) -> bool { self.local.is_some() }
+
+    pub(crate) fn apply_device_look(&mut self, look: Option<Look>) {
+        if self.follows_host() {
+            self.look = look.filter(|s| s.shape < SHAPES.len() && s.face < FACES.len()
+                && s.color < COLORS.len() && s.speed < SPEEDS.len()).unwrap_or(self.host_look);
+        }
+    }
 
     pub fn save(&self) -> std::io::Result<()> {
         if self.follows_host() { return Err(std::io::ErrorKind::PermissionDenied.into()); }
@@ -65,6 +73,7 @@ impl Default for Pose {
 
 pub(crate) struct Lights {
     local: Option<NeoAvatar>,
+    host_look: Look,
     pub(crate) player: reactions::Player,
     pub name: String,
     pub rename: Option<rune::TextEdit>,
@@ -91,7 +100,7 @@ impl Default for Lights {
     fn default() -> Self {
         let NeoAvatar { name, look } = checked(std::fs::read(crate::config::dir().join("neo-avatar.json")).ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default());
-        Self { look, name, local: None, rename: None, open: false,
+        Self { look, name, local: None, host_look: Look::default(), rename: None, open: false,
             player: reactions::Player::default(),
             last: None, elapsed: 0.0, working: false, did_work: false, attention: false, tracking: [0.0; 2], focus: 0.0,
             small: Pose::default(), large: Pose::default(),
@@ -233,6 +242,10 @@ pub(crate) fn typing(app: &App, height: f32) -> El {
         .child(message_avatar(app, true, true, false))
 }
 
+pub(crate) const REPLY_AVATAR: f32 = 28.0;
+pub(crate) const REPLY_GAP: f32 = 8.0;
+pub(crate) const REPLY_LANE: f32 = REPLY_AVATAR + REPLY_GAP;
+
 pub(crate) fn reply_avatar(app: &App, id: &str, transition: bool, streaming: bool) -> El {
     let face = message_avatar(app, transition, false, streaming);
     if app.neo_lights.reduced { return face; }
@@ -240,9 +253,9 @@ pub(crate) fn reply_avatar(app: &App, id: &str, transition: bool, streaming: boo
     let hop = Live::new([0.0, 0.0]);
     let pop = Live::new(1.0);
     let spring = rune::Spring::new(0.23, 0.23);
-    el().key(format!("neo-portrait:{id}")).w(28.0*s).h(28.0*s)
+    el().key(format!("neo-portrait:{id}")).w(REPLY_AVATAR*s).h(REPLY_AVATAR*s)
         .cursor(rune::Cursor::Pointer).label(format!("Bounce {}", app.neo_lights.name))
-        .child(el().w(28.0*s).h(28.0*s).live_offset(hop.smooth(spring)).live_scale(pop.smooth(spring)).child(face))
+        .child(el().w(REPLY_AVATAR*s).h(REPLY_AVATAR*s).live_offset(hop.smooth(spring)).live_scale(pop.smooth(spring)).child(face))
         .on_press_tx(move |_: &mut App, tx: &mut rune::Tx| {
             tx.live_only();
             hop.pulse([0.0, -7.0*s], [0.0, 0.0], std::time::Duration::from_millis(135));
@@ -253,7 +266,7 @@ pub(crate) fn reply_avatar(app: &App, id: &str, transition: bool, streaming: boo
 fn message_avatar(app: &App, transition: bool, working: bool, streaming: bool) -> El {
     let lights = &app.neo_lights;
     let s = app.ty.scale();
-    let size = 28.0 * s;
+    let size = REPLY_AVATAR * s;
     let face = if streaming { avatar(app, size, true) } else { portrait(app, size, lights.look, true) };
     if !transition || (lights.reduced && !working) { return face; }
     let mut dots = rune::row().w(size).h(size).center().gap(4.0 * s);

@@ -83,7 +83,13 @@ pub fn animating() -> bool {
 pub fn reduce_motion() -> bool {
     #[cfg(target_os = "macos")]
     { unsafe { neoism_glass_reduce_motion() } }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    {
+        #[link(name = "UIKit", kind = "framework")]
+        unsafe extern "C" { fn UIAccessibilityIsReduceMotionEnabled() -> bool; }
+        unsafe { UIAccessibilityIsReduceMotionEnabled() }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     { false }
 }
 

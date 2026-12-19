@@ -155,12 +155,148 @@ pub fn current_step(messages: &[HistoryMessage]) -> Option<String> {
     Some(if label.chars().count() > MAX { format!("{}\u{2026}", label.chars().take(MAX - 1).collect::<String>().trim_end()) } else { label.to_owned() })
 }
 
+// Neo delegates to independent top-level sessions. Finishing the tool only
+// acknowledges dispatch; even its saved `status: running` is not a live signal.
+#[derive(Hash)]
+pub(super) struct Handoff {
+    target: String,
+    title: String,
+    status: &'static str,
+    turn: String,
+    open: bool,
+}
+
+fn handoff(app: &App, messages: &[HistoryMessage], start: usize, end: usize) -> Option<Handoff> {
+    if !app.is_neo() { return None; }
+    let (index, target) = (start..end).rev().find_map(|i| {
+        let m = &messages[i];
+        if m.tool != "neo_task" { return None; }
+        Some((i, super::family::task_id(&m.detail, &m.text)?))
+    })?;
+    let task = &messages[index];
+    let thread = app.threads.iter().find(|t| t.session_id == target);
+    // The daemon maps the completed tool's title to its preview, with `NeoTask` as the label.
+    let title = task.title.trim().lines().next().filter(|t| !t.eq_ignore_ascii_case("neo_task") && !t.starts_with("NeoTask"))
+        .or_else(|| task.text.trim().lines().next().filter(|t| task.status == "completed"
+            && !t.starts_with("task_id:") && !t.starts_with("status:") && !t.starts_with('{')))
+        .or_else(|| thread.map(|t| t.title.trim()).filter(|t| !t.is_empty())).unwrap_or("Delegated task");
+    let activity = app.thread_activity.get(&target).map(String::as_str)
+        .or_else(|| thread.map(|t| app.activity_of(t)));
+    let mut status = match activity {
+        Some("running") => "Running",
+        Some("background") => "In background",
+        Some("permission") => "Needs permission",
+        Some("idle") => "Idle",
+        _ => "Delegated",
+    };
+    // Completion notices can arrive after another user turn. Never attribute a
+    // later run of the same session to an earlier handoff.
+    for m in &messages[index + 1..] {
+        if m.tool == "neo_task" && super::family::task_id(&m.detail, &m.text).as_ref() == Some(&target) {
+            status = "Delegated";
+            break;
+        }
+        if m.kind != Kind::System || !matches!(m.text.lines().next(), Some("Subagent finished." | "Subagents finished.")) { continue; }
+        if let Some(result) = m.text.split("\n---\n").find_map(|part| {
+            let header = part.split("\n\n").next()?;
+            if super::family::task_id(header, "").as_ref() != Some(&target) { return None; }
+            header.lines().find_map(|line| line.strip_prefix("status: "))
+        }) {
+            status = match result.trim() {
+                "completed" => "Completed",
+                "failed" | "error" => "Failed",
+                "cancelled" | "canceled" => "Cancelled",
+                _ => "Finished",
+            };
+            break;
+        }
+    }
+    if matches!(task.status.as_str(), "error" | "failed") { status = "Failed"; }
+    if matches!(task.status.as_str(), "cancelled" | "canceled") { status = "Cancelled"; }
+    Some(Handoff { target, title: title.to_owned(), status, turn: String::new(), open: false })
+}
+
+// Keep the activity with the first answer after the call, or the preamble if
+// Neo handed off and finished without writing another answer.
+pub(super) fn linked(session: &super::Session, app: &App, index: usize) -> Vec<Handoff> {
+    let messages = &session.messages;
+    let start = messages[..=index].iter().rposition(|m| m.kind == Kind::User).unwrap_or(0);
+    let end = messages[start + 1..].iter().position(|m| m.kind == Kind::User).map_or(messages.len(), |i| start + 1 + i);
+    let reply = |i: &usize| messages[*i].kind == Kind::Assistant && written(&messages[*i]);
+    let mut tasks = Vec::new();
+    for i in start..end {
+        if messages[i].tool != "neo_task" { continue; }
+        let anchor = (i+1..end).find(reply).or_else(|| (start..i).rev().find(reply)).unwrap_or(start);
+        if anchor != index { continue; }
+        if let Some(mut task) = handoff(app, messages, i, i+1) {
+            task.turn = messages[start].id.clone();
+            task.open = session.open_turns.contains(&task.turn);
+            tasks.retain(|t: &Handoff| t.target != task.target);
+            tasks.push(task);
+        }
+    }
+    tasks
+}
+
+pub(super) fn activity(app: &App, session_id: &str, tasks: &[Handoff], placement: crate::shells::chat_first::NeoPlacement, width: f32) -> El {
+    use crate::shells::chat_first::NeoPlacement::*;
+    let s = app.ty.scale();
+    let footer = placement == Footer;
+    let below = placement == Below;
+    let stack = width < 230.0 * s;
+    let mut lines = rune::col().w_full().px(if footer { 13.0 } else { 5.0 } * s);
+    if footer { lines = lines.fill(rgb(0x0064d7)).corners([0.0, 0.0, 18.0*s, 18.0*s]); }
+    for (n, task) in tasks.iter().enumerate() {
+        let ink = if footer { rune::Color::WHITE } else if below { rgb(app.pal.dim) } else { rgb(app.pal.fg) };
+        let link = if footer { rune::Color::WHITE } else { rgb(app.pal.blue) };
+        let live = matches!(task.status, "Running" | "In background");
+        let investigating = task.title.to_lowercase().starts_with("investigat");
+        let label = if live && investigating { "Investigating" } else if live { task.title.as_str() } else { task.status };
+        let label = if live && !investigating && label == "Delegated task" { task.status } else { label };
+        let mut toggle = row().key(format!("neo-task-details:{n}")).label(format!("{}: {}. Toggle details", task.title, task.status))
+            .center_y().gap(5.0*s).h(34.0*s).max_w((width - if stack { 26.0*s } else { 146.0*s }).max(1.0)).cursor(rune::Cursor::Pointer);
+        if live {
+            toggle = toggle.child(super::sidebar::loader(app, if footer { 0xffffff } else { app.pal.blue }).key("neo-task-loader"));
+        }
+        if task.open || !live {
+            toggle = toggle.child(crate::ui::feather::view(app, if task.open { crate::ui::feather::Icon::Down } else { crate::ui::feather::Icon::Right }, 11.0*s, if footer { 0xffffff } else { app.pal.dim }));
+        }
+        let font = app.ty.sans(if below { 12.0 } else { 13.0 }, 600.0);
+        let (sid, turn, target) = (session_id.to_owned(), task.turn.clone(), task.target.clone());
+        let spinner = live.then(|| app.tools.handoff_spinner.clone());
+        let mut line = if stack { rune::col().items_start() } else { row().center_y().gap(6.0*s) }.w_full()
+            .child(toggle.child(text(label.to_owned()).font(font).color(ink).truncate().shrink())
+                .on_press_tx(move |a: &mut App, tx: &mut Tx| {
+                    let _mounted = &spinner;
+                    let Some(session) = a.sessions.get_mut(&sid) else { return };
+                    if !session.open_turns.remove(&turn) { session.open_turns.insert(turn.clone()); }
+                    session.structure += 1;
+                    session.turn_released();
+                    tx.keep_on_screen(format!("neo-task-details:{n}"));
+                }));
+        if !stack { line = line.child(if footer { rune::el().grow(1.0) } else { text("·").font(font).color(ink.alpha(0.5)) }); }
+        let key = if n == 0 { "neo-open-task".into() } else { format!("neo-open-task:{n}") };
+        lines = lines.child(line.child(row().key(key).label("Open session").h(34.0*s).center_y().cursor(rune::Cursor::Pointer)
+            .child(text("Open session ↗").font(font).color(link))
+            .on_press(move |a: &mut App| a.open_conversation(&target))));
+    }
+    lines.instant_changes().transition(rune::Transition::none())
+}
+
 /// The work row of the turn `messages[start..end]`: what it came to, and a press away from
 /// the trace. Cached until the turn's rows change.
 pub fn work_row(app: &App, session_id: &str, session: &super::Session, start: usize, end: usize) -> El {
     let Some(turn) = session.messages.get(start..end).filter(|turn| !turn.is_empty()) else { return rune::el() };
     let id = turn[0].id.clone();
     let key = format!("work:{id}");
+    if app.is_neo() && turn.iter().any(|m| m.tool == "neo_task" && super::family::task_id(&m.detail, &m.text).is_some()) {
+        let mut slot = rune::col().key(key).w_full().instant_changes().transition(rune::Transition::none());
+        if !turn.iter().any(written) {
+            let tasks = linked(session, app, start);
+            slot = slot.child(activity(app, session_id, &tasks, crate::shells::chat_first::NeoPlacement::Above, session.width));
+        }
+        return slot;
+    }
     let live = end == session.messages.len() && app.session_live(session_id);
     let open = session.open_turns.contains(&id);
     let stack = app.is_neo() && session.width < 300.0 * app.ty.scale();
@@ -193,7 +329,7 @@ pub fn work_row(app: &App, session_id: &str, session: &super::Session, start: us
         }
         let (sid, turn_id, held) = (session_id.to_owned(), id.clone(), key.clone());
         // Padding, not margin: a virtual row's top margin is dropped from its measured height.
-        let mut work = if stack { rune::col() } else { row().center_y().gap(8.0 * s) }
+        if stack { rune::col() } else { row().center_y().gap(8.0 * s) }
             .key(key.clone()).w_full().pt(14.0 * s)
             .child(line.on_press_tx(move |a: &mut App, tx: &mut Tx| {
                 let Some(session) = a.sessions.get_mut(&sid) else { return };
@@ -202,18 +338,7 @@ pub fn work_row(app: &App, session_id: &str, session: &super::Session, start: us
                 session.turn_released();
                 // The row stays under the pointer while its turn opens or folds around it.
                 tx.keep_on_screen(held.clone());
-            }));
-        if app.is_neo() {
-            // The folded row links to the latest handoff; expanding exposes every task.
-            if let Some(target) = turn.iter().rev().filter(|m| m.tool == "neo_task")
-                .find_map(|m| super::family::task_id(&m.detail, &m.text)) {
-                work = work.child(row().key("neo-open-task").label("Open session").h(34.0 * s).shrink()
-                    .center_y().px(9.0 * s).radius(17.0 * s).hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
-                    .child(text("Open session ↗").font(app.ty.sans(13.0, 500.0)).color(rgb(p.blue)).truncate().shrink())
-                    .on_press(move |a: &mut App| a.open_conversation(&target)));
-            }
-        }
-        work
+            }))
     })
 }
 
@@ -221,6 +346,35 @@ pub fn work_row(app: &App, session_id: &str, session: &super::Session, start: us
 mod tests {
     use super::*;
     use RowItem::{Activity, Message, Thought, Work};
+
+    #[test]
+    fn delegated_status_follows_the_linked_session_not_the_launcher() {
+        use neoism_protocol::agent::AgentServerMessage as M;
+        let mut app = App::new();
+        app.load_fixture("root", "Neo", "[]");
+        let mut call = message("call", "Tool", "Investigate launch time");
+        call.tool = "neo_task".into();
+        call.title = "NeoTask".into();
+        call.detail = "task_id: child\nstatus: running".into();
+        let mut history = vec![call];
+        assert!(handoff(&app, &history, 0, 1).is_none());
+        app.sessions.get_mut("root").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+        let status = |app: &App, rows: &[HistoryMessage]| handoff(app, rows, 0, 1).unwrap().status;
+        let task = handoff(&app, &history, 0, 1).unwrap();
+        assert_eq!((task.title.as_str(), task.target.as_str()), ("Investigate launch time", "child"));
+        assert_eq!(status(&app, &history), "Delegated");
+        for (activity, expected) in [("running", "Running"), ("permission", "Needs permission"), ("background", "In background"), ("idle", "Idle")] {
+            let frame = serde_json::to_vec(&M::CatalogActivity { session_id: "child".into(), activity: activity.into() }).unwrap();
+            assert!(app.apply_inbound(crate::daemon::Inbound::Agent(Box::new(serde_json::from_slice(&frame).unwrap()))));
+            assert_eq!(status(&app, &history), expected);
+        }
+        history.push(message("notice", "System", "Subagent finished.\ntask_id: different\nstatus: completed"));
+        assert_eq!(status(&app, &history), "Idle");
+        for (result, expected) in [("completed", "Completed"), ("error", "Failed"), ("cancelled", "Cancelled")] {
+            history[1].text = format!("Subagent finished.\ntask_id: child\nstatus: {result}\n\n<task_result>");
+            assert_eq!(status(&app, &history), expected);
+        }
+    }
 
     fn message(id: &str, kind: &str, text: &str) -> HistoryMessage {
         let tool = match kind { "Tool" => "bash", _ => "" };

@@ -255,7 +255,9 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
     if upward && !state.inner.store.consume_session_message_reply(session_id, target_id, id.as_str()).await.map_err(|e| e.to_string())? {
         return Err("No outstanding request from this parent with request_reply:true. Do not retry or send routine progress; put results in your final task output. Only an explicit reply request allows one consolidated reply.".into());
     }
-    let request = PromptRequest { message_id: Some(id.clone()), model: None, agent: None, no_reply: !wake, system: Some(SYSTEM.into()), tools: None, author: None, parts };
+    // Attribute the actual sender, never its root, title or the supplied message.
+    let author = source.is_neo().then(|| "Neo".to_owned());
+    let request = PromptRequest { message_id: Some(id.clone()), model: None, agent: None, no_reply: !wake, system: Some(SYSTEM.into()), tools: None, author, parts };
     if let Err(error) = crate::session_queue::enqueue_prompt_request_with_delivery(state, target_id, request.clone(), "steer").await {
         if upward { let _ = state.inner.store.release_session_message_reply(session_id, id.as_str()).await; }
         return Err(error.to_string());
@@ -453,6 +455,13 @@ mod tests {
             super::execute(&state, other.id.as_str(), &json!({"action":"send", "target":sender.id, "message":"Ready"}), &grants()).await.unwrap();
             let inbox = super::execute(&state, sender.id.as_str(), &json!({"action":"read"}), &grants()).await.unwrap();
             assert!(inbox.metadata.unwrap()["messages"][0]["content"].as_str().unwrap().contains("Ready"));
+            assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(&state, sender.id.as_str()).await, 1);
+            let history = state.inner.store.list_messages(sender.id.as_str()).await.unwrap();
+            assert!(matches!(&history[0].info, MessageInfo::User(user)
+                if user.system.as_deref() == Some(SYSTEM) && user.author.as_deref() == Some("Neo")));
+            assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(&state, other.id.as_str()).await, 1);
+            let history = state.inner.store.list_messages(other.id.as_str()).await.unwrap();
+            assert!(matches!(&history.last().unwrap().info, MessageInfo::User(user) if user.author.is_none()));
         }
         assert!(super::execute(&state, child.id.as_str(), &json!({"action":"send", "target":parent.id, "message":"Blocked"}), &grants()).await.is_err());
         for s in [&parent, &child, &other] { crate::finish_session_run(&state, s.id.as_str(), "messaging-test-run").await; }

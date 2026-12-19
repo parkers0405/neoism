@@ -122,6 +122,31 @@ fn desktop_workspace_replaces_the_scoped_entry_and_reopens_the_granted_folder() 
 }
 
 #[test]
+fn paired_neo_appearance_tracks_its_host_without_overwriting_local_choices() {
+    use neoism_protocol::agent::AgentServerMessage::NeoAppearance;
+    let mut app = App::new_surface(String::new(), true);
+    let local = (app.neo_lights.name.clone(), app.neo_lights.look);
+    let host: Device = serde_json::from_str(r#"{"name":"Studio","endpoint":"wss://desk.invalid/mobile-device/session#pin","token":"one"}"#).unwrap();
+    let profile = serde_json::from_str::<neoism_protocol::agent::NeoAvatar>(r#"{"name":"Pip","shape":6,"color":5,"face":4,"blink":false}"#).unwrap();
+    assert!(!app.apply_agent(NeoAppearance(profile.clone())));
+    app.server.link.current = Some(host.selection());
+    assert!(app.apply_agent(NeoAppearance(profile.clone())));
+    assert_eq!(app.neo_lights.name, "Pip");
+    assert_eq!(app.neo_lights.look.shape, 6);
+    assert_eq!(app.neo_lights.look.color, 5);
+    assert!(!app.neo_lights.look.blink);
+    assert!(app.neo_lights.save().is_err());
+    let mut updated = profile.clone();
+    updated.name = "Sky".into();
+    updated.look.shape = 999;
+    app.apply_agent(NeoAppearance(updated));
+    assert_eq!(app.neo_lights.look, Default::default());
+    let parked = app.neo_lights.set_paired(None).unwrap();
+    assert_eq!(parked.name, "Sky");
+    assert_eq!((app.neo_lights.name.clone(), app.neo_lights.look), local);
+}
+
+#[test]
 fn chat_profile_refresh_is_persisted_and_scoped_to_the_paired_credential() {
     let mut app = App::new_surface(String::new(), true);
     app.local_name = "Phone".into();

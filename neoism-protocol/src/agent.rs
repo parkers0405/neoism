@@ -557,9 +557,32 @@ pub enum AgentClientMessage {
     Ping,
 }
 
+/// Public presentation settings only, never the rest of the host configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NeoAvatar {
+    pub name: String,
+    #[serde(flatten)]
+    pub look: NeoLook,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NeoLook {
+    pub shape: usize, pub face: usize, pub color: usize, pub speed: usize,
+    pub follow: bool, pub blink: bool,
+}
+
+impl Default for NeoLook {
+    fn default() -> Self {
+        Self { shape: 0, face: 0, color: 0, speed: 1, follow: true, blink: true }
+    }
+}
+
 /// Outbound server messages — daemon agent session -> chrome.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AgentServerMessage {
+    NeoAppearance(NeoAvatar),
     /// Only the chat identifier crosses the paired connection, never operator metadata.
     NeoOpened { request_id: u64, session_id: Option<String> },
     /// Bounded image data; an empty payload means unavailable or unauthorized.

@@ -383,7 +383,7 @@ fn build_row(app: &App, session_id: &str, item: RowItem, tab_id: u64, activity_p
                     tool_row(app, session_id, session, tab_id, std::slice::from_ref(message), || tools::row(app, message)),
                 // A reply's memo reports itself (under its own key); the plain rows here.
                 HistoryMessageKind::Assistant if !(message.text.trim().is_empty() && message.attachments.is_empty()) =>
-                    message_row(app, message, streaming),
+                    reply_row(app, message, streaming, if app.is_neo() { super::focus::linked(session, app, index) } else { Vec::new() }),
                 _ => tracked(message_row(app, message, streaming), session_id, &format!("msg:{}", message.id), tab_id),
             }
         }
@@ -845,6 +845,11 @@ fn reasoning_row(app: &App, message: &HistoryMessage, streaming: bool, newest_on
 }
 
 fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
+    reply_row(app, message, streaming, Vec::new())
+}
+
+fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<super::focus::Handoff>) -> El {
+    use crate::shells::chat_first::NeoPlacement;
     let p = app.pal;
     let key = format!("msg:{}", message.id);
     // Some providers project code parts as raw text plus a language, not a fence.
@@ -868,8 +873,11 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
         } else { row };
     }
     let diagrams = if crate::ui::mermaid::contains_fence(&message.text) { (app.mermaid_cache.epoch(), app.mermaid_view_version) } else { (0, 0) };
+    if super::neo_message(message) {
+        return super::user::view(app, message, timeline_width(app)).key(key).pt(26.0).arrives_whole();
+    }
     match message.kind {
-        HistoryMessageKind::User => super::user::view(app, &message.id, &message.text, &message.attachments, message.author.as_deref(), timeline_width(app))
+        HistoryMessageKind::User => super::user::view(app, message, timeline_width(app))
             .key(key).pt(26.0).arrives_whole(),
         HistoryMessageKind::Reasoning => reasoning_row(app, message, streaming, false),
         HistoryMessageKind::Tool | HistoryMessageKind::Subtask => tools::row(app, message),
@@ -913,7 +921,13 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
             let session_id = match &app.active_tab().kind { crate::tabs::TabKind::Agent { session: Some(id) } => id.clone(), _ => String::new() };
             let portrait = app.is_neo().then_some(app.neo_lights.look);
             let arriving = app.neo_lights.arriving.as_deref() == Some(message.id.as_str());
-            rune::memo(memo_key.clone(), (version, portrait, arriving), || tracked({
+            let source = message.text.as_str();
+            // Keep the same Markdown nodes on idle so their last few words finish painting.
+            let fade = portrait.is_some() && !app.neo_lights.reduced
+                && app.stream_pace.live_append.as_ref().is_some_and(|(s, m, v)| s == &session_id && m == &message.id && *v == revision.1)
+                && !crate::glass_cursor::reduce_motion();
+            let placement = (!tasks.is_empty()).then_some(app.chat_chrome.neo_placement);
+            rune::memo(memo_key.clone(), (version, portrait, arriving, fade, placement, &tasks), || tracked({
             // Pipe tables render as the original's data grid; everything else as markdown.
             let style = if app.is_neo() {
                 markdown_style(app).text(Color::WHITE).muted(Color::WHITE).link(Color::WHITE)
@@ -926,14 +940,16 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
             let available = timeline_width(app);
             let width = if neo { (super::user::max_width(available, scale) - 2.0 * pad).max(1.0) } else { available };
             let mut strip = super::attach::message_strip(app, &message.id, &message.attachments, width);
-            let (mut text, photos) = if neo && message.text.contains("![") {
-                super::gallery::separate_photos(&message.text)
-            } else { (std::borrow::Cow::Borrowed(message.text.as_str()), Vec::new()) };
+            let (mut text, photos) = if neo && source.contains("![") {
+                super::gallery::separate_photos(source)
+            } else { (std::borrow::Cow::Borrowed(source), Vec::new()) };
             if neo && strip.is_some() {
                 text = super::attach::display_attachment_text(&text, message.attachments.iter().any(|a| a.mime.starts_with("image/")), message.attachments.iter().any(super::pdf::is_pdf)).into();
             }
             let plain = text.trim();
-            let compact = neo && !pdf_links && text.len() < 256
+            // Keep the same width and Markdown tree as punctuation and line breaks arrive.
+            let footer = placement == Some(NeoPlacement::Footer);
+            let compact = neo && !footer && !streaming && !fade && !pdf_links && text.len() < 256
                 && !plain.contains(['\n', '`', '|', '[', '*', '_', '~', '<', '>', '\\', ':', '#'])
                 && !plain.starts_with(['-', '+']) && !plain.contains("www.")
                 && !plain.starts_with(|c: char| c.is_ascii_digit());
@@ -945,8 +961,7 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
                         .selectable(true).selection_color(Color::WHITE.alpha(0.3)))
                 } else { bubble.w(width + 2.0 * pad) }
             } else { col().w_full().pt(24.0) }.gap(BLOCK_GAP);
-            // While it streams, new lines land at full ink and the row opens at once: a fade-in
-            // and growth spring per update kept the newest line dim and clipped.
+            // The row opens at once. Fade only appended glyphs, never the block or its layout.
             if streaming { body = body.instant_changes(); }
             // Leading newlines from the stream would open the reply with blank lines.
             let segments = if compact { Vec::new() } else { super::table::segments(text.trim_start_matches(['\n', '\r'])) };
@@ -996,8 +1011,6 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
                                  })
                                  .highlights(if app.chat_first { Vec::new() } else { prose::highlights(piece, p) })
                                 .streaming(arriving)
-                                // Words land at full ink: a per-word fade kept the newest line half
-                                // transparent the whole time a reply streamed.
                                 .reveal(0.0)
                                  .code_frame(diagram_frame(app, diagrams, format!("{tab_id}:{}:{n}:{k}", message.id)))
                                 .selectable(true)
@@ -1021,6 +1034,15 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
                 for card in super::pdf::link_cards(app, &message.id, &message.text, width) { body = body.child(card); }
             }
             if portrait.is_some() {
+                if fade { body = body.fade_appends(0.30); }
+                let bubble_width = width + 2.0 * pad;
+                let activity = |choice| super::focus::activity(app, &session_id, &tasks, choice, bubble_width);
+                if footer {
+                    let radius = 20.0 * scale;
+                    body = col().w(bubble_width).child(body.corners([radius, radius, 0.0, 0.0]))
+                        .child(el().w_full().h(0.5 * scale).fill(rgb(0x3498ff)))
+                        .child(activity(NeoPlacement::Footer));
+                }
                 if strip.is_some() || !photos.is_empty() {
                     let mut stack = col().items_start().gap(8.0 * scale);
                     if let Some(media) = strip.take() { stack = stack.child(media); }
@@ -1028,12 +1050,19 @@ fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
                         let images = app.message_images(&message.id, &message.text);
                         stack = stack.child(super::gallery::view(app, &format!("neo-gallery:{tab_id}:{}", message.id), &photos, &images, width));
                     }
-                    if !plain.is_empty() { stack = stack.child(body); }
+                    if !plain.is_empty() || footer { stack = stack.child(body); }
                     body = stack;
                 }
-                let reply = row().key(key).w_full().items_end().pt(10.0 * scale).gap(8.0 * scale)
+                let mut reply = row().w_full().items_end().gap(8.0 * scale)
                     .child(crate::ui::neo::reply_avatar(app, &message.id, arriving, streaming)).child(body);
-                if streaming { reply.instant_changes() } else { reply }
+                if let Some(choice @ (NeoPlacement::Above | NeoPlacement::Below)) = placement {
+                    let line = row().w_full().pl(36.0 * scale).child(col().w(bubble_width).child(activity(choice)));
+                    reply = if choice == NeoPlacement::Above { col().w_full().child(line).child(reply) }
+                        else { col().w_full().child(reply).child(line) };
+                }
+                let reply = reply.key(key).pt(10.0 * scale);
+                if placement.is_some() { reply.instant_changes().transition(rune::Transition::none()) }
+                else if streaming { reply.instant_changes() } else { reply }
             } else {
                 if let Some(strip) = strip { body = body.child(row().w_full().child(strip.justify_start())); }
                 body.key(key).child_meta(app, message)
@@ -1184,6 +1213,39 @@ mod send_tests {
                 acknowledging_send(flames, size);
             }
         }
+    }
+
+    #[test]
+    fn neo_markdown_finishes_its_fade_through_metadata_and_idle() {
+        use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
+        let mut app = App::new_surface(String::new(), true);
+        app.load_fixture("s", "Neo", "[]");
+        let session = app.sessions.get_mut("s").unwrap();
+        session.selection.get_or_insert_with(Default::default).agent = "neo".into();
+        session.streaming = true;
+        let delta = |text: &str| M::ContentDelta { session_id: "s".into(), message_id: "a".into(),
+            kind: ContentKind::Text, parent_message_id: None, text: text.into() };
+        app.apply_agent(delta("Checking the"));
+        let mut rt = rune::Runtime::new(app, |a: &App, _: &mut Cx<App>| {
+            let session = &a.sessions["s"];
+            message_row(a, &session.messages[0], session.streaming)
+        }, (780.0, 460.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|a, tx| { a.apply_agent(delta(" startup sequence now.")); tx.instant(); });
+        for _ in 0..5 { rt.frame(0.02); }
+        assert!(rt.elements().iter().any(|e| e.revealing));
+        rt.update(|a, tx| {
+            let mut message = a.sessions["s"].messages[0].clone();
+            message.status = "completed".into();
+            a.apply_agent(M::MessageUpdated { session_id: "s".into(), message, parent_message_id: None });
+            a.apply_agent(M::SessionIdle { session_id: "s".into() });
+            tx.instant();
+        });
+        rt.frame(0.02);
+        assert!(rt.elements().iter().any(|e| e.revealing), "idle must not flash the trailing words");
+        for _ in 0..20 { rt.frame(0.02); }
+        assert!(!rt.elements().iter().any(|e| e.revealing));
+        assert_eq!(rt.state.sessions["s"].messages[0].text, "Checking the startup sequence now.");
     }
 
     fn acknowledging_send(flames: bool, size: f32) {

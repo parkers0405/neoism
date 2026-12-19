@@ -281,10 +281,10 @@ pub fn composer(app: &App, max_w: f32) -> El {
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             s.select_tab(tab_id);
             if stop {
-                if let TabKind::Agent { session: Some(id) } = &s.active_tab().kind
-                    && s.sessions.get(id).is_some_and(|session| session.streaming)
+                if let Some(id) = s.active_session()
+                    && s.sessions.get(&id).is_some_and(|session| session.streaming)
                 {
-                    s.stop(id);
+                    s.stop(&id);
                 }
                 return;
             }

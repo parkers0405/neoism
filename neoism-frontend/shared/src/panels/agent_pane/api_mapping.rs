@@ -28,11 +28,23 @@ fn is_peer_message(system: &str, message_id: &str) -> bool {
     system.contains(PEER_MESSAGE_SYSTEM_MARKER) || message_id.starts_with("msg_peer_")
 }
 
-fn peer_message_notice(text: &str) -> NeoismAgentMessage {
+fn peer_message_notice(text: &str, id: &str, system: &str, author: Option<&str>) -> NeoismAgentMessage {
     let envelope = serde_json::from_str::<Value>(text).ok();
     let body = envelope.as_ref().and_then(|value| value.get("message")).and_then(Value::as_str)
         .unwrap_or("Internal agent message");
+    // Human display names are arbitrary. Require both server peer markers;
+    // the envelope (including sender_session_id) is content, not identity.
+    if id.starts_with("msg_peer_") && system.contains(PEER_MESSAGE_SYSTEM_MARKER) && author == Some("Neo") {
+        return neo_notice(body);
+    }
     agent_message_system("Agent message", body)
+}
+
+fn neo_notice(body: &str) -> NeoismAgentMessage {
+    let mut notice = agent_message_system("Agent message", body);
+    notice.tool = "neo_message".into();
+    notice.author = Some("Neo".into());
+    notice
 }
 /// Marker the agent-server stamps on a background-job completion prompt's
 /// `info.system` (see `background_job.rs`). The prompt is injected with
@@ -958,7 +970,9 @@ fn message_blocks_with_start(
                 .chain(goal_notices()).collect();
         }
         let message = if is_peer_message(system, &id) {
-            peer_message_notice(&text)
+            peer_message_notice(&text, &id, system, user.author.as_deref())
+        } else if user.author.as_deref() == Some(neoism_agent_core::UserMessage::NEO_TASK_AUTHOR) {
+            neo_notice(&text)
         } else if is_subtask_completion_text(system, &id, &text) {
             agent_message_system("Subagent", text)
         } else {
@@ -974,7 +988,7 @@ fn message_blocks_with_start(
         // on history reload. Absent (older client, or the local sender's own
         // message) → `None`, and the renderer falls back to the local
         // presence name / "You".
-        message.author = user.author.clone();
+        if message.author.is_none() { message.author = user.author.clone(); }
         return std::iter::once(message).chain(goal_notices()).collect();
     }
 
@@ -2438,6 +2452,32 @@ mod tests {
     }
 
     #[test]
+    fn neo_peer_message_requires_runtime_attribution_live_and_saved() {
+        let marker = "Agent runtime notification: inter-session message. Context only.";
+        let text = json!({"sender_session_id":"ses_neo","sender_role":"neo","message":"From Neo"}).to_string();
+        for (id, system, author, neo) in [
+            ("msg_peer_note", marker, Some("Neo"), true),
+            ("msg_peer_note", marker, None, false),
+            ("msg_peer_note", "", Some("Neo"), false),
+            ("msg_task", "", Some(neoism_agent_core::UserMessage::NEO_TASK_AUTHOR), true),
+            ("msg_person", "", Some("Neo"), false),
+        ] {
+            let live = part_block(&json!({"id":"prt_note","messageID":id,"role":"user","type":"text","system":system,"author":author,"text":text})).unwrap();
+            let saved = message_blocks(&json!({"info":canonical_user_info(json!({"id":id,"system":system,"author":author})),"parts":[{"id":"prt_note","type":"text","text":text}]}));
+            for row in [&live, &saved[0]] {
+                assert_eq!(row.tool == "neo_message", neo);
+                if neo {
+                    assert_eq!(row.kind, NeoismAgentMessageKind::System);
+                    assert_eq!(row.author.as_deref(), Some("Neo"));
+                    assert_eq!(row.text, if id == "msg_task" { text.as_str() } else { "From Neo" });
+                } else if id == "msg_person" {
+                    assert_eq!(row.kind, NeoismAgentMessageKind::User);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn peer_messages_are_internal_in_live_and_saved_history_not_user_bubbles() {
         let text = json!({"message":"The requested check passed.","sender_session_id":"ses_child","recipient_session_id":"ses_parent","wake":false}).to_string();
         for (id, system) in [
@@ -2995,7 +3035,9 @@ pub fn part_block(part: &Value) -> Option<NeoismAgentMessage> {
             }
             part.get("text").and_then(Value::as_str).map(|text| {
                 if is_peer_message(system, message_id) {
-                    peer_message_notice(text)
+                    peer_message_notice(text, message_id, system, part.get("author").and_then(Value::as_str))
+                } else if part.get("author").and_then(Value::as_str) == Some(neoism_agent_core::UserMessage::NEO_TASK_AUTHOR) {
+                    neo_notice(text)
                 } else if is_subtask_completion_text(system, message_id, text) {
                     // Hidden system notice, same as `message_blocks`. It must
                     // be classified this way on the FIRST frame; anything
@@ -3059,7 +3101,11 @@ pub fn part_block(part: &Value) -> Option<NeoismAgentMessage> {
             image_from_part(part).map(|image| {
                 let mut message =
                     if part.get("role").and_then(Value::as_str) == Some("user") {
-                        agent_message_user("")
+                        if part.get("author").and_then(Value::as_str) == Some(neoism_agent_core::UserMessage::NEO_TASK_AUTHOR) {
+                            neo_notice("")
+                        } else {
+                            agent_message_user("")
+                        }
                     } else {
                         agent_message_assistant("")
                     };
@@ -3118,7 +3164,7 @@ pub fn part_block(part: &Value) -> Option<NeoismAgentMessage> {
     // user-role turns. Non-image file notices remain independent cards.
     let originated_as_user_part = part.get("role").and_then(Value::as_str)
         == Some("user")
-        && (kind == "text" || message.kind == NeoismAgentMessageKind::User);
+        && (kind == "text" || message.kind == NeoismAgentMessageKind::User || message.tool == "neo_message");
     message.id = if originated_as_user_part {
         part.get("messageID")
             .or_else(|| part.get("messageId"))

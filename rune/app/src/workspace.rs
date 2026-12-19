@@ -390,6 +390,7 @@ pub struct State {
     workspace_id: String,
     workspace_ready: bool,
     agent_resync_due: bool,
+    paired_avatar: Option<neoism_protocol::agent::NeoAvatar>,
     workspace_closing: Option<u64>,
     activity: Option<crate::agent::Activity>,
     pending_cd: Option<DirectoryChange>,
@@ -449,11 +450,12 @@ impl State {
             self.sidebar, App::unsaved_buffers(&self.buffers), &self.chat_navigation)
     }
 
-    fn from_app(app: App) -> Self {
+    fn from_app(mut app: App) -> Self {
         Self {
             workspace_id: app.workspace_id,
             workspace_ready: app.workspace_ready,
             agent_resync_due: app.agent_resync_due,
+            paired_avatar: app.neo_lights.set_paired(None),
             workspace_closing: app.workspace_closing,
             activity: app.activity,
             pending_cd: app.pending_cd,
@@ -504,6 +506,7 @@ impl State {
         }
     }
     fn swap(&mut self, app: &mut App) {
+        self.paired_avatar = app.neo_lights.set_paired(self.paired_avatar.take());
         std::mem::swap(&mut self.workspace_id, &mut app.workspace_id);
         std::mem::swap(&mut self.workspace_ready, &mut app.workspace_ready);
         std::mem::swap(&mut self.agent_resync_due, &mut app.agent_resync_due);

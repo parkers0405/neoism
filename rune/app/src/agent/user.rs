@@ -51,7 +51,9 @@ pub(super) fn tail(s: f32, color: Color) -> El {
 }
 
 /// The full-width row for one user message in a `width` point column.
-pub fn view(app: &App, id: &str, message: &str, attachments: &[neoism_protocol::agent::HistoryAttachment], author: Option<&str>, width: f32) -> El {
+pub fn view(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32) -> El {
+    let neo = super::neo_message(entry);
+    let (id, message, attachments, author) = (entry.id.as_str(), entry.text.as_str(), entry.attachments.as_slice(), entry.author.as_deref());
     let s = app.ty.scale();
     let blue = crate::ui::theme::rgb(BLUE);
     let lane = avatar_lane(width, s);
@@ -65,6 +67,10 @@ pub fn view(app: &App, id: &str, message: &str, attachments: &[neoism_protocol::
     // A decoded image can change size after mounting. Keep a definite wrapping width and
     // do not let its caption shrink vertically or inherit animated layout changes.
     let mut content = col().w(max_w).items_end().gap(8.0 * s).instant_changes();
+    if neo {
+        content = content.child(text(app.neo_lights.name.clone()).font(app.ty.sized(12.0))
+            .color(crate::ui::theme::rgb(app.pal.fg)).max_w(max_w).max_lines(1));
+    }
     if let Some(strip) = strip { content = content.child(strip); }
     if !message.is_empty() || attachments.is_empty() {
         // A reply leads with what it answers (`> …` lines): shown as an inset chip, then the text.
@@ -89,7 +95,11 @@ pub fn view(app: &App, id: &str, message: &str, attachments: &[neoism_protocol::
             .child(body));
     }
     let orb = (ORB * s).min(lane * 0.7);
-    let name = author.map(str::trim).filter(|name| !name.is_empty()).unwrap_or("Unknown user");
+    let (name, portrait) = if neo {
+        (app.neo_lights.name.as_str(), crate::ui::neo::portrait(app, orb, app.neo_lights.look, false))
+    } else {
+        (author.map(str::trim).filter(|name| !name.is_empty()).unwrap_or("Unknown user"), app.profile_orb(author, orb))
+    };
     let tip = row().px(8.0 * s).h(22.0 * s).center_y().radius(6.0 * s)
         .fill(app.surface(app.pal.bg)).border(1.0, crate::ui::theme::rgb(app.pal.border))
         .child(text(name.to_owned()).font(app.ty.sized(12.0)).color(crate::ui::theme::rgb(app.pal.fg))
@@ -97,7 +107,7 @@ pub fn view(app: &App, id: &str, message: &str, attachments: &[neoism_protocol::
         .pin(None, Some(orb + 5.0 * s), Some(0.0), None).raise().inert().group_opacity(0.0, 1.0);
     row().w_full().justify_end().items_end().pb(TAIL_H * s)
         .child(content)
-        .child(row().w(lane).justify_end().child(app.profile_orb(author, orb).label(name.to_owned()).hover_group().child(tip)))
+        .child(row().w(lane).justify_end().child(portrait.label(name.to_owned()).hover_group().child(tip)))
 }
 
 /// A sent reply's quote and its own text: the leading `> ` lines, then the rest.

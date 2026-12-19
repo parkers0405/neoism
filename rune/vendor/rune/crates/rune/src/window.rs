@@ -276,6 +276,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
             // UIKit's sceneDidBecomeActive follows willEnterForeground. The
             // earlier redraw may have missed its drawable during the transition.
             #[cfg(target_os = "ios")]
+            crate::ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(target_os = "ios")]
             for host in self.hosts.iter_mut().flatten() { host.resumed(event_loop); }
             return;
         };

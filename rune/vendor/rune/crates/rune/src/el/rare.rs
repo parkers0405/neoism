@@ -37,6 +37,7 @@ pub(crate) struct ElCold {
     /// [`El::virtual_rows_version`](crate::El::virtual_rows_version), hashed.
     pub(crate) virtual_rows_version: Option<u64>,
     pub(crate) glide: Option<crate::growth::FoldGlide>,
+    pub(crate) append_fade: Option<f32>,
     pub(crate) input: Option<Box<InputSpec>>,
     pub(crate) time_scale: f32,
     pub(crate) help: Option<String>,
@@ -79,6 +80,7 @@ impl Empty for ElCold {
         virtual_rows: None,
         virtual_rows_version: None,
         glide: None,
+        append_fade: None,
         input: None,
         time_scale: 1.0,
         help: None,

@@ -174,7 +174,7 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
     };
     if wide {
         let sections = [
-            ("Chat", Category::Layout, "Layout", "mobile-settings-top-chrome", "header style show chat title chat width input bar window show content tabs show workspace tabs show status bar show skills show automations"),
+            ("Chat", Category::Layout, "Layout", "mobile-settings-top-chrome", "header style show chat title chat width input bar neo activity delegated sessions bubble footer window show content tabs show workspace tabs show status bar show skills show automations"),
             ("Chat", Category::Agent, "Models", "mobile-settings-models", "default provider connect"),
             ("Appearance", Category::Themes, "Themes", "mobile-settings-themes", "colors light dark"),
             ("Appearance", Category::Backgrounds, "Backgrounds", "mobile-settings-backgrounds", "wallpaper image"),
@@ -258,6 +258,8 @@ fn layout_preferences(app: &App, settings: &Settings, s: f32, wide: bool) -> El 
     let width = CHAT_WIDTH_OPTIONS.iter().find(|(_, _, width)| *width == app.chat_chrome.chat_width_percent).map_or("Auto", |(_, label, _)| *label);
     let input_style = INPUT_BAR_OPTIONS.iter().find(|(_, _, style)| *style == app.chat_chrome.input_bar_style)
         .map_or("Single line", |(_, label, _)| *label);
+    let neo_placement = NEO_PLACEMENT_OPTIONS.iter().find(|(_, _, placement)| *placement == app.chat_chrome.neo_placement)
+        .map_or("Above bubble", |(_, label, _)| *label);
     let preference = |label: &'static str, detail: &'static str, control: El| {
         row().w_full().px(if wide { 16.0 } else { 12.0 }).py(12.0).gap(12.0).center_y()
             .child(col().grow(1.0).shrink().gap(4.0)
@@ -281,6 +283,8 @@ fn layout_preferences(app: &App, settings: &Settings, s: f32, wide: bool) -> El 
     }
     conversation.push(preference("Input bar", "Choose how the message field and send button are arranged.",
         layout_trigger(app, settings, LayoutDropdown::InputBar, "input-bar-style-trigger", "Input bar style", input_style)));
+    conversation.push(preference("Neo activity", "Choose where activity from delegated sessions appears relative to Neo’s message.",
+        layout_trigger(app, settings, LayoutDropdown::NeoPlacement, "neo-placement-trigger", "Neo activity", neo_placement)));
     let body = col().w_full().padding(if wide { 32.0 } else { 16.0 }).gap(32.0)
         .child(section("Conversation", conversation))
         .child_if(!cfg!(target_os = "ios"), || section("Window", vec![
@@ -317,7 +321,12 @@ fn layout_trigger(app: &App, settings: &Settings, dropdown: LayoutDropdown, key:
 }
 
 use super::LayoutDropdown;
-use crate::shells::chat_first::{HeaderStyle, InputBarStyle};
+use crate::shells::chat_first::{HeaderStyle, InputBarStyle, NeoPlacement};
+const NEO_PLACEMENT_OPTIONS: [(&str, &str, NeoPlacement); 3] = [
+    ("neo-placement:above", "Above bubble", NeoPlacement::Above),
+    ("neo-placement:below", "Below bubble", NeoPlacement::Below),
+    ("neo-placement:footer", "Attached footer", NeoPlacement::Footer),
+];
 const INPUT_BAR_OPTIONS: [(&str, &str, InputBarStyle); 6] = [
     ("input-bar-style:single-line", "Single line", InputBarStyle::SingleLine),
     ("input-bar-style:unified", "Unified", InputBarStyle::Unified),
@@ -347,6 +356,8 @@ pub(crate) fn chrome_dropdown(app: &App, width: f32) -> Option<El> {
             CHAT_WIDTH_OPTIONS.into_iter().map(|(key, label, width)| (key, label, app.chat_chrome.chat_width_percent == width)).collect()),
         LayoutDropdown::InputBar => ("input-bar-style-trigger", "input-bar-style-dropdown",
             INPUT_BAR_OPTIONS.into_iter().map(|(key, label, style)| (key, label, app.chat_chrome.input_bar_style == style)).collect()),
+        LayoutDropdown::NeoPlacement => ("neo-placement-trigger", "neo-placement-dropdown",
+            NEO_PLACEMENT_OPTIONS.into_iter().map(|(key, label, placement)| (key, label, app.chat_chrome.neo_placement == placement)).collect()),
     };
     let [x, y, width, height] = *app.rects.get(trigger)?;
     let p = app.pal;
@@ -368,6 +379,7 @@ pub(crate) fn chrome_dropdown(app: &App, width: f32) -> Option<El> {
                             LayoutDropdown::Header => a.chat_chrome.header = CHROME_OPTIONS[index].2,
                             LayoutDropdown::ChatWidth => a.chat_chrome.chat_width_percent = CHAT_WIDTH_OPTIONS[index].2,
                             LayoutDropdown::InputBar => a.chat_chrome.input_bar_style = INPUT_BAR_OPTIONS[index].2,
+                            LayoutDropdown::NeoPlacement => a.chat_chrome.neo_placement = NEO_PLACEMENT_OPTIONS[index].2,
                         }
                         a.chat_chrome.save();
                     }

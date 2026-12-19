@@ -84,23 +84,36 @@ pub struct StreamPace {
     /// Text arrived that no view run has shown yet.
     pub pending: bool,
     shown: Option<std::time::Instant>,
+    // Only live deltas opt in. Opacity, never a clipped source string, paces the words.
+    live_append: Option<(String, String, u64)>,
+    neo_pending: bool,
+    #[cfg(any(target_os = "ios", test))]
+    activation: usize,
 }
 
 impl StreamPace {
+    fn forget_neo(&mut self, session: &str) {
+        if self.live_append.take_if(|(id, _, _)| id == session).is_some() {
+            self.neo_pending = false;
+        }
+    }
+
     /// Thirty view runs a second: a new batch of words every 33 ms.
     const INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
 
     /// Whether pending text is due a view run now, else how long until it is.
     pub fn due(&self, now: std::time::Instant) -> (bool, Option<std::time::Duration>) {
         if !self.pending { return (false, None); }
+        let interval = if self.neo_pending { std::time::Duration::from_millis(16) } else { Self::INTERVAL };
         match self.shown.map(|shown| now.saturating_duration_since(shown)) {
-            Some(since) if since < Self::INTERVAL => (false, Some(Self::INTERVAL - since)),
+            Some(since) if since < interval => (false, Some(interval - since)),
             _ => (true, None),
         }
     }
 
-    /// The views ran: whatever text was pending is on screen.
+    /// Pixel-only animation is stepped by Rune on subsequent display frames.
     pub fn ran(&mut self, now: std::time::Instant) {
+        self.neo_pending = false;
         if std::mem::take(&mut self.pending) { self.shown = Some(now); }
     }
 }
@@ -178,6 +191,8 @@ pub struct Session {
     /// What is loaded may be behind the conversation (the window was away from it): its
     /// newest page is on its way, or is fetched when it is next wanted (`resync.rs`).
     pub resync: bool,
+    /// Rows appended after a head request can be newer than the entire page.
+    refresh_from: Option<usize>,
     pub loading_older: bool,
     pub older_limit: u32,
     pub streaming: bool,
@@ -249,7 +264,8 @@ impl Session {
             if existing.tool == WORKFLOW_NOTICE && message.tool == WORKFLOW_NOTICE && message.text.is_empty() { return; }
             // User text and image parts share their parent ID but arrive independently.
             // An image-only update must not erase the caption (or earlier photos).
-            if existing.kind == HistoryMessageKind::User && message.kind == HistoryMessageKind::User {
+            if (existing.kind == HistoryMessageKind::User && message.kind == HistoryMessageKind::User)
+                || (neo_message(existing) && neo_message(&message)) {
                 if message.text.trim().is_empty() { message.text = existing.text.clone(); }
                 if message.author.is_none() { message.author = existing.author.clone(); }
                 let mut attachments = existing.attachments.clone();
@@ -330,8 +346,17 @@ impl Session {
     fn restart_at(&mut self, mut page: Vec<HistoryMessage>, older_cursor: Option<String>) {
         let known: std::collections::HashSet<&str> = page.iter().map(|m| m.id.as_str()).collect();
         let unsent = self.messages.iter().rev().take_while(|m| m.id.starts_with("msg_rune_")).filter(|m| !known.contains(m.id.as_str())).count();
-        let at = self.messages.len() - unsent;
-        page.extend(self.messages.drain(at..));
+        let at = (self.messages.len() - unsent).min(self.refresh_from.unwrap_or(usize::MAX));
+        let tail = self.messages.split_off(at);
+        if !tail.is_empty() {
+            let mut live = tail;
+            if overlaps(&live, &page) {
+                merge_head(&mut live, page);
+                page = live;
+            } else {
+                page.append(&mut live);
+            }
+        }
         self.messages = page;
         self.invalidate_message_positions();
         let loaded: std::collections::HashSet<&str> = self.messages.iter().map(|m| m.id.as_str()).collect();
@@ -358,6 +383,16 @@ impl Session {
     /// Whether the transcript is only now coming on screen: not shown a frame ago, or still
     /// being put where it was left (`App::conversations_keep_scroll`).
     pub(crate) fn arriving(&self) -> bool { !self.shown || self.restoring > 0 }
+
+    fn note_snapshot(&mut self, session_id: &str, message: &HistoryMessage, pace: &mut StreamPace) {
+        // A final snapshot often adds metadata but leaves the displayed bytes alone.
+        let track = pace.live_append.as_mut().filter(|(id, part, version)| id == session_id && part == &message.id
+            && self.message_versions.get(part) == Some(version));
+        let same = track.is_some() && self.message_position(&message.id).is_some_and(|at|
+            self.messages[at].text == message.text && message.kind == HistoryMessageKind::Assistant);
+        self.note_message(message);
+        if same && let Some((_, _, version)) = track { *version = self.message_versions[&message.id]; }
+    }
 
     fn note_message(&mut self, message: &HistoryMessage) {
         // Any difference counts: a tool row draws its title, detail, todos and children too.
@@ -921,13 +956,19 @@ impl App {
         self.open_tab(TabKind::Agent { session: Some(session_id.into()) });
     }
 
-    pub fn stop(&self, session_id: &str) {
+    pub fn stop(&mut self, session_id: &str) {
+        self.stream_pace.forget_neo(session_id);
         self.send_agent(AgentClientMessage::CancelInflight { session_id: session_id.into() });
     }
 
     /// Conservatively request views, except for events explicitly ignored by this dispatch.
     /// Content deltas are paced separately by the inbox drain.
     pub(crate) fn apply_agent(&mut self, mut message: AgentServerMessage) -> bool {
+        if let AgentServerMessage::NeoAppearance(avatar) = message {
+            if !self.paired_chat_device() { return false; }
+            self.neo_lights.set_paired(Some(avatar));
+            return true;
+        }
         if let AgentServerMessage::NeoOpened { request_id, session_id } = message {
             return self.paired_neo_reply(request_id, session_id);
         }
@@ -1132,7 +1173,7 @@ impl App {
                 for message in &mut messages { settle_task_card(&self.families, message, session.streaming); }
                 for message in &messages {
                     session.pending_prompts.remove(&message.id);
-                    session.note_message(message);
+                    session.note_snapshot(&id, message, &mut self.stream_pace);
                 }
                 if session.loading_older {
                     // Size the next page from this one (bytes per server message).
@@ -1155,7 +1196,8 @@ impl App {
                     session.question_tops.clear();
                     // And every row's index by its length: the live turn is found again.
                     session.rebase_live();
-                } else if std::mem::take(&mut session.resync) && session.loaded && !messages.is_empty() && !overlaps(&session.messages, &messages) {
+                } else if std::mem::take(&mut session.resync) && session.loaded && !messages.is_empty()
+                    && !overlaps(&session.messages[..session.refresh_from.unwrap_or(session.messages.len()).min(session.messages.len())], &messages) {
                     // The window was away for more than a page: laid over what is loaded,
                     // this one would leave a hole between the two. The transcript starts
                     // again at the conversation's end, and everything before it (what was
@@ -1164,6 +1206,10 @@ impl App {
                 } else {
                     // The page's order is the conversation's: rows that arrived in another
                     // order (a reply's empty text part ahead of its thinking) take it.
+                    if !session.loaded && !session.messages.is_empty() && !overlaps(&session.messages, &messages) {
+                        // A cold live tail can beat its older REST baseline.
+                        messages.append(&mut session.messages);
+                    }
                     if merge_head(&mut session.messages, messages) { session.structure += 1; }
                     session.invalidate_message_positions();
                     if !session.loaded && session.streaming && session.live_anchor.is_none() {
@@ -1174,6 +1220,7 @@ impl App {
                     session.loaded = true;
                 }
                 // A refresh that waited for this older page (the two answers look alike).
+                if !older { session.refresh_from = None; }
                 if older && session.resync { self.refresh_transcript(&id); }
                 // The next sub-agent chat waiting to be fetched ahead.
                 self.preload_family_history();
@@ -1183,7 +1230,7 @@ impl App {
             }
             AgentServerMessage::MessageUpdated { session_id, mut message, parent_message_id } => {
                 let live = self.session_live(&session_id);
-                let session = self.sessions.entry(session_id).or_default();
+                let session = self.sessions.entry(session_id.clone()).or_default();
                 let part = message.id.clone();
                 // Pruning old outputs emits tool updates too. History may not contain those
                 // parts (settled traces are omitted or paged out); they are not new live rows.
@@ -1217,12 +1264,15 @@ impl App {
                     }
                 }
                 let rebase = previous.is_none_or(|m| m.kind != message.kind);
-                session.note_message(&message);
+                session.note_snapshot(&session_id, &message, &mut self.stream_pace);
                 session.upsert_message(message);
                 session.order_stream_parts(&part, parent_message_id);
                 if rebase { session.rebase_live(); }
             }
             AgentServerMessage::ContentDelta { session_id, message_id, text, kind, parent_message_id } => {
+                let neo = if matches!(kind, ContentKind::Text) && self.is_neo_session(&session_id) {
+                    self.active_session().filter(|id| id == &session_id)
+                } else { None };
                 let session = self.sessions.entry(session_id).or_default();
                 let part = message_id.clone();
                 *session.message_versions.entry(message_id.clone()).or_default() += 1;
@@ -1251,6 +1301,12 @@ impl App {
                     session.invalidate_message_positions();
                 }
                 session.order_stream_parts(&part, parent_message_id);
+                if let Some(session_id) = neo && session.streaming && session.loaded && !session.resync && let Some(m) = session.messages.last()
+                    && m.id == part && m.kind == HistoryMessageKind::Assistant {
+                    let version = session.message_versions[&part];
+                    self.stream_pace.live_append = Some((session_id, part, version));
+                    self.stream_pace.neo_pending = true;
+                }
             }
             AgentServerMessage::Compaction { session_id, phase, .. } => {
                 let ended = matches!(phase, neoism_protocol::agent::CompactionPhase::Ended);
@@ -1382,6 +1438,9 @@ pub(crate) fn peer_message_scene(app: &mut App) {
         {"id":"ask","kind":"User","role":"User","text":"Ask the subagent whether the directional sprite tests passed."},
         {"id":"reply","kind":"Assistant","role":"Assistant","text":"The subagent confirmed that all seven directional sprite tests passed."}
     ]"#);
+    app.apply_agent(AgentServerMessage::MessageUpdated { session_id: "fixture-peer".into(), parent_message_id: None,
+        message: serde_json::from_value(json!({"id":"msg_peer_neo","kind":"System","role":"System","tool":"neo_message",
+            "title":"Agent message","author":"Neo","text":"All seven sprite tests passed."})).unwrap() });
     // Replay the old daemon's user-role envelopes: no bubbles or extra turns.
     for id in ["msg_peer_stored", "msg_peer_live"] {
         app.apply_agent(AgentServerMessage::MessageUpdated { session_id: "fixture-peer".into(), parent_message_id: None,
@@ -1442,6 +1501,10 @@ fn normalize_workflow_notice(message: &mut HistoryMessage) {
     message.text = summary;
     message.status = status;
     message.detail = run;
+}
+
+fn neo_message(message: &HistoryMessage) -> bool {
+    message.kind == HistoryMessageKind::System && message.tool == "neo_message"
 }
 
 fn normalize_peer_message(message: &mut HistoryMessage) {
@@ -1824,6 +1887,18 @@ mod cache_tests {
     }
 
     #[test]
+    fn neo_peer_message_is_visible_without_adding_a_user_turn() {
+        let mut app = App::new();
+        peer_message_scene(&mut app);
+        let messages = &app.sessions["fixture-peer"].messages;
+        assert_eq!(messages.iter().filter(|m| m.kind == HistoryMessageKind::User).count(), 1);
+        for (i, message) in messages.iter().enumerate().filter(|(_, m)| m.id.starts_with("msg_peer_")) {
+            assert_eq!(tools::visible(message, i, 0), message.id == "msg_peer_neo");
+        }
+        assert_eq!(messages.iter().filter(|m| neo_message(m)).count(), 1);
+    }
+
+    #[test]
     fn workflow_notices_are_system_rows_with_their_run_chat_not_user_bubbles() {
         let user = |id: &str, author: Option<&str>, text: &str| serde_json::from_value::<HistoryMessage>(
             json!({"id":id,"role":"User","kind":"User","author":author,"text":text})).unwrap();
@@ -2184,8 +2259,35 @@ mod cache_tests {
     }
 
     #[test]
+    fn neo_bursts_commit_whole_on_the_next_frame_without_a_text_backlog() {
+        let mut app = App::new();
+        app.load_fixture("s", "Neo", "[]");
+        let session = app.sessions.get_mut("s").unwrap();
+        session.selection.get_or_insert_with(Default::default).agent = "neo".into();
+        session.streaming = true;
+        let delta = |text: &str| crate::daemon::Inbound::Agent(Box::new(AgentServerMessage::ContentDelta {
+            session_id: "s".into(), message_id: "a".into(), parent_message_id: None, kind: ContentKind::Text, text: text.into(),
+        }));
+        let start = std::time::Instant::now();
+        app.apply_inbound(delta("ab👩‍💻de\u{301}fghi"));
+        app.stream_pace.ran(start);
+        let markdown = "\n**bold**\n```rs\nlet x = 1;\n```\n";
+        app.apply_inbound(delta(markdown));
+        let next = start + std::time::Duration::from_millis(16);
+        assert!(app.stream_pace.due(next).0);
+        app.stream_pace.ran(next);
+        assert!(!app.stream_pace.due(next + StreamPace::INTERVAL).0);
+        assert_eq!(app.sessions["s"].messages[0].text, format!("ab👩‍💻de\u{301}fghi{markdown}"));
+        app.stop("s");
+        assert!(app.stream_pace.live_append.is_none());
+        assert!(app.sessions["s"].messages[0].text.ends_with(markdown));
+    }
+
+    #[test]
     fn deltas_wait_for_the_stream_pace_and_other_events_do_not() {
         let mut app = App::new();
+        app.load_fixture("s", "Regular", "[]");
+        app.sessions.get_mut("s").unwrap().streaming = true;
         let inbox: crate::daemon::Inbox = Default::default();
         app.inbox = Some(inbox.clone());
         let delta = || crate::daemon::Inbound::Agent(Box::new(AgentServerMessage::ContentDelta {
@@ -2195,6 +2297,7 @@ mod cache_tests {
         assert!(!app.drain_current(), "text alone does not re-run the views by itself");
         assert!(app.stream_pace.pending);
         assert_eq!(app.sessions["s"].messages[0].text, "word ", "but it is applied at once");
+        assert!(!app.stream_pace.neo_pending);
         inbox.lock().unwrap().extend([delta(), crate::daemon::Inbound::Agent(Box::new(AgentServerMessage::SessionIdle { session_id: "s".into() }))]);
         assert!(app.drain_current(), "a visible state event re-runs them now");
     }

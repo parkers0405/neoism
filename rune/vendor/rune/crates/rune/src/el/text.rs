@@ -345,6 +345,15 @@ impl El {
             t.fade_em = em.max(0.0);
         })
     }
+    /// Fade newly appended words on reveal-tracked text in this subtree, even on instant
+    /// changes. Set on the rendered Markdown element with `Markdown::reveal(0.0)` and
+    /// pass seconds while streaming (e.g. 0.15), zero on completion. Mounts and rewrites
+    /// appear whole. Words in one update start together; layout never waits for the fade.
+    pub fn fade_appends(mut self, seconds: f32) -> Self {
+        self.cold_mut().append_fade = Some(if seconds.is_finite() { seconds.max(0.0) } else { 0.0 });
+        self
+    }
+
     /// Streaming word reveal (see [`TextSpec::reveal`]).
     pub fn reveal(mut self, word_fade: f32) -> Self {
         if let Some(t) = &mut self.text {

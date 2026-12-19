@@ -14,6 +14,7 @@ pub(crate) struct DesktopChrome {
     pub show_skills: bool,
     pub hide_chat_title: bool,
     pub input_bar_style: InputBarStyle,
+    pub neo_placement: NeoPlacement,
     #[serde(skip_serializing)]
     hide_composer_footer: bool,
     pub chat_width_percent: Option<u8>,
@@ -30,6 +31,7 @@ impl Default for DesktopChrome {
             show_skills: true,
             hide_chat_title: false,
             input_bar_style: InputBarStyle::default(),
+            neo_placement: NeoPlacement::default(),
             hide_composer_footer: false,
             chat_width_percent: Some(60),
             header: HeaderStyle::default(),
@@ -40,6 +42,10 @@ impl Default for DesktopChrome {
 #[derive(Clone, Copy, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum HeaderStyle { #[default] Theme, Black, Wallpaper }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum NeoPlacement { #[default] Above, Below, Footer }
 
 #[derive(Clone, Copy, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -69,6 +75,20 @@ impl DesktopChrome {
             Ok(())
         })();
         if let Err(error) = result { eprintln!("could not save desktop layout preferences: {error}"); }
+    }
+}
+
+#[test]
+fn neo_placement_defaults_and_round_trips() {
+    assert_eq!(DesktopChrome::default().neo_placement, NeoPlacement::Above);
+    let mut chrome: DesktopChrome = serde_json::from_str(r#"{"chat_width_percent":75}"#).unwrap();
+    assert_eq!(chrome.neo_placement, NeoPlacement::Above);
+    for placement in [NeoPlacement::Above, NeoPlacement::Below, NeoPlacement::Footer] {
+        chrome.neo_placement = placement;
+        let saved = serde_json::to_vec(&chrome).unwrap();
+        let restored: DesktopChrome = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.neo_placement, placement);
+        assert_eq!(restored.chat_width_percent, Some(75));
     }
 }
 

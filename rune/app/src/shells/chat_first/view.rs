@@ -66,7 +66,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let sidebar_width = if resizable {
         crate::ui::sidebar::width(app, SIDEBAR_KEY, default_sidebar_width, min_sidebar_width, max_sidebar_width)
     } else { default_sidebar_width };
-    let studio = app.is_neo() && app.neo_lights.open && !pairing && (!side_open || docked);
+    let studio = app.is_neo() && !app.neo_lights.follows_host() && app.neo_lights.open && !pairing && (!side_open || docked);
     let room = available - if docked { sidebar_width } else { 0.0 };
     let studio_width = if !studio { 0.0 } else if compact || room < 600.0 { room } else {
         crate::ui::sidebar::width(app, SIDEBAR_KEY, default_sidebar_width, min_sidebar_width, max_sidebar_width).min(room - 280.0)
@@ -102,9 +102,12 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
             let title = text(app.tab_title(app.active_tab())).key("mobile-chat-title")
                 .max_w(f32::INFINITY).font(app.ty.sans(15.0, 600.0)).color(rgb(header_colors.fg)).truncate();
             if app.is_neo() {
-                row().key("neo-customize").label(format!("Customize {}", app.neo_lights.name)).cursor(rune::Cursor::Pointer)
-                    .on_press(|a: &mut App| { a.neo_lights.rename = None; a.neo_lights.open = !a.neo_lights.open; })
-                    .gap(7.0).center_y().child(crate::ui::neo::avatar(app, 34.0, app.activity.is_some()).key("neo-avatar")
+                let header = row().key("neo-customize");
+                let header = if app.neo_lights.follows_host() { header.label(app.neo_lights.name.clone()) } else {
+                    header.label(format!("Customize {}", app.neo_lights.name)).cursor(rune::Cursor::Pointer)
+                        .on_press(|a: &mut App| { a.neo_lights.rename = None; a.neo_lights.open = !a.neo_lights.open; })
+                };
+                header.gap(7.0).center_y().child(crate::ui::neo::avatar(app, 34.0, app.activity.is_some()).key("neo-avatar")
                     .on_layout(|a: &mut App, rect| { a.rects.insert("neo-avatar".into(), rect); })).child(title.shrink())
             } else { title }
         })

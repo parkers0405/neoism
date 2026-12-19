@@ -221,6 +221,13 @@ pub(crate) async fn append_prompt_admission(
         info.agent = Some(agent_name.clone());
     }
     let message_id = message_id.unwrap_or_else(|| Id::ascending(IdKind::Message));
+    // Only the exact server-issued task generation is from Neo. A human may
+    // continue the very same chat, including with the display name "Neo".
+    let author = if crate::session_actions::is_neo_delegation(&info, &message_id) {
+        Some(neoism_agent_core::UserMessage::NEO_TASK_AUTHOR.to_owned())
+    } else {
+        author.filter(|name| name != neoism_agent_core::UserMessage::NEO_TASK_AUTHOR)
+    };
     recovery_request.message_id = Some(message_id.clone());
     let parent_message_id = message_id.clone();
     let model = model
@@ -528,6 +535,11 @@ pub(crate) async fn append_prompt_admission(
     }
     if !create_stub_reply {
         if let Some((id, _, delivery)) = admission {
+            if delivery == "steer" && !peer_message && info.task_parent_id().is_some() {
+                crate::session_actions::bind_consumed_subtask_steer(
+                    state, &session_id_text, &message_id,
+                ).await?;
+            }
             crate::session_queue::acknowledge_prompt_admission(
                 state,
                 &session_id.to_string(),
@@ -542,7 +554,8 @@ pub(crate) async fn append_prompt_admission(
     let run = crate::session_run::start_session_run_for_prompt(
         state,
         &session_id,
-        (admission.is_some() || workflow_wake).then(|| message_id.to_string()),
+        (admission.is_some() || workflow_wake || info.task_parent_id().is_some())
+            .then(|| message_id.to_string()),
     )
     .await
     .map_err(|_| ApiError::conflict(SESSION_RUNNING_CONFLICT))?;

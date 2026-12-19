@@ -356,6 +356,16 @@ pub use video::Player;
 pub use video::PlayerState;
 pub use video::Video;
 pub use window::WindowHandle;
+
+/// Number of UIKit activations since launch, for clients whose socket can
+/// keep running while their window is suspended.
+#[cfg(target_os = "ios")]
+pub fn activation_count() -> usize {
+    ACTIVATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(target_os = "ios")]
+static ACTIVATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub use windows::AnyWindowSpec;
 pub use windows::ConfiguredWindowOptions;
 pub use windows::Display;

@@ -54,6 +54,8 @@ pub struct ToolState {
     /// Frame clock (seconds), for the composer chips and the mode pill.
     pub clock: f64,
     pub spinner: Spinner,
+    // A mounted live handoff holds a clone, including when the sidebar is hidden.
+    pub(super) handoff_spinner: std::rc::Rc<()>,
     pub icons: Icons,
 }
 
@@ -184,6 +186,7 @@ impl App {
         // The conversations sidebar shows the same loader beside every running chat.
         if self.sidebar == Some(crate::app::Sidebar::Conversations) && self.sidebar_running() { return true; }
         let crate::tabs::TabKind::Agent { session: Some(id) } = &self.active_tab().kind else { return false };
+        if std::rc::Rc::strong_count(&self.tools.handoff_spinner) > 1 && self.is_neo() { return true; }
         self.sessions.get(id).is_some_and(|s| animating(&s.messages, s.live_from.unwrap_or(usize::MAX)))
     }
 }

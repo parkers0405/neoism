@@ -9,31 +9,37 @@ pub(crate) const FACES: [&str; 16] = ["Neutral", "Attentive", "Surprised", "Exci
 pub(crate) const COLORS: [(&str, u32); 8] = [("Cream",0xf4f1eb),("Butter",0xffdd79),("Peach",0xffa576),("Rose",0xffa6c4),("Lilac",0xbca4ff),("Sky",0x86c6ff),("Mint",0x7ee3c1),("Lime",0xbbe879)];
 pub(crate) const SPEEDS: [&str; 3] = ["Slow", "Normal", "Fast"];
 
-#[derive(Clone, Copy, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub(crate) struct Look {
-    pub shape: usize, pub face: usize, pub color: usize, pub speed: usize,
-    pub follow: bool, pub blink: bool,
-}
+pub(crate) use neoism_protocol::agent::NeoLook as Look;
+use neoism_protocol::agent::NeoAvatar;
 
-impl Default for Look {
-    fn default() -> Self {
-        Self { shape: 0, face: 0, color: 0, speed: 1, follow: true, blink: true }
+fn checked(mut avatar: NeoAvatar) -> NeoAvatar {
+    let s = avatar.look;
+    if s.shape >= SHAPES.len() || s.face >= FACES.len() || s.color >= COLORS.len() || s.speed >= SPEEDS.len() {
+        avatar.look = Look::default();
     }
-}
-
-impl Look {
-    fn load() -> Self {
-        std::fs::read(crate::config::dir().join("neo-avatar.json")).ok()
-            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-            .filter(|s| s.shape < SHAPES.len() && s.face < FACES.len() && s.color < COLORS.len()
-                && s.speed < SPEEDS.len()).unwrap_or_default()
-    }
-
+    if avatar.name.trim().is_empty() || avatar.name.chars().any(char::is_control) { avatar.name = "Neo".into(); }
+    avatar
 }
 
 impl Lights {
+    pub(crate) fn set_paired(&mut self, avatar: Option<NeoAvatar>) -> Option<NeoAvatar> {
+        let previous = self.local.take().map(|local| {
+            let old = NeoAvatar { name: std::mem::replace(&mut self.name, local.name), look: self.look };
+            self.look = local.look;
+            old
+        });
+        if let Some(avatar) = avatar {
+            let avatar = checked(avatar);
+            self.local = Some(NeoAvatar { name: std::mem::replace(&mut self.name, avatar.name), look: self.look });
+            self.look = avatar.look;
+        }
+        previous
+    }
+
+    pub(crate) fn follows_host(&self) -> bool { self.local.is_some() }
+
     pub fn save(&self) -> std::io::Result<()> {
+        if self.follows_host() { return Err(std::io::ErrorKind::PermissionDenied.into()); }
         let dir = crate::config::dir();
         std::fs::create_dir_all(&dir)?;
         let mut file = tempfile::NamedTempFile::new_in(&dir)?;
@@ -58,6 +64,7 @@ impl Default for Pose {
 }
 
 pub(crate) struct Lights {
+    local: Option<NeoAvatar>,
     pub(crate) player: reactions::Player,
     pub name: String,
     pub rename: Option<rune::TextEdit>,
@@ -82,10 +89,9 @@ pub(crate) struct Lights {
 
 impl Default for Lights {
     fn default() -> Self {
-        let name = std::fs::read(crate::config::dir().join("neo-avatar.json")).ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|v| v["name"].as_str().map(str::to_owned)).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Neo".into());
-        Self { look: Look::load(), name, rename: None, open: false,
+        let NeoAvatar { name, look } = checked(std::fs::read(crate::config::dir().join("neo-avatar.json")).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default());
+        Self { look, name, local: None, rename: None, open: false,
             player: reactions::Player::default(),
             last: None, elapsed: 0.0, working: false, did_work: false, attention: false, tracking: [0.0; 2], focus: 0.0,
             small: Pose::default(), large: Pose::default(),

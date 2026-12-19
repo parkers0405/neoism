@@ -39,6 +39,7 @@ pub(crate) struct NodeCold {
     pub(super) sticky: Option<Box<crate::el::Sticky>>,
     pub(super) growth: Option<Box<GrowthSpec>>,
     pub(super) glide: Option<crate::growth::FoldGlide>,
+    pub(super) append_fade: Option<f32>,
     pub(super) a11y: crate::el::A11y,
     /// The image ratio this picture's layout took, when it sizes one side from its pixels.
     pub(super) pixel_aspect: Option<f32>,
@@ -76,6 +77,7 @@ impl crate::cold::Empty for NodeCold {
         sticky: None,
         growth: None,
         glide: None,
+        append_fade: None,
         a11y: crate::el::A11y::EMPTY,
         pixel_aspect: None,
         aspect_fit: None,
@@ -468,6 +470,7 @@ impl AxisScroll {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct RevealState {
+    pub(super) append_only: bool,
     pub(super) len: usize,
     /// (word start byte, start time) for words still fading.
     pub(super) words: Vec<(u32, f64)>,

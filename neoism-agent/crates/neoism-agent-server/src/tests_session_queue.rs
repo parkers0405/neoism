@@ -2324,7 +2324,7 @@ async fn queued_child_prompt_supersedes_older_wrapper_and_notifies_at_final_idle
         .enqueue_prompt_with_delivery(
             child_id.as_str(),
             &PromptRequest {
-                message_id: Some(queued_generation),
+                message_id: Some(queued_generation.clone()),
                 model: None,
                 agent: None,
                 no_reply: true,
@@ -2382,6 +2382,10 @@ async fn queued_child_prompt_supersedes_older_wrapper_and_notifies_at_final_idle
         .await
         .unwrap();
     assert_eq!(queued.len(), 1, "parent must receive final completion");
+    let child = state.inner.store.get_session(child_id.as_str()).await.unwrap().unwrap();
+    let records = child.extra["subtaskCompletions"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["generation"], json!(queued_generation));
     assert_eq!(queued[0].1, "continue");
     assert!(matches!(
         queued[0].0.parts.first(),

@@ -1,6 +1,86 @@
 use super::*;
 
 #[tokio::test]
+async fn steered_delegate_wakes_idle_neo_once_and_survives_reuse() {
+    use crate::session_actions::{mark_subtask_notify_on_idle, publish_background_subtask_finished};
+    let path = std::env::temp_dir().join(format!("steered-{}.db", Id::ascending(IdKind::Event)));
+    let state = AppState::open_database(path.clone()).await.unwrap();
+    let store = &state.inner.store;
+    let mut neo = store_test_session(&neoism_agent_core::new_session_id(), now_millis());
+    neo.agent = Some("neo".into());
+    neo.model = model_ref_from_config("neoism/stub");
+    neo.extra.insert("sessionRole".into(), json!("neo"));
+    let mut child = store_test_session(&neoism_agent_core::new_session_id(), now_millis());
+    child.extra.insert("neoSessionId".into(), json!(neo.id));
+    child.agent = Some("build".into());
+    child.model = neo.model.clone();
+    let id = child.id.as_str();
+    for session in [&neo, &child] {
+        store.insert_session(session).await.unwrap();
+    }
+    let [user, reply] = test_compaction_pair(&child.id, None, "settings and animation");
+    let MessageInfo::User(input) = &user.info else { unreachable!() };
+    let a = &input.id;
+    let b = Id::ascending(IdKind::Message);
+    crate::execution_activity::ensure_for_prompt(&state, &mut child.clone(), a.as_str(), true)
+        .await.unwrap().unwrap();
+    mark_subtask_notify_on_idle(&state, id, a).await.unwrap();
+    let run = crate::session_run::start_session_run_for_prompt(
+        &state, &child.id, Some(a.to_string()),
+    ).await.unwrap();
+    store.append_message(id, &user).await.unwrap();
+    mark_subtask_notify_on_idle(&state, id, &b).await.unwrap();
+    for value in [
+        json!({"messageId": b, "parts": [{"type":"text","text":"animate"}]}),
+        json!({"messageId":"msg_peer_sidebar", "system":crate::session_messaging::SYSTEM,
+            "noReply":false, "parts":[{"type":"text","text":"{\"message\":\"sidebar\"}"}]}),
+    ] {
+        let request: PromptRequest = serde_json::from_value(value).unwrap();
+        store.enqueue_prompt_with_delivery(id, &request, "steer").await.unwrap();
+    }
+    let mut events = state.subscribe();
+    let drained = crate::session_queue::drain_queued_prompts_into_active_run(&state, id).await;
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(event.kind, event_type::SESSION_ERROR, "{}", event.properties);
+    }
+    assert_eq!(drained, 2);
+    store.append_message(id, &reply).await.unwrap();
+    crate::session_run::finish_session_run(&state, id, &run.id).await;
+    let saved = store.get_session(id).await.unwrap().unwrap();
+    assert!(!saved.extra.contains_key("subtaskNotifyOnIdle"), "idle must settle the steer");
+    publish_background_subtask_finished(&state, id, a, "completed", "late A").await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let child = store.get_session(id).await.unwrap().unwrap();
+            let records = child.extra["subtaskCompletions"].as_array().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0]["generation"], json!(a));
+            if records[0]["pending"] == false { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("idle Neo must wake and acknowledge delivery");
+    let messages = store.list_messages(neo.id.as_str()).await.unwrap();
+    assert_eq!(messages.len(), 2, "one notification and one stub response");
+    assert!(matches!(messages[1].info, MessageInfo::Assistant(_)));
+    let mut notices = 0;
+    while let Ok(event) = events.try_recv() {
+        if event.kind == event_type::SESSION_SUBTASK_COMPLETED { notices += 1; }
+    }
+    assert_eq!(notices, 1);
+
+    let c = Id::ascending(IdKind::Message);
+    mark_subtask_notify_on_idle(&state, id, &c).await.unwrap();
+    for stale in [a, &b] {
+        publish_background_subtask_finished(&state, id, stale, "completed", "stale").await;
+    }
+    let saved = store.get_session(id).await.unwrap().unwrap();
+    assert_eq!(saved.extra["subtaskNotifyOnIdle"]["generation"], json!(c));
+    assert_eq!(saved.extra["subtaskCompletions"].as_array().unwrap().len(), 1);
+    state.shutdown().await.unwrap();
+    cleanup_sqlite_files(&path);
+}
+
+#[tokio::test]
 async fn explicit_stop_repairs_orphan_branch_and_timer_without_touching_family() {
     tokio::time::timeout(Duration::from_secs(20), async {
     for via_tool in [false, true] {

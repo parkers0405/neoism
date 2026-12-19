@@ -620,14 +620,55 @@ impl<S: 'static> Runtime<S> {
             {
                 let content = &spec.content;
                 let now = if time_scaled { self.scene.store().node_time(id) } else { now };
+                // Markdown marks its text runs with reveal(0). Resolve the nearest override
+                // here, including through memoized blocks, without changing layout motion.
+                let append_fade = std::iter::successors(Some(i), |&j| nodes[j].parent)
+                    .find_map(|j| nodes[j].cold.get()?.append_fade);
+                if let Some(seconds) = append_fade {
+                    let previous = paint_tracks::prev_node(&self.nodes, &nodes, old, i)
+                        .and_then(|n| n.text.as_ref()).filter(|t| t.reveal >= 0.0);
+                    let st = self.reveals.entry(id).or_default();
+                    if !st.append_only { st.words.clear(); }
+                    st.append_only = true;
+                    st.fade = seconds;
+                    if seconds > 0.0 && !self.reduced_motion && !tx.settle && !concealing
+                        && was_present && !was_exiting && !nodes[i].virtual_mount
+                        && let Some(prev) = previous
+                        && content.starts_with(&prev.content)
+                    {
+                        // A partial word keeps its original time, including when already
+                        // opaque. Byte offsets match shaped glyph clusters, not char counts.
+                        let mut space = prev.content.chars().next_back().is_none_or(char::is_whitespace);
+                        let from = prev.content.len();
+                        // Overlap starts, including when adjacent commits are closer than
+                        // the stagger. Never queue more than 120 ms of visual work.
+                        let mut start = st.words.last().map_or(now, |w| (w.1 + 0.032).max(now));
+                        for (offset, ch) in content[from..].char_indices() {
+                            if space && !ch.is_whitespace() {
+                                st.words.push(((from + offset) as u32, start.min(now + 0.120)));
+                                start += 0.032;
+                            }
+                            space = ch.is_whitespace();
+                        }
+                    } else {
+                        st.words.clear();
+                    }
+                    st.len = content.len();
+                    continue;
+                }
                 let fade = if self.reduced_motion { 0.15 } else { spec.reveal };
                 let mounted_late = !was_present && !instant && !nodes[i].virtual_mount;
                 let st = self.reveals.entry(id).or_insert_with(|| RevealState {
+                    append_only: false,
                     len: if mounted_late { 0 } else { content.len() },
                     words: Vec::new(),
                     fade,
                 });
                 st.fade = fade;
+                if st.append_only {
+                    st.words.clear();
+                    st.append_only = false;
+                }
                 if instant || (!was_present && nodes[i].virtual_mount) || content.len() < st.len || !content.is_char_boundary(st.len) {
                     st.len = content.len();
                     st.words.clear();
@@ -663,6 +704,8 @@ impl<S: 'static> Runtime<S> {
                 } else {
                     st.len = content.len();
                 }
+            } else if self.reveals.get(&id).is_some_and(|st| st.append_only) {
+                self.reveals.remove(&id);
             }
         }
 

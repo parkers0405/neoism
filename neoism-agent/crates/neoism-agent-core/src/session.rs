@@ -133,6 +133,11 @@ pub struct UserMessage {
     pub author: Option<String>,
 }
 
+impl UserMessage {
+    /// Reserved server attribution for a delegated task, never a presence name.
+    pub const NEO_TASK_AUTHOR: &'static str = "neoism:runtime:neo-task";
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantMessage {

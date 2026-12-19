@@ -120,7 +120,7 @@ impl App {
     pub fn request_older(&mut self, session_id: &str) {
         let Some(session) = self.sessions.get_mut(session_id) else { return };
         let Some(cursor) = session.older_cursor.clone() else { return };
-        if session.loading_older { return; }
+        if session.loading_older || self.prefetching.contains(session_id) { return; }
         // Parked near the start, nothing loads by itself.
         if !session.scrolled_up_at.is_some_and(|at| at.elapsed() < HEADING_UP) { return; }
         if session.scroll.get().0 > AHEAD_VIEWPORTS * session.viewport_h.max(1.0) { return; }

@@ -33,7 +33,18 @@ impl App {
         let target = daemon.http_target();
         if self.neo.target != target { self.neo = State { target: target.clone(), ..Default::default() }; }
         if let Some(id) = self.neo.id.clone() {
+            let cached = self.sessions.get(&id).is_some_and(|s| s.loaded);
             self.open_neo_session(&id);
+            // Selecting an existing tab doesn't load it again. Neo is also
+            // deliberately absent from the ordinary conversation catalog.
+            if cached && target.as_ref().is_some_and(|t| crate::device_pair::is_session(&t.url)) {
+                if self.stream_owner.get(&id) == Some(&id) {
+                    self.send_agent(neoism_protocol::agent::AgentClientMessage::ResumeStream { session_id: id.clone() });
+                } else {
+                    self.follow_family(&id);
+                }
+                if !self.prefetching.contains(&id) { self.refresh_transcript(&id); }
+            }
             return;
         }
         if self.neo.pending.is_some() || self.neo.paired_pending.is_some() {
@@ -149,6 +160,29 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paired_neo_reopen_refreshes_the_existing_tab() {
+        use neoism_protocol::agent::AgentServerMessage as M;
+        let mut app = App::new();
+        let (daemon, requests) = daemon::Daemon::capture_requests();
+        daemon.retarget(Target { url: "wss://phone.test/mobile-device/session".into(), ..Default::default() });
+        app.daemon = Some(daemon);
+        app.connection = crate::app::Connection::Connected;
+        app.chat_first = true;
+        app.open_neo();
+        let request_id = requests()[0].1["OpenNeo"]["request_id"].as_u64().unwrap();
+        app.apply_agent(M::NeoOpened { request_id, session_id: Some("personal".into()) });
+        let count = |kind: &str| requests().iter().filter(|(_, v)| v[kind]["session_id"] == "personal").count();
+        assert_eq!(count("GetHistory"), 1);
+        app.apply_agent(M::HistoryChunk { session_id: "personal".into(), messages: vec![], next_cursor: None });
+        let tab = app.active_tab().id;
+        app.tabs[app.active].draft.text = "unsent".into();
+        app.open_neo();
+        assert_eq!(count("GetHistory"), 1, "cached identity isn't a fresh transcript");
+        assert_eq!(app.active_tab().id, tab);
+        assert_eq!(app.active_tab().draft.text, "unsent");
+    }
+
     #[test]
     fn paired_neo_resumes_once_and_ignores_stale_replies() {
         use neoism_protocol::agent::AgentServerMessage::NeoOpened;

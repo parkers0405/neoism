@@ -41,6 +41,7 @@ type Digest32 = [u8; 32];
 
 #[derive(Clone)]
 struct MobileState {
+    avatar_path: PathBuf,
     // Host-selected workspace, never a path supplied by a paired client.
     workspace_root: PathBuf,
     ca: Option<String>,
@@ -466,7 +467,7 @@ async fn upgrade(State(state): State<MobileState>, uri: Uri, headers: HeaderMap,
         tokio::select! {
             biased;
             _ = alive.changed() => {},
-            _ = session(socket, state.agent_endpoint, label, file_scope) => {},
+            _ = session(socket, state.agent_endpoint, label, file_scope, state.avatar_path) => {},
         }
     }))
 }
@@ -483,7 +484,7 @@ enum Input {
 #[derive(Deserialize)]
 enum WorkspaceInput {
     // Ignore legacy client identity/token fields; the upgrade is authoritative.
-    Hello {},
+    Hello { #[serde(default)] neo_appearance: bool },
     Ping { nonce: String },
 }
 
@@ -504,12 +505,12 @@ fn files_reply(request_id: u64, message: FilesServerMessage) -> ServiceServerMes
     ServiceServerMessage::FilesReply { request_id, message }
 }
 
-async fn hello(socket: &mut WebSocket) -> Option<u64> {
+async fn hello(socket: &mut WebSocket) -> Option<(u64, bool)> {
     while let Some(Ok(frame)) = socket.recv().await {
         match frame {
             Message::Ping(_) | Message::Pong(_) => continue,
             Message::Text(text) => match serde_json::from_str(&text).ok()? {
-                Input::Workspace { request_id, message: WorkspaceInput::Hello {} } => return Some(request_id),
+                Input::Workspace { request_id, message: WorkspaceInput::Hello { neo_appearance } } => return Some((request_id, neo_appearance)),
                 _ => return None,
             },
             _ => return None,
@@ -518,8 +519,8 @@ async fn hello(socket: &mut WebSocket) -> Option<u64> {
     None
 }
 
-async fn session(mut socket: WebSocket, endpoint: String, label: String, file_scope: Option<FileScope>) {
-    let Ok(Some(request_id)) = timeout(Duration::from_secs(5), hello(&mut socket)).await else { return; };
+async fn session(mut socket: WebSocket, endpoint: String, label: String, file_scope: Option<FileScope>, avatar_path: PathBuf) {
+    let Ok(Some((request_id, neo_appearance))) = timeout(Duration::from_secs(5), hello(&mut socket)).await else { return; };
     if !send(&mut socket, workspace_reply(request_id, WorkspaceServerMessage::HelloAck {
         accepted: true, reason: Some("mobile device bearer".into()), peer_identity: None,
         connected_host_id: Some(crate::workspace::machine_host_id()), workspace_lifecycle: false,
@@ -529,8 +530,17 @@ async fn session(mut socket: WebSocket, endpoint: String, label: String, file_sc
     }
     let (tx, mut rx) = agent::reply_queue::channel();
     let mut agent = MobileAgent::new(endpoint, label, tx);
+    let mut avatar_tick = tokio::time::interval(Duration::from_secs(2));
+    avatar_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut previous = None;
     loop {
         let reply = tokio::select! {
+            _ = avatar_tick.tick(), if neo_appearance => {
+                let Some(avatar) = read_avatar(&avatar_path).await else { continue; };
+                if previous.as_ref() == Some(&avatar) { continue; }
+                previous = Some(avatar.clone());
+                agent_reply(0, AgentServerMessage::NeoAppearance(avatar))
+            }
             event = rx.recv() => match event {
                 Some(message) => agent_reply(0, message),
                 None => return,
@@ -556,6 +566,18 @@ async fn session(mut socket: WebSocket, endpoint: String, label: String, file_sc
         };
         if !send(&mut socket, reply).await { return; }
     }
+}
+
+async fn read_avatar(path: &std::path::Path) -> Option<neoism_protocol::agent::NeoAvatar> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    match tokio::fs::symlink_metadata(path).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Default::default()),
+        Ok(meta) if meta.is_file() && meta.len() <= 8192 => {}
+        _ => return None,
+    }
+    tokio::fs::File::open(path).await.ok()?.take(8193).read_to_end(&mut bytes).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn operator_router(state: MobileState) -> Router {
@@ -726,6 +748,7 @@ async fn listen(host: super::AppState, addr: SocketAddr, origin: Url, operator_k
     };
     let addr = listener.local_addr()?;
     let state = MobileState {
+        avatar_path: neoism_agent_service_api::server_registry::registry_directory().join("neo-avatar.json"),
         workspace_root: crate::files::workspace_root(),
         ca,
         origin, name: gethostname::gethostname().to_string_lossy().into_owned(),
@@ -825,6 +848,7 @@ mod tests {
 
     pub(super) fn state() -> MobileState {
         MobileState {
+            avatar_path: PathBuf::new(),
             workspace_root: std::env::current_dir().unwrap(),
             ca: None,
             origin: https_origin("https://desk.example.ts.net:8443").unwrap(),
@@ -1080,6 +1104,9 @@ mod tests {
         let db = neoism_agent_server::AppState::open_database_with_services(dir.path().join("agent.db"), services).await.unwrap();
         let (upstream, upstream_task) = serve(neoism_agent_server::app(db)).await;
         let mut state = state();
+        let path = dir.path().join("neo-avatar.json");
+        fs::write(&path, r#"{"name":"Pip","shape":6,"color":5,"private":"omit"}"#).unwrap();
+        state.avatar_path = path.clone();
         state.agent_endpoint = format!("http://{upstream}");
         let now = Instant::now();
         let code = state.credentials.lock().mint("secret phrase", now, None).unwrap();
@@ -1090,9 +1117,20 @@ mod tests {
         let mut request = ws.into_client_request().unwrap();
         request.headers_mut().insert("Authorization", format!("Bearer {token}").parse().unwrap());
         let (mut socket, _) = connect_async(request).await.unwrap();
-        socket.send(Frame::Text(json!({"Workspace":{"request_id":1,"message":{"Hello":{}}}}).to_string().into())).await.unwrap();
+        socket.send(Frame::Text(json!({"Workspace":{"request_id":1,"message":{"Hello":{"neo_appearance":true}}}}).to_string().into())).await.unwrap();
         let _ = socket.next().await.unwrap().unwrap();
         let _ = socket.next().await.unwrap().unwrap(); // read-only locations
+        let reply = timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
+        let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        let avatar = &reply["AgentReply"]["message"]["NeoAppearance"];
+        assert_eq!(avatar["name"], "Pip");
+        assert_eq!(avatar["shape"], 6);
+        assert_eq!(avatar["color"], 5);
+        assert!(avatar.get("private").is_none());
+        fs::write(&path, r#"{"name":"Sky","shape":1,"color":3}"#).unwrap();
+        let reply = timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
+        let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        assert_eq!(reply["AgentReply"]["message"]["NeoAppearance"]["name"], "Sky");
         let desktop: Value = reqwest::Client::new().post(format!("http://{upstream}/v2/neo/session"))
             .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
         let expected = desktop["id"].as_str().unwrap();

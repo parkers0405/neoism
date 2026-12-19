@@ -309,6 +309,7 @@ fn node_cold_needed(c: &NodeCold) -> bool {
         || c.sticky.is_some()
         || c.growth.is_some()
         || c.glide.is_some()
+        || c.append_fade.is_some()
         || c.a11y != crate::el::A11y::default()
         || c.pixel_aspect.is_some()
         || c.aspect_fit.is_some()
@@ -468,6 +469,7 @@ fn flatten_owned(
             sticky: c.sticky,
             growth: c.growth,
             glide: c.glide,
+            append_fade: c.append_fade,
             a11y: c.a11y,
             pixel_aspect,
             aspect_fit,
@@ -668,6 +670,7 @@ fn flatten_ref(
             sticky: c.sticky.clone(),
             growth: c.growth.clone(),
             glide: c.glide,
+            append_fade: c.append_fade,
             a11y: c.a11y.clone(),
             pixel_aspect,
             aspect_fit,

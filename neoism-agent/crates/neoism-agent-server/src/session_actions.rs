@@ -679,6 +679,11 @@ async fn subtask_keyed_lock(
         .clone()
 }
 
+pub(crate) fn is_neo_delegation(child: &SessionInfo, message: &MessageId) -> bool {
+    child.parent_id.is_none() && child.task_parent_id().is_some()
+        && owed_completion_generation(child).as_ref() == Some(message)
+}
+
 fn owed_completion_generation(child: &SessionInfo) -> Option<MessageId> {
     child
         .extra
@@ -835,6 +840,34 @@ pub(crate) async fn mark_subtask_notify_on_idle(
     );
     child.time.updated = now_millis().max(child.time.updated);
     state.inner.store.update_session(&child).await?;
+    Ok(())
+}
+
+/// A steer appended into an active turn gets no assistant reply of its own.
+/// Transfer only its outstanding obligation before acknowledging the admission.
+pub(crate) async fn bind_consumed_subtask_steer(
+    state: &AppState,
+    child_id: &str,
+    consumed: &MessageId,
+) -> Result<(), ApiError> {
+    let lock = subtask_keyed_lock(&state.inner.subtask_completion_locks, child_id).await;
+    let _guard = lock.lock().await;
+    let (Some((_, Some(primary))), _, _) =
+        state.inner.session_coordinator.queue_identity(child_id).await
+    else {
+        // A separate queue-worker turn still owes its own generation.
+        return Ok(());
+    };
+    let Some(mut child) = state.inner.store.get_session(child_id).await? else {
+        return Ok(());
+    };
+    if owed_completion_generation(&child).as_ref() == Some(consumed) {
+        child.extra.insert(
+            SUBTASK_NOTIFY_ON_IDLE_KEY.to_string(),
+            json!({ "generation": primary }),
+        );
+        state.inner.store.update_session(&child).await?;
+    }
     Ok(())
 }
 
@@ -1564,6 +1597,9 @@ mod tests {
         let generation = Id::ascending(IdKind::Message);
         mark_subtask_notify_on_idle(&state, delegate.id.as_str(), &generation).await.unwrap();
         let stale = Id::ascending(IdKind::Message);
+        let stored = state.inner.store.get_session(delegate.id.as_str()).await.unwrap().unwrap();
+        assert!(is_neo_delegation(&stored, &generation));
+        assert!(!is_neo_delegation(&stored, &stale));
         assert!(mark_subtask_completion_pending(&state, delegate.id.as_str(), &stale, "completed", "stale").await.unwrap().is_none());
         assert!(mark_subtask_completion_pending(&state, delegate.id.as_str(), &generation, "error", "worker failed").await.unwrap().is_some());
         // Reopen the store without starting recovery workers so the durable

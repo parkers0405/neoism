@@ -474,7 +474,20 @@ fn push(inbox: &Inbox, wake: &dyn Fn(), event: Inbound) {
     if matches!(event, Inbound::Connected { .. } | Inbound::Disconnected(_) | Inbound::Woke) && std::env::var_os("NEOISM_RUNE_TRACE_DAEMON").is_some() {
         eprintln!("[daemon] link {event:?}");
     }
-    inbox.lock().unwrap().push_back(event);
+    let mut queue = inbox.lock().unwrap();
+    // A suspended UI can fall thousands of tokens behind. Fold only adjacent
+    // appends to the very same part, never across a snapshot or status change.
+    use AgentServerMessage::ContentDelta;
+    if let (Some(Inbound::Agent(last)), Inbound::Agent(next)) = (queue.back_mut(), &event)
+        && let ContentDelta { session_id, message_id, parent_message_id, kind, text } = last.as_mut()
+        && let ContentDelta { session_id: s, message_id: m, parent_message_id: p, kind: k, text: suffix } = next.as_ref()
+        && session_id == s && message_id == m && parent_message_id == p && kind == k && text.len() < 64 * 1024
+    {
+        text.push_str(suffix);
+        return; // The queued event already requested a wake.
+    }
+    queue.push_back(event);
+    drop(queue);
     wake();
 }
 
@@ -505,7 +518,10 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                 continue;
             }
         };
-        let hello = json!({"Workspace": {"request_id": 0, "message": {"Hello": {"token": pairing_token, "client_name": "neoism-rune"}}}});
+        let mut hello = json!({"Workspace": {"request_id": 0, "message": {"Hello": {"token": pairing_token, "client_name": "neoism-rune"}}}});
+        if target.as_ref().is_some_and(|t| crate::device_pair::is_session(&t.url)) {
+            hello["Workspace"]["message"]["Hello"]["neo_appearance"] = true.into();
+        }
         if socket.send(Message::text(hello.to_string())).is_err() {
             continue;
         }
@@ -655,6 +671,27 @@ fn agent_event(message: AgentServerMessage) -> Option<Inbound> {
         other => other,
     };
     Some(Inbound::Agent(Box::new(message)))
+}
+
+#[test]
+fn queued_appends_collapse_without_crossing_a_snapshot() {
+    let inbox = Inbox::default();
+    let delta = |text: &str| Inbound::Agent(Box::new(AgentServerMessage::ContentDelta {
+        session_id: "personal".into(), message_id: "reply".into(), parent_message_id: None,
+        kind: neoism_protocol::agent::ContentKind::Text, text: text.into(),
+    }));
+    for _ in 0..2000 { push(&inbox, &|| {}, delta("ab")); }
+    push(&inbox, &|| {}, Inbound::Agent(Box::new(AgentServerMessage::HistoryChunk {
+        session_id: "personal".into(), messages: vec![], next_cursor: None,
+    })));
+    push(&inbox, &|| {}, delta("live"));
+    let queue = inbox.lock().unwrap();
+    assert_eq!(queue.len(), 3);
+    for (i, expected) in [(0, "ab".repeat(2000)), (2, "live".to_owned())] {
+        let Inbound::Agent(msg) = &queue[i] else { panic!() };
+        let AgentServerMessage::ContentDelta { text, .. } = msg.as_ref() else { panic!() };
+        assert_eq!(*text, expected);
+    }
 }
 
 #[test]

@@ -24,6 +24,7 @@ pub fn visible(message: &HistoryMessage, index: usize, live_from: usize) -> bool
     match message.kind {
         HistoryMessageKind::Compaction | HistoryMessageKind::User | HistoryMessageKind::Assistant => true,
         HistoryMessageKind::System => tool == "location_notice" || message.title == "Goal Started"
+            || crate::agent::neo_message(message)
             || (tool == crate::agent::WORKFLOW_NOTICE && !message.text.is_empty()),
         HistoryMessageKind::Reasoning | HistoryMessageKind::Tool | HistoryMessageKind::Subtask => index >= live_from,
     }

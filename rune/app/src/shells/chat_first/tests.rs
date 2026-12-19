@@ -6,6 +6,62 @@ use crate::tabs::TabKind;
 use crate::ui::theme::rgb;
 
 #[test]
+fn neo_placement_links_are_independent_of_disclosure_and_each_other() {
+    use super::NeoPlacement::*;
+    use neoism_protocol::agent::AgentServerMessage::CatalogActivity;
+    for placement in [Above, Below, Footer] {
+        for paired in [false, true] {
+            let mut app = App::new_surface(String::new(), true);
+            fixture(&mut app);
+            if paired {
+                app.server.link.current = Some(crate::servers::Selection {
+                    endpoint: "wss://desk.invalid/mobile-device/session#pin".into(),
+                    auth_token: Some("test".into()), temporary: true, ..Default::default()
+                });
+                assert!(app.paired_chat_device());
+            }
+            app.chat_chrome.neo_placement = placement;
+            app.load_fixture("assistant", "Neo", r#"[
+                {"id":"prompt","kind":"User","role":"User","text":"Check two projects"},
+                {"id":"one","kind":"Tool","role":"Assistant","title":"Investigate startup","tool":"neo_task","text":"task_id: preview-history-3"},
+                {"id":"two","kind":"Tool","role":"Assistant","title":"Review changes","tool":"neo_task","text":"task_id: preview-history-2"},
+                {"id":"reply","kind":"Assistant","role":"Assistant","text":"Checking both projects."}
+            ]"#);
+            app.sessions.get_mut("assistant").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+            let activity = |value: &str| CatalogActivity { session_id: "preview-history-3".into(), activity: value.into() };
+            app.apply_agent(activity("running"));
+            let mut rt = rune::Runtime::new(app, root, if paired { (390.0, 844.0) } else { (1180.0, 850.0) }, rune::Env::default());
+            let settle = |rt: &mut rune::Runtime<App>| for _ in 0..30 { rt.frame(1.0 / 60.0); };
+            let click = |rt: &mut rune::Runtime<App>, key: &str| {
+                let (x,y) = rt.find(key).unwrap_or_else(|| panic!("{placement:?} paired={paired} {key}"));
+                rt.pointer_down(x,y);
+                rt.pointer_up(x,y);
+                settle(rt);
+            };
+            settle(&mut rt);
+            assert!(rt.find("neo-task-loader").is_some(), "{placement:?} paired={paired}");
+            assert!(rt.state.running_tools());
+            let y = rt.find("neo-open-task").unwrap().1;
+            let reply = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("Checking both projects.")).unwrap().rect;
+            assert_eq!(y < reply[1], placement == Above);
+            click(&mut rt, "neo-task-details:0");
+            assert!(rt.state.sessions["assistant"].open_turns.contains("prompt"), "{placement:?} paired={paired} {:?} {:?} {:?}", rt.state.active_session(), rt.find("neo-task-details:0"), rt.find("neo-open-task"));
+            assert_eq!(rt.state.active_session().as_deref(), Some("assistant"));
+            click(&mut rt, "neo-task-details:0");
+            rt.state.apply_agent(activity("idle"));
+            rt.invalidate();
+            settle(&mut rt);
+            assert!(rt.find("neo-task-loader").is_none());
+            assert!(!rt.state.running_tools());
+            click(&mut rt, if paired { "neo-open-task:1" } else { "neo-open-task" });
+            assert_eq!(rt.state.active_session().as_deref(), Some(if paired { "preview-history-2" } else { "preview-history-3" }));
+            assert!(!rt.state.is_neo());
+            assert!(rt.state.sessions["assistant"].open_turns.is_empty());
+        }
+    }
+}
+
+#[test]
 fn neo_handoff_opens_a_regular_chat_even_with_focused_view_disabled() {
     let mut app = App::new_surface(String::new(), true);
     fixture(&mut app);

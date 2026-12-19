@@ -237,7 +237,9 @@ impl<S: 'static> Runtime<S> {
             let fade = st.fade as f64;
             // Words fully shown leave the list (only from the front, which keeps lookups valid).
             let done = st.words.iter().take_while(|w| now - w.1 >= fade).count();
-            if done > 0 && done == st.words.len() {
+            if st.append_only && done > 0 {
+                st.words.drain(..done);
+            } else if done > 0 && done == st.words.len() {
                 st.words.clear();
             }
             any |= !st.words.is_empty() && store.node_time_scale(*id) > 0.0;
@@ -254,6 +256,9 @@ impl<S: 'static> Runtime<S> {
         if st.fade <= 0.0 {
             return if now >= t0 { 1.0 } else { 0.0 };
         }
-        ease_out(((now - t0) / st.fade as f64) as f32)
+        let t = ((now - t0) / st.fade as f64) as f32;
+        if !st.append_only { return ease_out(t); }
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
     }
 }

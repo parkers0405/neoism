@@ -178,6 +178,8 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let changed = changed | glass_selection::poll(app, tx);
     let changed = changed | goal_celebration::poll(app, tx);
     let changed = changed | connection_celebration::poll(app, tx);
+    #[cfg(target_os = "ios")]
+    app.chat_activation(rune::activation_count());
     let (inbound_changed, inbound_pending) = app.drain();
     let (mcp_wait, mcp_changed) = app.mcp_oauth_tick(std::time::Instant::now());
     if let Some(wait) = mcp_wait { wake!("mcp-oauth", wait); }
@@ -202,7 +204,7 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if let Some(wait) = goal_wait { wake!("goal-age", wait); }
     let changed = changed | goal_changed;
     if inbound_pending { wake!("inbox", std::time::Duration::ZERO); }
-    // A streaming reply's text shows at most thirty times a second, however fast it arrives.
+    // Coalesce text edits separately from Rune's display-paced glyph animation.
     let (stream_due, stream_wait) = app.stream_pace.due(std::time::Instant::now());
     if let Some(wait) = stream_wait { wake!("stream", wait); }
     app.poll_closing_connections(tx);

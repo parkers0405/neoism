@@ -22,6 +22,16 @@ use crate::tabs::TabKind;
 use neoism_protocol::agent::AgentClientMessage;
 
 impl App {
+    // A UIKit activation need not be a socket wake: the reader can have
+    // continued running throughout the interruption. Reconcile before drain.
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn chat_activation(&mut self, generation: usize) {
+        if std::mem::replace(&mut self.stream_pace.activation, generation) == generation { return; }
+        if self.connection == crate::app::Connection::Connected && !self.agent_resync_due {
+            self.agent_resync(false);
+        }
+    }
+
     /// The conversations open in this workspace's tabs.
     fn open_conversations(&self) -> Vec<String> {
         let mut open: Vec<String> = self.tabs.iter().filter_map(|t| match &t.kind { TabKind::Agent { session: Some(id) } => Some(id.clone()), _ => None }).collect();
@@ -91,12 +101,14 @@ impl App {
 
     /// Fetch `session_id`'s newest page over what is loaded.
     pub(super) fn refresh_transcript(&mut self, session_id: &str) {
+        self.stream_pace.forget_neo(session_id);
         let session = self.sessions.entry(session_id.to_owned()).or_default();
         if session.older_limit == 0 { session.older_limit = 24; }
         session.resync = true;
         // An older page is on its way and its answer looks the same as this one's would: ask
         // once it has landed (`HistoryChunk`).
         if session.loading_older { return; }
+        session.refresh_from.get_or_insert(session.messages.len());
         self.prefetching.insert(session_id.to_owned());
         self.send_agent(AgentClientMessage::GetHistory { session_id: session_id.to_owned(), cursor: None, limit: Some(HEAD_PAGE) });
     }
@@ -125,6 +137,45 @@ mod tests {
     fn family(app: &mut App) {
         let branch = |id: &str| json!({"sessionId": id, "parentSessionId": "root", "status": "outstanding", "title": id, "agent": "explore"});
         app.apply_agent(M::CatalogFamily { session_id: "root".into(), snapshot: json!({"rootSessionId": "root", "familyRevision": 1, "branches": [branch("a"), branch("b")]}) });
+    }
+
+    #[test]
+    fn cold_history_precedes_a_newer_live_part() {
+        let mut app = App::new();
+        app.open_conversation("personal");
+        app.apply_agent(M::ContentDelta { session_id: "personal".into(), message_id: "reply".into(),
+            parent_message_id: None, kind: neoism_protocol::agent::ContentKind::Text, text: "live".into() });
+        app.apply_agent(page("personal", vec![row("prompt", "User", "User", "go")], None));
+        assert_eq!(ids(&app, "personal"), ["prompt", "reply"]);
+    }
+
+    #[test]
+    fn foreground_catches_missed_neo_turn_without_replaying_or_losing_live_text() {
+        let mut app = App::new();
+        app.chat_first = true;
+        app.connection = crate::app::Connection::Connected;
+        app.open_conversation("personal");
+        app.apply_agent(page("personal", vec![row("old", "User", "User", "before")], None));
+        let session = app.sessions.get_mut("personal").unwrap();
+        session.selection.get_or_insert_with(Default::default).agent = "neo".into();
+        session.streaming = true;
+        let delta = |text: &str| M::ContentDelta { session_id: "personal".into(), message_id: "reply".into(),
+            parent_message_id: None, kind: neoism_protocol::agent::ContentKind::Text, text: text.into() };
+        app.tabs[app.active].draft.text = "keep me".into();
+        app.agent_sent.borrow_mut().clear();
+        // No disconnect or socket wake. A whole page passed while backgrounded.
+        app.chat_activation(1);
+        app.chat_activation(1);
+        assert_eq!(sent(&app, "ResumeStream", "personal"), 1);
+        assert_eq!(sent(&app, "GetHistory", "personal"), 1);
+        app.apply_agent(delta("already streaming"));
+        assert!(app.stream_pace.live_append.is_none());
+        app.apply_agent(page("personal", vec![row("missed", "User", "User", "while away")], Some("between")));
+        assert_eq!(ids(&app, "personal"), ["missed", "reply"]);
+        app.apply_agent(delta(" and live"));
+        assert_eq!(app.sessions["personal"].messages[1].text, "already streaming and live");
+        assert!(app.stream_pace.live_append.is_some());
+        assert_eq!(app.active_tab().draft.text, "keep me");
     }
 
     /// The daemon keeps streams per socket: a new socket follows nothing until asked, and

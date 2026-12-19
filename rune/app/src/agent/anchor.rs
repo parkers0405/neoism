@@ -39,6 +39,59 @@ pub struct Placed {
 }
 
 impl super::Session {
+    pub(super) fn cancel_neo_restore(&mut self) {
+        if self.return_row.take().is_some() || !self.visible_rows.is_empty() { self.restoring = 0; }
+    }
+
+    pub(super) fn remember_neo_position(&mut self) {
+        if self.return_row.is_some() { return; }
+        let (offset, max) = self.scroll.get();
+        self.kept_scroll = (!self.following_bottom.get() && max - offset > 2.0).then_some(offset);
+        if self.kept_scroll.is_some() {
+            // row_tops also contains rows that left without a final layout callback.
+            // Only consider messages in the last visible range, near the reading area.
+            let rows = self.rows.borrow();
+            let middle = self.viewport_h * 0.4;
+            self.return_row = rows.as_ref().into_iter().flat_map(|(_, items)| items.get(self.visible_rows.clone()).unwrap_or_default())
+                .filter_map(|item| {
+                    let super::timeline::RowItem::Message(i) = item else { return None };
+                    let key = format!("msg:{}", self.messages.get(*i)?.id);
+                    let &(at, h) = self.row_tops.get(&key)?;
+                    (at < self.viewport_h && at + h > 0.0).then_some((key, at))
+                }).min_by(|a, b| (a.1 - middle).abs().total_cmp(&(b.1 - middle).abs()));
+        }
+        self.forget_rows();
+    }
+
+    pub(super) fn restore_neo_position(&mut self, id: &str, tx: &mut Tx) -> bool {
+        let Some((key, at)) = self.return_row.take() else { return false };
+        // A history response will wake the view. Don't spend frames placing an absent row.
+        if self.restoring == 0 { return false; }
+        if self.row_tops.is_empty() || self.message_position(key.strip_prefix("msg:").unwrap_or(&key)).is_none() {
+            self.return_row = Some((key, at));
+            return false;
+        }
+        // The offset updates before mounted rows report the resulting layout. Never
+        // apply a second correction using the previous frame's row coordinates.
+        if self.restoring % 2 == 0 {
+            self.restoring -= 1;
+            self.return_row = Some((key, at));
+            return true;
+        }
+        let view = format!("conversation:{id}");
+        self.restoring -= 1;
+        if let Some(&(top, _)) = self.row_tops.get(&key) {
+            // The virtual key and the mounted memo's key can differ. Use measured geometry.
+            if (top - at).abs() < 0.5 { self.restoring = 0; return false; }
+            let y = self.scroll.get().0 + top - at;
+            tx.scroll_to_instant(view, 0.0, y.max(0.0));
+        } else {
+            tx.scroll_center_in_instant(view, &key);
+        }
+        if self.restoring > 0 { self.return_row = Some((key, at)); }
+        true
+    }
+
     /// A mounted row reported where it is drawn: its top `at` points below the viewport's
     /// top, `h` points tall.
     pub fn row_at(&mut self, key: &str, at: f32, h: f32) {

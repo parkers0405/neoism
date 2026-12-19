@@ -256,6 +256,7 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     app.tree_follow_selection(tx);
     app.conversation_follow(tx);
     app.conversation_autoload();
+    let changed = changed | app.read_neo_reply();
     app.touch_history_tick();
     if let Some(wait) = app.project_add_tick() { wake!("project-add", wait); }
     if let Some(wait) = app.fork_tick() { wake!("fork", wait); }

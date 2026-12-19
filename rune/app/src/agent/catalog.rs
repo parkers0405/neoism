@@ -134,6 +134,11 @@ impl App {
 
     pub(crate) fn apply_session_projects(&mut self, identity: &str, items: Vec<SessionProjectSummary>, pinned: Vec<Value>) {
         if identity != IDENTITY { return; }
+        for row in &pinned {
+            if super::neo::session_is_neo(row) && let Some(id) = row["id"].as_str() {
+                self.note_neo_summary(id, row["catalogActivity"].as_str());
+            }
+        }
         let mut items = items;
         items.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.directory.cmp(&b.directory)));
         self.catalog.projects = items.into_iter().map(|p| trimmed(&p.directory)).collect();
@@ -149,9 +154,17 @@ impl App {
         self.refresh_sessions_menu();
     }
 
+    pub(super) fn separate_neo_threads(&mut self, threads: Vec<ThreadSummary>) -> Vec<ThreadSummary> {
+        threads.into_iter().filter(|t| {
+            if t.agent.as_deref() != Some("neo") { return true; }
+            self.note_neo_summary(&t.session_id, t.catalog_activity.as_deref());
+            false
+        }).collect()
+    }
+
     pub(crate) fn apply_project_page(&mut self, identity: &str, directory: &str, requested: Option<String>, threads: Vec<ThreadSummary>, next: Option<String>) {
         if identity != IDENTITY { return; }
-        let threads: Vec<_> = threads.into_iter().filter(|t| t.agent.as_deref() != Some("neo")).collect();
+        let threads = self.separate_neo_threads(threads);
         for thread in &threads {
             if let Some(activity) = &thread.catalog_activity {
                 self.set_streaming(&thread.session_id, activity == "running");

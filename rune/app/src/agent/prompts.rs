@@ -57,6 +57,10 @@ impl App {
     }
     pub(crate) fn has_prompt(&self) -> bool { self.prompt_index().is_some() }
 
+    pub(super) fn has_direct_prompt(&self, id: &str) -> bool {
+        self.composer.prompts.pending.iter().any(|p| p.session == id)
+    }
+
     pub(crate) fn sync_prompt_focus(&mut self, enabled: bool) -> bool {
         let active = self.prompt_index();
         let mut changed = false;

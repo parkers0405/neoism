@@ -309,7 +309,7 @@ pub fn system_workflow_allows(method: &str, path: &str) -> bool {
             "queue" => matches!(method, "GET" | "DELETE"),
             // GET negotiates direct execution before a client may submit POST.
             "shell" => matches!(method, "GET" | "POST"),
-            "fork" | "prompt" | "prompt-async" | "abort" | "compact" | "wait"
+            "fork" | "prompt" | "mobile-prompt" | "prompt-async" | "abort" | "compact" | "wait"
             | "commands" | "revert" | "unrevert" | "undo" | "redo"
             | "summarize" | "pin" => method == "POST",
             _ => false,
@@ -440,6 +440,13 @@ mod tests {
 
     #[test]
     fn system_workflow_is_explicit_unscoped_short_lived_and_fail_closed() {
+        let mobile = "/v2/sessions/ses_test/mobile-prompt";
+        assert!(system_workflow_allows("POST", mobile));
+        for method in ["GET", "PUT", "PATCH", "DELETE"] {
+            assert!(!system_workflow_allows(method, mobile));
+        }
+        assert!(!system_workflow_allows("POST", "/v2/sessions/../mobile-prompt"));
+        assert!(!system_workflow_allows("POST", "/v2/sessions/ses_test/mobile-prompt/extra"));
         let claims = DaemonCredentialClaims::system_workflow(100, 60).unwrap();
         let token = issue(&claims, b"key").unwrap();
         assert_eq!(verify(&token, b"key", 110).unwrap(), claims);

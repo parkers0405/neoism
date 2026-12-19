@@ -39,8 +39,14 @@ pub(super) fn step(message: &HistoryMessage, index: usize) -> bool {
     matches!(message.kind, Kind::Tool | Kind::Subtask) && !kept(message) && tools::visible(message, index, 0)
 }
 
+// Delegated prompts arrive as Neo notices in both history and live updates.
+// Peer messages use the same presentation but belong to the ongoing turn.
+fn starts_turn(message: &HistoryMessage) -> bool {
+    message.kind == Kind::User || (super::neo_message(message) && !message.id.starts_with("msg_peer_"))
+}
+
 pub(super) fn last_turn_folded(session: &super::Session, index: usize) -> bool {
-    let start = session.messages.iter().rposition(|m| m.kind == Kind::User).unwrap_or(0);
+    let start = session.messages.iter().rposition(starts_turn).unwrap_or(0);
     index >= start && session.messages.get(start).is_some_and(|m| !session.open_turns.contains(&m.id))
 }
 
@@ -61,8 +67,8 @@ pub fn row_items(messages: &[HistoryMessage], live_from: usize, activity: bool, 
     while start < messages.len() {
         // A turn: a prompt (or a page's first rows, whose prompt is not loaded) and what
         // follows it up to the next prompt.
-        let body = start + usize::from(messages[start].kind == Kind::User);
-        let end = messages[body..].iter().position(|m| m.kind == Kind::User).map_or(messages.len(), |n| body + n);
+        let body = start + usize::from(starts_turn(&messages[start]));
+        let end = messages[body..].iter().position(starts_turn).map_or(messages.len(), |n| body + n);
         if body > start && tools::visible(&messages[start], start, live_from) { items.push(RowItem::Message(start)); }
         if !(body..end).any(|i| folds(&messages[i], i)) {
             super::timeline::rows_in(messages, body..end, live_from, &mut items);

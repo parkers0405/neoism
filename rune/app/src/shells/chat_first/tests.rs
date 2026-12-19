@@ -324,6 +324,292 @@ fn neo_placement_links_are_independent_of_disclosure_and_each_other() {
 }
 
 #[test]
+fn delegated_build_prompt_owns_its_work_across_history_pages() {
+    use neoism_protocol::agent::AgentServerMessage as M;
+    let mut app = App::new_surface(String::new(), true);
+    app.set_focused_view(true);
+    app.open_conversation("build");
+    // The mapper emits one System/neo_message prompt, not a User or a peer notification.
+    let mut rows: Vec<neoism_protocol::agent::HistoryMessage> = serde_json::from_value(serde_json::json!([
+        {"id":"previous","kind":"User","role":"User","text":"Previous request"},
+        {"id":"prior","kind":"Assistant","role":"Assistant","text":"Previous answer"},
+        {"id":"msg_task","kind":"System","role":"System","tool":"neo_message","author":"Neo","title":"Agent message","text":"Update the paired appearance editor."},
+        {"id":"a","kind":"Tool","role":"Assistant","tool":"compose","status":"completed"},
+        {"id":"progress","kind":"Assistant","role":"Assistant","text":"Removing the heading."},
+        {"id":"b","kind":"Tool","role":"Assistant","tool":"read","status":"completed"},
+        {"id":"c","kind":"Tool","role":"Assistant","tool":"apply_patch","status":"completed"},
+        {"id":"d","kind":"Tool","role":"Assistant","tool":"compose","status":"completed"},
+        {"id":"e","kind":"Tool","role":"Assistant","tool":"compose","status":"completed"},
+        {"id":"final","kind":"Assistant","role":"Assistant","text":"Removed the heading.","status":"Build"}
+    ])).unwrap();
+    app.apply_agent(M::HistoryChunk { session_id:"build".into(), messages:rows.split_off(5), next_cursor:Some("older".into()) });
+    app.sessions.get_mut("build").unwrap().loading_older = true;
+    app.apply_agent(M::HistoryChunk { session_id:"build".into(), messages:rows, next_cursor:None });
+    let mut rt = rune::Runtime::new(app, root, (1220.0, 900.0), rune::Env::default());
+    for _ in 0..30 { rt.frame(1.0/60.0); }
+    let (x,y) = rt.find("work-line").unwrap();
+    assert!(rt.find("msg:msg_task").unwrap().1 < y && y < rt.find("msg:progress").unwrap().1,
+        "work must follow the delegated prompt, not the previous request");
+    assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.starts_with("5 steps"))));
+    assert!(rt.find("msg:c").is_none());
+    rt.pointer_move(x,y);
+    rt.pointer_down(x,y);
+    rt.pointer_up(x,y);
+    for _ in 0..30 { rt.frame(1.0/60.0); }
+    assert!(rt.find("msg:c").is_some() && rt.find("msg:final").is_some());
+}
+
+#[test]
+fn regular_work_disclosure_precedes_reply_and_reveals_tools() {
+    use neoism_protocol::agent::AgentServerMessage as M;
+    for width in [1220.0, 390.0] {
+        for live in [false, true] {
+            let mut app = App::new_surface(String::new(), true);
+            app.set_focused_view(crate::config::focused_view(&serde_json::json!({})));
+            if width == 390.0 {
+                app.server.link.current = Some(crate::servers::Selection {
+                    endpoint: "wss://preview.invalid/mobile-device/session".into(),
+                    auth_token: Some("fixture".into()), ..Default::default()
+                });
+                assert!(app.paired_chat_device());
+            }
+            let session_id = "regular".to_owned();
+            app.open_conversation(&session_id);
+            let mut messages: Vec<neoism_protocol::agent::HistoryMessage> = serde_json::from_value(serde_json::json!([
+                {"id":"ask","kind":"User","role":"User","text":"Check the onboarding shortcut."},
+                {"id":"read","kind":"Tool","role":"Assistant","tool":"read","title":"Read shortcuts.md","text":"Open workspace: Cmd+O","status":"completed"},
+                {"id":"check","kind":"Tool","role":"Assistant","tool":"bash","title":"Run shortcut tests","text":"2 tests passed","status":"completed"},
+                {"id":"answer","kind":"Assistant","role":"Assistant","text":"Both shortcut tests passed."}
+            ])).unwrap();
+            let updates = if live { messages.split_off(1) } else { Vec::new() };
+            app.apply_agent(M::HistoryChunk { session_id:session_id.clone(), messages, next_cursor:None });
+            if live {
+                app.apply_agent(M::CatalogActivity {session_id:session_id.clone(), activity:"running".into(), neo_completed:false});
+                for message in updates {
+                    app.apply_agent(M::MessageUpdated {session_id:session_id.clone(), message, parent_message_id:None});
+                }
+            }
+            assert!(!app.is_neo());
+            let mut rt = rune::Runtime::new(app, root, (width,844.0), rune::Env::default());
+            let settle = |rt: &mut rune::Runtime<App>| for _ in 0..35 { rt.frame(1.0/60.0); };
+            settle(&mut rt);
+            let (_, y) = rt.find("work-line").expect("regular turn should have a disclosure");
+            let label = if live { "Working" } else { "Worked" };
+            assert!(rt.elements().iter().any(|el| el.text.as_deref() == Some(label)));
+            assert!(rt.find("msg:ask").unwrap().1 < y && y < rt.find("msg:answer").unwrap().1 && y < 844.0);
+            assert!(rt.find("msg:check").is_none());
+            for expanded in [true, false] {
+                let (x, y) = rt.find("work-line").unwrap();
+                if width == 390.0 {
+                    let t = if expanded { 1.0 } else { 2.0 };
+                    rt.touch(1, rune::TouchPhase::Started, x, y, t);
+                    rt.touch(1, rune::TouchPhase::Ended, x, y, t + 0.05);
+                } else {
+                    rt.pointer_move(x, y);
+                    rt.pointer_down(x, y);
+                    rt.pointer_up(x, y);
+                }
+                settle(&mut rt);
+                assert_eq!(rt.find("msg:check").is_some(), expanded, "{width} {label}");
+            }
+            if live {
+                rt.update(|a, _| { a.apply_agent(M::SessionIdle { session_id }); });
+                settle(&mut rt);
+                assert!(rt.elements().iter().any(|el| el.text.as_deref() == Some("Worked")));
+                assert!(rt.find("work-line").unwrap().1 < rt.find("msg:answer").unwrap().1);
+            }
+        }
+    }
+}
+
+#[test]
+fn desktop_linked_build_returns_to_neo_reading_position() {
+    let settle = |rt: &mut rune::Runtime<App>, frames| {
+        for _ in 0..frames {
+            rt.update(|a, tx| { a.conversations_keep_scroll(tx); });
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    let press = |rt: &mut rune::Runtime<App>, key: &str| {
+        let (x,y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!((0.0..790.0).contains(&y), "{key} y={y}");
+        rt.pointer_move(x,y);
+        rt.pointer_down(x,y);
+        rt.pointer_up(x,y);
+    };
+    for bottom in [true, false] {
+        let mut app = App::new_surface(String::new(), true);
+        app.set_content_tabs_visible(true);
+        let replies = |range: std::ops::Range<usize>| range.map(|i| serde_json::json!({
+            "id":format!("r{i}"), "kind":"Assistant", "role":"Assistant", "text":format!("Conversation reply {i}")
+        }));
+        let mut rows: Vec<_> = replies(0..80).collect();
+        rows.extend(serde_json::json!([
+            {"id":"prompt","kind":"User","role":"User","text":"Check the notes"},
+            {"id":"task","kind":"Tool","role":"Assistant","tool":"neo_task","text":"task_id: preview-history-3"},
+            {"id":"reply","kind":"Assistant","role":"Assistant","text":"Checking."},
+            {"id":"notice","kind":"System","role":"Assistant","text":"Subagent finished.\ntask_id: preview-history-3\nstatus: completed"}
+        ]).as_array().unwrap().iter().cloned());
+        if !bottom { rows.extend(replies(80..140)); }
+        app.load_fixture("assistant", "Neo", &serde_json::to_string(&rows).unwrap());
+        app.sessions.get_mut("assistant").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+        let mut rt = rune::Runtime::new(app, root, (1220.0, 790.0), rune::Env::default());
+        settle(&mut rt, 30);
+        if !bottom {
+            rt.update(|_, tx| tx.scroll_center_in_instant("conversation:assistant", "msg:reply"));
+            settle(&mut rt, 25);
+        }
+        let before = rt.find("neo-open-task").unwrap().1;
+        press(&mut rt, "neo-open-task");
+        settle(&mut rt, 12);
+        assert_eq!(rt.state.active_session().as_deref(), Some("preview-history-3"));
+        rt.update(|a, _| {
+            let s = a.sessions.get_mut("assistant").unwrap();
+            let page = replies(150..195).map(|r| serde_json::from_value(r).unwrap());
+            if bottom { s.messages.extend(page); } else { s.messages.splice(0..0, page); }
+            s.structure += 1;
+        });
+        for pass in 0..2 {
+            let mut delayed = Vec::new();
+            if pass == 1 && !bottom {
+                rt.update(|a, _| {
+                    let s = a.sessions.get_mut("assistant").unwrap();
+                    delayed.extend(s.messages.drain(..130));
+                    s.structure += 1;
+                });
+            }
+            press(&mut rt, "desktop-prev-tab");
+            if !delayed.is_empty() {
+                settle(&mut rt, 10);
+                rt.update(|a, _| {
+                    let s = a.sessions.get_mut("assistant").unwrap();
+                    s.messages.splice(0..0, delayed);
+                    s.structure += 1;
+                });
+            }
+            settle(&mut rt, 24);
+            assert_eq!(rt.state.active_session().as_deref(), Some("assistant"));
+            let s = &rt.state.sessions["assistant"];
+            let (y,max) = s.scroll.get();
+            if bottom {
+                assert!(max > 2000.0 && max-y < 2.0 && s.following_bottom.get(), "{pass}: {y}/{max}");
+            } else {
+                let after = rt.find("neo-open-task").map(|p| p.1);
+                assert!(after.is_some_and(|v| (v-before).abs() < 2.0), "{pass}: {before} -> {after:?} at {y}/{max}");
+            }
+            press(&mut rt, "desktop-next-tab");
+            settle(&mut rt, 12);
+            assert_eq!(rt.state.active_session().as_deref(), Some("preview-history-3"));
+        }
+        if !bottom {
+            press(&mut rt, "desktop-prev-tab");
+            settle(&mut rt, 1);
+            rt.wheel(790.0, 360.0, 120.0);
+            rt.update(|_, tx| tx.scroll_to_instant("conversation:assistant", 0.0, 100.0));
+            settle(&mut rt, 15);
+            assert!(rt.state.sessions["assistant"].scroll.get().0 < 500.0);
+        }
+    }
+}
+
+#[test]
+fn desktop_neo_sidebar_uses_only_root_activity_and_waits_for_visible_reply() {
+    use crate::agent::sidebar::Status;
+    use neoism_protocol::agent::{AgentServerMessage as M, ContentKind, StreamingState};
+    let mut app = App::new_surface(String::new(), true);
+    app.window = [1220.0, 790.0];
+    app.set_content_tabs_visible(true);
+    app.load_fixture("personal", "Assistant", "[]");
+    app.sessions.get_mut("personal").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+    app.hide_neo_session("personal");
+    app.load_fixture("build", "Neo", "[]");
+    open_history(&mut app);
+    let activity = |id: &str, value: &str, completed| M::CatalogActivity {
+        session_id: id.into(), activity: value.into(), neo_completed: completed,
+    };
+    app.apply_agent(activity("build", "running", false));
+    assert_eq!(Status::for_neo(&app), Status::Idle);
+    app.apply_agent(activity("build", "idle", true));
+    assert!(!app.finished.contains("build"));
+    app.apply_agent(activity("personal", "running", false));
+    assert_eq!(Status::for_neo(&app), Status::Running);
+    assert!(app.sidebar_working());
+    app.apply_agent(M::PermissionsUpdated { session_id: "personal".into(), requests: vec![serde_json::json!({"id":"p"})] });
+    assert_eq!(Status::for_neo(&app), Status::NeedsYou);
+    app.apply_agent(M::StreamingState { session_id:"personal".into(), state:StreamingState::Compacting, label:None });
+    assert_eq!(Status::for_neo(&app), Status::Compacting);
+    app.apply_agent(M::PermissionRemoved { session_id:"personal".into(), request_id:"p".into() });
+    app.apply_agent(M::SessionIdle { session_id:"personal".into() });
+    app.apply_agent(activity("personal", "idle", true));
+    assert_eq!(Status::for_neo(&app), Status::Finished);
+    app.apply_agent(activity("personal", "background", false));
+    assert_eq!(Status::for_neo(&app), Status::Background);
+    app.apply_agent(activity("personal", "permission", false));
+    assert_eq!(Status::for_neo(&app), Status::NeedsYou);
+    app.apply_agent(activity("personal", "idle", false));
+    app.apply_agent(M::SessionEvent { session_id:"personal".into(), kind:"session.error".into(), properties:serde_json::json!({}) });
+    assert_eq!(Status::for_neo(&app), Status::NeedsYou);
+    app.apply_agent(activity("personal", "running", false));
+    app.apply_agent(M::ContentDelta { session_id:"personal".into(), message_id:"response".into(), text:"Ready for review.".into(), kind:ContentKind::Text, parent_message_id:None });
+    assert_eq!(Status::for_neo(&app), Status::Running);
+    app.apply_agent(activity("personal", "idle", false));
+    app.open_conversation("personal");
+    app.conversation_autoload();
+    assert!(!app.read_neo_reply());
+    assert_eq!(Status::for_neo(&app), Status::Finished);
+    let mut rt = rune::Runtime::new(app, root, (1220.0, 790.0), rune::Env::default());
+    for _ in 0..15 {
+        rt.update(|a,tx| { a.conversations_keep_scroll(tx); });
+        rt.frame(1.0/60.0);
+    }
+    assert!(rt.state.read_neo_reply());
+    assert_eq!(Status::for_neo(&rt.state), Status::Idle);
+    rt.update(|a,_| {
+        a.open_conversation("build");
+        a.neo_lights.name = "A very long custom assistant name that cannot fit the sidebar".into();
+        a.apply_agent(M::ContentDelta { session_id:"personal".into(), message_id:"another".into(), text:"Another reply.".into(), kind:ContentKind::Text, parent_message_id:None });
+    });
+    for _ in 0..30 { rt.frame(1.0/60.0); }
+    assert_eq!(Status::for_neo(&rt.state), Status::Finished);
+    let pill = rt.presented("neo-pill").unwrap().0;
+    let mark = rt.presented("neo-status").unwrap().0;
+    let row = rt.presented("open-neo").unwrap().0;
+    assert!(pill[0] == row[0] && pill[0]+pill[2] < mark[0] && mark[0]+mark[2] <= row[0]+row[2], "{pill:?} {mark:?} {row:?}");
+    rt.update(|a,_| { super::close_history(a); a.apply_agent(activity("personal", "running", false)); });
+    for _ in 0..30 { rt.frame(1.0/60.0); }
+    assert!(!rt.state.sidebar_working() && rt.find("neo-status").is_none());
+}
+
+#[test]
+fn desktop_regular_tabs_keep_independent_scroll_positions() {
+    let mut app = App::new_surface(String::new(), true);
+    app.set_content_tabs_visible(true);
+    for id in ["first", "second"] {
+        let rows: Vec<_> = (0..36).map(|i| serde_json::json!({
+            "id":format!("{id}-{i}"), "kind":"Assistant", "role":"Assistant", "text":format!("Reply {i} in {id}")
+        })).collect();
+        app.load_fixture(id, id, &serde_json::to_string(&rows).unwrap());
+    }
+    let mut rt = rune::Runtime::new(app, root, (1220.0, 790.0), rune::Env::default());
+    let settle = |rt: &mut rune::Runtime<App>| for _ in 0..18 {
+        rt.update(|a, tx| { a.conversations_keep_scroll(tx); });
+        rt.frame(1.0 / 60.0);
+    };
+    for (id, y) in [("second", 360.0), ("first", 100.0)] {
+        rt.update(|a,_| a.open_conversation(id));
+        settle(&mut rt);
+        rt.update(|_,tx| tx.scroll_to_instant(format!("conversation:{id}"), 0.0, y));
+        settle(&mut rt);
+    }
+    for (id, y) in [("second", 360.0), ("first", 100.0)] {
+        rt.update(|a,_| a.open_conversation(id));
+        settle(&mut rt);
+        assert!(!rt.state.is_neo());
+        assert!((rt.state.sessions[id].scroll.get().0 - y).abs() < 2.0);
+    }
+}
+
+#[test]
 fn neo_handoff_opens_a_regular_chat_even_with_focused_view_disabled() {
     let mut app = App::new_surface(String::new(), true);
     fixture(&mut app);

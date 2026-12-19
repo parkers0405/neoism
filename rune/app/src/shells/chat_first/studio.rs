@@ -91,15 +91,14 @@ pub(super) fn panel(app: &App, width: f32) -> El {
             })
     };
     col().key("neo-studio").w(width).h_full().fill(rgb(p.bg)).border(1.0,rgb(p.border))
-        .child(row().w_full().h(50.0).px(12.0).center_y()
-            .children(paired.then(|| text(if app.neo_profile.saving() { "Saving to host..." } else { "Neo on paired desktop" }).font(font).color(rgb(p.fg)).truncate().shrink()))
-            .child(el().grow(1.0))
+        .child(col().w_full().h(if short {126.0} else {186.0}).center().gap(8.0)
+            .child(avatar(app,if short {62.0} else {118.0},app.activity.is_some()).key("neo-preview").on_layout(|a: &mut App, rect| {a.rects.insert("neo-preview".into(),rect);}))
+            .child(row().w_full().h(44.0).px(16.0).center().child(name))
+            .children((paired && app.neo_profile.saving()).then(|| text("Saving...").absolute(12.0,16.0).font(font).color(rgb(p.fg))))
             .child(row().key("neo-close").label(if state.rename.is_some() { "Cancel rename" } else { "Close studio" }).center().w(44.0).h(44.0).cursor(rune::Cursor::Pointer)
+                .absolute(width - 58.0, 3.0)
                 .child(feather::view(app,Icon::Close,18.0,p.fg)).on_press(|a: &mut App| {
                     if a.neo_lights.rename.take().is_none() { a.neo_lights.open=false; }
                 })))
-        .child(col().w_full().h(if short {114.0} else {174.0}).center().gap(8.0)
-            .child(avatar(app,if short {62.0} else {118.0},app.activity.is_some()).key("neo-preview").on_layout(|a: &mut App, rect| {a.rects.insert("neo-preview".into(),rect);}))
-            .child(row().w_full().h(44.0).px(16.0).center().child(name)))
         .child(body)
 }

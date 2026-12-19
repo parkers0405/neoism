@@ -143,6 +143,9 @@ pub struct Session {
     /// conversation that is not showing (a sub-agent is, or another tab) has no scroll view;
     /// the one rebuilt for it starts at the end and is put back here.
     pub kept_scroll: Option<f32>,
+    /// Desktop Neo: virtual rows actually visible, excluding the offscreen measurement buffer.
+    visible_rows: std::ops::Range<usize>,
+    return_row: Option<(String, f32)>,
     /// The conversation was on screen at the last frame.
     pub shown: bool,
     /// Frames left of putting `kept_scroll` back.
@@ -475,7 +478,8 @@ impl App {
     /// conversations, or the next projects on the all-projects view.
     pub fn conversation_autoload(&mut self) {
         // The conversation on screen is read, however its tab was reached.
-        if !self.finished.is_empty() && let TabKind::Agent { session: Some(session) } = &self.active_tab().kind && self.finished.contains(session) {
+        if !self.finished.is_empty() && let TabKind::Agent { session: Some(session) } = &self.active_tab().kind
+            && self.finished.contains(session) && !self.desktop_neo(session) {
             let session = session.clone();
             self.finished.remove(&session);
         }
@@ -495,14 +499,18 @@ impl App {
     /// the conversation on screen is finished and unread until it is opened; working again
     /// clears that. Only changes seen from here on count: nothing is marked from history.
     pub(crate) fn note_activity(&mut self, session_id: &str, activity: &str, neo_completed: bool) {
-        let auto_read = activity == "idle" && neo_completed;
+        let own = self.desktop_neo(session_id);
+        let auto_read = activity == "idle" && neo_completed && !own;
         if auto_read { self.neo_completed.insert(session_id.to_owned()); }
         else { self.neo_completed.remove(session_id); }
         let was_working = matches!(self.thread_activity.get(session_id).map(String::as_str), Some("running" | "background"));
-        let viewed = matches!(&self.active_tab().kind, TabKind::Agent { session: Some(s) } if s == session_id);
+        let viewed = if own { self.neo_seen(session_id) } else {
+            matches!(&self.active_tab().kind, TabKind::Agent { session: Some(s) } if s == session_id)
+        };
+        if own && activity == "running" { self.neo.attention = None; }
         if activity != "idle" || auto_read {
             self.finished.remove(session_id);
-        } else if was_working && !viewed && !self.families.is_child(session_id) {
+        } else if was_working && !viewed && !self.families.is_child(session_id) && self.neo.attention.as_deref() != Some(session_id) {
             self.finished.insert(session_id.to_owned());
         }
         self.thread_activity.insert(session_id.to_owned(), activity.to_owned());
@@ -555,7 +563,8 @@ impl App {
     /// A conversation in the open panel is at work: its status mark needs frames.
     pub fn sidebar_working(&self) -> bool {
         self.sidebar == Some(crate::app::Sidebar::Conversations)
-            && self.threads.iter().any(|t| !matches!(self.activity_of(t), "idle" | "permission") || self.sessions.get(&t.session_id).is_some_and(|s| s.compacting))
+            && ((crate::shells::chat_first::desktop_chat(self) && sidebar::Status::for_neo(self).animated())
+                || self.threads.iter().any(|t| !matches!(self.activity_of(t), "idle" | "permission") || self.sessions.get(&t.session_id).is_some_and(|s| s.compacting)))
     }
 
     pub(crate) fn workspace_chat_ready(&mut self) {
@@ -580,7 +589,7 @@ impl App {
         self.close_automations();
         crate::shells::chat_first::select_chat_from_history(self);
         // Opening a finished conversation reads it.
-        self.finished.remove(session_id);
+        if !self.desktop_neo(session_id) { self.finished.remove(session_id); }
         if let Some(index) = self.tabs.iter().position(|t| t.kind == TabKind::Agent { session: Some(session_id.into()) }) {
             self.select_tab(self.tabs[index].id);
             if self.single_chat_view() { self.leave_chat_view(); }
@@ -786,9 +795,20 @@ impl App {
         let mut restoring = false;
         for (id, session) in self.sessions.iter_mut() {
             let shown = session.loaded && showing.contains(id);
-            if shown && !session.shown { session.restoring = FRAMES; }
+            if session.shown && !shown && !session.visible_rows.is_empty() {
+                self.scrollers.stop(&format!("conversation:{id}"));
+                session.remember_neo_position();
+            }
+            if shown && !session.shown {
+                // One virtual reveal, then up to four measured placements with a layout between.
+                session.restoring = if session.return_row.is_some() { 9 } else { FRAMES };
+            }
             session.shown = shown;
             if !shown { continue; }
+            if session.return_row.is_some() {
+                restoring |= session.restore_neo_position(id, tx);
+                continue;
+            }
             if session.restoring > 0 {
                 session.restoring -= 1;
                 session.wheel_target = None;
@@ -956,6 +976,7 @@ impl App {
         if self.chat_first && !(idle && turn_at_top) {
             self.scrollers.stop(&format!("conversation:{session_id}"));
             session.forget_rows();
+            session.return_row = None;
             session.kept_scroll = None;
             session.restoring = 1;
         }
@@ -1163,7 +1184,7 @@ impl App {
             AgentServerMessage::ProjectSessionPageFailed { catalog_identity, directory, requested_cursor, .. } => self.project_page_failed(&catalog_identity, &directory, requested_cursor),
             AgentServerMessage::ThreadListFailed { .. } => self.thread_paging.loading = false,
             AgentServerMessage::ThreadList { threads, requested_cursor, next_cursor } => {
-                let threads: Vec<_> = threads.into_iter().filter(|t| t.agent.as_deref() != Some("neo")).collect();
+                let threads = self.separate_neo_threads(threads);
                 // A refreshed catalog is newer evidence than a cached activity event. In
                 // particular, recover from a missed idle event instead of keeping its loader
                 // alive forever. Legacy rows without catalog activity do not replace it.
@@ -1335,12 +1356,16 @@ impl App {
                     }
                 }
                 let rebase = previous.is_none_or(|m| m.kind != message.kind);
+                let reply = message.kind == HistoryMessageKind::Assistant && !message.text.is_empty()
+                    && previous.is_none_or(|m| m.text != message.text);
                 session.note_snapshot(&session_id, &message, &mut self.stream_pace);
                 session.upsert_message(message);
                 session.order_stream_parts(&part, parent_message_id);
                 if rebase { session.rebase_live(); }
+                if reply { self.note_neo_reply(&session_id); }
             }
             AgentServerMessage::ContentDelta { session_id, message_id, text, kind, parent_message_id } => {
+                if matches!(kind, ContentKind::Text) && !text.is_empty() { self.note_neo_reply(&session_id); }
                 let neo = if matches!(kind, ContentKind::Text) && self.is_neo_session(&session_id) {
                     self.active_session().filter(|id| id == &session_id)
                 } else { None };
@@ -1420,6 +1445,9 @@ impl App {
                 }
             }
             AgentServerMessage::SessionIdle { session_id, .. } => {
+                if self.desktop_neo(&session_id) && self.thread_activity.get(&session_id).is_some_and(|v| v == "running") {
+                    self.note_activity(&session_id, "idle", false);
+                }
                 if let Some(s) = self.sessions.get_mut(&session_id) { s.neo_waiting = None; s.neo_stopped = false; }
                 if let Some(session) = self.sessions.get_mut(&session_id) { session.compacting = false; }
                 self.set_streaming(&session_id, false);
@@ -1453,7 +1481,11 @@ impl App {
             AgentServerMessage::ProviderState { session_id, context_limit, .. } => {
                 if let Some(limit) = context_limit.filter(|l| *l > 0) { self.sessions.entry(session_id).or_default().context_limit = Some(limit); }
             }
-            AgentServerMessage::SessionEvent { session_id, kind, .. } if kind == "session.error" && self.is_neo_session(&session_id) => {
+            AgentServerMessage::SessionEvent { session_id, kind, .. } if kind == "session.error" && (self.is_neo_session(&session_id) || self.desktop_neo(&session_id)) => {
+                if self.desktop_neo(&session_id) {
+                    self.neo.attention = Some(session_id.clone());
+                    self.finished.remove(&session_id);
+                }
                 if let Some(s) = self.sessions.get_mut(&session_id) {
                     s.neo_waiting = None;
                     s.neo_stopped = s.streaming;

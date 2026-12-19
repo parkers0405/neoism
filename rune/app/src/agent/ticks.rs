@@ -176,6 +176,7 @@ impl App {
     fn jump_to_question(&mut self, session_id: &str, index: usize, tx: &mut Tx) {
         let Some(question) = self.questions(session_id).get(index).cloned() else { return };
         let Some(session) = self.sessions.get_mut(session_id) else { return };
+        session.cancel_neo_restore();
         // A row in view glides to the top from where it was just laid out; any other (its
         // stored offset may predate pages loaded above it) is revealed by its key.
         let top = question.top.filter(|_| session.visible_questions.contains(&question.id));

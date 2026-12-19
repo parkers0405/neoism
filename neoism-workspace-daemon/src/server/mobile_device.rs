@@ -1260,6 +1260,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paired_mobile_prompt_reaches_authenticated_embedded_agent() {
+        // Exercise the signed system-workflow path even on a clean test machine.
+        // Isolate both the signer and the verifier from the developer's daemon.
+        let dir = tempfile::tempdir().unwrap();
+        if std::env::var_os("NEOISM_TEST_PAIRED_SIGNER").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("paired_mobile_prompt_reaches_authenticated_embedded_agent").arg("--nocapture")
+                .env_clear().env("NEOISM_TEST_PAIRED_SIGNER", "1")
+                .env("NEOISM_DAEMON_TOKEN", "isolated-paired-agent-test-key")
+                .env("XDG_RUNTIME_DIR", dir.path()).env("HOME", dir.path())
+                .env("NEOISM_AGENT_STATE_DIR", dir.path()).status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        fs::write(dir.path().join("agent.json"), r#"{"model":"neoism/stub"}"#).unwrap();
+        let services = neoism_agent_server::standard_services().with_config(Arc::new(
+            neoism_agent_service_api::StandardConfigSourceService::new(dir.path()),
+        ));
+        let db = neoism_agent_server::AppState::open_database_with_services(dir.path().join("agent.db"), services).await.unwrap();
+        let (statuses, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let router = neoism_agent_server::app(db).layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let statuses = statuses.clone();
+                async move {
+                    let mobile = req.uri().path().ends_with("/mobile-prompt");
+                    let response = next.run(req).await;
+                    if mobile { statuses.send(response.status()).unwrap(); }
+                    response
+                }
+            }));
+        let (upstream, upstream_task) = serve(router).await;
+        let mut state = state();
+        state.agent_endpoint = format!("http://{upstream}");
+        let now = Instant::now();
+        let code = state.credentials.lock().mint("secret phrase", now, None).unwrap();
+        let token = state.credentials.lock().claim(&code, "Test phone".into(), "secret phrase", now).unwrap();
+        let (phone, phone_task) = serve(phone_router(state)).await;
+        let mut request = format!("ws://{phone}/mobile-device/session").into_client_request().unwrap();
+        request.headers_mut().insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        let (mut socket, _) = connect_async(request).await.unwrap();
+        let frame = |v: Value| Frame::Text(v.to_string().into());
+        let id = "msg_rune_1797719605091000000_1234567890abcdef1234567890abcdef";
+        timeout(Duration::from_secs(20), async {
+            socket.send(frame(json!({"Workspace":{"request_id":1,"message":{"Hello":{"mobile_prompt":true}}}}))).await.unwrap();
+            let mut session = String::new();
+            for i in 2..=3 {
+                socket.send(frame(json!({"Agent":{"request_id":i,"message":{"OpenNeo":{"request_id":i}}}}))).await.unwrap();
+                loop {
+                    let reply = socket.next().await.unwrap().unwrap();
+                    let value: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+                    if let Some(opened) = value["AgentReply"]["message"].get("NeoOpened") {
+                        let sid = opened["session_id"].as_str().unwrap();
+                        if i == 2 { session = sid.into(); } else { assert_eq!(sid, session); }
+                        break;
+                    }
+                }
+            }
+            for (i, text, expected) in [(4,"hello",StatusCode::OK),(5,"hello",StatusCode::OK),(6,"different",StatusCode::CONFLICT)] {
+                socket.send(frame(json!({"MobilePrompt":{"request_id":i,"message":{"SubmitPrompt":{
+                    "session_id":session,"message_id":id,"text":text,"mode":"neo","attachments":[],"delivery":"steer"
+                }}}}))).await.unwrap();
+                let reply = socket.next().await.unwrap().unwrap();
+                let value: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+                let receipt = &value["AgentReply"]["message"]["MobilePromptReceipt"];
+                assert_eq!(receipt["message_id"], id);
+                assert_eq!(receipt["session_id"], session);
+                assert_eq!(observed.try_recv().unwrap(), expected, "{receipt}");
+                assert_eq!(receipt["accepted"], expected == StatusCode::OK);
+                assert_eq!(receipt["retryable"], false);
+            }
+        }).await.unwrap();
+        phone_task.abort();
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
     async fn paired_neo_resolves_only_root_chat_over_authenticated_socket() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("agent.json"), r#"{"model":"neoism/stub"}"#).unwrap();

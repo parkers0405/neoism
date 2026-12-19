@@ -263,8 +263,10 @@ fn message_avatar(app: &App, transition: bool, working: bool, streaming: bool) -
     let face = if streaming { avatar(app, size, true) } else { portrait(app, size, lights.look, true) };
     if !transition || (lights.reduced && !working) { return face; }
     let mut dots = rune::row().w(size).h(size).center().gap(4.0 * s);
+    let light = !super::theme::is_dark(app.pal.bg);
     for offset in &lights.dots {
         let dot = el().w(6.0*s).h(6.0*s).radius(3.0*s).fill(super::theme::rgb(COLORS[lights.look.color].1));
+        let dot = if light { dot.border(0.75 * s, rune::Color::BLACK) } else { dot };
         dots = dots.child(if lights.reduced { dot } else { dot.live_offset(offset) });
     }
     if lights.reduced { return dots; }

@@ -472,7 +472,10 @@ impl App {
         // follows it again once it lands.
         self.scrollers.stop(&key);
         // The glide cuts to two viewports from the end: rows leave unreported.
-        if let Some(session) = self.sessions.get_mut(session_id) { session.forget_rows(); }
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.cancel_neo_restore();
+            session.forget_rows();
+        }
         tx.scroll_to_bottom(key);
     }
 
@@ -494,6 +497,7 @@ impl App {
         // Shift turns a wheel sideways: a wide table under the pointer takes it (`table.rs`).
         if e.mods.shift && !e.precise { return false; }
         let Some(session) = self.sessions.get_mut(session_id) else { return false };
+        if e.dy != 0.0 { session.cancel_neo_restore(); }
         let up = e.dy > 0.0;
         if up { session.scrolled_up_at = Some(std::time::Instant::now()); }
         if e.dy != 0.0 { session.turn_released(); }
@@ -513,9 +517,11 @@ impl App {
         // Only while someone scrolls up toward it (`request_older` checks): parked at the top,
         // nothing loads by itself.
         if range.start == 0 { self.request_older(session_id); }
+        let remember = self.chat_first && !cfg!(target_os = "ios") && self.is_neo_session(session_id);
         let Some(session) = self.sessions.get_mut(session_id) else { return false };
         let (offset, max) = session.scroll.get();
         let first = rows.partition_point(|r| *r < range.start);
+        session.visible_rows = if remember { range.clone() } else { 0..0 };
         session.visible_questions = rows[first..].iter().take_while(|r| **r < range.end).filter_map(|r| match items[*r] {
             RowItem::Message(i) => session.messages.get(i).map(|m| m.id.clone()),
             _ => None,

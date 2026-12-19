@@ -339,8 +339,10 @@ impl<S: 'static> Runtime<S> {
             let [lx, ly] = self.to_local(i, x, y);
             self.queue.push(Action::Drag(path.clone(), Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), ..d }, button));
         }
+        // A short swipe can end inside the same control. Don't also activate it.
+        let swiped = moved && n.handlers.touch_policy == crate::el::TouchPolicy::HorizontalDrag;
         self.link_up(&path, x, y, inside);
-        if has_press && inside && !selected {
+        if has_press && inside && !selected && !swiped {
             self.queue.push(Action::Press(path.clone(), button));
         }
         let click = !moved && now - down_at <= interval;

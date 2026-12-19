@@ -376,6 +376,10 @@ fn math_alphanumerics_use_one_math_font() {
 
 #[test]
 fn routes_merge_math_and_emoji_presentation() {
+    for cluster in ["🔴", "🟠", "🟡", "👩🏽‍💻", "🇯🇵", "1️⃣"] {
+        assert_eq!(fallback::routes(&format!("a{cluster} Title")), vec![(1..1 + cluster.len(), Route::Emoji)]);
+    }
+    assert!(fallback::routes("1 # * © ☀︎ ❤ ⌘").is_empty());
     assert_eq!(fallback::routes("a 𝐀𝐁 b 𝟎"), vec![(2..10, Route::Math), (13..17, Route::Math)]);
     assert!(fallback::routes("plain ascii").is_empty());
     let (heart, flag) = ("❤\u{FE0F}", "🏳\u{FE0F}\u{200D}🌈");
@@ -399,6 +403,7 @@ fn emoji_presentation_selector_draws_in_colour() {
         quads.iter().filter(|q| q.color != 0).count()
     };
     assert_eq!(colour(&mut ts, "a❤\u{FE0F}b ☀\u{FE0F} ✔\u{FE0F}"), 3);
+    assert_eq!(colour(&mut ts, "🔴 Alert 🟠 Update 🟡 Storage"), 3);
     assert_eq!(colour(&mut ts, "a❤b ☺\u{FE0E}"), 0);
     assert_eq!(colour(&mut ts, "🏳\u{FE0F}\u{200D}🌈 👩🏽\u{200D}💻"), 2, "ZWJ sequences stay one image each");
 }

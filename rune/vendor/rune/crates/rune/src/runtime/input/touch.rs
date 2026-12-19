@@ -240,6 +240,7 @@ impl<S: 'static> Runtime<S> {
             let selecting = self.text_sel.dragging && held;
             let drag = selecting || self.press_drags() && match policy {
                 TouchPolicy::Drag => true,
+                TouchPolicy::HorizontalDrag => dx.abs() > dy.abs(),
                 TouchPolicy::Scroll => false,
                 TouchPolicy::HoldDrag => held,
             };

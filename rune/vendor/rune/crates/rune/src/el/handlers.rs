@@ -18,6 +18,13 @@ impl El {
         self
     }
 
+    /// Route horizontal finger motion to `on_drag` and vertical motion to the viewport.
+    /// The first movement past touch slop locks the axis. Only taps fire `on_press`.
+    pub fn touch_horizontal_drag(mut self) -> Self {
+        self.handlers.touch_policy = handler_set::TouchPolicy::HorizontalDrag;
+        self
+    }
+
     /// Let a finger swipe pan, or hold within 8 points for 500 ms before dragging.
     /// Unlike mouse drags, the custom `on_drag` Down is deferred until that hold wins
     /// (on movement), or until a tap releases. Swipes never start the custom handler.

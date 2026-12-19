@@ -1,5 +1,7 @@
 //! Cached vector layers; the frame clock only changes live transforms.
 mod presets;
+mod profile;
+pub(crate) use profile::Profile;
 mod reactions;
 use crate::app::App;
 use rune::{El, Live, el};
@@ -24,7 +26,7 @@ fn checked(mut avatar: NeoAvatar) -> NeoAvatar {
 impl Lights {
     pub(crate) fn set_paired(&mut self, avatar: Option<NeoAvatar>) -> Option<NeoAvatar> {
         let previous = self.local.take().map(|local| {
-            let old = NeoAvatar { name: std::mem::replace(&mut self.name, local.name), look: self.host_look };
+            let old = NeoAvatar { name: std::mem::replace(&mut self.name, local.name), look: self.look };
             self.look = local.look;
             old
         });
@@ -32,30 +34,20 @@ impl Lights {
             let avatar = checked(avatar);
             self.local = Some(NeoAvatar { name: std::mem::replace(&mut self.name, avatar.name), look: self.look });
             self.look = avatar.look;
-            self.host_look = avatar.look;
         }
         previous
     }
 
     pub(crate) fn follows_host(&self) -> bool { self.local.is_some() }
 
-    pub(crate) fn apply_device_look(&mut self, look: Option<Look>) {
-        if self.follows_host() {
-            self.look = look.filter(|s| s.shape < SHAPES.len() && s.face < FACES.len()
-                && s.color < COLORS.len() && s.speed < SPEEDS.len()).unwrap_or(self.host_look);
-        }
+    pub(crate) fn avatar(&self) -> NeoAvatar {
+        NeoAvatar { name: self.name.clone(), look: self.look }
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
-        if self.follows_host() { return Err(std::io::ErrorKind::PermissionDenied.into()); }
-        let dir = crate::config::dir();
-        std::fs::create_dir_all(&dir)?;
-        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-        let mut settings = serde_json::to_value(self.look)?;
-        settings["name"] = self.name.clone().into();
-        serde_json::to_writer(file.as_file_mut(), &settings)?;
-        file.persist(dir.join("neo-avatar.json"))?;
-        Ok(())
+    pub(crate) fn set_local(&mut self, avatar: NeoAvatar) {
+        let avatar = checked(avatar);
+        if self.local.is_some() { self.local = Some(avatar); }
+        else { self.name = avatar.name; self.look = avatar.look; }
     }
 }
 
@@ -73,7 +65,6 @@ impl Default for Pose {
 
 pub(crate) struct Lights {
     local: Option<NeoAvatar>,
-    host_look: Look,
     pub(crate) player: reactions::Player,
     pub name: String,
     pub rename: Option<rune::TextEdit>,
@@ -100,7 +91,7 @@ impl Default for Lights {
     fn default() -> Self {
         let NeoAvatar { name, look } = checked(std::fs::read(crate::config::dir().join("neo-avatar.json")).ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default());
-        Self { look, name, local: None, host_look: Look::default(), rename: None, open: false,
+        Self { look, name, local: None, rename: None, open: false,
             player: reactions::Player::default(),
             last: None, elapsed: 0.0, working: false, did_work: false, attention: false, tracking: [0.0; 2], focus: 0.0,
             small: Pose::default(), large: Pose::default(),
@@ -133,6 +124,8 @@ impl App {
             // Old memoized replies keep their own settled bindings.
             l.morph.set(0.0);
             l.morph = Morph::new();
+            // Start the pending indicator at full ink. Morph back on the reply.
+            l.morph.set(1.0);
             l.arriving = None;
         } else if l.working && !busy {
             l.arriving = reply;
@@ -238,7 +231,7 @@ impl Morph {
 }
 
 pub(crate) fn typing(app: &App, height: f32) -> El {
-    rune::row().h(height).center_y().label(format!("{} working",app.neo_lights.name))
+    rune::row().key("neo-typing").h(height).center_y().label(format!("{} working",app.neo_lights.name))
         .child(message_avatar(app, true, true, false))
 }
 

@@ -122,31 +122,27 @@ fn desktop_workspace_replaces_the_scoped_entry_and_reopens_the_granted_folder() 
 }
 
 #[test]
-fn paired_look_is_local_to_the_credential_and_reset_uses_latest_host() {
+fn legacy_override_is_never_uploaded_and_old_hosts_are_read_only() {
     use neoism_protocol::agent::AgentServerMessage::NeoAppearance;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("mobile-devices.json");
     let mut app = App::new_surface(String::new(), true);
-    let host: Device = serde_json::from_str(r#"{"name":"Studio","endpoint":"wss://desk.invalid/mobile-device/session#pin","token":"one"}"#).unwrap();
+    let host: Device = serde_json::from_str(r#"{"name":"Studio","endpoint":"wss://desk.invalid/mobile-device/session#pin","token":"one","neo_look":{"shape":6}}"#).unwrap();
+    let (daemon, requests) = crate::daemon::Daemon::capture_requests();
+    daemon.retarget(crate::daemon::Target { url: host.endpoint.clone(), auth_token: Some(host.token.clone()), ..Default::default() });
+    app.daemon = Some(daemon);
+    app.connection = crate::app::Connection::Connected;
+    app.workspace_ready = true;
     app.server.link.current = Some(host.selection());
     app.mobile_pairing.saved.push(host);
     let local = app.neo_lights.look;
     app.apply_agent(NeoAppearance(Default::default()));
-    let mut look = app.neo_lights.look;
-    look.shape = 6;
-    app.save_device_neo_look_at(Some(look), &path).unwrap();
-    app.mobile_pairing.saved = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(app.neo_lights.look.shape, 0);
+    app.edit_neo_profile(neoism_protocol::agent::NeoProfileChange::Name("New".into()));
+    assert!(app.modal.is_some() && requests().is_empty());
     let mut host = neoism_protocol::agent::NeoAvatar::default();
     host.name = "Sky".into();
     host.look.shape = 3;
     app.apply_agent(NeoAppearance(host.clone()));
     assert_eq!(app.neo_lights.name, "Sky");
-    assert_eq!(app.neo_lights.look, look);
-    assert!(app.neo_lights.save().is_err());
-    app.server.link.current.as_mut().unwrap().auth_token = Some("other".into());
-    assert!(app.device_neo_look().is_none());
-    app.server.link.current.as_mut().unwrap().auth_token = Some("one".into());
-    app.save_device_neo_look_at(None, &path).unwrap();
     assert_eq!(app.neo_lights.look, host.look);
     app.neo_lights.set_paired(None);
     assert_eq!(app.neo_lights.look, local);
@@ -166,7 +162,7 @@ fn paired_neo_appearance_tracks_its_host_without_overwriting_local_choices() {
     assert_eq!(app.neo_lights.look.shape, 6);
     assert_eq!(app.neo_lights.look.color, 5);
     assert!(!app.neo_lights.look.blink);
-    assert!(app.neo_lights.save().is_err());
+    assert!(app.neo_lights.follows_host());
     let mut updated = profile.clone();
     updated.name = "Sky".into();
     updated.look.shape = 999;
@@ -203,10 +199,19 @@ fn chat_profile_refresh_is_persisted_and_scoped_to_the_paired_credential() {
     assert_eq!(app.chat_orb_identity(Some("Phone")), ("Phone", false));
     assert_eq!(app.chat_orb_identity(None), ("unknown-user", false));
     app.orbs = crate::ui::orb::Orbs::new(Some(app.local_name.clone()));
+    let (daemon, requests) = crate::daemon::Daemon::capture_requests();
+    daemon.retarget(crate::daemon::Target { url: updated.endpoint.clone(), auth_token: Some(updated.token.clone()), ..Default::default() });
+    app.daemon = Some(daemon);
+    app.connection = crate::app::Connection::Connected;
+    app.workspace_ready = true;
+    app.apply_agent(neoism_protocol::agent::AgentServerMessage::MobilePromptReady);
     app.submit_prompt("profile-test", "hello".into());
     let echo = &app.sessions["profile-test"].messages[0];
     assert_eq!(app.chat_orb_identity(echo.author.as_deref()), ("Phone", true));
-    let sent: neoism_protocol::agent::AgentClientMessage = serde_json::from_str(app.agent_sent.borrow().last().unwrap()).unwrap();
+    app.poll_mobile_outbox(&mut rune::Tx::default(), std::time::Instant::now());
+    let (family, wire) = requests().pop().unwrap();
+    assert_eq!(family, crate::daemon::Family::MobilePrompt);
+    let sent: neoism_protocol::agent::AgentClientMessage = serde_json::from_value(wire).unwrap();
     let neoism_protocol::agent::AgentClientMessage::SubmitPrompt { author, .. } = sent else { panic!("expected prompt") };
     assert_eq!(author.as_deref(), Some("Phone"));
 

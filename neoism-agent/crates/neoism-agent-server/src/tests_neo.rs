@@ -129,6 +129,32 @@ async fn neo_root_adopts_owned_legacy_history_without_adopting_foreign_tenants()
 }
 
 #[tokio::test]
+async fn neo_task_catalog_and_followups_use_the_exact_project_directory() {
+    let root = std::env::temp_dir().join(format!("neo-project-{}", Id::ascending(IdKind::Event)));
+    let project = root.join("projects").join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    let project = crate::windows_process::canonicalize_path(&project).unwrap();
+    let directory = project.to_str().unwrap();
+    let parent = project.parent().unwrap().to_str().unwrap();
+    let state = AppState::open_database(root.join("agent.db")).await.unwrap();
+    let neo = crate::neo::session(&state, None).await.unwrap();
+    for invalid in ["~/projects/app", "projects/app", &neo.directory] {
+        assert!(crate::neo::delegate(&state, &neo, &json!({"directory":invalid})).await.is_err());
+    }
+    let build = crate::neo::delegate(&state, &neo, &json!({"directory":directory})).await.unwrap();
+    let catalog = crate::catalog_activity::CatalogProjection::load(&state).await.unwrap();
+    let rows = catalog.baseline(&state, Some(directory), None).await.unwrap();
+    assert!(rows.iter().any(|row| row.properties["sessionID"] == build.id.as_str()));
+    assert!(catalog.baseline(&state, Some(parent), None).await.unwrap().is_empty());
+
+    let followup = |target: &str| json!({"session_id":build.id, "directory":target});
+    assert_eq!(crate::neo::delegate(&state, &neo, &followup(directory)).await.unwrap().id, build.id);
+    assert!(crate::neo::delegate(&state, &neo, &followup(parent)).await.is_err());
+    let explicit = crate::neo::delegate(&state, &neo, &json!({"directory":parent})).await.unwrap();
+    assert_eq!(explicit.directory, parent);
+}
+
+#[tokio::test]
 async fn neo_task_explicit_workspaces_complete_into_one_root_outbox() {
     use neoism_agent_service_api::workspace_management::{CreateWorkspaceRequest, StandaloneWorkspaceManagementService};
     let root = std::env::temp_dir().join(format!("neo-targets-{}", Id::ascending(IdKind::Event)));

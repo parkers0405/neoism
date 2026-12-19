@@ -16,6 +16,8 @@ use tungstenite::{Message, WebSocket};
 /// Wire families the daemon multiplexes over one socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
+    MobilePrompt,
+    NeoProfile,
     Workspace,
     Agent,
     Pty,
@@ -32,6 +34,8 @@ pub enum Family {
 impl Family {
     fn name(self) -> &'static str {
         match self {
+            Family::NeoProfile => "NeoProfile",
+            Family::MobilePrompt => "MobilePrompt",
             Family::Workspace => "Workspace",
             Family::Agent => "Agent",
             Family::Pty => "Pty",
@@ -48,6 +52,7 @@ impl Family {
 
 #[derive(Debug)]
 pub enum Inbound {
+    LocalNeo(neoism_protocol::agent::NeoAvatar),
     Connecting,
     /// The handshake completed. `again`: this thread had a connection before, so everything
     /// the old socket was following (streams, requests in flight) has to be asked for again.
@@ -68,6 +73,7 @@ pub type Inbox = Arc<Mutex<VecDeque<Inbound>>>;
 
 /// A request: its family, message, and the workspace it is scoped to (if any).
 enum Outbound {
+    Prompt(u64, Family, Target, Box<AgentClientMessage>),
     Request(u64, Family, Value, Option<String>),
     Close(u64, String, Sender<()>),
 }
@@ -85,10 +91,17 @@ pub struct Daemon {
 impl Daemon {
     #[cfg(test)]
     pub(crate) fn capture_requests() -> (Self, impl Fn() -> Vec<(Family, Value)>) {
+        let (daemon, requests) = Self::capture_numbered_requests();
+        (daemon, move || requests().into_iter().map(|(_, family, value)| (family, value)).collect())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture_numbered_requests() -> (Self, impl Fn() -> Vec<(u64, Family, Value)>) {
         let (outbound, requests) = channel();
         let daemon = Self { outbound, sequence: Arc::new(1.into()), target: Default::default(), _lifetime: Arc::new(()) };
         (daemon, move || requests.try_iter().filter_map(|message| match message {
-            Outbound::Request(_, family, value, _) => Some((family, value)),
+            Outbound::Request(id, family, value, _) => Some((id, family, value)),
+            Outbound::Prompt(id, family, _, prompt) => Some((id, family, serde_json::to_value(prompt).unwrap())),
             Outbound::Close(..) => None,
         }).collect())
     }
@@ -148,6 +161,11 @@ impl Daemon {
         if let Ok(value) = serde_json::to_value(message) {
             self.send(Family::Agent, value);
         }
+    }
+
+    pub(crate) fn paired_prompt(&self, family: Family, target: Target, prompt: AgentClientMessage) {
+        let id = self.sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.outbound.send(Outbound::Prompt(id, family, target, Box::new(prompt)));
     }
 }
 
@@ -521,6 +539,8 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
         let mut hello = json!({"Workspace": {"request_id": 0, "message": {"Hello": {"token": pairing_token, "client_name": "neoism-rune"}}}});
         if target.as_ref().is_some_and(|t| crate::device_pair::is_session(&t.url)) {
             hello["Workspace"]["message"]["Hello"]["neo_appearance"] = true.into();
+            hello["Workspace"]["message"]["Hello"]["neo_profile"] = true.into();
+            hello["Workspace"]["message"]["Hello"]["mobile_prompt"] = true.into();
         }
         if socket.send(Message::text(hello.to_string())).is_err() {
             continue;
@@ -530,6 +550,10 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
         // starting (minutes, on a first Windows run) answers when it is ready, or not at all.
         let greeted = Instant::now();
         let mut acknowledged = false;
+        let mut profile_session = None;
+        let mut mobile_prompt = false;
+        let mut next_avatar = Instant::now();
+        let mut last_avatar = None;
         let reason = 'session: loop {
             // Don't spend queued requests on an unaccepted socket. Bound each
             // batch so queued writes cannot starve HelloAck or heartbeat replies.
@@ -542,7 +566,19 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                         let _ = done.send(());
                         return;
                     }
+                    Ok(Outbound::Prompt(request_id, family, destination, message)) => {
+                        if target.as_ref() != Some(&destination) || alive.strong_count() == 0
+                            || (family == Family::MobilePrompt && !mobile_prompt) { continue; }
+                        // Avoid a Value per attachment byte (and a second copy) on the UI thread.
+                        #[derive(serde::Serialize)]
+                        struct Envelope { request_id: u64, message: Box<AgentClientMessage> }
+                        let frame = std::collections::BTreeMap::from([(family.name(), Envelope { request_id, message })]);
+                        let Ok(frame) = serde_json::to_string(&frame) else { continue };
+                        if let Err(e) = socket.send(Message::text(frame)) { break 'session format!("Daemon write failed: {e}"); }
+                    }
                     Ok(Outbound::Request(request_id, family, message, workspace_root)) => {
+                        // The request queue survives reconnects; profile edits must not.
+                        if family == Family::NeoProfile && (profile_session.is_none() || message["session"].as_str() != profile_session.as_deref()) { continue; }
                         let mut envelope = json!({"request_id": request_id, "message": message});
                         if let Some(root) = workspace_root { envelope["workspace_root"] = json!(root); }
                         let frame = json!({ family.name(): envelope });
@@ -558,6 +594,12 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                 Ok(Message::Text(text)) => {
                     live.heard(Instant::now());
                     if let Some(event) = parse(text.as_str()) {
+                        if matches!(&event, Inbound::Agent(m) if matches!(m.as_ref(), AgentServerMessage::MobilePromptReady)) {
+                            mobile_prompt = true;
+                        }
+                        if let Inbound::Agent(message) = &event && let AgentServerMessage::NeoProfile { session, request_id: 0, .. } = message.as_ref() {
+                            profile_session = Some(session.clone());
+                        }
                         // A ping's answer is this thread's business: the window is told only
                         // when it means the machine woke with its connection intact.
                         if let Some(nonce) = pong_nonce(&event) {
@@ -587,6 +629,14 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
             if !acknowledged {
                 if greeted.elapsed() >= HANDSHAKE { break 'session "The daemon did not complete its handshake".into(); }
                 continue;
+            }
+            if target.is_none() && !cfg!(target_os = "ios") && Instant::now() >= next_avatar {
+                next_avatar = Instant::now() + Duration::from_secs(2);
+                if let Ok(avatar) = neoism_protocol::agent::read_neo_avatar(&crate::config::dir().join("neo-avatar.json"))
+                    && last_avatar.as_ref() != Some(&avatar) {
+                    last_avatar = Some(avatar.clone());
+                    push(&inbox, &wake, Inbound::LocalNeo(avatar));
+                }
             }
             match live.tick(Instant::now(), SystemTime::now()) {
                 Beat::Quiet => {}
@@ -774,6 +824,42 @@ mod cleanup_tests {
         wait(false);
         daemon.send(Family::Agent, json!({"ResumeStream":{"session_id":"s"}}));
         wait(true);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn paired_socket_checks_destination_and_forwards_correlated_receipt() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = Target { url: format!("ws://{}/session", listener.local_addr().unwrap()), ..Default::default() };
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let mut socket = tungstenite::accept(tcp).unwrap();
+            socket.read().unwrap();
+            socket.send(Message::text(r#"{"WorkspaceReply":{"request_id":0,"message":{"HelloAck":{}}}}"#)).unwrap();
+            socket.send(Message::text(r#"{"AgentReply":{"request_id":0,"message":"MobilePromptReady"}}"#)).unwrap();
+            let wire: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+            let prompt = &wire["MobilePrompt"]["message"]["SubmitPrompt"];
+            assert_eq!(prompt["message_id"], "right-host");
+            assert_eq!(prompt["session_id"], "personal");
+            socket.send(Message::text(json!({"AgentReply":{"request_id":wire["MobilePrompt"]["request_id"],"message":{
+                "MobilePromptReceipt":{"session_id":"personal","message_id":"right-host","accepted":true,"retryable":false,"error":null}
+            }}}).to_string())).unwrap();
+        });
+        let (daemon, inbox) = Daemon::start_to(Some(target.clone()), || {});
+        let wait = |predicate: fn(&AgentServerMessage) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !inbox.lock().unwrap().iter().any(|e| matches!(e, Inbound::Agent(m) if predicate(m))) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(|m| matches!(m, AgentServerMessage::MobilePromptReady));
+        for (id, destination) in [("wrong-host", Target::default()), ("right-host", target)] {
+            let request = serde_json::from_value(json!({"SubmitPrompt":{"session_id":"personal","message_id":id,"text":"test","attachments":[],"delivery":"steer"}})).unwrap();
+            daemon.paired_prompt(Family::MobilePrompt, destination, request);
+        }
+        wait(|m| matches!(m, AgentServerMessage::MobilePromptReceipt { accepted: true, message_id, .. } if message_id == "right-host"));
         server.join().unwrap();
     }
 

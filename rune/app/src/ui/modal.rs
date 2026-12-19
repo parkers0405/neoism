@@ -20,6 +20,8 @@ const FAST_INVITE_PROMPT: &str = "Invite a collaborator with this link and your 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Close,
+    DeliveryPrimary,
+    DeliveryDismiss,
     DiscardTab(u64),
     SaveTab(u64),
     /// Stop the server connection in progress.
@@ -105,8 +107,9 @@ impl App {
         if action != Action::ForgetDevice { self.mobile_pairing.forgetting = None; }
         if action != Action::ConfirmFork { self.fork_confirmation = None; }
         match action {
+            Action::DeliveryPrimary | Action::DeliveryDismiss => self.finish_delivery_sheet(action),
             Action::ConfirmFork => self.confirm_fork(),
-            Action::Close => {},
+            Action::Close => self.finish_delivery_sheet(Action::Close),
             Action::DiscardTab(id) => { if let Some(i) = self.tabs.iter().position(|t| t.id == id) { self.close_tab_now(i); } }
             Action::SaveTab(id) => self.save_and_close(id),
             Action::CancelConnect => self.cancel_connect(),
@@ -120,6 +123,7 @@ impl App {
 
     /// Esc, the close mark or a click outside: a connection in progress is cancelled with it.
     pub fn dismiss_modal(&mut self) {
+        self.finish_delivery_sheet(Action::Close);
         let cancels = self.modal.as_ref().is_some_and(|m| m.buttons.iter().any(|b| b.action == Action::CancelConnect));
         self.modal = None;
         self.device_qr = None;
@@ -145,6 +149,41 @@ impl App {
         }
         true
     }
+}
+
+pub(crate) fn chat_view(app: &App, bottom: f32) -> El {
+    let Some(m) = app.modal.as_ref().filter(|m| m.buttons.first().is_some_and(|b| b.action == Action::DeliveryPrimary)) else {
+        return view(app);
+    };
+    let p = app.pal;
+    let dark = crate::ui::theme::is_dark(p.bg);
+    let blue = rgb(if dark { 0x53a9ff } else { 0x005cbc });
+    let red = rgb(if dark { 0xff625b } else { 0xc51f1a });
+    let surface = rgb(if dark { 0x222225 } else { 0xffffff });
+    let mut sheet = col().key("delivery-sheet").w_full().max_w(420.0).gap(8.0);
+    let mut options = col().w_full().fill(surface).radius(16.0).clip_rounded(16.0)
+        .child(col().w_full().items_center().py(14.0).px(20.0).gap(5.0)
+            .child(text(m.title.clone()).font(app.ty.sans(15.0, 600.0)).color(rgb(p.fg)))
+            .child(text(m.body.clone()).wrap().font(app.ty.sans(13.0, 400.0)).color(rgb(if dark { 0xc2c2c7 } else { 0x55555a }))));
+    for (i, button) in m.buttons.iter().enumerate() {
+        let action = button.action;
+        let cancel = action == Action::Close;
+        let mut control = row().key(format!("delivery-action:{i}")).role("button").label(button.label.clone())
+            .w_full().h((48.0 * app.ty.scale()).max(48.0)).center().cursor(rune::Cursor::Pointer)
+            .fill(if m.selected == i && !cancel { rgb(p.hover) } else { surface }).hover(rgb(p.hover))
+            .child(text(button.label.clone()).font(app.ty.sans(16.0, if cancel { 600.0 } else { 500.0 }))
+                .color(if action == Action::DeliveryDismiss { red } else { blue }))
+            .on_press(move |a: &mut App| if cancel { a.dismiss_modal(); } else { a.run_modal_action(action); });
+        if cancel {
+            control = control.radius(16.0);
+            sheet = sheet.child(options).child(control);
+            break;
+        }
+        options = options.child(el().w_full().h(0.5).fill(rgb(p.border))).child(control);
+    }
+    col().key("modal-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).items_center()
+        .justify_end().px(12.0).pb(bottom + 12.0).fill(Color::BLACK.alpha(0.42))
+        .on_press(|a: &mut App| a.dismiss_modal()).child(sheet.on_press(|_: &mut App| {}))
 }
 
 pub fn view(app: &App) -> El {

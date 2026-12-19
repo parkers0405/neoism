@@ -6,6 +6,87 @@ use crate::tabs::TabKind;
 use crate::ui::theme::rgb;
 
 #[test]
+fn delivery_alert_and_sheet_are_separate_tap_targets() {
+    for (width, choice) in [(320.0, 0), (390.0, 1), (1120.0, 0)] {
+        let mut app = App::new_surface(String::new(), true);
+        fixture(&mut app);
+        app.load_fixture("preview-neo", "Neo", "[]");
+        app.sessions.get_mut("preview-neo").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+        app.server.link.current = Some(crate::servers::Selection { endpoint: "wss://preview.invalid/mobile-device/session".into(), auth_token: Some("fixture".into()), ..Default::default() });
+        app.submit_prompt("preview-neo", "Please send the summary.".into());
+        let key = format!("delivery:{}", app.sessions["preview-neo"].messages[0].id);
+        let mut rt = rune::Runtime::new(app, root, (width, 844.0), rune::Env::default());
+        let settle = |r: &mut rune::Runtime<App>| for _ in 0..35 { r.frame(1.0 / 60.0); };
+        let press = |r: &mut rune::Runtime<App>, key: &str| {
+            let rect = r.presented(key).unwrap_or_else(|| panic!("{width}: {key}")).0;
+            assert!(rect[2] >= 44.0 && rect[3] >= 44.0 && rect[0] + rect[2] <= width, "{key} {rect:?}");
+            let (x,y) = r.find(key).unwrap();
+            r.pointer_down(x,y);
+            r.pointer_up(x,y);
+            settle(r);
+        };
+        settle(&mut rt);
+        let original = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("Please send the summary.")).unwrap().rect;
+        rt.update(|a,_| a.preview_delivery("retrying"));
+        settle(&mut rt);
+        assert_eq!(rt.elements().into_iter().find(|e| e.text.as_deref() == Some("Please send the summary.")).unwrap().rect, original);
+        assert!(!rt.elements().iter().any(|e| matches!(e.text.as_deref(),Some("Sending" | "Queued" | "Retrying"))));
+        rt.update(|a,_| a.preview_delivery("failed"));
+        settle(&mut rt);
+        press(&mut rt, &key);
+        press(&mut rt, "delivery-action:2");
+        assert!(rt.state.modal.is_none());
+        press(&mut rt, &key);
+        press(&mut rt, &format!("delivery-action:{choice}"));
+        assert!(rt.find(&key).is_none() && rt.state.modal.is_none());
+        assert_eq!(rt.state.sessions["preview-neo"].messages.is_empty(), choice == 1);
+    }
+}
+
+#[test]
+fn neo_typing_tracks_composer_on_a_full_phone_without_pulling_history() {
+    use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
+    let mut app = App::new_surface(String::new(), true);
+    fixture(&mut app);
+    let rows: Vec<_> = (0..80).map(|i| serde_json::json!({
+        "id":format!("a{i}"), "kind":"Assistant", "role":"Assistant", "text":format!("Earlier reply {i} in the conversation.")
+    })).collect();
+    app.load_fixture("waiting", "Neo", &serde_json::to_string(&rows).unwrap());
+    app.sessions.get_mut("waiting").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+    app.connection = crate::app::Connection::Connected;
+    let mut rt = rune::Runtime::new(app, root, (390.0, 844.0), rune::Env::default());
+    let frame = |rt: &mut rune::Runtime<App>| {
+        rt.update(|a, tx| { a.conversations_keep_scroll(tx); let (busy, _) = a.tick_activity(); a.tick_neo_lights(1.0, busy); });
+        rt.frame(1.0/60.0);
+    };
+    for _ in 0..50 { frame(&mut rt); }
+    rt.update(|a, _| a.submit_prompt("waiting", "What should I pack?".into()));
+    for height in [844.0, 520.0, 495.0, 844.0] {
+        rt.set_viewport((390.0, height), 1.0);
+        rt.update(|a, _| a.tabs[a.active].draft.replace_text(if height == 495.0 { "Another\nlonger\ndraft" } else { "" }));
+        for _ in 0..3 { frame(&mut rt); }
+        let dots = rt.presented("neo-typing").expect("prompt dispatched, no ack yet").0;
+        let card = rt.state.rects[&format!("composer-card:{}", rt.state.active_tab().id)];
+        assert!(dots[1] > 0.0 && dots[1] + dots[3] <= card[1] && card[1] - dots[1] < 80.0, "height={height} {dots:?} {card:?}");
+    }
+    rt.update(|_, tx| tx.scroll_to_instant("conversation:waiting", 0.0, 240.0));
+    for _ in 0..60 { frame(&mut rt); }
+    assert!(rt.find("activity-pinned").is_none());
+    let (y, max) = rt.state.sessions["waiting"].scroll.get();
+    assert!(max - y > 100.0);
+    let anchor = rt.elements().into_iter().find(|e| e.text.as_deref().is_some_and(|t| t.starts_with("Earlier reply"))
+        && (180.0..520.0).contains(&e.rect[1])).expect("visible history row");
+    rt.update(|a, _| {
+        a.apply_agent(M::CatalogActivity { session_id:"waiting".into(), activity:"running".into(), neo_completed:false });
+        a.apply_agent(M::ContentDelta { session_id:"waiting".into(), message_id:"reply".into(), text:"Rain jacket".into(), kind:ContentKind::Text, parent_message_id:None });
+    });
+    for _ in 0..10 { frame(&mut rt); }
+    assert!(!rt.state.tick_activity().0 && rt.find("neo-typing").is_none());
+    let after = rt.elements().into_iter().find(|e| e.text == anchor.text).expect("reading position retained");
+    assert!((after.rect[1] - anchor.rect[1]).abs() < 2.0, "before {:?} after {:?}", anchor.rect, after.rect);
+}
+
+#[test]
 fn neo_sent_text_wraps_inside_the_reply_gutter_and_short_text_hugs_the_right() {
     for width in [320.0, 375.0, 390.0, 440.0, 768.0, 1200.0] {
         let mut app = App::new_surface(String::new(), true);
@@ -33,16 +114,23 @@ fn neo_sent_text_wraps_inside_the_reply_gutter_and_short_text_hugs_the_right() {
 
 #[test]
 fn phone_neo_avatar_touch_opens_paired_studio_and_returns_to_draft() {
-    use neoism_protocol::agent::AgentServerMessage::NeoAppearance;
+    use neoism_protocol::agent::{AgentServerMessage::NeoProfile, NeoAvatar};
     let mut app = App::new_surface(String::new(), true);
     fixture(&mut app);
     app.server.link.current = Some(crate::servers::Selection {
-        endpoint: "wss://desk.invalid/mobile-device/session#pin".into(), ..Default::default()
+        endpoint: "wss://desk.invalid/mobile-device/session#pin".into(), auth_token: Some("token".into()), ..Default::default()
     });
+    let (daemon, requests) = crate::daemon::Daemon::capture_numbered_requests();
+    daemon.retarget(crate::daemon::Target { url: app.server.link.current.as_ref().unwrap().endpoint.clone(), auth_token: Some("token".into()), ..Default::default() });
+    app.daemon = Some(daemon);
+    app.connection = crate::app::Connection::Connected;
+    app.workspace_ready = true;
     app.load_fixture("assistant", "Neo", "[]");
     app.sessions.get_mut("assistant").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
     app.tabs[app.active].draft.text = "keep me".into();
-    assert!(app.apply_agent(NeoAppearance(Default::default())));
+    let mut avatar = NeoAvatar { name: "Neo".into(), ..Default::default() };
+    let snapshot = |request_id, avatar| NeoProfile { request_id, avatar, session: "socket".into(), error: None };
+    assert!(app.apply_agent(snapshot(0, avatar.clone())));
     let mut rt = rune::Runtime::new(app, root, (390.0, 844.0), rune::Env::default());
     for _ in 0..10 { rt.frame(1.0 / 60.0); }
     for (i, key) in ["neo-avatar", "neo-close", "mobile-chat-title"].iter().enumerate() {
@@ -52,10 +140,41 @@ fn phone_neo_avatar_touch_opens_paired_studio_and_returns_to_draft() {
         rt.touch(1, rune::TouchPhase::Ended, x, y, t + 0.05);
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
         assert_eq!(rt.find("neo-studio").is_some(), i != 1, "tap {key}");
-        assert!(rt.find("neo-rename").is_none());
+        assert_eq!(rt.find("neo-rename").is_some(), i != 1);
         assert_eq!(rt.state.active_tab().draft.text, "keep me");
         assert!(rt.state.is_neo());
     }
+    let tap = |rt: &mut rune::Runtime<App>, key: &str, t: f64| {
+        let (x, y) = rt.find(key).unwrap();
+        rt.touch(1, rune::TouchPhase::Started, x, y, t);
+        rt.touch(1, rune::TouchPhase::Ended, x, y, t + 0.05);
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+    };
+    let edits = || requests().into_iter().filter(|(_, family, _)| *family == crate::daemon::Family::NeoProfile).collect::<Vec<_>>();
+    tap(&mut rt, "neo-option-Cloud", 3.0);
+    let sent = edits();
+    assert_eq!(sent[0].2["change"]["Look"]["shape"], 6);
+    assert_eq!(rt.state.neo_lights.look.shape, 0, "wait for confirmation");
+    avatar.look.shape = 6;
+    assert!(rt.state.apply_agent(snapshot(sent[0].0, avatar.clone())));
+    tap(&mut rt, "neo-rename", 4.0);
+    rt.state.neo_lights.rename.as_mut().unwrap().replace_text("Sky");
+    tap(&mut rt, "neo-save-name", 5.0);
+    let sent = edits();
+    assert_eq!(sent[0].2["change"]["Name"], "Sky");
+    assert_eq!(sent[0].2["expected"]["shape"], 6);
+    avatar.name = "Sky".into();
+    assert!(rt.state.apply_agent(snapshot(sent[0].0, avatar.clone())));
+    assert_eq!(rt.state.neo_lights.avatar(), avatar);
+    tap(&mut rt, "neo-option-Pebble", 6.0);
+    let pending = edits()[0].0;
+    rt.state.apply_inbound(crate::daemon::Inbound::Disconnected("offline".into()));
+    rt.state.connection = crate::app::Connection::Connected;
+    assert!(!rt.state.apply_agent(snapshot(pending, Default::default())));
+    assert_eq!(rt.state.neo_lights.avatar(), avatar);
+    assert!(rt.state.poll_neo_profile(&mut rune::Tx::default()));
+    assert!(rt.state.modal.is_some());
+    assert_eq!(rt.state.active_tab().draft.text, "keep me");
     super::new_chat(&mut rt.state);
     assert!(!rt.state.neo_lights.open);
 }
@@ -88,6 +207,45 @@ fn neo_ordinary_activity_keeps_the_turn_disclosure() {
     rt.frame(1.0 / 60.0);
     assert!(rt.state.sessions["assistant"].open_turns.contains("prompt"));
     assert!(rt.find("neo-open-task").is_none());
+}
+
+#[test]
+fn linked_build_footer_hydrates_without_sidebar_and_tracks_queued_reuse() {
+    use neoism_protocol::agent::{AgentClientMessage as C, AgentServerMessage as M};
+    let id = "ses_d7042a2a6ffeXYRhHQpZx9QfOX";
+    for paired in [true, false] {
+        let mut app = App::new_surface(String::new(), true);
+        fixture(&mut app);
+        app.connection = crate::app::Connection::Connected;
+        app.workspace_ready = true;
+        if paired { app.server.link.current = Some(crate::servers::Selection { endpoint: "wss://phone.invalid/mobile-device/session".into(), ..Default::default() }); }
+        app.chat_chrome.neo_placement = super::NeoPlacement::Footer;
+        app.load_fixture("assistant", "Neo", "[]");
+        app.sessions.get_mut("assistant").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+        let rows = serde_json::json!([
+            {"id":"q1","kind":"User","role":"User","text":"Check sync"},
+            {"id":"prt_start","kind":"Tool","role":"Assistant","tool":"neo_task","title":"NeoTask","status":"completed","text":"Investigate sync","detail":format!("task_id: {id} (use this to check or continue the subagent task)\nstatus: running")},
+            {"id":"ans1","kind":"Assistant","role":"Assistant","text":"Checking the phone."},
+            {"id":"q2","kind":"User","role":"User","text":"Include desktop"},
+            {"id":"prt_again","kind":"Tool","role":"Assistant","tool":"neo_task","title":"NeoTask","status":"completed","text":"Check desktop","detail":format!("task_id: {id}\nstatus: queued\nqueue: 1")},
+            {"id":"ans2","kind":"Assistant","role":"Assistant","text":"Included desktop."}
+        ]);
+        app.apply_agent(M::HistoryChunk { session_id: "assistant".into(), messages: serde_json::from_value(rows).unwrap(), next_cursor: None });
+        app.agent_sent.borrow_mut().clear();
+        let mut rt = rune::Runtime::new(app, root, if paired { (390.0,844.0) } else { (1160.0,790.0) }, rune::Env::default());
+        let settle = |rt: &mut rune::Runtime<App>| for _ in 0..10 { rt.frame(1.0 / 60.0); };
+        settle(&mut rt);
+        assert!(rt.find("neo-task-loader").is_none());
+        assert_eq!(rt.state.agent_sent.borrow().iter().filter(|wire| matches!(serde_json::from_str::<C>(wire), Ok(C::GetNeoTaskActivity { session_id }) if session_id == id)).count(), 1);
+        for (activity, label) in [("running", "Check desktop"), ("permission", "Needs permission"), ("idle", "Completed")] {
+            let event = M::CatalogActivity { session_id: id.into(), activity: activity.into(), neo_completed: activity == "idle" };
+            rt.update(|a, _| assert!(a.apply_inbound(crate::daemon::Inbound::Agent(Box::new(event)))));
+            settle(&mut rt);
+            assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(label)), "{label}");
+            assert_eq!(rt.find("neo-task-loader").is_some(), activity == "running");
+            if activity == "running" { assert!(rt.state.running_tools()); }
+        }
+    }
 }
 
 #[test]

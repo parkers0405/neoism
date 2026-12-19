@@ -38,6 +38,8 @@ use serde::{Deserialize, Serialize};
 pub enum AgentClientMessage {
     /// Resolve the paired host's persistent Neo chat. No client-selected scope or path.
     OpenNeo { request_id: u64 },
+    /// Refresh a linked top-level Build without opening it or changing the sidebar scope.
+    GetNeoTaskActivity { session_id: String },
     /// Read a raster image inside this conversation's host-side workspace.
     GetChatImage { session_id: String, source: String, #[serde(default)] accept_base64: bool, #[serde(default)] preview_first: bool },
     // -- Original direct-proxy surface (preserve verbatim) -------------
@@ -557,6 +559,10 @@ pub enum AgentClientMessage {
     Ping,
 }
 
+#[path = "neo_profile.rs"]
+mod neo_profile;
+pub use neo_profile::*;
+
 /// Public presentation settings only, never the rest of the host configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -582,7 +588,12 @@ impl Default for NeoLook {
 /// Outbound server messages — daemon agent session -> chrome.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AgentServerMessage {
+    /// Negotiated on the authenticated mobile socket. Never infer support from HelloAck.
+    MobilePromptReady,
+    MobilePromptReceipt { session_id: String, message_id: String, accepted: bool, retryable: bool, error: Option<String> },
     NeoAppearance(NeoAvatar),
+    /// Socket-bound snapshot (request 0) or the authoritative result of an edit.
+    NeoProfile { session: String, avatar: NeoAvatar, request_id: u64, error: Option<String> },
     /// Only the chat identifier crosses the paired connection, never operator metadata.
     NeoOpened { request_id: u64, session_id: Option<String> },
     /// Bounded image data; an empty payload means unavailable or unauthorized.

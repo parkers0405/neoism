@@ -66,6 +66,24 @@ fn tail_patch(s: f32, color: Color, left: bool) -> El {
 
 /// The full-width row for one user message in a `width` point column.
 pub fn view(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32) -> El {
+    bubble(app, entry, width, None)
+}
+
+pub(super) fn failed(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32, sid: &str, failure: super::delivery::Failure) -> El {
+    let s = app.ty.scale();
+    let lane = if app.is_neo() { crate::ui::neo::REPLY_LANE * s } else { avatar_lane(width, s) };
+    let red = crate::ui::theme::rgb(if crate::ui::theme::is_dark(app.pal.bg) { 0xff625b } else { 0xc51f1a });
+    let (sid, id) = (sid.to_owned(), entry.id.clone());
+    let alert = row().key(format!("delivery:{id}")).role("button").label(format!("{}. Message options", failure.label()))
+        .w(44.0).h(44.0).center().cursor(rune::Cursor::Pointer)
+        .child(row().w(21.0).h(21.0).radius(10.5).border(2.0, red).center()
+            .child(text("!").font(app.ty.sans(15.0 / s, 700.0)).color(red)))
+        .on_press(move |a: &mut App| a.delivery_options(&sid, &id));
+    col().w_full().items_end().child(bubble(app, entry, width, Some(alert)))
+        .child(row().pr(lane).child(text(failure.label()).font(app.ty.sans(12.0, 600.0)).color(red)))
+}
+
+fn bubble(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32, alert: Option<El>) -> El {
     let neo = super::neo_message(entry);
     let (id, message, attachments, author) = (entry.id.as_str(), entry.text.as_str(), entry.attachments.as_slice(), entry.author.as_deref());
     let s = app.ty.scale();
@@ -116,6 +134,10 @@ pub fn view(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f3
             .child(body));
     }
     let orb = if personal { crate::ui::neo::REPLY_AVATAR * s } else { (ORB * s).min(lane * 0.7) };
+    if let Some(alert) = alert {
+        return row().w_full().justify_end().items_end().pb(TAIL_H * s).child(content)
+            .child(row().w(lane).h(orb).child(alert.pin(None, None, Some((orb - 44.0) / 2.0), Some((orb - 44.0) / 2.0))));
+    }
     let (name, portrait) = if neo {
         (app.neo_lights.name.as_str(), crate::ui::neo::portrait(app, orb, app.neo_lights.look, false))
     } else {

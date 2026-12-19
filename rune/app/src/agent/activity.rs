@@ -316,6 +316,18 @@ impl App {
     /// The live turn's state from its newest rows: reasoning → Pondering, a running tool →
     /// Tinkering (sub-agent tasks → Sub-agents working), otherwise Crafting.
     pub fn activity_state(&self, session_id: &str) -> Option<State> {
+        if let Some(s) = self.sessions.get(session_id) {
+            if s.neo_stopped { return None; }
+            if self.paired_chat_device() && self.is_neo_session(session_id)
+                && (self.connection != crate::app::Connection::Connected || self.agent_resync_due) { return None; }
+            if !s.streaming && let Some((id, at)) = &s.neo_waiting
+                && self.connection == crate::app::Connection::Connected && !self.agent_resync_due
+                && at.elapsed().as_secs() < 30 && s.queued_prompts == 0
+                && s.messages.last().is_some_and(|m| m.id == *id)
+                && self.mobile_outbox.failure(session_id, id).is_none() {
+                return Some(State::Generating);
+            }
+        }
         if self.sessions.get(session_id).is_some_and(|s| s.compacting) { return Some(State::Compacting); }
         // A new window sees catalog activity before the per-family task snapshot. Show the
         // confirmed work immediately, but leave the exact count to that snapshot.

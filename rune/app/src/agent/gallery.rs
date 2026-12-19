@@ -154,6 +154,42 @@ mod tests {
     }
 
     #[test]
+    fn neo_stack_swipes_or_scrolls_and_opens_the_selected_member() {
+        use crate::app::App;
+        use rune::TouchPhase::{Cancelled, Ended, Moved, Started};
+        let mut app = App::new_surface(String::new(), true);
+        app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+        scene(&mut app);
+        app.sessions.get_mut("assistant-gallery").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+        let mut rt = rune::Runtime::new(app, |a: &App, _| {
+            let source = &a.sessions["assistant-gallery"].messages[0].text;
+            let (_, photos) = separate_photos(source);
+            rune::col().w_full().h_full().scroll(rune::ScrollSpec { stick_bottom: false })
+                .child(view(a, "test", &photos, &a.markdown_images(source), 300.0))
+                .child(rune::el().key("after").size(300.0, 2.0))
+                .child(rune::el().size(300.0, 900.0))
+        }, (390.0, 620.0), rune::Env::default());
+        rt.frame(1.0 / 60.0);
+        let (x, y) = rt.find("photo-stack:test").unwrap();
+        assert!(!rt.elements().iter().any(|e| e.text.as_deref() == Some("1 / 3")));
+        assert!((rt.find("after").unwrap().1 - 2.0 * y - 1.0).abs() < 1.0, "no counter row");
+        for (time, dx, dy, end) in [(1., -84., 8., Ended), (2., -90., 0., Cancelled), (3., 30., 0., Ended), (4., 9., -68., Ended)] {
+            rt.touch(1, Started, x, y, time);
+            rt.touch(1, Moved, x + dx, y + dy, time + 0.1);
+            rt.touch(1, end, x + dx, y + dy, time + 0.4);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.attach.preview.is_none());
+            let shifted = y - rt.find("photo-stack:test").unwrap().1;
+            if dy < 0.0 { assert!(shifted > 40.0); } else { assert!(shifted.abs() < 1.0); }
+        }
+        let (x, y) = rt.find("photo-stack:test").unwrap();
+        rt.touch(1, Started, x, y, 5.0);
+        rt.touch(1, Ended, x, y, 5.05);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.attach.preview.as_ref().unwrap().name, "Woodland");
+    }
+
+    #[test]
     fn neo_photo_keeps_its_preview_name_but_only_draws_it_on_failure() {
         use crate::app::App;
         for neo in [false, true] {

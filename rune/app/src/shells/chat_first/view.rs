@@ -106,11 +106,6 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
                 let header = row().key("neo-customize").h(if compact && !show_link { 44.0 } else { 34.0 })
                     .label(format!("Customize {}", app.neo_lights.name)).cursor(rune::Cursor::Pointer)
                     .on_press(|a: &mut App| {
-                        // A tap can precede the host's first appearance snapshot.
-                        if a.paired_chat_device() && !a.neo_lights.follows_host() {
-                            a.neo_lights.set_paired(Some(Default::default()));
-                            a.neo_lights.apply_device_look(a.device_neo_look());
-                        }
                         a.tabs[a.active].draft.focused = false;
                         a.neo_lights.rename = None;
                         a.neo_lights.open = !a.neo_lights.open;
@@ -234,7 +229,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         })
         .children(crate::workflows::automation_menu(app))
         .children(crate::workflows::schedule_modal(app))
-        .child_if(app.modal.is_some(), || crate::ui::modal::view(app))
+        .child_if(app.modal.is_some(), || crate::ui::modal::chat_view(app, bottom))
         .child_if(app.context.is_some(), || crate::ui::context::menu_view(app))
         .child_if(app.prompt.is_some(), || crate::ui::context::prompt_view(app))
         .child_if(app.server.progress().is_some(), || crate::servers::flow::progress_view(app))

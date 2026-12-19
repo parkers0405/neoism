@@ -2152,28 +2152,32 @@ impl AppState {
         request: &PromptRequest,
         delivery: &str,
         event: EventPayload,
+        receipt: Option<(&str, &str)>,
     ) -> anyhow::Result<usize> {
         let _commit = self.event_commit_guard().await?;
+        let mut projection = Vec::new();
+        if let Some((id, digest)) = receipt {
+            // Never ignore conflicts: a losing writer must roll back the queue and event too.
+            projection.push((
+                "INSERT INTO mobile_prompt_receipts (message_id, session_id, digest) VALUES (?, ?, ?)".into(),
+                vec![text(id), text(session_id), text(digest)],
+            ));
+        }
         let mut event = event;
         self.allocate_event_sequence(&mut event);
-        self.inner
-            .store
-            .commit_projection_event(
-                vec![(
-                    "INSERT INTO prompt_queue (id, tenant_id, session_id, position, request_json, created, delivery) VALUES (?, COALESCE((SELECT tenant_id FROM sessions WHERE id = ?), 'local'), ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM prompt_queue WHERE session_id = ?), ?, ?, ?)".to_string(),
-                    vec![
-                        text(Id::ascending(IdKind::Event).to_string()),
-                        text(session_id),
-                        text(session_id),
-                        text(session_id),
-                        text(serde_json::to_string(request)?),
-                        int(store_i64(crate::now_millis())),
-                        text(delivery),
-                    ],
-                )],
-                &event,
-                None,
-            )
+        projection.push((
+            "INSERT INTO prompt_queue (id, tenant_id, session_id, position, request_json, created, delivery) VALUES (?, COALESCE((SELECT tenant_id FROM sessions WHERE id = ?), 'local'), ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM prompt_queue WHERE session_id = ?), ?, ?, ?)".to_string(),
+            vec![
+                text(Id::ascending(IdKind::Event).to_string()),
+                text(session_id),
+                text(session_id),
+                text(session_id),
+                text(serde_json::to_string(request)?),
+                int(store_i64(crate::now_millis())),
+                text(delivery),
+            ],
+        ));
+        self.inner.store.commit_projection_event(projection, &event, None)
             .await?;
         self.publish_committed(event);
         Ok(0) // Queue size is a best-effort projection, not part of admission.
@@ -2181,6 +2185,17 @@ impl AppState {
 }
 
 impl SessionStore {
+    pub(crate) async fn mobile_prompt_receipt(&self, id: &str) -> anyhow::Result<Option<(String, String)>> {
+        self.db.fetch_optional(
+            "SELECT session_id, digest FROM mobile_prompt_receipts WHERE message_id = ?",
+            vec![text(id)],
+        ).await?.map(|row| Ok((row.get_str("session_id")?, row.get_str("digest")?))).transpose()
+    }
+
+    pub(crate) async fn message_id_exists(&self, id: &str) -> anyhow::Result<bool> {
+        Ok(self.db.fetch_optional("SELECT id FROM messages WHERE id = ?", vec![text(id)]).await?.is_some())
+    }
+
     #[cfg(test)]
     pub(crate) fn fail_next_assistant_insert_for_test(&self) {
         self.db
@@ -2845,6 +2860,19 @@ impl SessionStore {
                 position INTEGER NOT NULL,
                 request_json TEXT NOT NULL,
                 created INTEGER NOT NULL,
+                FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            )
+            "#,
+                Vec::new(),
+            )
+            .await?;
+        self.db
+            .execute(
+                r#"
+            CREATE TABLE IF NOT EXISTS mobile_prompt_receipts (
+                message_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                digest TEXT NOT NULL,
                 FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
             )
             "#,
@@ -5557,6 +5585,7 @@ impl SessionStore {
         for table in [
             "messages",
             "prompt_queue",
+            "mobile_prompt_receipts",
             "session_runs",
             "session_context_epochs",
             "message_embeddings",

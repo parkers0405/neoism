@@ -98,6 +98,12 @@ pub(super) fn family_list<'a>(list: &'a str, system_mono: &'a [String], sans: &'
 /// The installed families among `names`, loading the system font files matching `files`.
 pub(super) fn load_families(collection: &mut Collection, files: &[&str], names: &[&'static str]) -> Vec<&'static str> {
     collection.load_fonts_from_paths(system_font_files(files));
+    // On Apple devices a system font can be available through CoreText even
+    // when directory enumeration doesn't expose its asset or file name.
+    #[cfg(target_vendor = "apple")]
+    if names.contains(&"Apple Color Emoji") && collection.family_id("Apple Color Emoji").is_none() {
+        collection.load_fonts_from_paths(installed_family_files("Apple Color Emoji"));
+    }
     names.iter().copied().filter(|name| collection.family_id(name).is_some()).collect()
 }
 

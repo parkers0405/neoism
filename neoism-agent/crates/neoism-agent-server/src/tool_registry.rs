@@ -563,8 +563,13 @@ pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
         tool(
             ToolOwner::Subagents, owner,
             "neo_task",
-            "Delegate to a visible top-level Build session. New work requires an explicit absolute directory or registered workspace_id; Neo has no default project. Set session_id to follow up in an owned delegate. Returns immediately; durable completion/error wakes Neo. Use task_result and stop_task for status/cancellation.",
-            json!({"type":"object", "properties": {"description":{"type":"string"}, "prompt":{"type":"string"}, "directory":{"type":"string"}, "workspace_id":{"type":"string"}, "session_id":{"type":"string"}}, "required":["description","prompt"], "anyOf":[{"required":["directory"]},{"required":["workspace_id"]},{"required":["session_id"]}]}),
+            "Delegate to a visible top-level Build session. Its working directory sets its sidebar project. For new work pass the intended project's absolute directory or matching registered workspace_id. Never use Neo's runtime or default to home, a broad parent or an unrelated current workspace. Ask if unclear. Reuse session_id only for the same target. Returns immediately; durable completion/error wakes Neo. Use task_result and stop_task for status/cancellation.",
+            json!({"type":"object", "properties": {
+                "description":{"type":"string"}, "prompt":{"type":"string"},
+                "directory":{"type":"string", "description":"Exact existing project directory. Resolve shorthand (including ~/) to an absolute path first."},
+                "workspace_id":{"type":"string", "description":"Registered workspace rooted at the target. If the project is a subdirectory, also pass its absolute directory."},
+                "session_id":{"type":"string", "description":"Owned Build session for a follow-up in the same directory. Omit for a different target."}
+            }, "required":["description","prompt"], "anyOf":[{"required":["directory"]},{"required":["workspace_id"]},{"required":["session_id"]}]}),
             stateful_handler,
         ),
         tool(

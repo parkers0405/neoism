@@ -14,6 +14,7 @@ use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use neoism_protocol::{agent::{AgentClientMessage, AgentServerMessage, MOBILE_CHAT_MAX_MESSAGE_BYTES}, workspace::WorkspaceServerMessage};
 use neoism_protocol::files::FilesServerMessage;
+use neoism_protocol::agent::{read_neo_avatar, update_neo_avatar, NeoAvatar, NeoProfileUpdate};
 use parking_lot::Mutex;
 use rand::{rngs::OsRng, RngCore};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
@@ -464,10 +465,11 @@ async fn upgrade(State(state): State<MobileState>, uri: Uri, headers: HeaderMap,
     }).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(ws.max_frame_size(MOBILE_CHAT_MAX_MESSAGE_BYTES).max_message_size(MOBILE_CHAT_MAX_MESSAGE_BYTES).on_upgrade(move |socket| async move {
         let _permit = permit;
+        let session_alive = alive.clone();
         tokio::select! {
             biased;
             _ = alive.changed() => {},
-            _ = session(socket, state.agent_endpoint, label, file_scope, state.avatar_path) => {},
+            _ = session(socket, state.agent_endpoint, label, file_scope, state.avatar_path, session_alive) => {},
         }
     }))
 }
@@ -477,6 +479,9 @@ async fn upgrade(State(state): State<MobileState>, uri: Uri, headers: HeaderMap,
 enum Input {
     Workspace { #[serde(default)] request_id: u64, message: WorkspaceInput },
     Agent { request_id: u64, message: AgentClientMessage },
+    MobilePrompt { request_id: u64, message: AgentClientMessage },
+    // Paired chat grants presentation edits only, not arbitrary host configuration.
+    NeoProfile { request_id: u64, message: NeoProfileUpdate },
     // Ignore workspace_root entirely; only the credential can select the root.
     Files { request_id: u64, message: scoped_files::Request },
 }
@@ -484,7 +489,11 @@ enum Input {
 #[derive(Deserialize)]
 enum WorkspaceInput {
     // Ignore legacy client identity/token fields; the upgrade is authoritative.
-    Hello { #[serde(default)] neo_appearance: bool },
+    Hello {
+        #[serde(default)] neo_appearance: bool,
+        #[serde(default)] neo_profile: bool,
+        #[serde(default)] mobile_prompt: bool,
+    },
     Ping { nonce: String },
 }
 
@@ -505,12 +514,13 @@ fn files_reply(request_id: u64, message: FilesServerMessage) -> ServiceServerMes
     ServiceServerMessage::FilesReply { request_id, message }
 }
 
-async fn hello(socket: &mut WebSocket) -> Option<(u64, bool)> {
+async fn hello(socket: &mut WebSocket) -> Option<(u64, bool, bool, bool)> {
     while let Some(Ok(frame)) = socket.recv().await {
         match frame {
             Message::Ping(_) | Message::Pong(_) => continue,
             Message::Text(text) => match serde_json::from_str(&text).ok()? {
-                Input::Workspace { request_id, message: WorkspaceInput::Hello { neo_appearance } } => return Some((request_id, neo_appearance)),
+                Input::Workspace { request_id, message: WorkspaceInput::Hello { neo_appearance, neo_profile, mobile_prompt } } =>
+                    return Some((request_id, neo_appearance, neo_profile, mobile_prompt)),
                 _ => return None,
             },
             _ => return None,
@@ -519,12 +529,13 @@ async fn hello(socket: &mut WebSocket) -> Option<(u64, bool)> {
     None
 }
 
-async fn session(mut socket: WebSocket, endpoint: String, label: String, file_scope: Option<FileScope>, avatar_path: PathBuf) {
-    let Ok(Some((request_id, neo_appearance))) = timeout(Duration::from_secs(5), hello(&mut socket)).await else { return; };
+async fn session(mut socket: WebSocket, endpoint: String, label: String, file_scope: Option<FileScope>, avatar_path: PathBuf, alive: watch::Receiver<()>) {
+    let Ok(Some((request_id, neo_appearance, neo_profile, mobile_prompt))) = timeout(Duration::from_secs(5), hello(&mut socket)).await else { return; };
     if !send(&mut socket, workspace_reply(request_id, WorkspaceServerMessage::HelloAck {
         accepted: true, reason: Some("mobile device bearer".into()), peer_identity: None,
         connected_host_id: Some(crate::workspace::machine_host_id()), workspace_lifecycle: false,
     })).await { return; }
+    if mobile_prompt && !send(&mut socket, agent_reply(request_id, AgentServerMessage::MobilePromptReady)).await { return; }
     if let Some(scope) = &file_scope {
         if !send(&mut socket, files_reply(0, scope.locations())).await { return; }
     }
@@ -532,24 +543,62 @@ async fn session(mut socket: WebSocket, endpoint: String, label: String, file_sc
     let mut agent = MobileAgent::new(endpoint, label, tx);
     let mut avatar_tick = tokio::time::interval(Duration::from_secs(2));
     avatar_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The profile subscription supersedes the legacy read-only appearance stream.
+    let profile = neo_profile.then(|| Uuid::new_v4().to_string());
     let mut previous = None;
     loop {
         let reply = tokio::select! {
-            _ = avatar_tick.tick(), if neo_appearance => {
-                let Some(avatar) = read_avatar(&avatar_path).await else { continue; };
-                if previous.as_ref() == Some(&avatar) { continue; }
-                previous = Some(avatar.clone());
-                agent_reply(0, AgentServerMessage::NeoAppearance(avatar))
+            _ = avatar_tick.tick(), if neo_appearance || neo_profile => {
+                let current = read_avatar(&avatar_path).await;
+                if previous.as_ref() == Some(&current) { continue; }
+                previous = Some(current.clone());
+                if let Some(session) = &profile {
+                    profile_reply(session, 0, current, None)
+                } else {
+                    let Ok(avatar) = current else { continue; };
+                    agent_reply(0, AgentServerMessage::NeoAppearance(avatar))
+                }
             }
             event = rx.recv() => match event {
                 Some(message) => agent_reply(0, message),
                 None => return,
             },
-            _ = agent.reap(), if agent.has_jobs() => continue,
-            frame = socket.recv() => match frame {
+            result = agent.reap(), if agent.has_jobs() => match result {
+                Some((request_id, message)) => agent_reply(request_id, message),
+                None => continue,
+            },
+            // Publish the socket's initial snapshot before processing pipelined edits.
+            frame = socket.recv(), if !neo_profile || previous.is_some() => match frame {
                 Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
                     Ok(Input::Workspace { request_id, message: WorkspaceInput::Ping { nonce } }) =>
                         workspace_reply(request_id, WorkspaceServerMessage::Pong { nonce }),
+                    Ok(Input::NeoProfile { request_id, message }) => {
+                        if let Some(session) = &profile {
+                            let result = if message.session != *session || request_id == 0 {
+                                Err("Invalid Neo profile session or request ID")
+                            } else {
+                                update_avatar(avatar_path.clone(), alive.clone(), message).await
+                            };
+                            // On conflict return the host's current value, never the client's guess.
+                            let error = result.as_ref().err().copied();
+                            let current = match result {
+                                Ok(avatar) => Ok(avatar),
+                                Err(_) => read_avatar(&avatar_path).await,
+                            };
+                            previous = Some(current.clone());
+                            profile_reply(session, request_id, current, error)
+                        } else {
+                            agent_reply(request_id, AgentServerMessage::Error { message: "Neo profile not negotiated".into() })
+                        }
+                    }
+                    Ok(Input::MobilePrompt { request_id, message }) if mobile_prompt => {
+                        match agent.mobile_prompt(request_id, message) {
+                            Some(reply) => agent_reply(request_id, reply),
+                            None => continue,
+                        }
+                    }
+                    Ok(Input::MobilePrompt { request_id, .. }) => agent_reply(request_id,
+                        AgentServerMessage::Error { message: "Mobile prompts not negotiated".into() }),
                     Ok(Input::Agent { request_id, message }) => match agent.admit(message) {
                         Ok(()) => continue,
                         Err(message) => agent_reply(request_id, AgentServerMessage::Error { message: message.into() }),
@@ -568,16 +617,26 @@ async fn session(mut socket: WebSocket, endpoint: String, label: String, file_sc
     }
 }
 
-async fn read_avatar(path: &std::path::Path) -> Option<neoism_protocol::agent::NeoAvatar> {
-    use tokio::io::AsyncReadExt;
-    let mut bytes = Vec::new();
-    match tokio::fs::symlink_metadata(path).await {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Default::default()),
-        Ok(meta) if meta.is_file() && meta.len() <= 8192 => {}
-        _ => return None,
-    }
-    tokio::fs::File::open(path).await.ok()?.take(8193).read_to_end(&mut bytes).await.ok()?;
-    serde_json::from_slice(&bytes).ok()
+type AvatarResult = Result<NeoAvatar, &'static str>;
+
+async fn read_avatar(path: &FsPath) -> AvatarResult {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || read_neo_avatar(&path)).await.unwrap_or(Err("Cannot read Neo profile"))
+}
+
+async fn update_avatar(path: PathBuf, alive: watch::Receiver<()>, message: NeoProfileUpdate) -> AvatarResult {
+    tokio::task::spawn_blocking(move || {
+        // Dropping the socket future cannot cancel queued blocking work.
+        alive.has_changed().map_err(|_| "Mobile device revoked")?;
+        update_neo_avatar(&path, &message.expected, message.change)
+    }).await.unwrap_or(Err("Cannot update Neo profile"))
+}
+
+fn profile_reply(session: &str, request_id: u64, current: AvatarResult, error: Option<&str>) -> ServiceServerMessage {
+    let error = current.as_ref().err().copied().or(error).map(str::to_owned);
+    agent_reply(request_id, AgentServerMessage::NeoProfile {
+        session: session.to_owned(), avatar: current.unwrap_or_default(), request_id, error,
+    })
 }
 
 fn operator_router(state: MobileState) -> Router {
@@ -1095,6 +1154,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mobile_neo_profile_is_socket_bound_and_presentation_only() {
+        type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+        async fn recv(socket: &mut Socket) -> Value {
+            let frame = timeout(Duration::from_secs(6), socket.next()).await.unwrap().unwrap().unwrap();
+            serde_json::from_str(frame.to_text().unwrap()).unwrap()
+        }
+        async fn open(addr: SocketAddr, token: &str, hello: Value) -> Socket {
+            let mut request = format!("ws://{addr}/mobile-device/session").into_client_request().unwrap();
+            request.headers_mut().insert("Authorization", format!("Bearer {token}").parse().unwrap());
+            let (mut socket, _) = connect_async(request).await.unwrap();
+            socket.send(Frame::Text(json!({"Workspace":{"message":{"Hello":hello}}}).to_string().into())).await.unwrap();
+            assert_eq!(recv(&mut socket).await["WorkspaceReply"]["message"]["HelloAck"]["accepted"], true);
+            assert!(recv(&mut socket).await["FilesReply"]["message"]["BrowserLocations"].is_object());
+            socket
+        }
+        async fn profile(socket: &mut Socket, id: u64) -> Value {
+            let reply = recv(socket).await;
+            assert_eq!(reply["AgentReply"]["request_id"], id);
+            let profile = &reply["AgentReply"]["message"]["NeoProfile"];
+            assert_eq!(profile["request_id"], id);
+            profile.clone()
+        }
+        let frame = |v: Value| Frame::Text(v.to_string().into());
+        let update = |id: u64, snapshot: &Value, change: Value| frame(json!({"NeoProfile":{"request_id":id,
+            "message":{"session":snapshot["session"],"expected":snapshot["avatar"],"change":change}}}));
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state();
+        state.sessions = Arc::new(Semaphore::new(3));
+        state.workspace_root = dir.path().to_owned();
+        let path = dir.path().join("neo-avatar.json");
+        state.avatar_path = path.clone();
+        let now = Instant::now();
+        let code = state.credentials.lock().mint("secret phrase", now, None).unwrap();
+        let token = state.credentials.lock().claim(&code, "phone".into(), "secret phrase", now).unwrap();
+        let (addr, task) = serve(phone_router(state.clone())).await;
+        let mut editor = open(addr, &token, json!({"neo_profile":true})).await;
+        let initial = profile(&mut editor, 0).await;
+        assert_eq!(initial["avatar"]["name"], "Neo");
+        Uuid::parse_str(initial["session"].as_str().unwrap()).unwrap();
+
+        let mut legacy = open(addr, &token, json!({"neo_appearance":true})).await;
+        assert_eq!(recv(&mut legacy).await["AgentReply"]["message"]["NeoAppearance"], initial["avatar"]);
+        legacy.send(update(1, &initial, json!({"Name":"Denied"}))).await.unwrap();
+        assert!(recv(&mut legacy).await["AgentReply"]["message"]["Error"].is_object());
+        legacy.close(None).await.unwrap();
+        drop(legacy);
+        for denied in [
+            json!({"Files":{"request_id":2,"message":{"WriteFile":{"path":"neo-avatar.json","bytes":[0]}}}}),
+            json!({"Workspace":{"request_id":2,"message":{"CreateWorkspace":{}}}}),
+            json!({"Agent":{"request_id":2,"message":{"ConnectDisconnect":{"provider_id":"a"}}}}),
+            json!({"NeoProfile":{"request_id":2,"message":{"session":initial["session"],"expected":initial["avatar"],
+                "change":{"Name":"Denied"},"path":"agent.json"}}}),
+        ] {
+            let files = denied.get("Files").is_some();
+            editor.send(frame(denied)).await.unwrap();
+            let reply = recv(&mut editor).await;
+            if files {
+                assert!(reply["FilesReply"]["message"]["Error"].is_object());
+            } else {
+                assert!(reply["WorkspaceReply"]["message"]["Error"].is_object() || reply["AgentReply"]["message"]["Error"].is_object(), "{reply}");
+            }
+        }
+        let mut peer = open(addr, &token, json!({"neo_profile":true})).await;
+        let other = profile(&mut peer, 0).await;
+        assert_ne!(initial["session"], other["session"]);
+        editor.send(update(3, &other, json!({"Name":"Denied"}))).await.unwrap();
+        assert!(profile(&mut editor, 3).await["error"].is_string());
+        editor.send(update(4, &initial, json!({"Look":{"color":99}}))).await.unwrap();
+        assert!(profile(&mut editor, 4).await["error"].is_string());
+        assert!(!path.exists());
+
+        editor.send(update(5, &initial, json!({"Name":"Pip"}))).await.unwrap();
+        let renamed = profile(&mut editor, 5).await;
+        assert!(renamed["error"].is_null());
+        assert_eq!(renamed["avatar"]["name"], "Pip");
+        let tick = profile(&mut peer, 0).await;
+        assert_eq!(tick["session"], other["session"]);
+        assert_eq!(tick["avatar"], renamed["avatar"]);
+        peer.send(update(6, &other, json!({"Name":"Stale"}))).await.unwrap();
+        let conflict = profile(&mut peer, 6).await;
+        assert!(conflict["error"].is_string());
+        assert_eq!(conflict["avatar"], renamed["avatar"]);
+        peer.send(update(7, &tick, json!({"Look":{"shape":3}}))).await.unwrap();
+        let changed = profile(&mut peer, 7).await;
+        assert!(changed["error"].is_null());
+        assert_eq!(changed["avatar"]["shape"], 3);
+        assert_eq!(changed["avatar"]["name"], "Pip");
+        assert_eq!(serde_json::to_value(read_avatar(&path).await.unwrap()).unwrap(), changed["avatar"]);
+
+        let id = state.credentials.lock().devices[&digest(&token)].info.device_id;
+        let alive = state.credentials.lock().authenticate(&token).unwrap().alive;
+        assert_eq!(state.credentials.lock().revoke(id), Ok(true));
+        let closed = timeout(Duration::from_secs(2), peer.next()).await.unwrap();
+        assert!(matches!(closed, None | Some(Err(_)) | Some(Ok(Frame::Close(_)))));
+        // Even a previously queued worker must check the grant before touching disk.
+        let queued = NeoProfileUpdate {
+            session: other["session"].as_str().unwrap().into(),
+            expected: serde_json::from_value(changed["avatar"].clone()).unwrap(),
+            change: neoism_protocol::agent::NeoProfileChange::Name("Revoked".into()),
+        };
+        assert!(update_avatar(path.clone(), alive, queued).await.is_err());
+        assert_eq!(read_avatar(&path).await.unwrap().name, "Pip");
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn paired_neo_resolves_only_root_chat_over_authenticated_socket() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("agent.json"), r#"{"model":"neoism/stub"}"#).unwrap();
@@ -1281,6 +1446,104 @@ mod tests {
         let denied = socket.next().await.unwrap().unwrap();
         let denied: Value = serde_json::from_str(denied.to_text().unwrap()).unwrap();
         assert!(denied["FilesReply"]["message"]["Error"].is_object());
+        phone_task.abort();
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn mobile_prompt_negotiates_and_correlates_only_validated_submissions() {
+        type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+        async fn recv(socket: &mut Socket) -> Value {
+            let frame = timeout(Duration::from_secs(6), socket.next()).await.unwrap().unwrap().unwrap();
+            serde_json::from_str(frame.to_text().unwrap()).unwrap()
+        }
+        let (posted, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let unexpected = posted.clone();
+        let (upstream, upstream_task) = serve(Router::new()
+            .route("/v2/health", get(|| async { Json(json!({"healthy":true,"version":"test","providerCredentialStore":"test"})) }))
+            .route("/v2/providers/configured", get(|| async { Json(json!({"providers":[{"id":"test","models":{"model":{"variants":{"high":{}}}}}]})) }))
+            .route("/v2/providers/test/connections", get(|| async { Json(json!([{"providerId":"test","connectionId":"account"}])) }))
+            .route("/v2/sessions/chat/mobile-prompt", post(move |Json(body): Json<Value>| async move {
+                let id = body["messageId"].clone();
+                posted.send(body).unwrap();
+                let status = match id.as_str().unwrap() {
+                    "legacy" => StatusCode::NOT_FOUND,
+                    "busy" => StatusCode::TOO_MANY_REQUESTS,
+                    "offline" => StatusCode::SERVICE_UNAVAILABLE,
+                    "invalid" => StatusCode::BAD_REQUEST,
+                    "empty" => StatusCode::NO_CONTENT,
+                    "wrong" => return (StatusCode::OK, Json(json!({"acceptedMessageId":"WRONG"}))),
+                    _ => StatusCode::ACCEPTED,
+                };
+                (status, Json(json!({"acceptedMessageId":id})))
+            }))
+            .fallback(move || async move { unexpected.send(json!("unexpected route")).unwrap(); StatusCode::NOT_FOUND })
+        ).await;
+        let mut state = state();
+        state.agent_endpoint = format!("http://{upstream}");
+        let now = Instant::now();
+        let code = state.credentials.lock().mint("secret phrase", now, None).unwrap();
+        let token = state.credentials.lock().claim(&code, "My phone".into(), "secret phrase", now).unwrap();
+        let (phone, phone_task) = serve(phone_router(state)).await;
+        let frame = |value: Value| Frame::Text(value.to_string().into());
+        let prompt = |id: &str| json!({"MobilePrompt":{"request_id":27,"message":{"SubmitPrompt":{
+            "session_id":"chat","message_id":id,"text":"hello","author":"spoof","mode":"override","delivery":"queue",
+            "model":"test/model","thinking":"high","connection_id":"account"
+        }}}});
+        for enabled in [false, true] {
+            let mut request = format!("ws://{phone}/mobile-device/session").into_client_request().unwrap();
+            request.headers_mut().insert("Authorization", format!("Bearer {token}").parse().unwrap());
+            let (mut socket, _) = connect_async(request).await.unwrap();
+            let hello = if enabled { json!({"mobile_prompt":true}) } else { json!({}) };
+            socket.send(frame(json!({"Workspace":{"request_id":9,"message":{"Hello":hello}}}))).await.unwrap();
+            assert_eq!(recv(&mut socket).await["WorkspaceReply"]["message"]["HelloAck"]["accepted"], true);
+            if enabled {
+                assert_eq!(recv(&mut socket).await["AgentReply"], json!({"request_id":9,"message":"MobilePromptReady"}));
+            }
+            assert!(recv(&mut socket).await["FilesReply"].is_object());
+            let denied = if enabled { json!({"MobilePrompt":{"request_id":27,"message":"Ping"}}) } else { prompt("denied") };
+            socket.send(frame(denied)).await.unwrap();
+            let reply = recv(&mut socket).await;
+            assert_eq!(reply["AgentReply"]["request_id"], 27);
+            assert!(reply["AgentReply"]["message"]["Error"].is_object());
+            if !enabled { continue; }
+            for (key, value) in [
+                ("text", json!("  /goal change")), ("text", json!("!shell")),
+                ("attachments", json!([{"kind":"image/png","path":"/private"}])),
+                ("model", json!("test/unknown")), ("thinking", json!("bad")), ("connection_id", json!("other")),
+            ] {
+                let mut bad = prompt("bad");
+                bad["MobilePrompt"]["message"]["SubmitPrompt"][key] = value;
+                socket.send(frame(bad)).await.unwrap();
+                let reply = recv(&mut socket).await;
+                let receipt = &reply["AgentReply"]["message"]["MobilePromptReceipt"];
+                assert_eq!(receipt["message_id"], "bad", "{reply}");
+                assert_eq!(receipt["accepted"], false);
+                assert_eq!(receipt["retryable"], false);
+            }
+            assert!(calls.try_recv().is_err());
+            for (id, accepted, retryable) in [
+                ("ok", true, false), ("wrong", false, true), ("empty", false, true),
+                ("busy", false, true), ("offline", false, true), ("invalid", false, false), ("legacy", false, false),
+            ] {
+                socket.send(frame(prompt(id))).await.unwrap();
+                let reply = recv(&mut socket).await;
+                assert_eq!(reply["AgentReply"]["request_id"], 27, "{reply}");
+                let receipt = &reply["AgentReply"]["message"]["MobilePromptReceipt"];
+                assert_eq!(receipt["session_id"], "chat", "{reply}");
+                assert_eq!(receipt["message_id"], id);
+                assert_eq!(receipt["accepted"], accepted);
+                assert_eq!(receipt["retryable"], retryable);
+                assert_eq!(receipt["error"].is_string(), !accepted);
+                assert_eq!(calls.try_recv().unwrap(), json!({
+                    "messageId":id,"author":"My phone","delivery":"queue","parts":[{"type":"text","text":"hello"}],
+                    "model":{"providerId":"test","modelId":"model","connectionId":"account","variant":"high"}
+                }));
+            }
+            socket.send(frame(json!({"Agent":{"request_id":28,"message":"Ping"}}))).await.unwrap();
+            assert_eq!(recv(&mut socket).await["AgentReply"]["message"], "Pong");
+            assert!(calls.try_recv().is_err());
+        }
         phone_task.abort();
         upstream_task.abort();
     }

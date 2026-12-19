@@ -35,6 +35,50 @@ fn safe_prompt(text: &str) -> bool {
     !text.is_empty() && !text.starts_with(['/', '!'])
 }
 
+fn validate_prompt(session: &str, id: &str, text: &str, attachments: &[Attachment]) -> Result<(), &'static str> {
+    if !safe_segment(session) || !safe_segment(id)
+        || !(safe_prompt(text) || (!attachments.is_empty() && text.trim().is_empty())) {
+        return Err(DENIED);
+    }
+    validate_photos(attachments)
+}
+
+enum PromptFailure {
+    Terminal(&'static str),
+    Retry(&'static str),
+}
+
+fn receipt(session_id: String, message_id: String, result: Result<(), PromptFailure>) -> Reply {
+    Reply::MobilePromptReceipt {
+        session_id, message_id,
+        accepted: result.is_ok(),
+        retryable: matches!(result, Err(PromptFailure::Retry(_))),
+        error: result.err().map(|failure| match failure {
+            PromptFailure::Terminal(reason) | PromptFailure::Retry(reason) => reason.into(),
+        }),
+    }
+}
+
+async fn post_mobile_prompt(inner: &AgentInner, session: &str, id: &str, body: Value) -> Result<(), PromptFailure> {
+    use PromptFailure::{Retry, Terminal};
+    let path = format!("/v2/sessions/{session}/mobile-prompt");
+    let response = super::http::post_json_response(inner, &path, &body).await
+        .map_err(|_| Retry("Could not reach the host agent"))?;
+    match response.status().as_u16() {
+        200..=299 => {
+            let ack = response.json::<Value>().await.ok();
+            if ack.as_ref().and_then(|v| v["acceptedMessageId"].as_str()) == Some(id) {
+                Ok(())
+            } else {
+                Err(Retry("Host did not confirm this message"))
+            }
+        }
+        404 | 405 | 501 => Err(Terminal("Chat not found or host agent needs an update for reliable mobile prompts")),
+        408 | 425 | 429 | 500..=599 => Err(Retry("Host temporarily unavailable")),
+        _ => Err(Terminal("Host rejected this message")),
+    }
+}
+
 async fn known_project(inner: &AgentInner, directory: &str) -> bool {
     http_get_json(inner, "/v2/session-projects").await.ok().is_some_and(|value| {
         value["items"].as_array().is_some_and(|items| items.iter().any(|item| item["directory"].as_str() == Some(directory)))
@@ -68,17 +112,52 @@ fn validate_photos(attachments: &[Attachment]) -> Result<(), &'static str> {
 pub(crate) struct MobileAgent {
     agent: AgentSession,
     jobs: JoinSet<()>,
+    prompts: JoinSet<(u64, Reply)>,
     label: String,
 }
 
 impl MobileAgent {
     pub(crate) fn new(endpoint: String, label: String, tx: AgentReplySender) -> Self {
-        Self { agent: AgentSession::with_endpoint(None, String::new(), tx, endpoint), jobs: JoinSet::new(), label }
+        Self { agent: AgentSession::with_endpoint(None, String::new(), tx, endpoint), jobs: JoinSet::new(), prompts: JoinSet::new(), label }
     }
 
-    pub(crate) fn has_jobs(&self) -> bool { !self.jobs.is_empty() }
+    fn busy(&self) -> bool { self.jobs.len() + self.prompts.len() >= 16 }
 
-    pub(crate) async fn reap(&mut self) { let _ = self.jobs.join_next().await; }
+    pub(crate) fn has_jobs(&self) -> bool { !self.jobs.is_empty() || !self.prompts.is_empty() }
+
+    pub(crate) async fn reap(&mut self) -> Option<(u64, Reply)> {
+        tokio::select! {
+            _ = self.jobs.join_next(), if !self.jobs.is_empty() => None,
+            reply = self.prompts.join_next(), if !self.prompts.is_empty() => reply?.ok(),
+            else => None,
+        }
+    }
+
+    // Keep correlated completions separate from unsolicited agent events (request_id 0).
+    pub(crate) fn mobile_prompt(&mut self, request_id: u64, message: Request) -> Option<Reply> {
+        use PromptFailure::{Retry, Terminal};
+        let Request::SubmitPrompt { session_id, message_id, text, attachments, delivery, model, connection_id, thinking, .. } = message else {
+            return Some(Reply::Error { message: DENIED.into() });
+        };
+        let inner = self.agent.inner.clone();
+        if !local_endpoint(&inner.agent_server) {
+            return Some(receipt(session_id, message_id, Err(Terminal(DENIED))));
+        }
+        if let Err(reason) = validate_prompt(&session_id, &message_id, &text, &attachments) {
+            return Some(receipt(session_id, message_id, Err(Terminal(reason))));
+        }
+        if self.busy() { return Some(receipt(session_id, message_id, Err(Retry(BUSY)))); }
+        let author = self.label.clone();
+        self.prompts.spawn(async move {
+            let result = tokio::time::timeout(Duration::from_secs(30), async {
+                let choice = validate_selection(&inner, model, connection_id, thinking, Some(&session_id)).await?;
+                let body = prompt_body(&message_id, text, Some(author), attachments, None, choice.model, choice.connection_id, choice.thinking, delivery);
+                post_mobile_prompt(&inner, &session_id, &message_id, body).await
+            }).await.unwrap_or(Err(Retry("Mobile prompt timed out")));
+            (request_id, receipt(session_id, message_id, result))
+        });
+        None
+    }
 
     pub(crate) fn admit(&mut self, message: Request) -> Result<(), &'static str> {
         let inner = self.agent.inner.clone();
@@ -101,7 +180,7 @@ impl MobileAgent {
             _ => (),
         }
         if let Request::OpenNeo { request_id } = message {
-            if self.jobs.len() >= 16 || !local_endpoint(&inner.agent_server) {
+            if self.busy() || !local_endpoint(&inner.agent_server) {
                 let _ = inner.tx.send(Reply::NeoOpened { request_id, session_id: None });
                 return Ok(());
             }
@@ -114,7 +193,7 @@ impl MobileAgent {
             });
             return Ok(());
         }
-        if self.jobs.len() >= 16 { return Err(BUSY); }
+        if self.busy() { return Err(BUSY); }
         if let Request::McpOauthCallback { name, code, state } = message {
             self.jobs.spawn(handle_mcp_callback(inner, name, code, state));
             return Ok(());
@@ -166,7 +245,8 @@ impl MobileAgent {
             | Request::ListProviders | Request::ListModelCatalog { .. } | Request::GetConfigDefaults { .. }
             | Request::ConnectListProviders { .. } => (),
             Request::ConnectListConnections { provider_id } if safe_segment(provider_id) => (),
-            Request::GetHistory { session_id, .. } | Request::SwitchThread { session_id }
+            Request::GetNeoTaskActivity { session_id }
+            | Request::GetHistory { session_id, .. } | Request::SwitchThread { session_id }
             | Request::SetPinned { session_id, .. }
             | Request::CancelInflight { session_id }
                 if safe_segment(session_id) => (),
@@ -174,11 +254,8 @@ impl MobileAgent {
                 if safe_segment(session_id) && source.len() <= 4096 => (),
             Request::CreateThread { directory, .. }
                 if directory.as_deref().is_none_or(|path| std::path::Path::new(path).is_absolute()) => (),
-            Request::SubmitPrompt { session_id, message_id, text, attachments, .. }
-                if safe_segment(session_id) && safe_segment(message_id)
-                    && (safe_prompt(text) || (!attachments.is_empty() && text.trim().is_empty())) => {
-                validate_photos(attachments)?;
-            }
+            Request::SubmitPrompt { session_id, message_id, text, attachments, .. } =>
+                validate_prompt(session_id, message_id, text, attachments)?,
             _ => return Err(DENIED),
         }
         match &message {
@@ -195,6 +272,7 @@ impl MobileAgent {
             let tx = inner.tx.clone();
             if tokio::time::timeout(Duration::from_secs(30), async move {
                 match message {
+                    Request::GetNeoTaskActivity { session_id } => handle_neo_task_activity(inner, session_id).await,
                     Request::GetChatImage { session_id, source, accept_base64, preview_first } =>
                         super::chat_image::handle(inner, session_id, source, accept_base64, preview_first).await,
                     Request::ListSessionProjects { catalog_identity, generation } =>
@@ -267,45 +345,50 @@ struct Selection {
     thinking: Option<String>,
 }
 
+const MODEL_ERROR: &str = "Model, reasoning level, or connection is not available on this host";
+
 async fn validated_selection(inner: &AgentInner, model: Option<String>, connection_id: Option<String>, thinking: Option<String>, session_id: Option<&str>) -> Option<Selection> {
-    let selection = validate_selection(inner, model, connection_id, thinking, session_id).await;
+    let selection = validate_selection(inner, model, connection_id, thinking, session_id).await.ok();
     if selection.is_none() {
-        let _ = inner.tx.send(Reply::Error { message: "Model, reasoning level, or connection is not available on this host".into() });
+        let _ = inner.tx.send(Reply::Error { message: MODEL_ERROR.into() });
     }
     selection
 }
 
-async fn validate_selection(inner: &AgentInner, model: Option<String>, connection_id: Option<String>, thinking: Option<String>, session_id: Option<&str>) -> Option<Selection> {
+async fn validate_selection(inner: &AgentInner, model: Option<String>, connection_id: Option<String>, thinking: Option<String>, session_id: Option<&str>) -> Result<Selection, PromptFailure> {
+    const INVALID: PromptFailure = PromptFailure::Terminal(MODEL_ERROR);
+    let unavailable = |_| PromptFailure::Retry("Could not check host model settings");
     let mut model = model.filter(|m| !m.is_empty());
     let connection_id = connection_id.filter(|id| !id.is_empty());
     let thinking = thinking.filter(|t| !t.is_empty());
     if model.is_none() && connection_id.is_none() && thinking.is_none() {
-        return Some(Selection::default());
+        return Ok(Selection::default());
     }
     if model.is_none() {
         // The caller can override reasoning/account for an existing session
         // without restating its model. New chats must name one explicitly.
-        let session = http_get_json(inner, &format!("/v2/sessions/{}", session_id?)).await.ok()?;
+        let session = http_get_json(inner, &format!("/v2/sessions/{}", session_id.ok_or(INVALID)?)).await.map_err(unavailable)?;
         let current = &session["model"];
-        model = Some(format!("{}/{}", current["providerId"].as_str()?, current["id"].as_str().or_else(|| current["modelId"].as_str())?));
+        model = Some(format!("{}/{}", current["providerId"].as_str().ok_or(INVALID)?, current["id"].as_str().or_else(|| current["modelId"].as_str()).ok_or(INVALID)?));
     }
-    let (provider, id) = split_model_ref(model.as_deref()?)?;
+    let (provider, id) = split_model_ref(model.as_deref().ok_or(INVALID)?).ok_or(INVALID)?;
     if !safe_segment(&provider) || id.len() > 256 || id.chars().any(char::is_control) {
-        return None;
+        return Err(INVALID);
     }
-    let catalog = http_get_json(inner, "/v2/providers/configured").await.ok()?;
-    let models = catalog["providers"].as_array()?.iter().find(|p| p["id"].as_str() == Some(provider.as_str()))?["models"].as_object()?;
-    let model_info = models.iter().find_map(|(key, entry)| (entry["id"].as_str().unwrap_or(key) == id).then_some(entry))?;
+    let catalog = http_get_json(inner, "/v2/providers/configured").await.map_err(unavailable)?;
+    let models = catalog["providers"].as_array().ok_or(INVALID)?.iter()
+        .find(|p| p["id"].as_str() == Some(provider.as_str())).ok_or(INVALID)?["models"].as_object().ok_or(INVALID)?;
+    let model_info = models.iter().find_map(|(key, entry)| (entry["id"].as_str().unwrap_or(key) == id).then_some(entry)).ok_or(INVALID)?;
     if thinking.as_deref().is_some_and(|value| !supports_reasoning(model_info, value)) {
-        return None;
+        return Err(INVALID);
     }
     if let Some(connection_id) = connection_id.as_deref() {
-        if !safe_segment(connection_id) { return None; }
-        let accounts = http_get_json(inner, &format!("/v2/providers/{provider}/connections")).await.ok()?;
-        if !accounts.as_array()?.iter().any(|account| account["providerId"].as_str() == Some(provider.as_str())
-            && account["connectionId"].as_str() == Some(connection_id)) { return None; }
+        if !safe_segment(connection_id) { return Err(INVALID); }
+        let accounts = http_get_json(inner, &format!("/v2/providers/{provider}/connections")).await.map_err(unavailable)?;
+        if !accounts.as_array().ok_or(INVALID)?.iter().any(|account| account["providerId"].as_str() == Some(provider.as_str())
+            && account["connectionId"].as_str() == Some(connection_id)) { return Err(INVALID); }
     }
-    Some(Selection { model, connection_id, thinking })
+    Ok(Selection { model, connection_id, thinking })
 }
 
 fn supports_reasoning(model: &Value, value: &str) -> bool {
@@ -339,6 +422,39 @@ mod tests {
     use super::*;
     use axum::{routing::{get, post}, Json, Router};
     use tokio::{net::TcpListener, sync::mpsc, time::timeout};
+
+    #[tokio::test]
+    async fn neo_task_hydrates_exact_build_outside_loaded_pages() {
+        let id = "ses_d7042a2a6ffeXYRhHQpZx9QfOX";
+        let rows = history_messages_from_response(&[json!({
+            "info":{"id":"msg_assistant","role":"assistant","sessionID":"ses_neo","time":{"created":1}},
+            "parts":[{"type":"tool","id":"prt_call","callID":"call_1","tool":"neo_task","state":{
+                "status":"completed","input":{"description":"Investigate sync","task_id":id},"title":"Investigate sync",
+                "metadata":{"sessionId":id,"status":"queued"},"output":format!("task_id: {id}\nstatus: queued\nqueue: 1\n\nThe subagent is currently running.")
+            }}]
+        })]);
+        let task = rows.iter().find(|r| r.tool == "neo_task").unwrap();
+        assert!(task.detail.lines().any(|s| s == format!("task_id: {id}")), "{task:?}");
+        let app = Router::new()
+            .route("/v2/health", get(|| async { Json(json!({"healthy":true,"version":"test","providerCredentialStore":"test"})) }))
+            .route(&format!("/v2/sessions/{id}"), get(move || async move { Json(json!({"id":id,"agent":"build","neoSessionId":"ses_neo","directory":"/elsewhere","catalogActivity":"running"})) }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let (tx, mut rx) = super::super::reply_queue::channel();
+        let mut agent = MobileAgent::new(endpoint, "Phone".into(), tx);
+        assert_eq!(agent.admit(Request::GetNeoTaskActivity { session_id: "../chat".into() }), Err(DENIED));
+        agent.admit(Request::GetNeoTaskActivity { session_id: id.into() }).unwrap();
+        let reply = timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
+        assert!(matches!(reply, Some(Reply::CatalogActivity { session_id, activity, .. }) if session_id == id && activity == "running"));
+        let inner = &agent.agent.inner;
+        let old = inner.activity_evidence.begin_list();
+        inner.activity_evidence.forward(&inner.tx, json!({"type":"session.catalog.activity","properties":{"sessionID":id,"activity":"permission"}}));
+        inner.activity_evidence.publish_link(&inner.tx, old, thread_summary_from_session(&json!({"id":id,"catalogActivity":"running"})).unwrap());
+        assert!(matches!(rx.recv().await, Some(Reply::CatalogActivity { activity, .. }) if activity == "permission"));
+        assert!(rx.try_recv().is_err());
+        server.abort();
+    }
 
     #[tokio::test]
     async fn paired_chat_can_pin_and_unpin_on_the_host() {

@@ -424,6 +424,19 @@ pub(crate) async fn fetch_thread_page(
     }
 }
 
+/// A Neo handoff is an independent root, possibly outside all loaded project pages.
+/// Single-session GET projects the same family activity as the catalog, including
+/// permissions and queued work. Never use the saved tool output as a status.
+pub(crate) async fn handle_neo_task_activity(inner: Arc<AgentInner>, session_id: String) {
+    if session_id.is_empty() || session_id.len() > 128 || !session_id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) { return; }
+    let generation = inner.activity_evidence.begin_list();
+    let path = format!("/v2/sessions/{session_id}");
+    let Ok(Ok(value)) = tokio::time::timeout(std::time::Duration::from_secs(4), http_get_json(&inner, &path)).await else { return; };
+    if value["id"] != session_id || !value["parentId"].is_null() || value["agent"] != "build" { return; }
+    let Some(thread) = thread_summary_from_session(&value) else { return; };
+    inner.activity_evidence.publish_link(&inner.tx, generation, thread);
+}
+
 /// One bounded status snapshot per catalog request (not one per row).
 async fn fetch_session_statuses(inner: &AgentInner) -> Option<Value> {
     tokio::time::timeout(
@@ -849,10 +862,8 @@ pub(crate) fn cancel_inflight(inner: &Arc<AgentInner>, session_id: &str) {
     }
 }
 
-pub(crate) async fn handle_submit_prompt(
-    inner: Arc<AgentInner>,
-    session_id: String,
-    message_id: String,
+pub(super) fn prompt_body(
+    message_id: &str,
     text: String,
     author: Option<String>,
     attachments: Vec<neoism_protocol::agent::Attachment>,
@@ -861,8 +872,7 @@ pub(crate) async fn handle_submit_prompt(
     connection_id: Option<String>,
     thinking: Option<String>,
     delivery: neoism_protocol::agent::PromptDelivery,
-) {
-    let goal_arguments = super::goals::command_arguments(&text).map(str::to_string);
+) -> Value {
     let mut body = serde_json::Map::new();
     let mut parts = vec![json!({ "type": "text", "text": text })];
     for attachment in attachments {
@@ -880,7 +890,7 @@ pub(crate) async fn handle_submit_prompt(
         }));
     }
     body.insert("parts".to_string(), Value::Array(parts));
-    body.insert("messageId".to_string(), Value::String(message_id.clone()));
+    body.insert("messageId".to_string(), Value::String(message_id.to_owned()));
     if let Some(author) = author.filter(|author| !author.trim().is_empty()) {
         body.insert("author".to_string(), Value::String(author));
     }
@@ -910,6 +920,24 @@ pub(crate) async fn handle_submit_prompt(
             );
         }
     }
+    Value::Object(body)
+}
+
+pub(crate) async fn handle_submit_prompt(
+    inner: Arc<AgentInner>,
+    session_id: String,
+    message_id: String,
+    text: String,
+    author: Option<String>,
+    attachments: Vec<neoism_protocol::agent::Attachment>,
+    mode: Option<String>,
+    model: Option<String>,
+    connection_id: Option<String>,
+    thinking: Option<String>,
+    delivery: neoism_protocol::agent::PromptDelivery,
+) {
+    let goal_arguments = super::goals::command_arguments(&text).map(str::to_string);
+    let body = prompt_body(&message_id, text, author, attachments, mode, model, connection_id, thinking, delivery);
     if let Some(arguments) = goal_arguments {
         emit_command_result(
             &inner,
@@ -919,7 +947,7 @@ pub(crate) async fn handle_submit_prompt(
                 &inner,
                 &session_id,
                 &arguments,
-                Some(Value::Object(body)),
+                Some(body),
             )
             .await,
         );
@@ -928,7 +956,7 @@ pub(crate) async fn handle_submit_prompt(
     if let Err(err) = http_post_json(
         &inner,
         &format!("/v2/sessions/{session_id}/prompt"),
-        &Value::Object(body),
+        &body,
     )
     .await
     {

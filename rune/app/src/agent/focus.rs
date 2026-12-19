@@ -194,6 +194,9 @@ fn handoff(app: &App, messages: &[HistoryMessage], start: usize, end: usize) -> 
     // later run of the same session to an earlier handoff.
     for m in &messages[index + 1..] {
         if m.tool == "neo_task" && super::family::task_id(&m.detail, &m.text).as_ref() == Some(&target) {
+            // A queued steer belongs to the still-running Build. It is not a
+            // fresh run, nor is its saved queue status proof of live activity.
+            if m.detail.lines().chain(m.text.lines()).any(|s| s.trim() == "status: queued") { continue; }
             status = "Delegated";
             break;
         }
@@ -261,6 +264,7 @@ pub(super) fn activity(app: &App, tasks: &[Handoff], placement: crate::shells::c
         }
         let font = app.ty.sans(if below { 12.0 } else { 13.0 }, 600.0);
         let target = task.target.clone();
+        let watch = (!matches!(task.status, "Failed" | "Cancelled" | "Completed")).then(|| app.watch_neo_task(&target));
         let spinner = live.then(|| app.tools.handoff_spinner.clone());
         let mut line = if stack { rune::col().items_start() } else { row().center_y().gap(6.0*s) }.w_full()
             .child(status.child(text(label.to_owned()).font(font).color(ink).truncate().shrink()));
@@ -268,8 +272,9 @@ pub(super) fn activity(app: &App, tasks: &[Handoff], placement: crate::shells::c
         let key = if n == 0 { "neo-open-task".into() } else { format!("neo-open-task:{n}") };
         lines = lines.child(line.child(row().key(key).label("Open session").h(34.0*s).center_y().cursor(rune::Cursor::Pointer)
             .child(text("Open session ↗").font(font).color(link))
+            .on_layout_tx(|a: &mut App, _, tx| { a.poll_neo_tasks(tx); tx.live_only(); })
             .on_press(move |a: &mut App| {
-                let _mounted = &spinner;
+                let _mounted = (&spinner, &watch);
                 a.open_conversation(&target);
             })));
     }

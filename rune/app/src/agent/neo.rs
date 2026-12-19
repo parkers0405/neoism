@@ -10,6 +10,7 @@ pub(crate) struct State {
     id: Option<String>,
     pending: Option<oneshot::Receiver<Result<Value, String>>>,
     paired_pending: Option<PairedOpen>,
+    watches: std::cell::RefCell<std::collections::HashMap<String, (std::rc::Weak<()>, Option<Instant>)>>,
     workspace: String,
 }
 
@@ -157,7 +158,39 @@ impl App {
         true
     }
 
+    // Like the sidebar spinner, a watch lives only as long as its mounted link.
+    pub(super) fn watch_neo_task(&self, id: &str) -> std::rc::Rc<()> {
+        let mut watches = self.neo.watches.borrow_mut();
+        let (weak, _) = watches.entry(id.into()).or_default();
+        if let Some(watch) = weak.upgrade() { return watch; }
+        let watch = std::rc::Rc::new(());
+        *weak = std::rc::Rc::downgrade(&watch);
+        watch
+    }
+
+    pub(crate) fn refresh_neo_tasks(&mut self) {
+        for (_, due) in self.neo.watches.get_mut().values_mut() { *due = None; }
+    }
+
+    pub(super) fn poll_neo_tasks(&self, tx: &mut rune::Tx) {
+        if self.connection != Connection::Connected || !self.workspace_ready || !self.is_neo() { return; }
+        let now = Instant::now();
+        let mut budget = 3;
+        self.neo.watches.borrow_mut().retain(|id, (watch, due)| {
+            if watch.strong_count() == 0 { return false; }
+            if due.is_none_or(|at| at <= now) && budget > 0 {
+                budget -= 1;
+                self.send_agent(neoism_protocol::agent::AgentClientMessage::GetNeoTaskActivity { session_id: id.clone() });
+                let idle = self.thread_activity.get(id).is_some_and(|v| v == "idle");
+                *due = Some(now + Duration::from_secs(if idle { 30 } else { 5 }));
+            }
+            tx.wake_after(due.and_then(|at| at.checked_duration_since(now)).unwrap_or(Duration::from_millis(500)));
+            true
+        });
+    }
+
     pub(crate) fn poll_neo(&mut self, tx: &mut rune::Tx) -> bool {
+        self.poll_neo_tasks(tx);
         if self.neo.paired_pending.is_some() {
             let changed = self.advance_paired_neo();
             if let Some(open) = &self.neo.paired_pending { tx.wake_after(open.deadline.saturating_duration_since(Instant::now())); }

@@ -53,6 +53,8 @@ pub mod pixel_compare;
 mod fallback;
 mod glyph_cache;
 mod glyph_emit;
+#[cfg(target_vendor = "apple")]
+mod apple_emoji;
 mod hash;
 mod hidden_axes;
 pub(crate) mod icon;
@@ -135,6 +137,7 @@ fn rasterize_color(scaler: &mut swash::scale::Scaler<'_>, glyph: u16) -> Option<
     if image.content != Content::Color || w == 0 || h == 0 || image.data.len() != (w * h * 4) as usize {
         return None;
     }
+    if !image.data.chunks_exact(4).any(|pixel| pixel[3] != 0) { return None; }
     let pixels = crate::pixels::Pixels::new();
     pixels.set(w, h, image.data);
     Some((pixels, image.placement))

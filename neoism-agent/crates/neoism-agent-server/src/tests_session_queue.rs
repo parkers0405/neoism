@@ -1,5 +1,98 @@
 use super::*;
 
+#[tokio::test]
+async fn mobile_prompt_commits_once_across_concurrent_queue_claim_and_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::open_database(dir.path().join("agent.db")).await.unwrap();
+    let app = app(state.clone());
+    let session: SessionInfo = response_json(app.clone().oneshot(request(
+        Method::POST, "/v2/sessions", Some(json!({})),
+    )).await.unwrap()).await;
+    let sid = session.id.as_str();
+    let url = format!("/v2/sessions/{sid}/mobile-prompt");
+    let send = |body| app.clone().oneshot(request(Method::POST, &url, Some(body)));
+    for body in [json!({"prompt":"hi"}), json!({"messageId":" ","prompt":"hi"})] {
+        assert_eq!(send(body).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+    // Own the worker so we can drive handoff and cancellation deterministically.
+    let coordinator = &state.inner.session_coordinator;
+    assert!(coordinator.wake(sid).await);
+    let id = Id::ascending(IdKind::Message).to_string();
+    let body = json!({"messageId": id, "delivery":"queue", "parts":[{"type":"text","text":"hi"}]});
+    let ack = json!({"acceptedMessageId":id});
+    let mut events = state.subscribe();
+    let (started, observed) = tokio::sync::oneshot::channel();
+    coordinator.prompt_admission_started.lock().await.insert(sid.into(), started);
+    let writer = state.inner.store.lock_writer_for_test().await;
+    let first = tokio::spawn(send(body.clone()));
+    tokio::time::timeout(Duration::from_secs(5), observed).await.unwrap().unwrap();
+    assert!(!first.is_finished(), "cannot acknowledge before commit");
+    let second = tokio::spawn(send(body.clone()));
+    drop(writer);
+    for response in [first.await.unwrap(), second.await.unwrap(), send(body.clone()).await] {
+        assert_eq!(response_json::<Value>(response.unwrap()).await, ack);
+    }
+    assert_eq!(state.inner.store.queued_prompt_count(sid).await.unwrap(), 1);
+    let mut changed = body.clone();
+    changed["delivery"] = json!("steer");
+    assert_eq!(send(changed).await.unwrap().status(), StatusCode::CONFLICT);
+    let (token, _, _, _) = state.inner.store.peek_prompt_admission(sid, false).await.unwrap().unwrap();
+    let run = crate::session_run::start_session_run_for_prompt(&state, &session.id, Some(id.clone())).await.unwrap();
+    state.inner.store.handoff_prompt_admission(&token, sid, &run.id).await.unwrap();
+    assert_eq!(response_json::<Value>(send(body).await.unwrap()).await, ack);
+    assert_eq!(state.inner.store.queued_prompt_count(sid).await.unwrap(), 0);
+    let mut admissions = 0;
+    while let Ok(event) = events.try_recv() {
+        if event.kind == event_type::SESSION_PROMPT_ADMITTED { admissions += 1; }
+    }
+    assert_eq!(admissions, 1);
+
+    let cancelled = json!({"messageId":"msg_Case-Sensitive", "prompt":"later", "delivery":"queue"});
+    let accepted = json!({"acceptedMessageId":"msg_Case-Sensitive"});
+    assert_eq!(response_json::<Value>(send(cancelled.clone()).await.unwrap()).await, accepted);
+    let cleared: Value = response_json(app.clone().oneshot(request(
+        Method::DELETE, &format!("/v2/sessions/{sid}/queue"), None,
+    )).await.unwrap()).await;
+    assert_eq!(cleared["removed"], 1);
+    assert_eq!(response_json::<Value>(send(cancelled).await.unwrap()).await, accepted);
+    assert_eq!(state.inner.store.queued_prompt_count(sid).await.unwrap(), 0);
+    crate::session_run::finish_session_run(&state, sid, &run.id).await;
+    state.inner.store.close().await;
+}
+
+#[tokio::test]
+async fn mobile_prompt_processed_replay_survives_database_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.db");
+    let state = AppState::open_database(path.clone()).await.unwrap();
+    let router = app(state.clone());
+    let session: SessionInfo = response_json(router.clone().oneshot(request(
+        Method::POST, "/v2/sessions", Some(json!({})),
+    )).await.unwrap()).await;
+    let sid = session.id.as_str();
+    let url = format!("/v2/sessions/{sid}/mobile-prompt");
+    let id = Id::ascending(IdKind::Message);
+    let mut body = json!({"messageId":id,"prompt":"note","noReply":true});
+    let ack = json!({"acceptedMessageId":id});
+    let response = router.oneshot(request(Method::POST, &url, Some(body.clone()))).await.unwrap();
+    assert_eq!(response_json::<Value>(response).await, ack);
+    tokio::time::timeout(Duration::from_secs(5), state.inner.session_coordinator.wait_until_settled(sid)).await.unwrap();
+    assert_eq!(state.inner.store.list_messages(sid).await.unwrap().len(), 1);
+    state.inner.store.close().await;
+    drop(state);
+
+    let restored = AppState::open_database(path).await.unwrap();
+    assert!(restored.inner.session_coordinator.wake(sid).await);
+    let router = app(restored.clone());
+    let response = router.clone().oneshot(request(Method::POST, &url, Some(body.clone()))).await.unwrap();
+    assert_eq!(response_json::<Value>(response).await, ack);
+    body["prompt"] = json!("different");
+    let conflict = router.oneshot(request(Method::POST, &url, Some(body))).await.unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(restored.inner.store.queued_prompt_count(sid).await.unwrap(), 0);
+    restored.inner.store.close().await;
+}
+
 /// Hold initialization, not the provider: POST must finish while no run can be
 /// claimed, on both a fresh session and a session whose prior turn settled.
 #[tokio::test]

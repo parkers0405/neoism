@@ -12,8 +12,7 @@ pub(super) enum Route {
     /// Mathematical Alphanumeric Symbols: one math font for a whole formula, so bold, italic
     /// and script letters don't mix designs when an earlier fallback covers a few of them.
     Math,
-    /// A grapheme asking for emoji presentation with `U+FE0F` (`❤️`, `☀️`, `✔️`): the colour
-    /// emoji font first, so a text font with a plain `❤` doesn't take it.
+    /// Default or explicitly requested emoji presentation, ahead of text symbol faces.
     Emoji,
 }
 
@@ -104,9 +103,13 @@ pub(super) fn routes(text: &str) -> Vec<(Range<usize>, Route)> {
         Some((last, r)) if *r == route && last.end == range.start => last.end = range.end,
         _ => out.push((range, route)),
     };
-    // Whole graphemes, so a ZWJ sequence with an `FE0F` inside keeps one font.
+    use icu_properties::{CodePointSetData, props::{EmojiPresentation, ExtendedPictographic}};
+    let emoji = CodePointSetData::new::<EmojiPresentation>();
+    let pictograph = CodePointSetData::new::<ExtendedPictographic>();
     for (i, g) in text.grapheme_indices(true) {
-        if g.contains('\u{FE0F}') {
+        if !g.is_ascii() && !g.contains('\u{FE0E}') && (g.contains('\u{FE0F}')
+            || g.chars().any(|c| emoji.contains(c))
+            || (g.contains('\u{200D}') && g.chars().any(|c| pictograph.contains(c)))) {
             push(i..i + g.len(), Route::Emoji);
             continue;
         }
@@ -118,4 +121,3 @@ pub(super) fn routes(text: &str) -> Vec<(Range<usize>, Route)> {
     }
     out
 }
-

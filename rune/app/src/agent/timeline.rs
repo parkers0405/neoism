@@ -86,8 +86,9 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     let activity = (app.activity.is_some() && app.activity_state(session_id).is_some())
         || session.is_some_and(|s| s.activity_reveal.is_some());
     // Only replace the inline row once we have enough layout information to draw the overlay.
+    let neo_pin = activity && app.chat_first && app.is_neo() && app.activity_pinned;
     let activity_pin = composer_top(app, tab_id).zip(app.rects.get(&format!("agent-area:{tab_id}")))
-        .filter(|_| app.activity_pinned)
+        .filter(|_| app.activity_pinned && !neo_pin)
         .map(|(card_top, area)| (card_top - area[1] - app.activity_row_height() - 6.0).max(0.0));
     // A sub-agent's conversation is read, not written to: no input bar under it.
     let child = app.families.is_child(session_id);
@@ -120,7 +121,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         .growth(growth)
         .virtual_rows(items.len(), 120.0,
             move |a: &App, i| row_key(a, &key_id, key_items[i]).into(),
-            move |a: &App, i| build_row(a, &build_id, build_items[i], tab_id, activity_pin.is_some()))
+            move |a: &App, i| build_row(a, &build_id, build_items[i], tab_id, neo_pin || activity_pin.is_some()))
         // The keys only change with the row list: a commit that leaves it alone (a reply's
         // text growing, the caret moving) doesn't ask every row for its key again.
         .virtual_rows_version(rows_key)
@@ -234,12 +235,18 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         // Those may be absent after a workspace switch with unchanged geometry. Keep the
         // control outside the card's blur/clip and above its right edge at every width.
         let column = col().w_full().max_w(composer_max).child(composer(app, composer_max))
+            // Pin to this layout's composer, not a previous frame's window Y
+            // during keyboard animation, safe-area changes or draft collapse.
+            .child_if(neo_pin, || col().key("activity-pinned").instant_changes().transition(rune::Transition::none())
+                .pin(Some(0.0), Some(-app.activity_row_height() - 6.0), Some(0.0), None)
+                .children(app.activity.as_ref().map(|a| a.view(app))))
             .child_if(session.is_some_and(|s| s.away), || el().key("chat-jump-anchor")
                 .pin(Some(0.0), Some(0.0), Some(0.0), None).h(0.0)
                 .child(jump_button().pin(None, None, Some(0.0), Some(10.0 * app.ty.scale()))));
         let bar = col().key("agent-composer-overlay").w_full().px(composer_pad)
             .pb(if cfg!(target_os = "ios") { 0.0 } else { 10.0 }).items_center()
             .child(column);
+        let bar = if neo_pin { bar.instant_changes() } else { bar };
         return pane.child(bar.pin(Some(0.0), None, Some(0.0), Some(0.0)));
     }
     pane.child(col().w_full().px((pad - 16.0).max(12.0)).pb(6.0)
@@ -419,9 +426,13 @@ fn tracked(row: El, session_id: &str, key: &str, tab_id: u64) -> El {
 /// A question's bubble, cached like a tool row: its text, sender, type and column width are
 /// all it is built from (its orb flows on live colours).
 fn user_row(app: &App, session_id: &str, session: &super::Session, message: &HistoryMessage, tab_id: u64) -> El {
+    let delivery = app.mobile_outbox.failure(session_id, &message.id);
     let build = || {
         let (sid, mid) = (session_id.to_owned(), message.id.clone());
-        message_row(app, message, false)
+        let bubble = if let Some(failure) = delivery {
+            super::user::failed(app, message, timeline_width(app), &sid, failure).pt(26.0).arrives_whole()
+        } else { message_row(app, message, false) };
+        bubble
             // Questions report where their row sits in the transcript while it is mounted; the
             // rail reveals a row never mounted by its key instead. Bookkeeping only: it
             // follows every frame of a scroll without committing.
@@ -448,7 +459,7 @@ fn user_row(app: &App, session_id: &str, session: &super::Session, message: &His
     // A picture's thumbnail arrives after its row: those rows build every time.
     if !message.attachments.is_empty() { return build(); }
     let revision = session.message_versions.get(&message.id).copied().unwrap_or(0);
-    let version = (revision, app.chat_orb_identity(message.author.as_deref()), app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits());
+    let version = (revision, delivery, app.chat_orb_identity(message.author.as_deref()), app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits());
     // Keyed as the row is, so the question rail still finds it by `msg:<id>`.
     rune::memo(format!("msg:{}", message.id), version, build)
 }

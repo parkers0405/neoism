@@ -163,7 +163,13 @@ impl TextSystem {
                     .hint(false)
                     .normalized_coords(coords.iter().copied())
                     .build();
-                if let Some((pixels, at)) = rasterize_color(&mut scaler, glyph as u16) {
+                let color = rasterize_color(&mut scaler, glyph as u16);
+                #[cfg(target_vendor = "apple")]
+                let color = color.or_else(|| {
+                    if !scaler.has_color_bitmaps() { return None; }
+                    apple_emoji::rasterize(font_ref, glyph as u16, font_size)
+                });
+                if let Some((pixels, at)) = color {
                     self.color_bytes = self.color_bytes.saturating_add((at.width as usize) * (at.height as usize) * 4);
                     self.color_pixels.push(pixels);
                     let index = self.color_pixels.len() as u32;

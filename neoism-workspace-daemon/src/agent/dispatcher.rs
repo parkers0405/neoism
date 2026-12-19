@@ -591,6 +591,9 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
         }
 
         // Workspace peers must never resolve the host's root assistant.
+        AgentClientMessage::GetNeoTaskActivity { session_id } => {
+            tokio::spawn(handle_neo_task_activity(inner, session_id));
+        }
         AgentClientMessage::OpenNeo { request_id } => {
             let _ = inner.tx.send(AgentServerMessage::NeoOpened { request_id, session_id: None });
         }

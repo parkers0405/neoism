@@ -12,6 +12,7 @@ use crate::el::{
 pub(crate) enum TouchPolicy {
     #[default]
     Drag,
+    HorizontalDrag,
     Scroll,
     HoldDrag,
 }

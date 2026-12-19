@@ -59,25 +59,6 @@ impl App {
         self.mobile_pairing.saved[self.paired_device_index()?].profile.as_ref()
     }
 
-    pub(crate) fn device_neo_look(&self) -> Option<crate::ui::neo::Look> {
-        self.mobile_pairing.saved[self.paired_device_index()?].neo_look
-    }
-
-    pub(super) fn save_device_neo_look(&mut self, look: Option<crate::ui::neo::Look>) {
-        if let Err(error) = self.save_device_neo_look_at(look, &devices_path()) {
-            self.modal = Some(crate::ui::modal::Modal::notice("Could not save appearance", &error.to_string()));
-        }
-    }
-
-    fn save_device_neo_look_at(&mut self, look: Option<crate::ui::neo::Look>, path: &std::path::Path) -> std::io::Result<()> {
-        let index = self.paired_device_index().ok_or(std::io::ErrorKind::NotConnected)?;
-        let mut updated = self.mobile_pairing.saved.clone();
-        updated[index].neo_look = look;
-        save_devices_at(&updated, path)?;
-        self.mobile_pairing.saved = updated;
-        self.neo_lights.apply_device_look(look);
-        Ok(())
-    }
 }
 
 impl Device {
@@ -175,6 +156,9 @@ fn select_device(app: &mut App, device: Device) {
             link });
     }
     if history_open { app.sidebar = Some(Sidebar::Conversations); }
+    if app.paired_chat_device() {
+        app.mobile_outbox.bind(&device.endpoint, &device.token, &crate::config::dir());
+    }
     remember_device(app, device);
 }
 
@@ -198,6 +182,9 @@ fn forget_at(app: &mut App, path: &std::path::Path) {
     if let Err(error) = save_devices_at(&remaining, path) {
         app.modal = Some(crate::ui::modal::Modal::notice("Could not forget system", &error.to_string()));
         return;
+    }
+    for old in app.mobile_pairing.saved.iter().filter(|d| d.endpoint == endpoint) {
+        crate::agent::delivery::forget(&old.endpoint, &old.token, path.parent().unwrap());
     }
     app.mobile_pairing.saved = remaining;
     let id = format!("mobile:{endpoint}");

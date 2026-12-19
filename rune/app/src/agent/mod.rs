@@ -21,6 +21,7 @@ mod projects;
 mod project_add;
 pub(crate) mod prose;
 mod resync;
+pub(crate) mod delivery;
 mod catalog;
 pub(crate) mod neo;
 pub(crate) mod sidebar;
@@ -186,6 +187,10 @@ pub struct Session {
     pub pending_prompts: std::collections::HashMap<String, HistoryMessage>,
     /// An idle send's bubble must reach the viewport before its activity line is revealed.
     pub activity_reveal: Option<(String, Option<std::time::Instant>)>,
+    // A dispatched Neo prompt can precede the host's running event. Never set
+    // streaming from a local echo: that would change queue and cancel semantics.
+    neo_waiting: Option<(String, std::time::Instant)>,
+    neo_stopped: bool,
     pub older_cursor: Option<String>,
     pub loaded: bool,
     /// What is loaded may be behind the conversation (the window was away from it): its
@@ -220,6 +225,13 @@ pub struct Session {
 }
 
 impl Session {
+    fn neo_dispatched(&mut self, message_id: &str, now: std::time::Instant) {
+        if !self.streaming && !self.neo_stopped && self.queued_prompts == 0
+            && self.messages.last().is_some_and(|m| m.id == message_id) {
+            self.neo_waiting = Some((message_id.to_owned(), now));
+        }
+    }
+
     fn inherits_neo_effort(&self) -> bool {
         !self.neo_effort_chosen && self.selection.as_ref().is_none_or(|s| s.thinking.is_empty())
     }
@@ -550,11 +562,13 @@ impl App {
         self.agent_connected();
         if std::mem::take(&mut self.agent_resync_due) { self.agent_resync(true); }
         for message in std::mem::take(&mut self.composer.outbox) {
+            self.neo_dispatched(&message);
             self.send_agent(message);
         }
     }
 
     pub(crate) fn agent_connected(&mut self) {
+        self.refresh_neo_tasks();
         self.refresh_threads();
         if let Some(daemon) = &self.daemon {
             daemon.send(Family::Agent, json!({"GetConfigDefaults": {"directory": self.cwd}}));
@@ -612,6 +626,7 @@ impl App {
         self.sessions.entry(session_id.into()).or_default();
         if running { self.set_streaming(session_id, true); }
         let session = self.sessions.entry(session_id.into()).or_default();
+        self.mobile_outbox.overlay(session_id, session);
         if session.loaded {
             // Loaded before the window was away and not caught up since: now it is wanted.
             if session.resync && !self.prefetching.contains(session_id) { self.refresh_transcript(session_id); }
@@ -834,7 +849,9 @@ impl App {
         if !streaming {
             session.activity_reveal = None;
             session.set_retry_warning(None);
+            if session.streaming { session.neo_stopped = false; }
         }
+        if streaming || session.streaming { session.neo_waiting = None; }
         if session.streaming == streaming { return; }
         session.streaming = streaming;
         // A turn's rows differ while it runs (`focus.rs`): the list is computed again.
@@ -858,11 +875,20 @@ impl App {
         matches!(self.connection, crate::app::Connection::Reconnecting { .. }) || self.agent_resync_due
     }
 
+    fn neo_dispatched(&mut self, message: &AgentClientMessage) {
+        if let AgentClientMessage::SubmitPrompt { session_id, message_id, mode, .. } = message
+            && mode.as_deref() == Some("neo") && self.connection == crate::app::Connection::Connected
+            && let Some(s) = self.sessions.get_mut(session_id) {
+            s.neo_dispatched(message_id, std::time::Instant::now());
+        }
+    }
+
     fn send_or_queue_prompt(&mut self, message: AgentClientMessage) {
         // Only hold new submissions. Replaying a write that might have reached the host risks a second turn.
         if self.recovering_chat() {
             self.composer.outbox.push(message);
         } else {
+            self.neo_dispatched(&message);
             self.send_agent(message);
         }
     }
@@ -887,7 +913,9 @@ impl App {
         let (attachments, echo) = self.take_attachments(session_id);
         let author = self.local_name.clone();
         let turn_at_top = self.turn_at_top;
+        let paired = self.paired_chat_device() && self.server.link.current.as_ref().is_some_and(|s| s.auth_token.is_some());
         let message_id = format!("msg_rune_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        let message_id = if paired { format!("{message_id}_{}", uuid::Uuid::new_v4().simple()) } else { message_id };
         let session = self.sessions.entry(session_id.into()).or_default();
         session.clear_history_redo();
         let echo = HistoryMessage {
@@ -914,10 +942,14 @@ impl App {
         };
         // Idle sends keep their immediate bubble. Busy prompts wait for consumption.
         let idle = !session.streaming && session.queued_prompts == 0;
-        if idle {
+        if idle || paired {
             session.messages.push(echo.clone());
-            session.activity_reveal = Some((message_id.clone(), None));
-            if turn_at_top { session.open_turn(&message_id); }
+            if idle && mode.as_deref() == Some("neo") {
+                session.neo_stopped = false;
+                session.neo_waiting = None;
+            } else if idle { session.activity_reveal = Some((message_id.clone(), None)); }
+            if idle && turn_at_top { session.open_turn(&message_id); }
+            if paired { session.invalidate_message_positions(); session.structure += 1; }
         }
         // A local send resumes following, even for a steer with no immediate bubble.
         // The optional turn-at-top mode already owns the scroll for a new turn.
@@ -927,8 +959,7 @@ impl App {
             session.kept_scroll = None;
             session.restoring = 1;
         }
-        session.pending_prompts.insert(message_id.clone(), echo);
-        self.send_or_queue_prompt(AgentClientMessage::SubmitPrompt {
+        let prompt = AgentClientMessage::SubmitPrompt {
             session_id: session_id.into(),
             message_id,
             text,
@@ -940,7 +971,13 @@ impl App {
             thinking: Some(self.composer.selection.thinking.clone()).filter(|t| !t.is_empty()),
             // The host queues steers until it can consume them at a safe boundary.
             delivery: PromptDelivery::Steer,
-        });
+        };
+        if paired {
+            self.mobile_outbox.enqueue(prompt);
+        } else {
+            session.pending_prompts.insert(echo.id.clone(), echo);
+            self.send_or_queue_prompt(prompt);
+        }
     }
 
     pub fn load_fixture(&mut self, session_id: &str, title: &str, json: &str) {
@@ -960,6 +997,10 @@ impl App {
     }
 
     pub fn stop(&mut self, session_id: &str) {
+        if self.is_neo_session(session_id) && let Some(s) = self.sessions.get_mut(session_id) {
+            s.neo_waiting = None;
+            s.neo_stopped = true;
+        }
         self.stream_pace.forget_neo(session_id);
         self.send_agent(AgentClientMessage::CancelInflight { session_id: session_id.into() });
     }
@@ -967,10 +1008,34 @@ impl App {
     /// Conservatively request views, except for events explicitly ignored by this dispatch.
     /// Content deltas are paced separately by the inbox drain.
     pub(crate) fn apply_agent(&mut self, mut message: AgentServerMessage) -> bool {
+        match &message {
+            AgentServerMessage::Error { .. } => {
+                if let Some(id) = self.active_session() && let Some(s) = self.sessions.get_mut(&id) {
+                    s.neo_waiting = None;
+                }
+            }
+            AgentServerMessage::MobilePromptReady => {
+                if !self.paired_chat_device() { return false; }
+                self.mobile_outbox.ready = true;
+                return true;
+            }
+            AgentServerMessage::MobilePromptReceipt { session_id, message_id, accepted, retryable, error } => {
+                let changed = self.mobile_outbox.receipt(session_id, message_id, *accepted, *retryable, error.as_deref());
+                if changed && !accepted && !retryable && let Some(s) = self.sessions.get_mut(session_id) {
+                    s.neo_waiting.take_if(|(id, _)| id == message_id);
+                }
+                return changed;
+            }
+            AgentServerMessage::HistoryChunk { session_id, messages, .. } => self.mobile_outbox.reconcile(session_id, messages),
+            AgentServerMessage::MessageUpdated { session_id, message, .. } => self.mobile_outbox.reconcile(session_id, std::slice::from_ref(message)),
+            _ => {}
+        }
+        if let AgentServerMessage::NeoProfile { session, avatar, request_id, error } = message {
+            return self.receive_neo_profile(session, avatar, request_id, error);
+        }
         if let AgentServerMessage::NeoAppearance(avatar) = message {
-            if !self.paired_chat_device() { return false; }
+            if !self.paired_chat_device() || self.neo_profile.ready() { return false; }
             self.neo_lights.set_paired(Some(avatar));
-            self.neo_lights.apply_device_look(self.device_neo_look());
             return true;
         }
         if let AgentServerMessage::NeoOpened { request_id, session_id } = message {
@@ -1225,6 +1290,7 @@ impl App {
                 }
                 // A refresh that waited for this older page (the two answers look alike).
                 if !older { session.refresh_from = None; }
+                self.mobile_outbox.overlay(&id, session);
                 if older && session.resync { self.refresh_transcript(&id); }
                 // The next sub-agent chat waiting to be fetched ahead.
                 self.preload_family_history();
@@ -1233,6 +1299,7 @@ impl App {
                 self.agent_history_edited(&session_id, error, messages, next_cursor);
             }
             AgentServerMessage::MessageUpdated { session_id, mut message, parent_message_id } => {
+                if message.tool == "neo_task" && self.is_neo_session(&session_id) { self.refresh_neo_tasks(); }
                 let live = self.session_live(&session_id);
                 let session = self.sessions.entry(session_id.clone()).or_default();
                 let part = message.id.clone();
@@ -1320,6 +1387,9 @@ impl App {
                 }
             }
             AgentServerMessage::StreamingState { session_id, state, label } => {
+                if matches!(state, StreamingState::Idle) && let Some(s) = self.sessions.get_mut(&session_id) {
+                    s.neo_waiting = None;
+                }
                 // Tool/reasoning parts can emit a derived streaming verb after the turn
                 // ended. They describe its timeline, not whether the catalog is at work.
                 let streaming = !matches!(state, StreamingState::Idle)
@@ -1332,6 +1402,9 @@ impl App {
             }
             // The daemon reports a conversation's turn as catalog activity (`running` / `idle`).
             AgentServerMessage::CatalogActivity { session_id, activity, neo_completed } => {
+                if activity != "running" && let Some(s) = self.sessions.get_mut(&session_id) {
+                    s.neo_waiting = None;
+                }
                 if self.sessions.contains_key(&session_id) { self.set_streaming(&session_id, activity == "running"); }
                 // Every conversation's, loaded or not: the sidebar shows which are at work.
                 self.note_activity(&session_id, &activity, neo_completed);
@@ -1347,6 +1420,7 @@ impl App {
                 }
             }
             AgentServerMessage::SessionIdle { session_id, .. } => {
+                if let Some(s) = self.sessions.get_mut(&session_id) { s.neo_waiting = None; s.neo_stopped = false; }
                 if let Some(session) = self.sessions.get_mut(&session_id) { session.compacting = false; }
                 self.set_streaming(&session_id, false);
                 // The session stream and whole-family catalog are independent. Recover a
@@ -1356,6 +1430,7 @@ impl App {
             // The agent service (re)started its catalog: on a cold start it comes up after the
             // daemon, and whatever was asked before it did went unanswered. Ask again.
             AgentServerMessage::CatalogReset { .. } => {
+                self.refresh_neo_tasks();
                 // What the old catalog said was running is only still running if the new one
                 // says so again.
                 self.thread_activity.clear();
@@ -1378,6 +1453,12 @@ impl App {
             AgentServerMessage::ProviderState { session_id, context_limit, .. } => {
                 if let Some(limit) = context_limit.filter(|l| *l > 0) { self.sessions.entry(session_id).or_default().context_limit = Some(limit); }
             }
+            AgentServerMessage::SessionEvent { session_id, kind, .. } if kind == "session.error" && self.is_neo_session(&session_id) => {
+                if let Some(s) = self.sessions.get_mut(&session_id) {
+                    s.neo_waiting = None;
+                    s.neo_stopped = s.streaming;
+                }
+            }
             AgentServerMessage::SessionEvent { session_id, kind, properties } if kind == "prompt.rejected" => {
                 let Some(id) = properties["messageId"].as_str() else { return false };
                 let Some(session) = self.sessions.get_mut(&session_id) else { return false };
@@ -1389,6 +1470,7 @@ impl App {
                     session.rebase_live();
                 }
                 session.activity_reveal = session.activity_reveal.take().filter(|(message, _)| message != id);
+                session.neo_waiting.take_if(|(message, _)| message == id);
                 let reason = properties["message"].as_str().unwrap_or("The agent server rejected the prompt.");
                 self.modal = Some(crate::ui::modal::Modal::notice("Message not sent", reason));
             }

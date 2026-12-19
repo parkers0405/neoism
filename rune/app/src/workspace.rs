@@ -391,6 +391,8 @@ pub struct State {
     workspace_ready: bool,
     agent_resync_due: bool,
     paired_avatar: Option<neoism_protocol::agent::NeoAvatar>,
+    neo_profile: crate::ui::neo::Profile,
+    mobile_outbox: crate::agent::delivery::Outbox,
     workspace_closing: Option<u64>,
     activity: Option<crate::agent::Activity>,
     pending_cd: Option<DirectoryChange>,
@@ -456,6 +458,8 @@ impl State {
             workspace_ready: app.workspace_ready,
             agent_resync_due: app.agent_resync_due,
             paired_avatar: app.neo_lights.set_paired(None),
+            neo_profile: app.neo_profile,
+            mobile_outbox: app.mobile_outbox,
             workspace_closing: app.workspace_closing,
             activity: app.activity,
             pending_cd: app.pending_cd,
@@ -556,7 +560,8 @@ impl State {
         std::mem::swap(&mut self.databases, &mut app.databases);
         std::mem::swap(&mut self.splash, &mut app.splash);
         std::mem::swap(&mut self.link, &mut app.server.link);
-        if app.neo_lights.follows_host() { app.neo_lights.apply_device_look(app.device_neo_look()); }
+        std::mem::swap(&mut self.neo_profile, &mut app.neo_profile);
+        std::mem::swap(&mut self.mobile_outbox, &mut app.mobile_outbox);
         std::mem::swap(&mut self.collab, &mut app.collab);
     }
 }
@@ -620,6 +625,8 @@ impl App {
         }
         // This user's cursor leaves the workspace they are switching away from.
         self.cancel_paired_neo();
+        self.neo_lights.open = false;
+        self.neo_lights.rename = None;
         self.presence_leave();
         self.editor_hidden();
         self.conversations_hidden();

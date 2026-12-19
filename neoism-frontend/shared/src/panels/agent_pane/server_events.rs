@@ -868,7 +868,8 @@ pub fn apply_agent_event_to_pane_with_history_kind(
         // The current-goal panel is owned by the Rune client.
         AgentServerMessage::GoalSnapshot { .. } => {}
         AgentServerMessage::SubagentModels { .. } | AgentServerMessage::SubagentDefault { .. } => {}
-        AgentServerMessage::NeoAppearance(_) | AgentServerMessage::NeoOpened { .. } | AgentServerMessage::Pong => {
+        AgentServerMessage::MobilePromptReady | AgentServerMessage::MobilePromptReceipt { .. }
+        | AgentServerMessage::NeoProfile { .. } | AgentServerMessage::NeoAppearance(_) | AgentServerMessage::NeoOpened { .. } | AgentServerMessage::Pong => {
             // Connection-health probe — no UI mutation needed.
         }
     }
@@ -1498,6 +1499,8 @@ pub fn agent_event_session_id(
         | AgentServerMessage::ConnectFinished { .. }
         | AgentServerMessage::ConnectFailed { .. }
         | AgentServerMessage::NeoAppearance(_)
+        | AgentServerMessage::NeoProfile { .. }
+        | AgentServerMessage::MobilePromptReady | AgentServerMessage::MobilePromptReceipt { .. }
         | AgentServerMessage::NeoOpened { .. }
         | AgentServerMessage::Pong => None,
     }

@@ -230,6 +230,25 @@ pub fn run() {
             }),
             ("history", |app| { fixture(app); open_history(app); }),
             ("neo-wrap", neo_wrap),
+            ("chat-emoji", |app| {
+                fixture(app);
+                app.ty.size = DEFAULT_FONT_SIZE;
+                app.chat_chrome = Default::default();
+                app.chat_chrome.chat_width_percent = Some(90);
+                app.reload_wallpaper_from(Some(serde_json::json!({})));
+                app.load_fixture("emoji", "Daily highlights", r#"[
+                    {"id":"question","kind":"User","role":"User","text":"What needs attention today? 👀"},
+                    {"id":"digest","kind":"Assistant","role":"Assistant","text":"🔴 **Security alert** — Review a new sign-in.\n\n🟠 **Model retirement** — Check the migration plan.\n\n🟡 **Storage usage** — Review the latest report.\n\n👩🏽‍💻 **Team update** — Design review at noon.\n\nWeather ☀️ · Favorites ❤️ · Ready ✅"}
+                ]"#);
+                let session = app.sessions.get_mut("emoji").unwrap();
+                if std::env::var_os("NEOISM_PREVIEW_REGULAR").is_none() {
+                    session.selection.get_or_insert_with(Default::default).agent = "neo".into();
+                }
+                session.streaming = std::env::var_os("NEOISM_PREVIEW_STREAMING").is_some();
+                if let Ok(theme) = std::env::var("NEOISM_PREVIEW_NEO_THEME") { app.pal = crate::ui::theme::palette(&theme); }
+                app.restore_composer_selection();
+                app.tabs[app.active].draft.focused = false;
+            }),
             ("neo", |app| {
                 app.ty.size = DEFAULT_FONT_SIZE;
                 app.chat_chrome = Default::default();
@@ -254,6 +273,17 @@ pub fn run() {
                 }
                 app.restore_composer_selection();
                 app.threads.retain(|t| t.session_id != "preview-neo");
+                if std::env::var_os("NEOISM_PREVIEW_LINKED_BUILD").is_some() {
+                    let id = "ses_d7042a2a6ffeXYRhHQpZx9QfOX";
+                    let rows = &mut app.sessions.get_mut("preview-neo").unwrap().messages;
+                    rows[7].title = "NeoTask".into();
+                    rows[7].text = "Update release notes".into();
+                    rows[7].detail = format!("task_id: {id}\nstatus: queued\nqueue: 1");
+                    rows[7].status = "completed".into();
+                    rows[8].text = "I queued that change in the Build session.".into();
+                    app.chat_chrome.neo_placement = super::NeoPlacement::Footer;
+                    app.apply_agent(neoism_protocol::agent::AgentServerMessage::CatalogActivity { session_id: id.into(), activity: "running".into(), neo_completed: false });
+                }
                 if let Ok(theme) = std::env::var("NEOISM_PREVIEW_NEO_THEME") {
                     app.pal = crate::ui::theme::palette(&theme);
                     let session = app.sessions.get_mut("preview-neo").unwrap();
@@ -273,6 +303,11 @@ pub fn run() {
                 }
                 app.tabs[app.active].draft.focused = false;
                 if std::env::var_os("NEOISM_PREVIEW_SIDEBAR").is_some() { open_history(app); }
+                if std::env::var_os("NEOISM_PREVIEW_OUTBOX").is_some() {
+                    app.server.link.current = Some(crate::servers::Selection { endpoint: "wss://preview.invalid/mobile-device/session".into(), auth_token: Some("fixture".into()), ..Default::default() });
+                    app.submit_prompt("preview-neo", "Please send the summary.".into());
+                    app.preview_delivery(&std::env::var("NEOISM_PREVIEW_OUTBOX").unwrap_or_default());
+                }
             }),
             ("chrome-glass-light", |app| { fixture(app); open_history(app); app.pal = crate::ui::theme::palette("neoism_light"); app.chat_chrome.header = super::preferences::HeaderStyle::Theme; }),
             ("chrome-glass-dark", |app| { fixture(app); open_history(app); app.pal = crate::ui::theme::palette("neoism_dark"); app.chat_chrome.header = super::preferences::HeaderStyle::Theme; }),

@@ -116,9 +116,18 @@ pub(crate) async fn http_post_json(
     path: &str,
     body: &Value,
 ) -> Result<Value, String> {
+    let resp = post_json_response(inner, path, body).await?;
+    decode_post_response(path, resp).await
+}
+
+pub(super) async fn post_json_response(
+    inner: &AgentInner,
+    path: &str,
+    body: &Value,
+) -> Result<reqwest::Response, String> {
     wait_for_local_agent_server(inner).await?;
     let url = format!("{}{}", inner.agent_server, path);
-    let resp = inner
+    inner
         .authorize_agent_path(path,
             inner
                 .agent_http
@@ -128,7 +137,10 @@ pub(crate) async fn http_post_json(
         )
         .send()
         .await
-        .map_err(|err| format!("agent-server POST {path}: {err}"))?;
+        .map_err(|err| format!("agent-server POST {path}: {err}"))
+}
+
+async fn decode_post_response(path: &str, resp: reqwest::Response) -> Result<Value, String> {
     if !resp.status().is_success() {
         let status = resp.status();
         let detail = resp.text().await.unwrap_or_default();

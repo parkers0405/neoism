@@ -682,6 +682,20 @@ fn photo_strip(app: &App, message_id: &str, attachments: &[HistoryAttachment], m
     Some(photo_stack(app, message_id, gallery, decoded, max_w, false))
 }
 
+fn swipe_step(drag: &rune::Drag) -> Option<isize> {
+    (matches!(drag.phase, rune::Phase::Up) && !drag.cancelled() && drag.dx.abs() > 48.0 && drag.dx.abs() > drag.dy.abs())
+        .then_some(if drag.dx < 0.0 { 1 } else { -1 })
+}
+
+impl Attachments {
+    fn step_stack(&mut self, id: &str, count: usize, step: isize) {
+        let index = self.stacks.entry(id.to_owned()).or_default();
+        *index = (*index as isize + step).rem_euclid(count as isize) as usize;
+        // Assistant rows and Markdown blocks are memoized, unlike user bubbles.
+        self.inline_version.set(self.inline_version.get().wrapping_add(1));
+    }
+}
+
 /// The same stack, swipe policy and full-window gallery for both message roles and sources.
 pub(super) fn photo_stack(app: &App, message_id: &str, gallery: Vec<Preview>, decoded: Vec<Option<rune::Image>>, max_w: f32, caption: bool) -> El {
     let s = app.ty.scale();
@@ -696,7 +710,10 @@ pub(super) fn photo_stack(app: &App, message_id: &str, gallery: Vec<Preview>, de
         decoded[0].as_ref().and_then(|image| image.size()).map(|[w, h]| (size * h as f32 / w.max(1) as f32).clamp(size * 0.5, size * 1.3)).unwrap_or(size)
     } else { size };
     let mut stack = el().key(format!("photo-stack:{message_id}")).w(size + 28.0 * s).h(height + 28.0 * s);
-    if neo_photo && !name.is_empty() { stack = stack.label(name.clone()); }
+    if neo_photo && count > 1 {
+        let position = format!("Image {} of {count}", selected + 1);
+        stack = stack.label(if name.is_empty() { position } else { format!("{name}, {position}") });
+    } else if neo_photo && !name.is_empty() { stack = stack.label(name.clone()); }
     for depth in (0..count.min(3)).rev() {
         let index = (selected + depth) % count;
         let image = el().w(size).h(height).radius(14.0 * s).clip_rounded(14.0 * s).fill(rgb(app.pal.surface));
@@ -707,6 +724,13 @@ pub(super) fn photo_stack(app: &App, message_id: &str, gallery: Vec<Preview>, de
         stack = stack.child(image.rotate(if depth == 0 { 0.0 } else if depth == 1 { -0.075 } else { 0.09 })
             .absolute((14.0 + depth as f32 * 2.0) * s, (14.0 - depth as f32 * 3.0) * s));
     }
+    if count > 1 {
+        let id = message_id.to_owned();
+        stack = stack.touch_horizontal_drag().on_drag(move |a: &mut App, drag: &mut rune::Drag, tx: &mut Tx| {
+            if let Some(step) = swipe_step(drag) { a.attach.step_stack(&id, count, step); }
+            else { tx.live_only(); }
+        });
+    }
     let id = message_id.to_owned();
     let stack = stack.on_press(move |a: &mut App| {
         a.open_image_gallery(gallery.clone(), selected);
@@ -715,16 +739,11 @@ pub(super) fn photo_stack(app: &App, message_id: &str, gallery: Vec<Preview>, de
         if e.momentum { return true; }
         let delta = -if e.dx.abs() > e.dy.abs() { e.dx } else { e.dy };
         let step = a.attach.swipe.entry(id.clone()).or_default().step(if e.precise { delta } else { delta * 48.0 }, std::time::Instant::now());
-        if step != 0 {
-            let index = a.attach.stacks.entry(id.clone()).or_default();
-            *index = (*index as isize + step).rem_euclid(count as isize) as usize;
-            // Assistant rows and Markdown blocks are memoized, unlike user bubbles.
-            a.attach.inline_version.set(a.attach.inline_version.get().wrapping_add(1));
-        }
+        if step != 0 { a.attach.step_stack(&id, count, step); }
         true
     });
     let mut photos = col().w(size + 28.0 * s).items_end().child(stack);
-    if count > 1 {
+    if count > 1 && !neo_photo {
         photos = photos.child(text(format!("{} / {}", selected + 1, count)).font(app.ty.sized(10.0)).color(rgb(app.pal.muted)));
     }
     if show_caption {
@@ -771,8 +790,8 @@ fn preview_for_platform(app: &App, [top, right, bottom, left]: [f32; 4], phone: 
                             let [x, y] = zoom.drag_from;
                             zoom.place(scale, [x + drag.dx, y + drag.dy], photo, view);
                         }
-                        rune::Phase::Up if !drag.cancelled() && scale == 1.0 && drag.dx.abs() > 48.0 && drag.dx.abs() > drag.dy.abs() => {
-                            a.step_image_preview(if drag.dx < 0.0 { 1 } else { -1 });
+                        rune::Phase::Up if scale == 1.0 && let Some(step) = swipe_step(drag) => {
+                            a.step_image_preview(step);
                             return;
                         }
                         _ => {}
@@ -799,6 +818,14 @@ fn preview_for_platform(app: &App, [top, right, bottom, left]: [f32; 4], phone: 
             true
         })
         .child(body);
+    // Letterboxing and pending images still belong to the gallery, not the timeline.
+    if phone && count > 1 {
+        modal = modal.touch_horizontal_drag().on_drag(|a: &mut App, drag: &mut rune::Drag, tx: &mut Tx| {
+            if a.attach.photo_zoom.scale.get() == 1.0 && let Some(step) = swipe_step(drag) {
+                a.step_image_preview(step);
+            } else { tx.live_only(); }
+        });
+    }
     if let Some(photo) = photo_size {
         modal = modal.on_magnify(move |a: &mut App, e: rune::MagnifyEvent, tx: &mut Tx| {
             let zoom = &mut a.attach.photo_zoom;
@@ -853,8 +880,9 @@ mod tests {
         let image = cache.load(png.into_inner());
         image.wait().unwrap();
         app.window = [390.0, 620.0];
+        let other = app.gallery_preview("other".into(), "Other".into(), Some(image.clone()));
         let photo = app.gallery_preview("wide".into(), "Hidden filename.png".into(), Some(image));
-        app.open_image_gallery(vec![photo.clone()], 0);
+        app.open_image_gallery(vec![photo.clone(), other], 0);
         let mut rt = rune::Runtime::new(app, |app, _| {
             el().w_full().h_full().child(preview_for_platform(app, [0.0; 4], true))
         }, (390.0, 620.0), rune::Env::default());
@@ -867,6 +895,13 @@ mod tests {
         };
         tap(&mut rt, 195.0, 310.0, 1.0);
         assert!(rt.state.attach.preview.is_some());
+        for (time, y, dx, expected) in [(1.2, 310., -80., "other"), (1.5, 140., 80., "wide")] {
+            rt.touch(1, Started, 195., y, time);
+            rt.touch(1, Moved, 195. + dx, y, time + 0.1);
+            rt.touch(1, Ended, 195. + dx, y, time + 0.2);
+            rt.frame(1.0 / 120.0);
+            assert_eq!(rt.state.attach.preview.as_ref().unwrap().key, expected);
+        }
         rt.touch(1, Started, 145.0, 310.0, 2.0);
         rt.touch(2, Started, 245.0, 310.0, 2.01);
         rt.touch(1, Moved, 95.0, 310.0, 2.1);
@@ -881,6 +916,7 @@ mod tests {
         rt.touch(1, Ended, 245.0, 310.0, 3.2);
         rt.frame(1.0 / 120.0);
         assert!(rt.state.attach.photo_zoom.offset.get()[0] > 40.0);
+        assert_eq!(rt.state.attach.preview.as_ref().unwrap().key, "wide");
         tap(&mut rt, 195.0, 140.0, 4.0);
         assert!(rt.state.attach.preview.is_none());
         rt.state.open_image_gallery(vec![photo], 0);

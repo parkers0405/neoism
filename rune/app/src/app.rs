@@ -307,6 +307,8 @@ pub struct App {
     pub workflows: Option<crate::workflows::Panel>,
     pub(crate) neo: crate::agent::neo::State,
     pub(crate) neo_lights: crate::ui::neo::Lights,
+    pub(crate) neo_profile: crate::ui::neo::Profile,
+    pub(crate) mobile_outbox: crate::agent::delivery::Outbox,
     pub automation_cache: Option<crate::workflows::Panel>,
     pub(crate) page_forward: crate::shells::chat_first::PageForward,
     /// The file browser modal (Change Directory, attaching a picture).
@@ -478,6 +480,8 @@ impl App {
             workflows: None,
             neo: Default::default(),
             neo_lights: Default::default(),
+            neo_profile: Default::default(),
+            mobile_outbox: Default::default(),
             automation_cache: None,
             page_forward: Default::default(),
             browser: None,
@@ -572,6 +576,9 @@ impl App {
     }
 
     pub(crate) fn apply_inbound(&mut self, event: Inbound) -> bool {
+        if matches!(&event, Inbound::Agent(_)) || matches!(&event, Inbound::Reply { family, .. } if family == "Files") {
+            self.mobile_outbox.received_reply();
+        }
         match event {
             Inbound::Agent(message) => {
                 let delta = matches!(*message, neoism_protocol::agent::AgentServerMessage::ContentDelta { .. });
@@ -613,6 +620,8 @@ impl App {
             // Retrying must not reset the quiet window or hide an initial connection failure.
             Inbound::Connecting => if matches!(self.connection, Connection::Connecting | Connection::Connected) { self.connection = Connection::Connecting },
             Inbound::Connected { again } => {
+                self.mobile_outbox.connected();
+                self.neo_profile.disconnect();
                 self.connection = Connection::Connected;
                 self.retry_chat_images();
                 self.workspace_ready = false;
@@ -638,7 +647,8 @@ impl App {
             // The lid opened on a connection that survived it: nothing was lost on the way
             // here, but the agent behind the daemon may have moved on meanwhile.
             Inbound::Woke => self.agent_resync(false),
-            Inbound::Disconnected(reason) => { self.paired_neo_disconnected(); self.reset_paired_tree(); self.goal_celebration.cancel(); self.connection.disconnected(reason, std::time::Instant::now()); self.tunnel_lost(); self.git_disconnected(); self.database_disconnected(); self.directory_disconnected(); self.editor_save_error(None, "Connection lost; buffer kept open. Verify the file before retrying."); },
+            Inbound::LocalNeo(avatar) => self.neo_lights.set_local(avatar),
+            Inbound::Disconnected(reason) => { self.neo_profile.disconnect(); self.paired_neo_disconnected(); self.reset_paired_tree(); self.goal_celebration.cancel(); self.connection.disconnected(reason, std::time::Instant::now()); self.tunnel_lost(); self.git_disconnected(); self.database_disconnected(); self.directory_disconnected(); self.editor_save_error(None, "Connection lost; buffer kept open. Verify the file before retrying."); },
             Inbound::Agent(message) => { self.apply_agent(*message); }
             Inbound::Crdt { request_id, message } => { self.apply_crdt(request_id, *message); }
             Inbound::Editor(message) => self.apply_editor_message(*message),

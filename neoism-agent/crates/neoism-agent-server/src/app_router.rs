@@ -173,6 +173,11 @@ pub(crate) fn app_with_cors(state: AppState, allowed_origins: &[String]) -> Rout
             // The composer allows 20 MiB raw; base64 and JSON need additional room.
             post(v2_prompt).layer(axum::extract::DefaultBodyLimit::max(28 * 1024 * 1024)),
         )
+        .route(
+            "/v2/sessions/:session_id/mobile-prompt",
+            post(crate::v2_routes::v2_mobile_prompt)
+                .layer(axum::extract::DefaultBodyLimit::max(28 * 1024 * 1024)),
+        )
         .route("/v2/sessions/:session_id/prompt-if-idle", post(crate::v2_routes::v2_prompt_if_idle))
         .route(
             "/v2/sessions/:session_id/prompt-async",

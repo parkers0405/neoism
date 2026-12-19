@@ -59,6 +59,7 @@ impl App {
         if error.is_none() {
             session.history_edits.base.step(redo);
             if let Some(mut messages) = messages {
+                self.mobile_outbox.reconcile(id, &messages);
                 identify_anonymous_rows(&mut messages);
                 for message in &messages { session.note_message(message); }
                 session.history_edits.base.messages = messages;
@@ -67,6 +68,7 @@ impl App {
             }
         }
         session.project_history();
+        self.mobile_outbox.overlay(id, session);
         let next = session.history_edits.pending.front().copied();
         if let Some(redo) = next { self.send_agent(AgentClientMessage::EditSessionHistory { session_id: id.to_owned(), redo }); }
         if let Some(message) = error {

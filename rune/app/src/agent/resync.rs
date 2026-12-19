@@ -27,6 +27,8 @@ impl App {
     #[cfg(any(target_os = "ios", test))]
     pub(crate) fn chat_activation(&mut self, generation: usize) {
         if std::mem::replace(&mut self.stream_pace.activation, generation) == generation { return; }
+        self.mobile_outbox.resume();
+        self.refresh_neo_tasks();
         if self.connection == crate::app::Connection::Connected && !self.agent_resync_due {
             self.agent_resync(false);
         }

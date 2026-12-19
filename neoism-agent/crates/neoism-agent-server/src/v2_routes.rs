@@ -1091,7 +1091,26 @@ pub(crate) async fn v2_prompt(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     claims: Option<Extension<crate::caller::CallerClaims>>,
-    Json(mut request): Json<V2PromptRequest>,
+    Json(request): Json<V2PromptRequest>,
+) -> Result<Response, ApiError> {
+    submit_prompt(state, session_id, claims, request, false).await
+}
+
+pub(crate) async fn v2_mobile_prompt(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    claims: Option<Extension<crate::caller::CallerClaims>>,
+    Json(request): Json<V2PromptRequest>,
+) -> Result<Response, ApiError> {
+    submit_prompt(state, session_id, claims, request, true).await
+}
+
+async fn submit_prompt(
+    state: AppState,
+    session_id: String,
+    claims: Option<Extension<crate::caller::CallerClaims>>,
+    mut request: V2PromptRequest,
+    mobile: bool,
 ) -> Result<Response, ApiError> {
     if let Some(Extension(claims)) = claims {
         // Access-control identity remains `claims.subject`; message author is
@@ -1105,6 +1124,20 @@ pub(crate) async fn v2_prompt(
         ));
     }
     let prompt = request.into_prompt_request()?;
+    if mobile {
+        let id = prompt.message_id.clone()
+            .filter(|id| !id.as_str().trim().is_empty())
+            .ok_or_else(|| ApiError::bad_request("mobile-prompt requires messageId"))?;
+        // Even noReply must go through the atomic receipt + queue commit.
+        ensure_session(&state, &session_id).await?;
+        if let Some(len) = crate::session_queue::enqueue_mobile_prompt(
+            &state, &session_id, prompt.clone(), &delivery,
+        ).await? {
+            publish_prompt_queue_changed(&state, &session_id, "enqueue", Some(&prompt), Some(&delivery), 0).await;
+            publish_prompt_queue_status(&state, &session_id, len).await;
+        }
+        return Ok(Json(serde_json::json!({"acceptedMessageId": id})).into_response());
+    }
     if prompt.no_reply
         && !state
             .inner

@@ -172,10 +172,46 @@ pub(crate) async fn enqueue_prompt_request_with_delivery(
     let session_id = session_id.to_string();
     let delivery = delivery.to_string();
     tokio::spawn(
-        async move { admit_prompt(&state, &session_id, request, &delivery).await },
+        async move { admit_prompt(&state, &session_id, request, &delivery, None).await },
     )
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
+    .map(|len| (false, len.unwrap_or_default()))
+}
+
+/// None means a durable replay: don't wake the worker or publish another enqueue.
+pub(crate) async fn enqueue_mobile_prompt(
+    state: &AppState,
+    session_id: &str,
+    request: PromptRequest,
+    delivery: &str,
+) -> Result<Option<usize>, ApiError> {
+    use sha2::{Digest, Sha256};
+    let state = state.clone();
+    let session_id = session_id.to_owned();
+    let delivery = delivery.to_owned();
+    tokio::spawn(async move {
+        let id = request.message_id.as_ref()
+            .ok_or_else(|| ApiError::bad_request("missing messageId"))?.to_string();
+        // The event journal is pruned. Retain only a fingerprint of the effective
+        // request (including authenticated author and delivery) for the session.
+        let mut value = json!([delivery, request]);
+        value.sort_all_objects();
+        let digest = format!("{:x}", Sha256::digest(value.to_string()));
+        admit_prompt(&state, &session_id, request, &delivery, Some((&id, &digest))).await
+    }).await.map_err(|error| ApiError::internal(error.to_string()))?
+}
+
+async fn already_accepted(
+    state: &AppState,
+    session_id: &str,
+    (id, digest): (&str, &str),
+) -> Result<bool, ApiError> {
+    match state.inner.store.mobile_prompt_receipt(id).await? {
+        None => Ok(false),
+        Some((session, hash)) if session == session_id && hash == digest => Ok(true),
+        Some(_) => Err(ApiError::conflict("messageId already used for another prompt")),
+    }
 }
 
 async fn admit_prompt(
@@ -183,9 +219,18 @@ async fn admit_prompt(
     session_id: &str,
     mut request: PromptRequest,
     delivery: &str,
-) -> Result<(bool, usize), ApiError> {
+    receipt: Option<(&str, &str)>,
+) -> Result<Option<usize>, ApiError> {
     let _execution_admission =
         crate::execution_activity::admission_guard(state, session_id).await;
+    if let Some(key) = receipt {
+        if _execution_admission.is_none() {
+            return Err(ApiError::not_found("Session unavailable"));
+        }
+        if already_accepted(state, session_id, key).await? {
+            return Ok(None);
+        }
+    }
     // The same guard serializes ordinary prompt/compaction admissions and
     // run startup. Keep it through the durable enqueue and worker wake.
     let delivery = if delivery == "if-idle" {
@@ -220,7 +265,8 @@ async fn admit_prompt(
             .iter()
             .find(|(queued, _)| queued.message_id.as_ref() == Some(message_id))
         {
-            if existing_delivery != delivery
+            // An unrelated legacy admission cannot establish a mobile receipt.
+            if receipt.is_some() || existing_delivery != delivery
                 || serde_json::to_value(existing).ok()
                     != serde_json::to_value(&request).ok()
             {
@@ -229,7 +275,10 @@ async fn admit_prompt(
                 )));
             }
             wake_prompt_queue(state, session_id).await;
-            return Ok((false, queued.len()));
+            return Ok(Some(queued.len()));
+        }
+        if receipt.is_some() && state.inner.store.message_id_exists(message_id.as_str()).await? {
+            return Err(ApiError::conflict("messageId already exists"));
         }
     }
     #[cfg(test)]
@@ -243,7 +292,7 @@ async fn admit_prompt(
     {
         let _ = started.send(());
     }
-    let queue_len = state
+    let commit = state
         .enqueue_prompt_with_event(
             session_id,
             &request,
@@ -256,8 +305,21 @@ async fn admit_prompt(
                     "request": request,
                 }),
             ),
+            receipt,
         )
-        .await?;
+        .await;
+    let queue_len = match commit {
+        Ok(len) => len,
+        Err(error) => {
+            // Another writer may have won the unique receipt insert.
+            if let Some(key) = receipt {
+                if already_accepted(state, session_id, key).await? {
+                    return Ok(None);
+                }
+            }
+            return Err(error.into());
+        }
+    };
     wake_prompt_queue(state, session_id).await;
     let queue_len = state
         .inner
@@ -266,7 +328,7 @@ async fn admit_prompt(
         .await
         .unwrap_or(queue_len);
     // Ownership and spawning are internal; legacy callers must not spawn twice.
-    Ok((false, queue_len))
+    Ok(Some(queue_len))
 }
 
 async fn wake_prompt_queue(state: &AppState, session_id: &str) {

@@ -14,6 +14,15 @@ struct CatalogActivityState {
 }
 
 impl CatalogActivityEvidence {
+    pub(crate) fn publish_link(&self, tx: &AgentReplySender, generation: u64, thread: ThreadSummary) {
+        let Some(activity) = thread.catalog_activity else { return };
+        let mut state = self.state.lock();
+        let session_id = thread.session_id;
+        if state.activities.get(&session_id).is_some_and(|(at, ..)| *at > generation) { return; }
+        state.activities.insert(session_id.clone(), (generation, Some(activity.clone()), activity == "running", thread.neo_completed));
+        let _ = tx.send(AgentServerMessage::CatalogActivity { session_id, activity, neo_completed: thread.neo_completed });
+    }
+
     /// Capture before HTTP; events already seen must not prevent REST recovery
     /// of a transition missed while the catalog stream was disconnected.
     /// Published newer requests also supersede older responses, per row.

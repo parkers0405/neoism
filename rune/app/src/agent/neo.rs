@@ -17,6 +17,7 @@ pub(crate) struct State {
 }
 
 struct PairedOpen {
+    loading: super::skeleton::FirstHistory,
     tab: u64,
     request: Option<u64>, // None while waiting for the paired socket.
     deadline: Instant,
@@ -98,8 +99,14 @@ impl App {
                 return self.neo_error("Neo requires a paired chat connection, not a workspace connection.".into());
             }
             if !self.paired_open_current() {
+                if crate::shells::chat_first::drawer_covers_chat(self) {
+                    crate::shells::chat_first::close_history(self);
+                }
+                let loading = super::skeleton::FirstHistory::default();
+                loading.request();
                 self.neo.workspace = self.workspace_id.clone();
                 self.neo.paired_pending = Some(PairedOpen {
+                    loading,
                     tab: self.active_tab().id, request: None, deadline: Instant::now() + Duration::from_secs(35),
                 });
             }
@@ -146,6 +153,12 @@ impl App {
         self.neo.paired_pending = None;
     }
 
+    pub(super) fn resolving_neo(&self) -> Option<&super::skeleton::FirstHistory> {
+        let open = self.neo.paired_pending.as_ref()?;
+        if self.active_tab().id != open.tab || self.workspace_id != self.neo.workspace { return None; }
+        Some(&open.loading)
+    }
+
     pub(crate) fn paired_neo_disconnected(&mut self) {
         // A whole disconnect/reconnect can drain before the next poll.
         if self.workspace_id == self.neo.workspace && let Some(open) = &mut self.neo.paired_pending {
@@ -171,15 +184,26 @@ impl App {
             self.neo_error(message.into());
             return true;
         }
+        let cached = self.neo.id.as_ref().is_some_and(|id| self.sessions.get(id).is_some_and(|s| s.loaded || !s.messages.is_empty()));
         if self.connection != Connection::Connected || !self.workspace_ready || self.agent_resync_due {
             open.request = None;
+            if cached && self.active_session().as_deref() == self.neo.id.as_deref() {
+                self.cancel_paired_neo();
+                return true;
+            }
+            if cached && let Some(id) = self.neo.id.clone() {
+                self.cancel_paired_neo();
+                self.open_neo_session(&id);
+                return true;
+            }
             return false;
         }
         if open.request.is_some() { return false; }
         if let Some(id) = self.neo.id.clone() {
-            self.cancel_paired_neo();
+            let loading = self.neo.paired_pending.take().unwrap().loading;
             let cached = self.sessions.get(&id).is_some_and(|s| s.loaded);
             self.open_neo_session(&id);
+            self.continue_neo_loading(&id, loading);
             // A reconnect may already have subscribed and requested this head.
             if cached && !self.prefetching.contains(&id) {
                 if self.stream_owner.get(&id) == Some(&id) {
@@ -200,11 +224,12 @@ impl App {
     pub(super) fn paired_neo_reply(&mut self, request_id: u64, session_id: Option<String>) -> bool {
         if !self.neo.paired_pending.as_ref().is_some_and(|open| open.request == Some(request_id)) { return false; }
         let current = self.paired_open_current();
-        self.cancel_paired_neo();
+        let loading = self.neo.paired_pending.take().unwrap().loading;
         if !current { return false; }
         if let Some(id) = session_id.filter(|id| !id.is_empty()) {
             self.neo.id = Some(id.clone());
             self.open_neo_session(&id);
+            self.continue_neo_loading(&id, loading);
         } else {
             self.neo_error("The paired host could not open Neo. Check the host and retry.".into());
         }
@@ -268,6 +293,12 @@ impl App {
             Err(error) => self.neo_error(error),
         }
         true
+    }
+
+    fn continue_neo_loading(&mut self, id: &str, loading: super::skeleton::FirstHistory) {
+        if let Some(s) = self.sessions.get_mut(id) && !s.loaded {
+            s.first_history.continue_from(loading);
+        }
     }
 
     fn open_neo_session(&mut self, id: &str) {

@@ -84,7 +84,9 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let titlebar_height = if native_titlebar { chrome.height } else if desktop_chrome { 30.0 } else { 0.0 };
     let header_bottom = top + nav_height + titlebar_height;
     let chat_visible = app.workflows.is_none() && app.skills_page().is_none();
-    let has_title = chat_visible && session.is_some() && (!history || docked) && (app.is_neo() || !(desktop_chrome && app.chat_chrome.hide_chat_title));
+    let resolving = app.resolving_neo_view(chat_width);
+    let opening_neo = resolving.is_some();
+    let has_title = chat_visible && (session.is_some() || opening_neo) && (!history || docked) && (opening_neo || app.is_neo() || !(desktop_chrome && app.chat_chrome.hide_chat_title));
     let show_link = !link.is_empty();
     let title_below_tabs = tabs_visible && (has_title || show_link);
     let title_height = 40.0;
@@ -100,9 +102,9 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
     };
     let heading = || col().min_w(0.0).px(12.0).items_center().gap(2.0)
         .child_if(has_title, || {
-            let title = text(app.tab_title(app.active_tab())).key("mobile-chat-title")
+            let title = text(if opening_neo { app.neo_lights.name.clone() } else { app.tab_title(app.active_tab()) }).key("mobile-chat-title")
                 .max_w(f32::INFINITY).font(app.ty.sans(15.0, 600.0)).color(rgb(header_colors.fg)).truncate();
-            if app.is_neo() {
+            if opening_neo || app.is_neo() {
                 let header = row().key("neo-customize").h(if compact && !show_link { 44.0 } else { 34.0 })
                     .label(format!("Customize {}", app.neo_lights.name)).cursor(rune::Cursor::Pointer)
                     .on_press(|a: &mut App| {
@@ -155,6 +157,8 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
             .child(if pairing {
                 let height = app.window[1] - top - bottom - titlebar_height;
                 pairing_view(app, chat_width, height)
+            } else if let Some(loading) = resolving {
+                loading
             } else if let Some(picker) = app.skills_page() {
                 super::skills::view(app, picker, chat_width)
             } else if app.workflows.is_some() {
@@ -204,7 +208,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(tool && !pairing && app.diag_popup.is_some(), || crate::editor::diag_popup::view(app))
         .child_if(files && !pairing && app.tree_dnd.is_some(), || crate::tree::drag::ghost(app))
         .child_if(history && app.mobile_pairing.devices && !pairing, || device_picker(app, header_bottom, bottom))
-        .child_if(chat_visible && app.settings.is_none() && (!history || !compact) && !pairing, || crate::agent::overlay(app, [top, right, bottom, left]))
+        .child_if(!opening_neo && chat_visible && app.settings.is_none() && (!history || !compact) && !pairing, || crate::agent::overlay(app, [top, right, bottom, left]))
         .child_if(app.mobile_composer_menu && (!history || !compact) && !pairing, || crate::agent::mobile_menu(app))
         .child_if(app.project_menu.is_some(), || crate::agent::project_menu(app))
         .child_if(app.project_add.is_some(), || crate::agent::project_add(app))

@@ -307,11 +307,8 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let edge_scrolling = app.timeline_edge_scroll(tx);
     if edge_scrolling { wake!("edge", std::time::Duration::ZERO); }
     // The live turn's status line animates on live bindings; it rebuilds only on state changes.
-    let (busy, activity_changed) = app.tick_activity();
-    if app.chat_first && app.is_neo() && app.tick_neo_lights(clock, app.neo_typing()) && !busy {
-        wake!("neo-avatar", std::time::Duration::from_millis(16));
-    }
-    if busy { wake!("activity", std::time::Duration::ZERO); }
+    let (activity_wait, activity_changed) = app.poll_chat_animation(clock);
+    if let Some(wait) = activity_wait { wake!("activity", wait); }
     if spinner {
         if status_wait.is_zero() { app.status_tick = Some(status_now); }
         wake!("status", if status_wait.is_zero() { status_step } else { status_wait });

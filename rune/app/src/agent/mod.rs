@@ -468,7 +468,7 @@ impl App {
         if let AgentClientMessage::GetHistory { session_id, cursor: None, .. } = &message
             && self.daemon.is_some()
             && let Some(session) = self.sessions.get(session_id)
-            && !session.loaded && session.messages.is_empty() {
+            && !session.loaded {
             session.first_history.request();
         }
         #[cfg(test)]
@@ -1077,7 +1077,7 @@ impl App {
         match &message {
             AgentServerMessage::Error { .. } => {
                 if let Some(id) = self.active_session() && let Some(s) = self.sessions.get_mut(&id) {
-                    s.first_history = Default::default();
+                    // Error is unscoped and can be from another chat or a catalog fetch.
                     s.neo_waiting = None;
                 }
             }

@@ -499,7 +499,7 @@ async fn execute_stateful_tool_call(
             }))
         }
         "session_message" => {
-            crate::session_messaging::execute(state, session_id.as_str(), &input, permissions).await.map(Some)
+            crate::session_messaging::execute_native(state, session_id.as_str(), message_id, &input, permissions).await.map(Some)
         }
         "session_search" => {
             ensure_tool_permission(permissions, "session_search", "*")?;

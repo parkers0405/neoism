@@ -7,6 +7,19 @@ use crate::{caller, error::ApiError, state::AppState};
 
 pub(crate) const OWNER: &str = "local-operator";
 
+pub(crate) async fn personal(state: &AppState, info: &SessionInfo) -> Result<bool, ApiError> {
+    let key = json!(["local", OWNER]).to_string();
+    Ok(!state.services().hosted && state.services().workspace_worker.is_none()
+        && info.is_neo() && info.agent.as_deref() == Some("neo")
+        && info.task_parent_id().is_none() && info.workspace_id.is_none()
+        && !info.extra.contains_key("externalAgent") && info.time.archived.is_none()
+        && caller::session_tenant(info) == "local"
+        && info.extra.get("sessionScope") == Some(&json!("root"))
+        && info.extra.get("neoOwner") == Some(&json!(OWNER))
+        && info.extra.get(caller::CREATED_BY_EXTRA_KEY) == Some(&json!(OWNER))
+        && state.inner.store.neo_session(&key).await?.is_some_and(|root| root.id == info.id))
+}
+
 pub(crate) fn root_operator(claims: &caller::CallerClaims) -> bool {
     claims.is_system_workflow() || (!claims.hosted && claims.worker.is_none()
         && claims.resolved.is_none() && claims.workspace_id.is_none()

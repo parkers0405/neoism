@@ -83,7 +83,7 @@ struct Dot {
 /// One running status line. Rebuilt when the state changes; ticked every frame.
 pub struct Activity {
     /// The conversation the line is for: a clock of its own is never carried to another.
-    session: String,
+    pub(super) session: String,
     pub state: State,
     /// Background tasks running when the line was built (it is rebuilt when this changes).
     pub background: usize,
@@ -364,6 +364,14 @@ impl App {
         let from = session.live_from.unwrap_or(0);
         let running = |s: &str| matches!(s, "" | "running" | "pending");
         let live = &session.messages[from.min(session.messages.len())..];
+        // Hydration can order a progress message after the still-running call.
+        // Only inspect this foreground turn, never a saved task in older history.
+        if self.is_neo_session(session_id) && session.streaming && live.last().is_some_and(|m| m.kind == HistoryMessageKind::Assistant)
+            && live.iter().rev().take_while(|m| m.kind != HistoryMessageKind::User).any(|m|
+                m.kind == HistoryMessageKind::Tool && !matches!(m.tool.as_str(), "task" | "neo_task")
+                    && matches!(m.status.as_str(), "running" | "pending" | "streaming")) {
+            return Some(State::Working);
+        }
         match live.last() {
             Some(m) if m.kind == HistoryMessageKind::Reasoning => Some(State::Thinking),
             // Waiting on sub-agents says nothing here: their rows in the sidebar and their
@@ -426,6 +434,14 @@ impl App {
             _ => None,
         });
         session.map_or(18.0, |id| self.activity_top_padding(id)) + LINE_H * self.ty.scale() * lines as f32
+    }
+
+    pub(crate) fn poll_chat_animation(&mut self, clock: f64) -> (Option<std::time::Duration>, bool) {
+        let (busy, changed) = self.tick_activity();
+        let lights = self.chat_first && self.is_neo() && self.tick_neo_lights(clock, self.neo_typing());
+        let wait = if busy { Some(std::time::Duration::ZERO) }
+            else if lights { Some(std::time::Duration::from_millis(16)) } else { None };
+        (wait, changed)
     }
 
     /// Move glyphs every frame; the flame textures have their own 16 Hz cache.

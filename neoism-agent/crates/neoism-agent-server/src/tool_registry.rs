@@ -466,6 +466,7 @@ pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
                 "properties": {
                     "action": { "type": "string", "enum": ["send", "list", "read", "configure"] },
                     "target": { "type": "string", "description": "Recipient session ID; defaults to parent." },
+                    "delegate": { "type": "boolean", "description": "Personal Neo only: send with wake:true on the first step of a direct 'Delegate to <session_id>: <scope>' prompt. Server attaches one-time user authorization separately from agent output; no permission override." },
                     "message": { "type": "string", "maxLength": 4000 },
                     "wake": { "type": "boolean", "description": "Defaults to false." },
                     "request_reply": { "type": "boolean", "description": "Ask another conversation for a reply. Does not wake it. Omit for your children." },

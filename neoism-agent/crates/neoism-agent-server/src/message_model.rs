@@ -23,6 +23,7 @@ pub(crate) fn is_runtime_system_notification(system: &str) -> bool {
     system.contains(SUBTASK_COMPLETION_NOTIFICATION_KIND)
         || system.contains(BACKGROUND_TASK_COMPLETION_NOTIFICATION_KIND)
         || system == crate::session_messaging::SYSTEM
+        || system == crate::session_messaging::DIRECT
 }
 
 pub(crate) fn provider_messages(messages: &[MessageWithParts]) -> Vec<ProviderMessage> {
@@ -134,6 +135,10 @@ fn provider_messages_with_options(
     updates: &[(Option<String>, String)],
 ) -> Vec<ProviderMessage> {
     let mut seen_instructions = std::collections::HashSet::new();
+    let current_user = messages.iter().rev().find_map(|message| match &message.info {
+        MessageInfo::User(user) => Some(&user.id),
+        _ => None,
+    });
     let mut provider_messages = messages
         .iter()
         .map(|message| match &message.info {
@@ -146,8 +151,21 @@ fn provider_messages_with_options(
                 {
                     if is_runtime_system_notification(system) {
                         let text = visible_part_text(&message.parts);
+                        // Retain the ordinary peer marker in storage and the inbox.
+                        // Only the addressed turn can act on this one-time request.
+                        let system = if system == crate::session_messaging::SYSTEM
+                            && current_user == Some(&user.id)
+                            && user.id.as_str().starts_with("msg_peer_neo_")
+                            && user.author.as_deref() == Some("Neo")
+                            && serde_json::from_str::<Value>(&text).is_ok_and(|body| {
+                                body["recipient_session_id"] == user.session_id.as_str()
+                                    && body["user_authorization"]["scope"].is_string()
+                            })
+                        {
+                            crate::session_messaging::DELEGATED
+                        } else { system.as_str() };
                         let content = if text.trim().is_empty() {
-                            system.clone()
+                            system.to_owned()
                         } else {
                             format!("{system}\n\n{text}")
                         };

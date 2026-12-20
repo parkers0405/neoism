@@ -693,6 +693,257 @@ fn desktop_linked_build_returns_to_neo_reading_position() {
 }
 
 #[test]
+fn regular_phone_crafting_pins_only_during_initial_history() {
+    use neoism_protocol::agent::AgentServerMessage as M;
+    for returning in [false, true] {
+        let mut app = App::new_surface(String::new(), true);
+        app.daemon = Some(crate::daemon::Daemon::capture_requests().0);
+        app.connection = crate::app::Connection::Connected;
+        app.window = [390.0,844.0];
+        app.ty.size = 17.0;
+        app.chat_chrome.chat_width_percent = None;
+        app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+        app.pal = crate::ui::theme::palette("neoism_dark");
+        if returning {
+            app.open_conversation("regular");
+        } else {
+            app.load_fixture("regular", "New chat", r#"[{"id":"ask","kind":"User","role":"User","text":"Check the release notes."}]"#);
+        }
+        app.apply_agent(M::CatalogActivity {session_id:"regular".into(),activity:"running".into(),neo_completed:false});
+        let mut rt = rune::Runtime::new(app,root,(390.0,844.0),rune::Env::default());
+        rt.text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
+        for frame in 0..60 {
+            if frame == 35 { rt.set_viewport((390.0,520.0),1.0); }
+            rt.update(|a,tx| {
+                a.conversations_keep_scroll(tx);
+                a.tick_activity();
+                a.history_skeleton_tick(std::time::Instant::now());
+            });
+            rt.frame(1.0/60.0);
+            let skeleton = rt.presented("history-skeleton");
+            assert_eq!(skeleton.is_some(), returning);
+            if let Some((rect,_)) = skeleton {
+                let pin = rt.presented("activity-pinned").unwrap_or_else(|| panic!("frame {frame} {:?} {:?}",rt.state.activity_state("regular"),rt.state.window)).0;
+                let card = rt.presented("agent-composer-overlay").unwrap().0;
+                assert!(rect[1]+rect[3] <= pin[1]+1.0 && (card[1]-pin[1]-pin[3]-6.0).abs()<1.0,
+                    "{frame}: {rect:?} {pin:?} {card:?}");
+            } else {
+                assert!(rt.find("activity-pinned").is_none());
+                assert!(rt.find("activity").unwrap().1 < 300.0);
+            }
+        }
+        if returning {
+            rt.update(|a,_| {
+                a.apply_agent(M::HistoryChunk { session_id:"regular".into(), next_cursor:None,
+                    messages:serde_json::from_value(serde_json::json!([
+                        {"id":"ask","kind":"User","role":"User","text":"Check the release notes."}
+                    ])).unwrap() });
+                a.tick_activity();
+            });
+            for _ in 0..25 { rt.frame(1.0/60.0); }
+            assert!(rt.find("history-skeleton").is_none() && rt.find("activity-pinned").is_none());
+            assert!(rt.find("activity").unwrap().1 < 300.0);
+        }
+    }
+}
+
+#[test]
+fn phone_neo_returns_to_live_tool_without_new_events() {
+    use neoism_protocol::agent::AgentServerMessage as M;
+    let mut app = App::new_surface(String::new(), true);
+    app.ty.size = 17.0;
+    app.chat_chrome.chat_width_percent = None;
+    app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.pal = crate::ui::theme::palette("neoism_dark");
+    app.reload_wallpaper_from(Some(serde_json::json!({})));
+    app.set_focused_view(true);
+    app.load_fixture("other", "Release notes", r#"[{"id":"note","kind":"Assistant","role":"Assistant","text":"The release notes are ready for review."}]"#);
+    let rows = serde_json::json!([
+        {"id":"ask","kind":"User","role":"User","text":"Can you check the phone guide?"},
+        {"id":"tool","kind":"Tool","role":"Assistant","tool":"bash","status":"running","title":"Check guide links","text":"Checking links"},
+        {"id":"progress","kind":"Assistant","role":"Assistant","text":"I’m checking the links in the guide."}
+    ]);
+    app.load_fixture("stream","Neo",&rows.to_string());
+    app.sessions.get_mut("stream").unwrap().selection.get_or_insert_with(Default::default).agent="neo".into();
+    app.hide_neo_session("stream");
+    app.apply_agent(M::CatalogActivity { session_id:"stream".into(), activity:"running".into(), neo_completed:false });
+    let mut rt = rune::Runtime::new(app, root, (390.0,844.0), rune::Env::default());
+    rt.text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
+    rt.poll = Some(|a,clock,tx| {
+        let restoring = a.conversations_keep_scroll(tx);
+        let (wait,changed) = a.poll_chat_animation(clock);
+        if let Some(delay) = wait { tx.wake_after(delay); }
+        if a.running_tools() { a.tools.spinner.tick(clock,a.ty.scale()); }
+        restoring || changed
+    });
+    for frame in 0..240 {
+        if frame == 108 {
+            let (x,y) = rt.find("work-line").unwrap();
+            rt.touch(1,rune::TouchPhase::Started,x,y,2.0);
+            rt.touch(1,rune::TouchPhase::Ended,x,y,2.05);
+        }
+        if matches!(frame, 36 | 72 | 80) { rt.update(|a,_| {
+            match frame {
+                36 => a.open_conversation("other"),
+                72 => a.open_conversation("stream"),
+                80 => { a.apply_agent(M::HistoryChunk {session_id:"stream".into(),messages:serde_json::from_value(rows.clone()).unwrap(), next_cursor:None}); }
+                _ => {}
+            }
+        }); }
+        let motion = rt.frame(1.0 / 60.0);
+        if frame > 90 {
+            assert!(rt.find("neo-typing").is_some() && rt.state.running_tools());
+            assert!(motion || rt.wake_deadline().is_some(), "motion stopped at {frame}");
+        }
+        if frame == 180 { assert!(rt.find("msg:tool").is_some()); }
+    }
+    rt.update(|a,_| { a.apply_agent(M::SessionIdle {session_id:"stream".into()}); });
+    rt.frame(1.0/60.0);
+    assert!(rt.find("neo-typing").is_none());
+}
+
+#[test]
+fn phone_neo_stream_grows_up_without_reversing_at_wraps() {
+    use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
+    let mut app = App::new_surface(String::new(), true);
+    app.ty.size = 17.0;
+    app.chat_chrome.chat_width_percent = None;
+    app.pal = crate::ui::theme::palette("neoism_dark");
+    app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.reload_wallpaper_from(Some(serde_json::json!({})));
+    let mut rows: Vec<_> = (0..40).map(|i| serde_json::json!({"id":format!("old{i}"),"kind":"Assistant","role":"Assistant","text":format!("Review note {i}")})).collect();
+    rows.extend(serde_json::json!([
+        {"id":"a","kind":"User","role":"User","text":"What changed in the guide?"},
+        {"id":"b","kind":"Assistant","role":"Assistant","text":"I added keyboard shortcuts for opening a workspace and switching tabs."},
+        {"id":"c","kind":"User","role":"User","text":"And the phone version?"},
+        {"id":"d","kind":"Assistant","role":"Assistant","text":"It covers pairing and getting back to your conversations."},
+        {"id":"ask","kind":"User","role":"User","text":"Walk me through pairing."}
+    ]).as_array().unwrap().iter().cloned());
+    app.load_fixture("stream", "Neo", &serde_json::to_string(&rows).unwrap());
+    app.sessions.get_mut("stream").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+    app.tabs[app.active].draft.focused = false;
+    app.apply_agent(M::CatalogActivity {session_id:"stream".into(),activity:"running".into(),neo_completed:false});
+    let mut rt = rune::Runtime::new(app, root, (390.0,844.0), rune::Env::default());
+    rt.text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
+    let prose = "Open Neoism on your desktop and choose Pair a device. A QR code will appear on your screen.\n\nOn your phone, open the Chats menu and tap Choose device. Scan the code, then confirm that the desktop name matches.\n\nOnce connected, your recent chats will appear in the sidebar. Tap any conversation to pick up where you left off.";
+    let mut pieces = prose.as_bytes().chunks(4);
+    let mut samples = Vec::new();
+    for frame in 0..330 {
+        rt.update(|a,tx| {
+            if frame >= 60 && frame % 3 == 0 && let Some(part) = pieces.next() {
+                a.apply_agent(M::ContentDelta { session_id:"stream".into(),message_id:"response".into(),text:String::from_utf8(part.to_vec()).unwrap(),kind:ContentKind::Text,parent_message_id:None });
+            }
+            if frame == 300 { a.apply_agent(M::SessionIdle {session_id:"stream".into()}); }
+            a.turn_tick(tx);
+            a.place_conversations(tx);
+            a.conversations_keep_scroll(tx);
+            a.tick_activity();
+            a.tick_neo_lights(frame as f64 / 60.0, a.neo_typing());
+        });
+        rt.frame(1.0 / 60.0);
+        if frame >= 60 {
+            let [_,y,_,h] = rt.presented("msg:response").unwrap().0;
+            let composer = rt.state.rects[&format!("composer-card:{}",rt.state.active_tab().id)][1];
+            samples.push((frame,y,h,y+h,composer,rt.state.sessions["stream"].scroll.get()));
+        }
+    }
+    let reversed: Vec<_> = samples.windows(2).filter(|w| w[1].1-w[0].1 > 0.5).collect();
+    let wraps = samples.windows(2).filter(|w| w[1].2-w[0].2 > 10.0).count();
+    eprintln!("{wraps} wraps, {} reversals, first {:?}, last {:?}, examples {:?}",reversed.len(),samples.first(),samples.last(),reversed.iter().take(3).collect::<Vec<_>>());
+    assert!(wraps >= 6 && reversed.is_empty());
+    assert!(samples.iter().all(|s| (s.3-samples[0].3).abs() < 0.5 && s.4 == samples[0].4));
+    rt.update(|a,tx| {
+        a.apply_agent(M::CatalogActivity {session_id:"stream".into(),activity:"running".into(),neo_completed:false});
+        tx.scroll_to_instant("conversation:stream",0.0,250.0);
+    });
+    for _ in 0..30 { rt.frame(1.0/60.0); }
+    let before = rt.elements().into_iter().find(|e| e.text.as_deref().is_some_and(|t| t.starts_with("Review note")) && (200.0..500.0).contains(&e.rect[1])).unwrap();
+    for _ in 0..20 {
+        rt.update(|a,_| { a.apply_agent(M::ContentDelta {session_id:"stream".into(), message_id:"response".into(), text:" More details.".into(), kind:ContentKind::Text,parent_message_id:None}); });
+        rt.frame(1.0/60.0);
+        let after = rt.elements().into_iter().find(|e| e.text == before.text).unwrap();
+        assert!((after.rect[1]-before.rect[1]).abs() < 1.0);
+    }
+}
+
+#[test]
+fn phone_first_open_keeps_history_visible_through_resolution_and_reconnect() {
+    use crate::daemon::{Daemon, Inbound, Target};
+    use neoism_protocol::agent::AgentServerMessage as M;
+    use std::time::{Duration, Instant};
+    for neo in [false, true] {
+        let mut app = App::new_surface(String::new(), true);
+        app.pal = crate::ui::theme::palette("neoism_dark");
+        app.reload_wallpaper_from(Some(serde_json::json!({})));
+        app.ty.size = 17.0;
+        app.chat_chrome.chat_width_percent = None;
+        app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+        app.load_fixture("old", "Previous", r#"[{"id":"old-text","kind":"Assistant","role":"Assistant","text":"Previous conversation"}]"#);
+        app.threads.push(serde_json::from_value(serde_json::json!({"session_id":"new", "title":"New conversation"})).unwrap());
+        let (daemon, requests) = Daemon::capture_requests();
+        let endpoint = "wss://phone.test/mobile-device/session".to_owned();
+        daemon.retarget(Target { url:endpoint.clone(), ..Default::default() });
+        app.server.link.current = Some(crate::servers::Selection { endpoint, ..Default::default() });
+        app.daemon = Some(daemon);
+        app.connection = crate::app::Connection::Connected;
+        app.workspace_ready = true;
+        open_history(&mut app);
+        let mut rt = rune::Runtime::new(app, root, (390.0,844.0), rune::Env::default());
+        rt.text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
+        for _ in 0..30 { rt.frame(1.0/60.0); }
+        let (x,y) = rt.find(if neo { "open-neo" } else { "thread:new" }).unwrap();
+        rt.touch(1, rune::TouchPhase::Started, x,y,1.0);
+        rt.frame(1.0/60.0);
+        rt.touch(1, rune::TouchPhase::Ended, x,y,1.05);
+        let clock = Instant::now();
+        let mut open = None;
+        let mut stale = None;
+        for frame in 0..150 {
+            rt.update(|a,tx| {
+                match frame {
+                    8 | 53 => { a.apply_inbound(Inbound::Disconnected("offline".into())); }
+                    16 | 65 => { a.apply_inbound(Inbound::Connected { again:true }); }
+                    20 if neo => { a.apply_agent(M::NeoOpened {request_id:stale.unwrap(), session_id:Some("wrong".into())}); }
+                    33 if neo => { a.apply_agent(M::NeoOpened {request_id:open.unwrap(), session_id:Some("new".into())}); }
+                    41 if neo => a.open_neo(),
+                    41 => a.open_conversation("new"),
+                    72 => a.chat_activation(1),
+                    76 => { a.apply_agent(M::Error {message:"Unrelated catalog failure".into()}); }
+                    82 => { a.apply_agent(M::MessageUpdated {session_id:"new".into(), parent_message_id:None,
+                        message:serde_json::from_value(serde_json::json!({"id":"reply","kind":"Assistant","role":"Assistant","text":""})).unwrap()}); }
+                    105 | 130 => { a.apply_agent(M::HistoryChunk {session_id:"new".into(),next_cursor:None,
+                        messages:serde_json::from_value(serde_json::json!([
+                            {"id":"question","kind":"User","role":"User","text":"What changed in the guide?"},
+                            {"id":"reply","kind":"Assistant","role":"Assistant","text":"The desktop guide now includes keyboard shortcuts for opening a workspace and switching tabs."},
+                            {"id":"question2","kind":"User","role":"User","text":"How about the phone version?"},
+                            {"id":"reply2","kind":"Assistant","role":"Assistant","text":"The phone guide covers pairing, sending photos and returning to an earlier chat."}
+                        ])).unwrap()}); }
+                    121 if neo => a.open_neo(),
+                    121 => a.open_conversation("new"),
+                    _ => {}
+                }
+                a.poll_neo(tx);
+                a.history_skeleton_tick(clock + Duration::from_millis(frame * 16));
+                a.conversations_keep_scroll(tx);
+            });
+            for (_,request) in requests() {
+                if let Some(id) = request["OpenNeo"]["request_id"].as_u64() { stale = open.replace(id); }
+            }
+            rt.frame(1.0/60.0);
+            assert!(rt.find("msg:old-text").is_none(), "previous chat: {neo} {frame}");
+            if frame < 105 {
+                let rect = rt.presented("history-skeleton").unwrap_or_else(|| panic!("gap: {neo} {frame}")).0;
+                assert!(rect[2] > 100.0 && rect[3] > 100.0, "{neo} {frame}: {rect:?}");
+                assert_eq!(rt.find("history-reply-tail:0").is_some(), neo);
+            } else {
+                assert!(rt.find("history-skeleton").is_none());
+                assert!(rt.find("msg:question").is_some(), "no history: {neo} {frame}");
+            }
+        }
+    }
+}
+
+#[test]
 fn phone_neo_status_follows_paired_host_and_uncovered_transcript() {
     use crate::agent::sidebar::Status;
     use neoism_protocol::agent::{AgentServerMessage as M, StreamingState};

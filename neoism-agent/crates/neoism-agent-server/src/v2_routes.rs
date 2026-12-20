@@ -1112,6 +1112,7 @@ async fn submit_prompt(
     mut request: V2PromptRequest,
     mobile: bool,
 ) -> Result<Response, ApiError> {
+    let operator = claims.as_ref().is_none_or(|Extension(c)| crate::neo::root_operator(c));
     if let Some(Extension(claims)) = claims {
         // Access-control identity remains `claims.subject`; message author is
         // the participant's presence display label.
@@ -1123,7 +1124,8 @@ async fn submit_prompt(
             "delivery must be either steer or queue",
         ));
     }
-    let prompt = request.into_prompt_request()?;
+    let mut prompt = request.into_prompt_request()?;
+    mark_direct_delegation(&state, &session_id, operator, &mut prompt).await?;
     if mobile {
         let id = prompt.message_id.clone()
             .filter(|id| !id.as_str().trim().is_empty())
@@ -1161,10 +1163,13 @@ pub(crate) async fn v2_prompt_if_idle(
     claims: Option<Extension<crate::caller::CallerClaims>>,
     Json(mut request): Json<V2PromptRequest>,
 ) -> Result<StatusCode, ApiError> {
+    let operator = claims.as_ref().is_none_or(|Extension(c)| crate::neo::root_operator(c));
     if let Some(Extension(claims)) = claims {
         bind_authenticated_author(&mut request, &claims);
     }
-    enqueue_v2_prompt(&state, &session_id, request.into_prompt_request()?, "if-idle").await?;
+    let mut prompt = request.into_prompt_request()?;
+    mark_direct_delegation(&state, &session_id, operator, &mut prompt).await?;
+    enqueue_v2_prompt(&state, &session_id, prompt, "if-idle").await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1174,12 +1179,30 @@ pub(crate) async fn v2_prompt_async(
     claims: Option<Extension<crate::caller::CallerClaims>>,
     Json(mut request): Json<V2PromptRequest>,
 ) -> Result<StatusCode, ApiError> {
+    let operator = claims.as_ref().is_none_or(|Extension(c)| crate::neo::root_operator(c));
     if let Some(Extension(claims)) = claims {
         bind_authenticated_author(&mut request, &claims);
     }
-    enqueue_v2_prompt(&state, &session_id, request.into_prompt_request()?, "queue")
+    let mut prompt = request.into_prompt_request()?;
+    mark_direct_delegation(&state, &session_id, operator, &mut prompt).await?;
+    enqueue_v2_prompt(&state, &session_id, prompt, "queue")
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// Only the direct prompt API can attest intent. Internal queues (including
+// workflows, peers and recovery) must never infer it from role or display name.
+async fn mark_direct_delegation(state: &AppState, session_id: &str, operator: bool, prompt: &mut PromptRequest) -> Result<(), ApiError> {
+    if operator && !prompt.no_reply && prompt.system.is_none()
+        && matches!(&prompt.parts[..], [PromptPart::Text { text }] if crate::session_messaging::scope(text).is_some())
+    {
+        if let Some(info) = state.inner.store.get_session(session_id).await? {
+            if crate::neo::personal(state, &info).await? {
+                prompt.system = Some(crate::session_messaging::DIRECT.into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn bind_authenticated_author(

@@ -17,7 +17,7 @@ pub const COLUMN_PAD_X: f32 = 102.0;
 const CHAT_COLUMN_PAD: f32 = 14.0;
 const CHAT_COLUMN_MAX: f32 = 600.0;
 
-fn chat_side_padding(custom: Option<u8>, width: f32) -> f32 {
+pub(super) fn chat_side_padding(custom: Option<u8>, width: f32) -> f32 {
     custom.map_or_else(|| ((width - CHAT_COLUMN_MAX) / 2.0).max(CHAT_COLUMN_PAD), |n| {
         // Keep some room for the composer even in a narrow split pane.
         let column = (width * f32::from(n.clamp(45, 100)) / 100.0).max(240.0);
@@ -86,8 +86,13 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     let activity = (app.activity.is_some() && app.activity_state(session_id).is_some())
         || session.is_some_and(|s| s.activity_reveal.is_some());
     // Only replace the inline row once we have enough layout information to draw the overlay.
-    let composer_pin = activity && app.chat_first && !app.families.is_child(session_id) && app.activity_pinned
-        && (app.is_neo() || app.activity.as_ref().is_some_and(|a| a.state.composer_status()));
+    // The skeleton isn't a scroll row, so an existing chat can have no scroll range yet.
+    let loading_crafting = activity && cfg!(any(target_os = "ios", test)) && app.chat_first
+        && available < 640.0 && !app.is_neo() && !app.families.is_child(session_id)
+        && app.activity.as_ref().is_some_and(|a| a.session == session_id && a.state == super::activity::State::Generating)
+        && session.is_some_and(|s| super::skeleton::showing(s, available - 2.0 * pad));
+    let composer_pin = loading_crafting || (activity && app.chat_first && !app.families.is_child(session_id) && app.activity_pinned
+        && (app.is_neo() || app.activity.as_ref().is_some_and(|a| a.state.composer_status())));
     let activity_pin = composer_top(app, tab_id).zip(app.rects.get(&format!("agent-area:{tab_id}")))
         .filter(|_| activity && app.activity_pinned && !composer_pin)
         .map(|(card_top, area)| (card_top - area[1] - app.activity_row_height() - 6.0).max(0.0));
@@ -147,7 +152,11 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     // spring at a limited speed, which is how a reply streams in: everything that arrived
     // while it was away would play back, the view scrolling down after it for seconds. Do this
     // locally: a window-wide settle would repin already visible transcripts to their ends.
-    let rows = if session.is_none_or(|s| s.arriving()) { rows.instant_changes() } else { rows };
+    // The bubble reflows immediately. Easing its virtual row separately drops the
+    // bottom edge by a line on each wrap before the follow offset catches up.
+    let rows = if session.is_none_or(|s| s.arriving() || (s.streaming && app.is_neo())) {
+        rows.instant_changes()
+    } else { rows };
     let scroll_key = format!("conversation:{session_id}");
     let mirror = session.map(|s| s.scroll.clone()).unwrap_or_default();
     let touch_scrolled_up = session.filter(|_| app.chat_first).map(|s| s.touch_scrolled_up.clone());
@@ -223,10 +232,11 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         _ => el(),
     };
     let timeline = if app.chat_first { timeline.clip_rounded(0.0) } else { timeline };
+    let skeleton_bottom = if child { 0.0 } else if loading_crafting { foot + app.activity_row_height() } else { foot + rest_gap };
     let pane = pane.child(timeline)
         // Outside virtual rows and the scroll view: never seed heights, anchors or scroll range.
         .children(session.and_then(|s| super::skeleton::view(app, s, available - 2.0 * pad))
-            .map(|loading| loading.pin(Some(pad), Some(fade_top), Some(pad), Some(if child { 0.0 } else { foot + rest_gap }))))
+            .map(|loading| loading.pin(Some(pad), Some(fade_top), Some(pad), Some(skeleton_bottom))))
         .children(app.chat_first.then(|| {
             let bg = rgb(p.bg);
             el().key("mobile-chat-title-fade").pin(Some(0.0), Some(fade_top), Some(0.0), None).h(14.0)

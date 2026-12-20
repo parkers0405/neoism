@@ -1,17 +1,15 @@
-//! First history only. A single rebuild mounts the placeholders; subsequent frames
-//! change only live opacity bindings, not the transcript or its measurements.
+//! First history only. Mount on the first layout; shimmer changes only live opacity.
 use super::Session;
-use crate::app::{App, Connection};
+use crate::app::App;
 use crate::ui::{neo, theme::rgb};
 use rune::{El, Live, col, el, row};
-use std::{cell::Cell, time::{Duration, Instant}};
-
-const DELAY: Duration = Duration::from_millis(180);
+use std::{cell::{Cell, OnceCell}, time::{Duration, Instant}};
 
 #[derive(Default)]
 pub(super) struct FirstHistory {
     requested: Cell<Option<Instant>>,
-    bands: Option<[Live<f32>; 6]>,
+    bands: OnceCell<[Live<f32>; 6]>,
+    timed_out: bool,
 }
 
 impl FirstHistory {
@@ -19,44 +17,98 @@ impl FirstHistory {
         if self.requested.get().is_none() { self.requested.set(Some(Instant::now())); }
     }
 
-    fn tick(&mut self, now: Instant, reduced: bool) -> (Option<Duration>, bool) {
-        let Some(start) = self.requested.get() else { return (None, false) };
+    pub(super) fn continue_from(&mut self, previous: Self) {
+        if let Some(start) = previous.requested.get() && self.requested.get().is_none_or(|current| start < current) {
+            *self = previous;
+        }
+    }
+
+    fn bands(&self) -> &[Live<f32>; 6] {
+        self.bands.get_or_init(|| std::array::from_fn(|_| Live::new(0.8)))
+    }
+
+    fn tick(&self, now: Instant, reduced: bool) -> Option<Duration> {
+        let start = self.requested.get()?;
         let elapsed = now.saturating_duration_since(start);
-        if elapsed < DELAY { return (Some(DELAY - elapsed), false); }
-        let mount = self.bands.is_none();
-        let bands = self.bands.get_or_insert_with(|| std::array::from_fn(|_| Live::new(0.8)));
+        let bands = self.bands();
         if reduced {
             for band in bands { band.set(0.8); }
-            return (None, mount);
+            return None;
         }
-        let t = (elapsed - DELAY).as_secs_f32();
+        let t = elapsed.as_secs_f32();
         for (i, band) in bands.iter().enumerate() {
             let wave = (t * 4.0 - i as f32 * 0.85).sin();
-            band.set((0.76 + 0.24 * wave) * (t / 0.16).min(1.0));
+            band.set(0.84 + 0.16 * wave);
         }
-        (Some(Duration::from_millis(16)), mount)
+        Some(Duration::from_millis(16))
     }
 }
 
 fn pending(session: &Session) -> bool {
-    !session.loaded && session.messages.is_empty() && !session.loading_older
+    !session.loaded && !session.loading_older
         && session.first_history.requested.get().is_some()
+        && !session.messages.iter().enumerate().any(|(i, m)| {
+            super::tools::visible(m, i, session.live_from.unwrap_or(usize::MAX))
+                && (m.kind != neoism_protocol::agent::HistoryMessageKind::Assistant
+                    || !m.text.trim().is_empty() || !m.attachments.is_empty())
+        })
+}
+
+pub(super) fn showing(session: &Session, width: f32) -> bool {
+    width >= 100.0 && !session.first_history.timed_out && pending(session)
 }
 
 impl App {
     pub(crate) fn history_skeleton_tick(&mut self, now: Instant) -> (Option<Duration>, bool) {
-        if self.connection != Connection::Connected { return (None, false); }
+        if let Some(load) = self.resolving_neo() {
+            return (load.tick(now, reduced_motion()), false);
+        }
         let super::TabKind::Agent { session: Some(id) } = &self.tabs[self.active].kind else { return (None, false) };
         let Some(session) = self.sessions.get_mut(id).filter(|s| pending(s)) else { return (None, false) };
-        session.first_history.tick(now, crate::glass_cursor::reduce_motion()
-            || std::env::var("NEOISM_REDUCED_MOTION").as_deref() == Ok("1"))
+        let load = &mut session.first_history;
+        if load.timed_out { return (None, false); }
+        let remaining = Duration::from_secs(45).saturating_sub(now.saturating_duration_since(load.requested.get().unwrap()));
+        if remaining.is_zero() {
+            load.timed_out = true;
+            return (None, true);
+        }
+        let wait = load.tick(now, reduced_motion());
+        (Some(wait.unwrap_or(remaining).min(remaining)), false)
+    }
+
+    pub(crate) fn resolving_neo_view(&self, width: f32) -> Option<El> {
+        let load = self.resolving_neo()?;
+        let custom = if cfg!(target_os = "ios") { None } else { self.chat_chrome.chat_width_percent };
+        let pad = super::timeline::chat_side_padding(custom, width);
+        Some(col().w_full().h_full().instant_changes().clip_rounded(0.0)
+            .child(placeholder(self, load, (width - 2.0 * pad).max(100.0), true)
+                .pin(Some(pad), Some(0.0), Some(pad), Some(80.0))))
     }
 }
 
+fn reduced_motion() -> bool {
+    crate::glass_cursor::reduce_motion() || std::env::var("NEOISM_REDUCED_MOTION").as_deref() == Ok("1")
+}
+
 pub(super) fn view(app: &App, session: &Session, width: f32) -> Option<El> {
-    if app.connection != Connection::Connected || !pending(session) || width < 100.0 { return None; }
-    let bands = session.first_history.bands.as_ref()?;
-    let personal = app.is_neo();
+    if !pending(session) || width < 100.0 { return None; }
+    if session.first_history.timed_out {
+        return Some(col().center().key("history-timeout").child(rune::text("Chat took too long to load. Retry")
+            .font(app.ty.sized(15.0)).color(rgb(app.pal.fg)).py(16.0)
+            .on_press(|a: &mut App| {
+                let Some(id) = a.active_session() else { return };
+                let Some(s) = a.sessions.get_mut(&id) else { return };
+                if s.first_history.timed_out && pending(s) {
+                    s.first_history = Default::default();
+                    a.refresh_transcript(&id);
+                }
+            })));
+    }
+    Some(placeholder(app, &session.first_history, width, app.is_neo()))
+}
+
+fn placeholder(app: &App, load: &FirstHistory, width: f32, personal: bool) -> El {
+    let bands = load.bands();
     let s = app.ty.scale();
     let ink = rgb(app.pal.fg);
     let surface = rgb(super::timeline::incoming(app.pal).surface);
@@ -104,12 +156,13 @@ pub(super) fn view(app: &App, session: &Session, width: f32) -> Option<El> {
         };
         stack = stack.child(reply.live_opacity(&bands[2*i+1]));
     }
-    Some(stack)
+    stack
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Connection;
     use neoism_protocol::agent::AgentServerMessage;
 
     fn connected() -> App {
@@ -132,12 +185,12 @@ mod tests {
         assert!(!pending(&Session::default()));
         app.open_conversation("chat");
         let start = app.sessions["chat"].first_history.requested.get().unwrap();
-        assert_eq!(app.history_skeleton_tick(start), (Some(DELAY), false));
-        assert!(view(&app, &app.sessions["chat"], 350.0).is_none());
+        assert!(!app.history_skeleton_tick(start).1);
+        assert!(view(&app, &app.sessions["chat"], 350.0).is_some());
         empty(&mut app);
         app.refresh_transcript("chat");
         assert!(app.sessions["chat"].loaded);
-        assert_eq!(app.history_skeleton_tick(start + DELAY), (None, false));
+        assert_eq!(app.history_skeleton_tick(start), (None, false));
         assert!(!pending(&app.sessions["chat"]));
     }
 
@@ -146,17 +199,19 @@ mod tests {
         let mut app = connected();
         app.open_conversation("chat");
         let before = app.sessions["chat"].scroll.get();
-        let at = Instant::now() + DELAY;
-        assert!(app.history_skeleton_tick(at).1);
-        assert!(!app.history_skeleton_tick(at + DELAY).1);
+        let at = Instant::now();
+        for ms in 0..120 {
+            assert!(!app.history_skeleton_tick(at + Duration::from_millis(ms * 16)).1);
+            assert!(app.sessions["chat"].first_history.bands().iter().all(|band| band.get() >= 0.67));
+        }
         for width in [350.0, 880.0] {
             assert!(view(&app, &app.sessions["chat"], width).is_some());
         }
         assert!(app.sessions["chat"].messages.is_empty());
         assert_eq!(before, app.sessions["chat"].scroll.get());
         app.connection = Connection::Disconnected(String::new());
-        assert!(view(&app, &app.sessions["chat"], 350.0).is_none());
-        assert_eq!(app.history_skeleton_tick(at + DELAY), (None, false));
+        assert!(view(&app, &app.sessions["chat"], 350.0).is_some());
+        assert!(app.history_skeleton_tick(at + Duration::from_secs(2)).0.is_some());
         app.connection = Connection::Connected;
         empty(&mut app);
         assert!(view(&app, &app.sessions["chat"], 350.0).is_none());
@@ -178,8 +233,8 @@ mod tests {
                 }, (width, 844.0), rune::Env::new(true, 1.0));
                 rt.frame(0.016);
                 let before = rt.find("conversation:chat").unwrap();
-                assert!(rt.find("history-skeleton").is_none());
-                rt.update(|a, tx| { a.history_skeleton_tick(Instant::now() + DELAY); tx.instant(); });
+                assert!(rt.find("history-skeleton").is_some());
+                rt.update(|a, tx| { a.history_skeleton_tick(Instant::now()); tx.instant(); });
                 rt.frame(0.016);
                 assert!(rt.find("history-skeleton").is_some());
                 assert_eq!(rt.find("history-reply-tail:0").is_some(), neo);
@@ -196,10 +251,10 @@ mod tests {
     fn reduced_motion_is_static_and_existing_text_wins() {
         let mut s = Session::default();
         s.first_history.request();
-        let at = Instant::now() + DELAY;
-        assert_eq!(s.first_history.tick(at, false), (Some(Duration::from_millis(16)), true));
-        assert_eq!(s.first_history.tick(at + DELAY, true), (None, false));
-        assert_eq!(s.first_history.bands.as_ref().unwrap()[0].get(), 0.8);
+        let at = Instant::now();
+        assert_eq!(s.first_history.tick(at, false), Some(Duration::from_millis(16)));
+        assert_eq!(s.first_history.tick(at, true), None);
+        assert_eq!(s.first_history.bands()[0].get(), 0.8);
         s.messages.push(serde_json::from_str(r#"{"id":"echo","kind":"User","role":"User","text":"hi"}"#).unwrap());
         assert!(!pending(&s));
     }

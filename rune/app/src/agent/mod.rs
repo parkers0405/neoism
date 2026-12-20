@@ -195,6 +195,8 @@ pub struct Session {
     // streaming from a local echo: that would change queue and cancel semantics.
     neo_waiting: Option<(String, std::time::Instant)>,
     neo_stopped: bool,
+    neo_settled_prompt: Option<String>,
+    neo_final_layout: std::cell::Cell<bool>,
     pub older_cursor: Option<String>,
     pub loaded: bool,
     first_history: skeleton::FirstHistory,
@@ -415,6 +417,9 @@ impl Session {
             && self.message_versions.get(part) == Some(version));
         let same = track.is_some() && self.message_position(&message.id).is_some_and(|at|
             self.messages[at].text == message.text && message.kind == HistoryMessageKind::Assistant);
+        if !self.streaming && track.is_some() && !same && message.kind == HistoryMessageKind::Assistant {
+            self.neo_final_layout.set(true);
+        }
         self.note_message(message);
         if same && let Some((_, _, version)) = track { *version = self.message_versions[&message.id]; }
     }
@@ -908,10 +913,16 @@ impl App {
     /// A turn starts or ends. The live turn keeps its trace rows (`live_from`); when it ends the
     /// head page is fetched again for the server-composed footer and settled rows.
     fn set_streaming(&mut self, session_id: &str, streaming: bool) {
+        let ending_neo = !streaming && self.is_neo_session(session_id);
         // A sub-agent starting before any of its rows arrived is still a turn seen live.
         if streaming && self.families.is_child(session_id) { self.sessions.entry(session_id.to_owned()).or_default(); }
         let Some(session) = self.sessions.get_mut(session_id) else { return };
         if !streaming {
+            if ending_neo && session.streaming {
+                session.neo_final_layout.set(true);
+                session.neo_settled_prompt = session.messages.iter().rev()
+                    .find(|m| m.kind == HistoryMessageKind::User).map(|m| m.id.clone());
+            }
             session.activity_reveal = None;
             session.set_retry_warning(None);
             if session.streaming { session.neo_stopped = false; }

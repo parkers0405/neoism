@@ -154,7 +154,10 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     // locally: a window-wide settle would repin already visible transcripts to their ends.
     // The bubble reflows immediately. Easing its virtual row separately drops the
     // bottom edge by a line on each wrap before the follow offset catches up.
-    let rows = if session.is_none_or(|s| s.arriving() || (s.streaming && app.is_neo())) {
+    // Idle and the last wrap can land in the same commit. Include that layout, not
+    // later interactions such as expanding Worked or opening a tool card.
+    let final_layout = session.is_some_and(|s| s.neo_final_layout.take());
+    let rows = if session.is_none_or(|s| s.arriving() || ((s.streaming || final_layout) && app.is_neo())) {
         rows.instant_changes()
     } else { rows };
     let scroll_key = format!("conversation:{session_id}");

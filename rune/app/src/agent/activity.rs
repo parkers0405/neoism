@@ -364,13 +364,21 @@ impl App {
         let from = session.live_from.unwrap_or(0);
         let running = |s: &str| matches!(s, "" | "running" | "pending");
         let live = &session.messages[from.min(session.messages.len())..];
-        // Hydration can order a progress message after the still-running call.
-        // Only inspect this foreground turn, never a saved task in older history.
-        if self.is_neo_session(session_id) && session.streaming && live.last().is_some_and(|m| m.kind == HistoryMessageKind::Assistant)
-            && live.iter().rev().take_while(|m| m.kind != HistoryMessageKind::User).any(|m|
-                m.kind == HistoryMessageKind::Tool && !matches!(m.tool.as_str(), "task" | "neo_task")
-                    && matches!(m.status.as_str(), "running" | "pending" | "streaming")) {
-            return Some(State::Working);
+        if self.is_neo_session(session_id) {
+            // A refresh can leave an empty part, hidden notice or handoff after the
+            // answer. A new prompt, not the last stored row, starts another turn.
+            let prompt = live.iter().rposition(|m| m.kind == HistoryMessageKind::User);
+            let turn = &live[prompt.map_or(0, |i| i + 1)..];
+            if let Some(reply) = turn.iter().rev().find(|m| m.kind == HistoryMessageKind::Assistant
+                && (!m.text.trim().is_empty() || !m.attachments.is_empty())) {
+                let settled = prompt.is_some_and(|i| session.neo_settled_prompt.as_ref() == Some(&live[i].id));
+                if !settled && reply.status.is_empty() && session.streaming && turn.iter().any(|m|
+                    m.kind == HistoryMessageKind::Tool && !matches!(m.tool.as_str(), "task" | "neo_task")
+                        && matches!(m.status.as_str(), "running" | "pending" | "streaming")) {
+                    return Some(State::Working);
+                }
+                return background;
+            }
         }
         match live.last() {
             Some(m) if m.kind == HistoryMessageKind::Reasoning => Some(State::Thinking),
@@ -447,7 +455,7 @@ impl App {
     /// Move glyphs every frame; the flame textures have their own 16 Hz cache.
     pub fn tick_activity(&mut self) -> (bool, bool) {
         let session = match &self.active_tab().kind { crate::tabs::TabKind::Agent { session: Some(id) } => Some(id.clone()), _ => None };
-        let mut state = session.as_deref().and_then(|id| self.activity_state(id));
+        let state = session.as_deref().and_then(|id| self.activity_state(id));
         let mut background = session.as_deref().map_or(0, |id| self.background_count(id));
         let queued = session.as_deref().and_then(|id| self.sessions.get(id)).map_or(0, |s| s.queued_prompts);
         let id = session.as_deref().unwrap_or_default();
@@ -455,11 +463,6 @@ impl App {
         if state == Some(State::Compacting) {
             background = 0;
         } else if self.is_neo() {
-            if state == Some(State::Generating) && warning.is_none() && queued == 0
-                && self.sessions.get(id).and_then(|s| s.messages.last()).is_some_and(|m|
-                    m.kind == HistoryMessageKind::Assistant && (!m.text.trim().is_empty() || !m.attachments.is_empty())) {
-                state = (background > 0).then_some(State::Background);
-            }
             // A new prompt takes the slot until the reply starts. Never render a second
             // status under the dots, or treat a background count as a reason to type.
             if state != Some(State::Background) { background = 0; }

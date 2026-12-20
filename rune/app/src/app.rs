@@ -311,6 +311,7 @@ pub struct App {
     pub(crate) mobile_outbox: crate::agent::delivery::Outbox,
     pub automation_cache: Option<crate::workflows::Panel>,
     pub(crate) page_forward: crate::shells::chat_first::PageForward,
+    pub(crate) build_link: Option<crate::shells::chat_first::BuildLink>,
     /// The file browser modal (Change Directory, attaching a picture).
     pub browser: Option<crate::browser::Browser>,
     /// The open form (Add / Edit Server, Add system).
@@ -484,6 +485,7 @@ impl App {
             mobile_outbox: Default::default(),
             automation_cache: None,
             page_forward: Default::default(),
+            build_link: None,
             browser: None,
             form: None,
             server: Default::default(),

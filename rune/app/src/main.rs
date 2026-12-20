@@ -240,6 +240,9 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         if let Some(letters) = app.tools.script_letters.get() { letters.tick(clock as f32, app.ty.scale(), app.pal); }
     }
     // A chat table under the turning wheel shows its scroll bar.
+    let (history_wait, history_changed) = app.history_skeleton_tick(std::time::Instant::now());
+    if let Some(wait) = history_wait { wake!("history-skeleton", wait); }
+    let changed = changed || history_changed;
     let (table_changed, table_held) = app.table_tick();
     // A hovered title too long for its tab or row slides to show the rest.
     let (marquee_wake, marquee_changed, marquee_moving) = app.marquee_tick(clock);
@@ -305,7 +308,7 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if edge_scrolling { wake!("edge", std::time::Duration::ZERO); }
     // The live turn's status line animates on live bindings; it rebuilds only on state changes.
     let (busy, activity_changed) = app.tick_activity();
-    if app.chat_first && app.is_neo() && app.tick_neo_lights(clock, busy) && !busy {
+    if app.chat_first && app.is_neo() && app.tick_neo_lights(clock, app.neo_typing()) && !busy {
         wake!("neo-avatar", std::time::Duration::from_millis(16));
     }
     if busy { wake!("activity", std::time::Duration::ZERO); }

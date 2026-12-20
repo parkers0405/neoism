@@ -34,19 +34,19 @@ impl App {
         })).or(self.neo.catalog_id.as_deref())
     }
 
-    pub(super) fn desktop_neo(&self, id: &str) -> bool {
-        crate::shells::chat_first::desktop_chat(self) && self.neo_sidebar_id() == Some(id)
+    pub(super) fn sidebar_neo(&self, id: &str) -> bool {
+        self.chat_first && self.neo_sidebar_id() == Some(id)
     }
 
     pub(super) fn note_neo_reply(&mut self, id: &str) {
-        if self.desktop_neo(id) && !self.neo_seen(id) && !self.finished.contains(id) {
+        if self.sidebar_neo(id) && !self.neo_seen(id) && !self.finished.contains(id) {
             self.finished.insert(id.to_owned());
         }
     }
 
     // Neo isn't a regular list row, but its catalog status still matters before first open.
     pub(super) fn note_neo_summary(&mut self, id: &str, activity: Option<&str>) {
-        if !crate::shells::chat_first::desktop_chat(self) || self.families.is_child(id) { return; }
+        if !self.chat_first || self.families.is_child(id) { return; }
         self.neo.catalog_id = Some(id.to_owned());
         if let Some(activity) = activity {
             self.set_streaming(id, activity == "running");
@@ -56,17 +56,19 @@ impl App {
 
     pub(super) fn neo_seen(&self, id: &str) -> bool {
         matches!(&self.active_tab().kind, crate::tabs::TabKind::Agent { session: Some(s) } if s == id)
+            && !crate::shells::chat_first::drawer_covers_chat(self)
             && self.settings.is_none() && self.workflows.is_none() && self.skills_page().is_none()
             && self.modal.is_none() && self.browser.is_none()
             && self.sessions.get(id).is_some_and(|s| {
                 let (y, max) = s.scroll.get();
-                s.loaded && !s.resync && !s.arriving() && s.viewport_h > 0.0 && max - y <= 2.0
-                    && !s.visible_rows.is_empty()
+                s.shown && s.loaded && !s.resync && !s.arriving() && s.viewport_h > 0.0 && max - y <= 2.0
+                    // Identical short transcripts can swap hosts without changing the visible range.
+                    && (!s.visible_rows.is_empty() || (max == 0.0 && !s.messages.is_empty()))
             })
     }
 
     pub(crate) fn read_neo_reply(&mut self) -> bool {
-        if !crate::shells::chat_first::desktop_chat(self) || (self.finished.is_empty() && self.neo.attention.is_none()) { return false; }
+        if !self.chat_first || (self.finished.is_empty() && self.neo.attention.is_none()) { return false; }
         let Some(id) = self.neo_sidebar_id() else { return false };
         let error = self.neo.attention.as_deref() == Some(id);
         if (!error && !self.finished.contains(id)) || !self.neo_seen(id) { return false; }

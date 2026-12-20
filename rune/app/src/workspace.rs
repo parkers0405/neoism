@@ -392,6 +392,14 @@ pub struct State {
     agent_resync_due: bool,
     paired_avatar: Option<neoism_protocol::agent::NeoAvatar>,
     neo_profile: crate::ui::neo::Profile,
+    // Session IDs and job revisions are local to a host, not to the window.
+    neo: crate::agent::neo::State,
+    thread_activity: HashMap<String, String>,
+    finished: std::collections::HashSet<String>,
+    neo_completed: std::collections::HashSet<String>,
+    background_jobs: HashMap<String, usize>,
+    background_job_versions: HashMap<String, (String, u64)>,
+    background_started: HashMap<String, std::time::Instant>,
     mobile_outbox: crate::agent::delivery::Outbox,
     workspace_closing: Option<u64>,
     activity: Option<crate::agent::Activity>,
@@ -459,6 +467,13 @@ impl State {
             agent_resync_due: app.agent_resync_due,
             paired_avatar: app.neo_lights.set_paired(None),
             neo_profile: app.neo_profile,
+            neo: app.neo,
+            thread_activity: app.thread_activity,
+            finished: app.finished,
+            neo_completed: app.neo_completed,
+            background_jobs: app.background_jobs,
+            background_job_versions: app.background_job_versions,
+            background_started: app.background_started,
             mobile_outbox: app.mobile_outbox,
             workspace_closing: app.workspace_closing,
             activity: app.activity,
@@ -561,6 +576,13 @@ impl State {
         std::mem::swap(&mut self.splash, &mut app.splash);
         std::mem::swap(&mut self.link, &mut app.server.link);
         std::mem::swap(&mut self.neo_profile, &mut app.neo_profile);
+        std::mem::swap(&mut self.neo, &mut app.neo);
+        std::mem::swap(&mut self.thread_activity, &mut app.thread_activity);
+        std::mem::swap(&mut self.finished, &mut app.finished);
+        std::mem::swap(&mut self.neo_completed, &mut app.neo_completed);
+        std::mem::swap(&mut self.background_jobs, &mut app.background_jobs);
+        std::mem::swap(&mut self.background_job_versions, &mut app.background_job_versions);
+        std::mem::swap(&mut self.background_started, &mut app.background_started);
         std::mem::swap(&mut self.mobile_outbox, &mut app.mobile_outbox);
         std::mem::swap(&mut self.collab, &mut app.collab);
     }
@@ -624,6 +646,7 @@ impl App {
             return;
         }
         // This user's cursor leaves the workspace they are switching away from.
+        self.discard_build_link();
         self.cancel_paired_neo();
         self.neo_lights.open = false;
         self.neo_lights.rename = None;
@@ -968,7 +991,26 @@ impl App {
         }
     }
 
-    fn workspace_index(&self, id: &str) -> Option<usize> {
+    /// A global Neo task may already be open on another project on this same server.
+    pub(crate) fn build_workspace(&self, session: &str) -> Option<usize> {
+        let server = &self.workspaces.get(self.workspace_active)?.server;
+        let open = |tabs: &[Tab]| tabs.iter().any(|t| matches!(&t.kind,
+            crate::tabs::TabKind::Agent { session: Some(id) } if id == session));
+        if open(&self.tabs) { return None; }
+        let mut project = None;
+        let directory = self.threads.iter().find(|t| t.session_id == session).and_then(|t| t.directory.as_deref());
+        for (index, entry) in self.workspaces.iter().enumerate() {
+            let Some(state) = &entry.state else { continue };
+            if &entry.server != server { continue; }
+            if open(&state.tabs) { return Some(index); }
+            if directory.is_some_and(|dir| !same_directory(dir, &self.cwd) && same_directory(dir, &state.cwd)) {
+                project = Some(index);
+            }
+        }
+        project
+    }
+
+    pub(crate) fn workspace_index(&self, id: &str) -> Option<usize> {
         self.workspaces.iter().enumerate().find_map(|(i, e)| {
             (if i == self.workspace_active {
                 &self.workspace_id

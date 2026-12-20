@@ -572,6 +572,28 @@ impl El {
         }
         self
     }
+    /// Project an on_edit-bound plain input without changing its source or undo history.
+    /// `source` maps every display byte boundary (including EOF) to a model byte.
+    pub fn input_projection(mut self, content: String, spans: Vec<Span>, source: Vec<usize>) -> Self {
+        let (Some(i), Some(t)) = (self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()), &mut self.text) else { return self };
+        let Some(access) = i.access.take() else { return self };
+        let map = if !i.edit.is_secure() && i.edit.preedit().is_none() && i.edit.is_plain() {
+            assert_eq!(source.len(), content.len() + 1);
+            debug_assert!(source.is_sorted());
+            t.replace_content(content);
+            t.spans = crate::text::flatten_spans(&spans);
+            Some(std::sync::Arc::<[usize]>::from(source))
+        } else { None };
+        // Painting uses the snapshot, pointer hits and visual motion use the live edit.
+        i.edit.display_source = map.clone();
+        i.access = Some(Rc::new(edit_fn(move |s| {
+            let edit = access(s);
+            edit.display_source = map.clone();
+            edit
+        })));
+        self
+    }
+
     /// Called when Return submits this text field. In a multi-line field (the default),
     /// Shift+Return and Option+Return insert a newline (as does plain Return inside a list, quote
     /// or code block), while plain Return in a paragraph calls `on_submit` — or presses the

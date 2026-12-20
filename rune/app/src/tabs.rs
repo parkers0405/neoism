@@ -71,6 +71,7 @@ pub struct Tab {
 #[derive(Default)]
 pub(crate) struct ChatNavigation {
     pub(crate) view: Option<u64>,
+    pub(crate) parked: Option<String>,
     pub(crate) drafts: std::collections::BTreeMap<Option<String>, ChatDraft>,
 }
 
@@ -142,6 +143,7 @@ impl App {
         if self.chat_first && !(matches!(kind, TabKind::Agent { .. }) || (!cfg!(target_os = "ios")
             && matches!(kind, TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Terminal | TabKind::GitDiff))) { return self.active; }
         let id = self.next_tab;
+        self.discard_build_link();
         self.next_tab += 1;
         let terminal = matches!(kind, TabKind::Home | TabKind::Terminal);
         // The new tab's composer takes the keyboard from whichever field had it.
@@ -178,6 +180,7 @@ impl App {
     pub(crate) fn close_tab_now(&mut self, index: usize) {
         if index >= self.tabs.len() { return; }
         let removed = self.tabs.remove(index);
+        if self.active == index { self.discard_build_link(); }
         if self.chat_navigation.view == Some(removed.id) { self.chat_navigation.view = None; }
         self.attach.pending.remove(&removed.id);
         self.clear_draft_attachment_images(removed.id);

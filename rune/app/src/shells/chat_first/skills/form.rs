@@ -26,7 +26,6 @@ pub(crate) struct Form {
     name: TextEdit,
     description: TextEdit,
     instructions: TextEdit,
-    preview: bool,
     files: Attachments,
     metadata: serde_yaml_ng::Mapping,
     original: Option<String>,
@@ -50,7 +49,6 @@ impl Form {
         self.name = TextEdit::new(metadata.get("name").and_then(|v| v.as_str()).ok_or("Missing skill name.")?);
         self.description = TextEdit::new(metadata.get("description").and_then(|v| v.as_str()).unwrap_or_default());
         self.instructions = TextEdit::new(self.files.parse(body).trim_end_matches('\n'));
-        self.preview = !self.instructions.text.is_empty();
         self.metadata = metadata;
         self.original = Some(source.to_owned());
         self.path = path.into();
@@ -106,12 +104,7 @@ impl Form {
                 })
                 .on_input_key(|a: &mut App,e,_| { if e.key == Key::Escape { a.cancel_skill_form(); true } else { false } });
             if label == "Instructions" {
-                return crate::ui::markdown_field::field(app, label, value, input, self.preview, |a, preview| {
-                    if let Some(f) = a.composer.picker.as_mut().and_then(|p| p.skill_form.as_mut()) {
-                        f.preview = preview;
-                        f.instructions.focused = !preview;
-                    }
-                });
+                return crate::ui::markdown_field::field(app, label, value, input);
             }
             col().w_full().gap(5.0*s)
                 .child(text(label).font(app.ty.sans(12.0,550.0)).color(rgb(p.dim)))
@@ -219,8 +212,12 @@ fn edits_preserve_skill_metadata_and_stay_in_workspace() {
     assert!(workspace_path("/repo", "/other/.neoism/skills/review/SKILL.md").is_none());
     assert!(workspace_path("/repo", ".neoism/skills/../SKILL.md").is_none());
     form.load(&path,"---\nname: review\ndescription: Review changes\nlicense: MIT\n---\nRead the diff.").unwrap();
-    form.instructions = TextEdit::new("Review tests.");
+    let body = "## Review\n- Check **tests**.\n- Include `café`.";
+    form.instructions = TextEdit::new(body);
     form.prepare().unwrap();
     let saved = String::from_utf8(form.output).unwrap();
-    assert!(saved.contains("license: MIT") && saved.ends_with("Review tests.\n"));
+    assert!(saved.contains("license: MIT"));
+    let mut reopened = Form::default();
+    reopened.load(&path, &saved).unwrap();
+    assert_eq!(reopened.instructions.text, body);
 }

@@ -9,6 +9,10 @@ use controls::{Menu, Options};
 const FREQUENCIES: [&str; 7] = ["once", "hourly", "daily", "weekly", "monthly", "cron", "event"];
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
+pub(super) fn supports_schedule(schedule: &Schedule) -> bool {
+    FREQUENCIES.contains(&schedule.frequency.as_str())
+}
+
 #[derive(Clone)]
 pub(super) struct Draft {
     options: Options,
@@ -16,7 +20,6 @@ pub(super) struct Draft {
     timestamp: Option<TextEdit>,
     name: TextEdit,
     prompt: TextEdit,
-    preview_prompt: bool,
     action: &'static str,
     shell: TextEdit,
     code: TextEdit,
@@ -47,7 +50,7 @@ impl Draft {
     pub(super) fn new() -> Self {
         let options = Options::default();
         let date = TextEdit::new(&options.month.to_string());
-        Self { options, original: None, timestamp: None, name: TextEdit::default(), prompt: TextEdit::default(), preview_prompt: false, frequency: "once",
+        Self { options, original: None, timestamp: None, name: TextEdit::default(), prompt: TextEdit::default(), frequency: "once",
             action: "Prompt", shell: TextEdit::default(), code: TextEdit::default(), tools: TextEdit::default(),
             date, time: TextEdit::new("09:00"), timezone: TextEdit::new("UTC"),
             interval: TextEdit::new("1"), minute: TextEdit::new("0"), day: TextEdit::new("1"),
@@ -57,7 +60,7 @@ impl Draft {
     pub(super) fn existing(d: &Definition, original: Command) -> Option<Self> {
         let s = &d.schedule;
         let frequency = *FREQUENCIES.iter().find(|&&f| f == s.frequency)?;
-        let mut draft = Self { original: Some(original), name: TextEdit::new(&d.name), prompt: TextEdit::new(&d.prompt), preview_prompt: !d.prompt.is_empty(), frequency,
+        let mut draft = Self { original: Some(original), name: TextEdit::new(&d.name), prompt: TextEdit::new(&d.prompt), frequency,
             timestamp: s.at.as_deref().map(TextEdit::new), timezone: TextEdit::new(&s.timezone),
             interval: TextEdit::new(&s.interval.to_string()), minute: TextEdit::new(&s.minute.unwrap_or(0).to_string()),
             day: TextEdit::new(&s.month_day.unwrap_or(1).to_string()), ..Self::new() };
@@ -103,8 +106,8 @@ impl Draft {
                 definition["action"] = json!({"kind":"compose", "code":self.code.text, "toolIds":tools});
             }
             _ => {
-                let prompt = self.prompt.text.trim();
-                if prompt.is_empty() { return Err("Enter a prompt for the agent."); }
+                let prompt = &self.prompt.text;
+                if prompt.trim().is_empty() { return Err("Enter a prompt for the agent."); }
                 definition["prompt"] = json!(prompt);
             }
         }
@@ -183,7 +186,12 @@ impl App {
     fn save_automation(&mut self) {
         let Some(panel) = &mut self.workflows else { return };
         let Some(draft) = &panel.draft else { return };
-        if panel.pending.is_some() || panel.root != self.cwd || self.pending_cd.is_some() { return; }
+        if panel.pending.is_some() || panel.root != self.cwd || self.pending_cd.is_some()
+            || panel.workspace != self.workspace_id || self.server.remote() { return; }
+        if let Some(original) = &draft.original && panel.command(Operation::Update).as_ref() != Some(original) {
+            panel.error = Some("Automation changed. Reopen it before saving.".into());
+            return;
+        }
         match draft.definition() {
             Ok(definition) => {
                 let command = draft.original.clone();
@@ -208,11 +216,7 @@ pub(super) fn view(app: &App, panel: &Panel, draft: &Draft, width: f32) -> El {
             .on_edit(move |a: &mut App| get(edit(a)))
             .on_input_key(|a: &mut App,e,tx| a.workflows_key(e,tx));
         if name == "Prompt" {
-            return crate::ui::markdown_field::field(app, name, value, input, draft.preview_prompt, |a, preview| {
-                let d = edit(a);
-                d.preview_prompt = preview;
-                d.prompt.focused = !preview;
-            });
+            return crate::ui::markdown_field::field(app, name, value, input);
         }
         col().min_w(0.0).gap(5.0*s).grow(1.0).shrink().child(label(name))
             .child(col().w_full().padding(10.0*s).radius(7.0*s).fill(rgb(p.surface))
@@ -256,6 +260,46 @@ pub(super) fn view(app: &App, panel: &Panel, draft: &Draft, width: f32) -> El {
         .child(label(if narrow {""} else if editing {"Saving pauses this automation."} else {"Activate separately after review."}).grow(1.0).shrink().truncate())
         .child(button(app,"Cancel",!saving,App::cancel_automation))
         .child(button(app,if saving {"Saving…"} else if editing {"Save and pause"} else {"Save paused"},panel.pending.is_none() && app.pending_cd.is_none(),App::save_automation)))
+}
+
+#[test]
+fn automation_row_edits_only_pinned_local_sources() {
+    let mut app = App::new_surface(String::new(), true);
+    scene(&mut app);
+    app.open_automation_row(0);
+    let panel = app.workflows.as_mut().unwrap();
+    assert!(panel.edit_from_list && panel.pending.is_none() && panel.confirmation.is_none());
+    let draft = panel.draft.as_mut().unwrap();
+    let body = "    code\n- Check **tests** and `café`.  ";
+    draft.prompt = TextEdit::new(body);
+    let original = draft.original.as_ref().unwrap();
+    let saved = serde_json::from_value(draft.definition().unwrap()).unwrap();
+    assert_eq!(Draft::existing(&saved, original.clone()).unwrap().prompt.text, body);
+    assert_eq!(original.operation, Operation::Update);
+    assert_eq!(original.revision, "sha256:fixture-daily");
+    assert_eq!(original.origin.as_deref(), Some("fixture-origin"));
+    assert_eq!(draft.definition().unwrap()["schedule"]["timezone"], "America/New_York");
+    assert!(draft.options.locked);
+    assert!(panel.step_inside(false) && !panel.inspecting);
+    assert!(panel.step_inside(true) && panel.editing_draft());
+    panel.catalog.as_mut().unwrap().workflows[0].source_hash = None;
+    app.save_automation();
+    let panel = app.workflows.as_ref().unwrap();
+    assert!(panel.error.is_some() && panel.pending.is_none() && panel.editing_draft());
+    app.cancel_automation();
+    assert!(!app.workflows.as_ref().unwrap().inspecting);
+    app.open_automation_row(0);
+    let panel = app.workflows.as_mut().unwrap();
+    assert!(panel.inspecting && !panel.editing_draft());
+    let w = &mut panel.catalog.as_mut().unwrap().workflows[0];
+    w.source_hash = Some("fixture-daily".into());
+    w.source_origin = None;
+    assert!(!w.editable());
+    w.source_origin = Some("fixture-origin".into());
+    w.project = Some("/projects/other".into());
+    app.open_automation_row(0);
+    let panel = app.workflows.as_ref().unwrap();
+    assert!(panel.inspecting && !panel.editing_draft() && panel.pending.is_none());
 }
 
 #[test]

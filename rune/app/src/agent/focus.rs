@@ -281,7 +281,7 @@ pub(super) fn activity(app: &App, tasks: &[Handoff], placement: crate::shells::c
             .on_layout_tx(|a: &mut App, _, tx| { a.poll_neo_tasks(tx); tx.live_only(); })
             .on_press(move |a: &mut App| {
                 let _mounted = (&spinner, &watch);
-                a.open_conversation(&target);
+                a.open_linked_build(&target);
             })));
     }
     lines.instant_changes().transition(rune::Transition::none())

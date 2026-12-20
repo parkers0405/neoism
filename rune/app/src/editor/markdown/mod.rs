@@ -200,6 +200,37 @@ fn ink(app: &App, line: &Line) -> Vec<Span> {
     }).collect()
 }
 
+/// Adapt the file editor's line projections to one native, source-backed form input.
+pub(crate) fn live_input(app: &App, edit: &rune::TextEdit, input: El) -> El {
+    let active = if edit.focused {
+        edit.text.bytes().take(edit.focus).filter(|&b| b == b'\n').count()
+    } else { usize::MAX };
+    let lines: Vec<_> = edit.text.split('\n').map(str::to_owned).collect();
+    let mut content = String::with_capacity(edit.text.len());
+    let mut source = Vec::with_capacity(edit.text.len() + 1);
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    for (raw, line) in lines.iter().zip(parse::project(&lines, active..=active)) {
+        if offset != 0 { content.push('\n'); }
+        let start = content.len();
+        content.push_str(&line.text);
+        if matches!(line.kind, Kind::Heading(_)) && !line.text.is_empty() {
+            let style = font(app, &line.kind);
+            let mut heading = Span::new(start, content.len()).size(style.size);
+            heading.weight = Some(style.weight);
+            spans.push(heading);
+        }
+        for mut span in ink(app, &line) {
+            span.start += start as u32;
+            span.end += start as u32;
+            spans.push(span);
+        }
+        source.extend(line.source.into_iter().map(|byte| offset + byte));
+        offset += raw.len() + 1;
+    }
+    input.input_projection(content, spans, source)
+}
+
 fn raw_line(raw: &str, kind: Kind) -> Line {
     Line { text: raw.to_owned(), source: (0..=raw.len()).collect(), marks: Vec::new(), kind, indent: 0 }
 }

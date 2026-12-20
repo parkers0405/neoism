@@ -41,12 +41,25 @@ impl App {
         self.open_workflows();
     }
 
+    pub(super) fn open_automation_row(&mut self, index: usize) {
+        self.select_automation(index, true);
+    }
+
     pub(crate) fn inspect_automation(&mut self, index: usize) {
+        self.select_automation(index, false);
+    }
+
+    fn select_automation(&mut self, index: usize, prefer_edit: bool) {
         let Some(panel) = &mut self.workflows else { return };
-        if panel.mutation_pending { return; }
+        if panel.mutation_pending || panel.draft.is_some() || panel.workspace != self.workspace_id
+            || panel.root != self.cwd || self.pending_cd.is_some() { return; }
         let Some(w) = panel.catalog.as_ref().and_then(|c| c.workflows.get(index)) else { return };
+        let local = w.project.is_none() && !self.server.remote();
+        // A cached row can be inspected during refresh, but isn't a fresh edit target.
+        let edit = prefer_edit && local && panel.pending.is_none() && w.editable();
         if panel.pending.take().is_some() { panel.last_runs = None; }
-        let local = w.project.is_none();
+        panel.hover = None;
+        panel.confirmation = None;
         panel.forward_detail = false;
         panel.forward_draft = None;
         panel.history = None;
@@ -55,6 +68,13 @@ impl App {
         panel.selected = index;
         panel.edit_from_list = false;
         panel.inspecting = true;
+        if edit {
+            self.workflow_operation(Operation::Update);
+            if let Some(panel) = &mut self.workflows && panel.draft.is_some() {
+                panel.edit_from_list = true;
+                return;
+            }
+        }
         if local { self.workflow_operation(Operation::History); }
     }
 
@@ -103,7 +123,7 @@ pub(crate) fn page(app: &App, width: f32) -> El {
     } else if let Some(msg) = &panel.notice { page = page.child(caption(msg)); }
     if panel.inspecting { return page.child(detail(app, panel)); }
     let Some(catalog) = &panel.catalog else { return page };
-    let available = (width - 60.0*s).max(0.0);
+    let available = (width - 92.0*s).max(0.0);
     let name = available * 0.41;
     let trigger = available * 0.34;
     if !compact && !catalog.workflows.is_empty() {
@@ -137,10 +157,10 @@ pub(crate) fn page(app: &App, width: f32) -> El {
             .border_sides([1.0,0.0,0.0,0.0], rgb(p.border).alpha(0.55))
             .hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
             .child(feather::view(app, icon, 16.0, p.dim).mr(10.0*s))
-            .child(col().w(if compact { (width-68.0*s).max(0.0) } else { name-26.0*s }).pr(14.0*s).gap(3.0*s).min_w(0.0)
+            .child(col().w(if compact { (width-100.0*s).max(0.0) } else { name-26.0*s }).shrink().pr(14.0*s).gap(3.0*s).min_w(0.0)
                 .child(text(d.name.clone()).font(app.ty.sans(15.0, 600.0)).color(rgb(p.fg)).truncate())
                 .child(caption(summary)).child_if(compact, || caption(&format!("{schedule} · {status} · {last}"))))
-            .on_press(move |a: &mut App| a.inspect_automation(i));
+            .on_press(move |a: &mut App| a.open_automation_row(i));
         if !compact {
             item = item.child(row().w(trigger).gap(8.0*s).pr(12.0*s).center_y()
                 .child(el().px(9.0*s).py(3.0*s).radius(5.0*s).fill(rgb(p.hover)).child(caption(kind).color(rgb(p.fg))))
@@ -150,22 +170,18 @@ pub(crate) fn page(app: &App, width: f32) -> El {
                 .child(col().gap(3.0*s).grow(1.0).shrink().child(text(last).font(app.ty.chat_sized(14.0)).color(rgb(p.fg)).truncate())
                     .child(caption(status).color(rgb(if w.active && w.project.is_none() { p.green } else { p.dim }))));
         }
-        let editable = w.project.is_none() && w.source_hash.is_some() && !busy;
+        let editable = w.editable() && !busy && !app.server.remote() && app.pending_cd.is_none();
         list = list.child(row().key(format!("automation-hover:{i}")).w_full().center_y().hover(rgb(p.hover)).radius(7.0*s)
             .on_hover_change(move |a: &mut App, inside, _| {
                 if let Some(p) = &mut a.workflows && (inside || p.hover == Some(i)) { p.hover = inside.then_some(i); }
             }).child(item).child_if(editable && panel.hover == Some(i), || {
                 el().key(format!("edit-automation:{i}")).label(format!("Edit {}",d.name)).role("button")
                     .w(30.0*s).h(30.0*s).center().radius(6.0*s).hover(rgb(p.surface)).cursor(rune::Cursor::Pointer)
-                    .child(feather::view(app,Icon::Edit,15.0,p.dim)).on_press(move |a: &mut App| {
-                        if let Some(p) = &mut a.workflows && p.pending.is_none() {
-                            p.selected = i;
-                            p.inspecting = true;
-                            p.edit_from_list = true;
-                            p.hover = None;
-                            a.workflow_operation(Operation::Update);
-                        }
-                    })
+                    .child(feather::view(app,Icon::Edit,15.0,p.dim)).on_press(move |a: &mut App| a.open_automation_row(i))
+            }).child_if(editable, || {
+                el().key(format!("automation-details:{i}")).label(format!("Details and actions for {}", d.name)).role("button")
+                    .w(32.0*s).h(32.0*s).center().radius(6.0*s).hover(rgb(p.surface)).cursor(rune::Cursor::Pointer)
+                    .child(feather::view(app, Icon::More, 18.0, p.dim)).on_press(move |a: &mut App| a.inspect_automation(i))
             }));
     }
     for d in &catalog.diagnostics {

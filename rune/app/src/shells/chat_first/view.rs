@@ -110,7 +110,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
                         a.neo_lights.rename = None;
                         a.neo_lights.open = !a.neo_lights.open;
                     });
-                header.gap(7.0).center_y().child(crate::ui::neo::avatar(app, 34.0, app.activity.is_some()).key("neo-avatar")
+                header.gap(7.0).center_y().child(crate::ui::neo::avatar(app, 34.0, app.neo_typing()).key("neo-avatar")
                     .on_layout(|a: &mut App, rect| { a.rects.insert("neo-avatar".into(), rect); })).child(title.shrink())
             } else { title }
         })
@@ -340,13 +340,16 @@ fn tab_arrows(app: &App, p: &crate::ui::theme::Palette) -> El {
         ].into_iter().map(|(key, label, icon, target)| {
             let next = key == "desktop-next-tab";
             let page = app.page_arrow(next);
-            let enabled = page.unwrap_or(target.is_some());
-            let label = if page.is_some() { if next { "Forward" } else { "Back" } } else { label };
+            let linked = page.is_none() && app.linked_destination(next).is_some();
+            let enabled = page.unwrap_or(linked || target.is_some());
+            let label = if page.is_some() || linked { if next { "Forward" } else { "Back" } } else { label };
             let arrow = el().key(key).label(label).w(30.0).h(28.0).radius(7.0).center()
                 .child(crate::ui::feather::view(app, icon, 16.0, p.fg).opacity(if enabled { 0.9 } else { 0.32 }));
             if !enabled { return arrow; }
             if page.is_some() {
                 arrow.hover(rgb(p.hover)).cursor(rune::Cursor::Pointer).on_press(move |a: &mut App| a.step_page(next))
+            } else if linked {
+                arrow.hover(rgb(p.hover)).cursor(rune::Cursor::Pointer).on_press(move |a: &mut App| a.step_link(next))
             } else if let Some(id) = target {
                 arrow.hover(rgb(p.hover)).cursor(rune::Cursor::Pointer).on_press(move |a: &mut App| {
                     a.close_prompt_picker();

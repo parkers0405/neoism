@@ -86,9 +86,10 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     let activity = (app.activity.is_some() && app.activity_state(session_id).is_some())
         || session.is_some_and(|s| s.activity_reveal.is_some());
     // Only replace the inline row once we have enough layout information to draw the overlay.
-    let neo_pin = activity && app.chat_first && app.is_neo() && app.activity_pinned;
+    let composer_pin = activity && app.chat_first && !app.families.is_child(session_id) && app.activity_pinned
+        && (app.is_neo() || app.activity.as_ref().is_some_and(|a| a.state.composer_status()));
     let activity_pin = composer_top(app, tab_id).zip(app.rects.get(&format!("agent-area:{tab_id}")))
-        .filter(|_| app.activity_pinned && !neo_pin)
+        .filter(|_| activity && app.activity_pinned && !composer_pin)
         .map(|(card_top, area)| (card_top - area[1] - app.activity_row_height() - 6.0).max(0.0));
     // A sub-agent's conversation is read, not written to: no input bar under it.
     let child = app.families.is_child(session_id);
@@ -121,7 +122,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         .growth(growth)
         .virtual_rows(items.len(), 120.0,
             move |a: &App, i| row_key(a, &key_id, key_items[i]).into(),
-            move |a: &App, i| build_row(a, &build_id, build_items[i], tab_id, neo_pin || activity_pin.is_some()))
+            move |a: &App, i| build_row(a, &build_id, build_items[i], tab_id, composer_pin || activity_pin.is_some()))
         // The keys only change with the row list: a commit that leaves it alone (a reply's
         // text growing, the caret moving) doesn't ask every row for its key again.
         .virtual_rows_version(rows_key)
@@ -223,6 +224,9 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     };
     let timeline = if app.chat_first { timeline.clip_rounded(0.0) } else { timeline };
     let pane = pane.child(timeline)
+        // Outside virtual rows and the scroll view: never seed heights, anchors or scroll range.
+        .children(session.and_then(|s| super::skeleton::view(app, s, available - 2.0 * pad))
+            .map(|loading| loading.pin(Some(pad), Some(fade_top), Some(pad), Some(if child { 0.0 } else { foot + rest_gap }))))
         .children(app.chat_first.then(|| {
             let bg = rgb(p.bg);
             el().key("mobile-chat-title-fade").pin(Some(0.0), Some(fade_top), Some(0.0), None).h(14.0)
@@ -237,7 +241,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         let column = col().w_full().max_w(composer_max).child(composer(app, composer_max))
             // Pin to this layout's composer, not a previous frame's window Y
             // during keyboard animation, safe-area changes or draft collapse.
-            .child_if(neo_pin, || col().key("activity-pinned").instant_changes().transition(rune::Transition::none())
+            .child_if(composer_pin, || col().key("activity-pinned").instant_changes().transition(rune::Transition::none())
                 .pin(Some(0.0), Some(-app.activity_row_height() - 6.0), Some(0.0), None)
                 .children(app.activity.as_ref().map(|a| a.view(app))))
             .child_if(session.is_some_and(|s| s.away), || el().key("chat-jump-anchor")
@@ -246,7 +250,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         let bar = col().key("agent-composer-overlay").w_full().px(composer_pad)
             .pb(if cfg!(target_os = "ios") { 0.0 } else { 10.0 }).items_center()
             .child(column);
-        let bar = if neo_pin { bar.instant_changes() } else { bar };
+        let bar = if composer_pin { bar.instant_changes() } else { bar };
         return pane.child(bar.pin(Some(0.0), None, Some(0.0), Some(0.0)));
     }
     pane.child(col().w_full().px((pad - 16.0).max(12.0)).pb(6.0)
@@ -517,7 +521,7 @@ impl App {
         // Only while someone scrolls up toward it (`request_older` checks): parked at the top,
         // nothing loads by itself.
         if range.start == 0 { self.request_older(session_id); }
-        let remember = self.chat_first && !cfg!(target_os = "ios") && self.is_neo_session(session_id);
+        let remember = self.chat_first && self.is_neo_session(session_id);
         let Some(session) = self.sessions.get_mut(session_id) else { return false };
         let (offset, max) = session.scroll.get();
         let first = rows.partition_point(|r| *r < range.start);

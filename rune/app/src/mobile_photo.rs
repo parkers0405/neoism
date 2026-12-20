@@ -2,6 +2,64 @@
 
 use crate::{app::App, tabs::TabKind, ui::modal::Modal};
 use rune::Tx;
+use neoism_protocol::agent::{MOBILE_PHOTO_MAX_BYTES, MOBILE_PHOTO_MAX_COUNT};
+
+// Reserve an equal share for each pick so adding another photo never requires
+// recompressing an earlier attachment (or changing an existing draft preview).
+pub(crate) fn paired_jpeg(name: &str, bytes: &[u8]) -> Option<(String, Vec<u8>)> {
+    use image::{ImageDecoder, ImageFormat, ImageReader, codecs::jpeg::JpegEncoder};
+    use std::io::Cursor;
+
+    const SHARE: usize = MOBILE_PHOTO_MAX_BYTES / MOBILE_PHOTO_MAX_COUNT;
+    if bytes.len() <= SHARE { return None; }
+    const MAX_DECODED: u64 = 160 * 1024 * 1024;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(MAX_DECODED);
+    let format = image::guess_format(bytes).ok()?;
+    // Never silently turn an animation into its first frame.
+    match format {
+        ImageFormat::Jpeg | ImageFormat::Bmp => {},
+        ImageFormat::Png => {
+            let png = image::codecs::png::PngDecoder::with_limits(Cursor::new(bytes), limits.clone()).ok()?;
+            if png.is_apng().ok()? { return None; }
+        }
+        ImageFormat::WebP => {
+            if image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?.has_animation() { return None; }
+        }
+        _ => return None,
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    if decoder.total_bytes() > MAX_DECODED { return None; }
+    let orientation = decoder.orientation().ok()?;
+    let mut photo = image::DynamicImage::from_decoder(decoder).ok()?;
+    if photo.width().max(photo.height()) > 2048 { photo = photo.thumbnail(2048, 2048); }
+    photo.apply_orientation(orientation);
+    if photo.color().has_alpha() {
+        let mut rgba = photo.into_rgba8();
+        for pixel in rgba.pixels_mut() {
+            let a = u16::from(pixel[3]);
+            for c in &mut pixel.0[..3] { *c = (255 - (255 - u16::from(*c)) * a / 255) as u8; }
+        }
+        photo = image::DynamicImage::ImageRgba8(rgba);
+    }
+    let mut rgb = photo.into_rgb8();
+    for (edge, quality) in [(2048, 86), (1600, 78), (1024, 72), (640, 65)] {
+        if rgb.width().max(rgb.height()) > edge {
+            rgb = image::DynamicImage::ImageRgb8(rgb).thumbnail(edge, edge).into_rgb8();
+        }
+        let mut out = Vec::new();
+        JpegEncoder::new_with_quality(&mut out, quality).encode_image(&rgb).ok()?;
+        if out.len() <= SHARE {
+            let filename = std::path::Path::new(name).with_extension("jpg");
+            return Some((filename.to_string_lossy().into_owned(), out));
+        }
+    }
+    None
+}
 
 struct Target {
     workspace: String,
@@ -60,7 +118,8 @@ pub(crate) fn choose_background(app: &mut App) {
 #[cfg(target_os = "ios")]
 fn open_photos(app: &mut App, destination: ios::Destination) {
     if app.mobile_photo.is_some() { return; }
-    match ios::present(destination, app.waker.clone()) {
+    let paired = matches!(destination, ios::Destination::Attachment(_)) && app.paired_chat_device();
+    match ios::present(destination, app.waker.clone(), paired) {
         Ok(pending) => app.mobile_photo = Some(pending),
         Err((ios::Destination::Background, error)) => app.mobile_backgrounds.error = Some(error.into()),
         Err((ios::Destination::Attachment(_), error)) => notice(app, error),
@@ -118,6 +177,7 @@ mod ios {
     pub(super) enum Destination { Attachment(Target), Background }
 
     struct Reply {
+        paired: bool,
         sender: mpsc::Sender<Answer>,
         wake: Option<rune::Waker>,
     }
@@ -186,7 +246,13 @@ mod ios {
                 let completion = RcBlock::new(move |data: *mut NSData, _: *mut NSError| {
                     let answer = autoreleasepool(|_| {
                         let data = unsafe { data.as_ref() }.ok_or("Could not load this photo from Photos.")?;
-                        photo(data, name.as_deref()).map(Some)
+                        let mut photo = photo(data, name.as_deref())?;
+                        if reply.paired {
+                            if let Some((name, bytes)) = super::paired_jpeg(&photo.name, &photo.bytes) {
+                                photo = Photo { name, bytes };
+                            }
+                        }
+                        Ok(Some(photo))
                     });
                     reply.send(answer);
                 });
@@ -223,14 +289,14 @@ mod ios {
         Ok(Photo { name: format!("{name}.{ext}"), bytes })
     }
 
-    pub(super) fn present(destination: Destination, wake: Option<rune::Waker>) -> Result<Pending, (Destination, &'static str)> {
-        match present_picker(wake) {
+    pub(super) fn present(destination: Destination, wake: Option<rune::Waker>, paired: bool) -> Result<Pending, (Destination, &'static str)> {
+        match present_picker(wake, paired) {
             Ok((receiver, delegate)) => Ok(Pending { destination, receiver, _delegate: delegate }),
             Err(error) => Err((destination, error)),
         }
     }
 
-    fn present_picker(wake: Option<rune::Waker>) -> Result<(mpsc::Receiver<Answer>, Retained<PickerDelegate>), &'static str> {
+    fn present_picker(wake: Option<rune::Waker>, paired: bool) -> Result<(mpsc::Receiver<Answer>, Retained<PickerDelegate>), &'static str> {
         let mtm = MainThreadMarker::new().ok_or("Photos must be opened on the UI thread.")?;
         let picker_class = AnyClass::get("PHPickerViewController").ok_or("Photos requires iOS 14 or later.")?;
         let root = presenter(mtm).ok_or("There is no active window for Photos.")?;
@@ -247,7 +313,7 @@ mod ios {
             configuration.setPreferredAssetRepresentationMode(PHPickerConfigurationAssetRepresentationMode::Compatible);
             let picker: Allocated<UIViewController> = msg_send_id![picker_class, alloc];
             let picker: Retained<UIViewController> = msg_send_id![picker, initWithConfiguration: &*configuration];
-            let delegate = mtm.alloc::<PickerDelegate>().set_ivars(RefCell::new(Some(Reply { sender, wake })));
+            let delegate = mtm.alloc::<PickerDelegate>().set_ivars(RefCell::new(Some(Reply { sender, wake, paired })));
             let delegate: Retained<PickerDelegate> = msg_send_id![super(delegate), init];
             let _: () = msg_send![&*picker, setDelegate: &*delegate];
             // Use the picker's own Cancel button so every dismissal reports a result.
@@ -302,6 +368,25 @@ mod ios {
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn paired_camera_jpeg_fits_one_slot_without_recompressing_small_photos() {
+        let mut seed = 42u32;
+        let pixels = image::RgbImage::from_fn(1800, 1200, |_, _| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let [_, r, g, b] = seed.to_le_bytes();
+            image::Rgb([r, g, b])
+        });
+        let mut original = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut original, 100).encode_image(&pixels).unwrap();
+        assert!(original.len() > MOBILE_PHOTO_MAX_BYTES);
+        let (name, bytes) = paired_jpeg("IMG_001.JPG", &original).unwrap();
+        assert_eq!(name, "IMG_001.jpg");
+        assert!(bytes.len() <= MOBILE_PHOTO_MAX_BYTES / MOBILE_PHOTO_MAX_COUNT);
+        let photo = image::load_from_memory(&bytes).unwrap();
+        assert!((photo.width() * 2).abs_diff(photo.height() * 3) <= 3);
+        assert!(paired_jpeg(&name, &bytes).is_none());
+    }
 
     fn chat(app: &mut App) -> Target {
         app.open_tab(TabKind::Agent { session: None });

@@ -30,6 +30,10 @@ pub enum State {
 }
 
 impl State {
+    pub(super) fn composer_status(self) -> bool {
+        matches!(self, Self::Background | Self::Compacting)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             State::Compacting => "Compacting",
@@ -83,6 +87,7 @@ pub struct Activity {
     pub state: State,
     /// Background tasks running when the line was built (it is rebuilt when this changes).
     pub background: usize,
+    reserve_job_line: bool,
     pub queued: u32,
     pub(crate) retry_warning: Option<std::rc::Rc<str>>,
     glyphs: Vec<Glyph>,
@@ -178,7 +183,7 @@ impl Activity {
             flames: Pixels::new(), fire_frame: Cell::new(None),
         }).collect();
         let dots = (0..3).map(|_| Dot { offset: Live::new([0.0, 0.0]), color: Live::new(Color::WHITE) }).collect();
-        Activity { session: session.to_owned(), state, background: 0, queued: 0, retry_warning: None, glyphs, dots, time: LiveText::new(""), step: Default::default(), opacity: Live::new(1.0), changed: Instant::now(), turn }
+        Activity { session: session.to_owned(), state, background: 0, reserve_job_line: false, queued: 0, retry_warning: None, glyphs, dots, time: LiveText::new(""), step: Default::default(), opacity: Live::new(1.0), changed: Instant::now(), turn }
     }
 
     /// Advance every glyph, dot and the timer to `now` (seconds on the frame clock).
@@ -195,7 +200,7 @@ impl Activity {
         let mut trailing = accent;
         let colors = fire::colors(p);
         for (i, glyph) in self.glyphs.iter().enumerate() {
-            let locked = transition >= (i as f32 + 1.0) * (0.7 / count as f32);
+            let locked = self.state.composer_status() || transition >= (i as f32 + 1.0) * (0.7 / count as f32);
             let shown = if locked || glyph.target == ' ' { glyph.target } else { SCRAMBLE[((time * 44.0) as usize + i * 5) % SCRAMBLE.len()] as char };
             glyph.shown.set(shown.to_string());
             let frame = (shown, (time * 16.0) as u32, colors);
@@ -232,6 +237,7 @@ impl Activity {
         let elapsed = format_elapsed(self.turn.elapsed().as_secs_f32());
         self.time.set(match (self.step.borrow().as_deref(), self.state.detail()) {
             (Some(_), _) => format!("\u{b7} {elapsed}"),
+            _ if self.state.composer_status() => format!("\u{b7} {elapsed}"),
             (None, Some(detail)) => format!("\u{b7} {elapsed} model \u{b7} {detail}"),
             (None, None) => format!("\u{b7} {elapsed} model"),
         });
@@ -239,7 +245,11 @@ impl Activity {
 
     pub fn view(&self, app: &App) -> El {
         let s = app.ty.scale();
-        let line = if app.is_neo() { crate::ui::neo::typing(app, LINE_H * s) } else { self.work_line(app) };
+        let line = if self.state == State::Compacting {
+            self.work_line(app).key("activity-compacting")
+        } else if app.is_neo() && self.state != State::Background {
+            crate::ui::neo::typing(app, LINE_H * s)
+        } else { self.work_line(app) };
         self.status_rows(app, line)
     }
 
@@ -280,7 +290,7 @@ impl Activity {
         // A live text keeps the room its authored text measures: the step, of any length, is
         // an element of its own after a timer that needs less.
         let step = self.step.borrow().clone();
-        let time = text(if step.is_some() { "\u{b7} 00m 00s" } else { "\u{b7} 00.0s model \u{b7} subagents" }).font(app.ty.sized(13.0).italic()).color(rgb(p.muted))
+        let time = text(if step.is_some() || self.state.composer_status() { "\u{b7} 00m 00s" } else { "\u{b7} 00.0s model \u{b7} subagents" }).font(app.ty.sized(13.0).italic()).color(rgb(p.muted))
             .live_text(&self.time).ml(8.0 * s);
         let step = step.map(|step| text(format!("\u{b7} {step}")).key("activity-step").font(app.ty.sans(13.0, 400.0)).color(rgb(p.muted))
             .ml(6.0 * s).grow(1.0).shrink().truncate());
@@ -298,28 +308,42 @@ impl Activity {
         });
         let queued = (self.queued > 0).then(|| {
             let label = if self.queued == 1 { "Queued".into() } else { format!("Queued x{}", self.queued) };
-            let branch = if self.background > 0 { "\u{251c}\u{2500}" } else { "\u{2570}\u{2500}" };
+            let branch = if self.has_background_line() { "\u{251c}\u{2500}" } else { "\u{2570}\u{2500}" };
             text(format!("{branch} {label}")).key("activity-queued").font(app.ty.sized(13.0).italic()).color(rgb(p.accent))
                 .h(LINE_H * s).pl(3.3 * s)
         });
         // Under it, how many background tasks are still running (`╰─ 2 background tasks running`).
-        let background = (self.background > 0).then(|| {
+        let background = self.has_background_line().then(|| {
+            if self.state == State::Compacting { return el().h(LINE_H * s); }
             let noun = if self.background == 1 { "task" } else { "tasks" };
-            text(format!("\u{2570}\u{2500} {} background {noun} running", self.background)).font(app.ty.sized(13.0)).color(rgb(p.muted))
-                .h(LINE_H * s).pl(3.3 * s)
+            let label = if self.background == 0 { "\u{2570}\u{2500} Background work running".into() }
+                else { format!("\u{2570}\u{2500} {} background {noun} running", self.background) };
+            text(label).key("activity-background").font(app.ty.sized(13.0)).color(rgb(p.muted))
+                .h(LINE_H * s).pl(3.3 * s).truncate()
         });
-        rune::col().key("activity").w_full().pt(app.activity_top_padding(&self.session)).live_opacity(&self.opacity).child(line).children(warning).children(queued).children(background)
+        let rows = rune::col().key("activity").w_full().pt(app.activity_top_padding(&self.session)).live_opacity(&self.opacity).child(line).children(warning).children(queued).children(background);
+        if self.state.composer_status() { rows.instant_changes().transition(rune::Transition::none()) } else { rows }
+    }
+
+    // The catalog and the task list arrive independently. Reserve the same line for both.
+    fn has_background_line(&self) -> bool {
+        self.state == State::Background || self.background > 0 || self.reserve_job_line
     }
 }
 
 impl App {
+    pub(crate) fn neo_typing(&self) -> bool {
+        self.activity.as_ref().is_some_and(|a| !a.state.composer_status())
+    }
+
     /// The live turn's state from its newest rows: reasoning → Pondering, a running tool →
     /// Tinkering (sub-agent tasks → Sub-agents working), otherwise Crafting.
     pub fn activity_state(&self, session_id: &str) -> Option<State> {
         if let Some(s) = self.sessions.get(session_id) {
-            if s.neo_stopped { return None; }
-            if self.paired_chat_device() && self.is_neo_session(session_id)
+            if self.paired_chat_device()
                 && (self.connection != crate::app::Connection::Connected || self.agent_resync_due) { return None; }
+            if s.compacting { return Some(State::Compacting); }
+            if s.neo_stopped { return None; }
             if !s.streaming && let Some((id, at)) = &s.neo_waiting
                 && self.connection == crate::app::Connection::Connected && !self.agent_resync_due
                 && at.elapsed().as_secs() < 30 && s.queued_prompts == 0
@@ -328,13 +352,13 @@ impl App {
                 return Some(State::Generating);
             }
         }
-        if self.sessions.get(session_id).is_some_and(|s| s.compacting) { return Some(State::Compacting); }
         // A new window sees catalog activity before the per-family task snapshot. Show the
         // confirmed work immediately, but leave the exact count to that snapshot.
         let root = self.families.root_of(session_id);
         let catalog_background = self.thread_activity.get(root).map(|activity| activity == "background")
             .unwrap_or_else(|| self.threads.iter().find(|t| t.session_id == root).is_some_and(|t| self.activity_of(t) == "background"));
-        let background = (catalog_background || self.background_count(session_id) > 0).then_some(State::Background);
+        let background = self.background_jobs.get(root).map_or(catalog_background, |count| *count > 0)
+            .then_some(State::Background);
         let Some(session) = self.sessions.get(session_id).filter(|_| self.session_live(session_id)) else { return background };
         if session.retry_warning.is_some() { return Some(State::Generating); }
         let from = session.live_from.unwrap_or(0);
@@ -373,8 +397,6 @@ impl App {
     /// Background tasks still running in the conversation's family (`RuntimeSnapshot`).
     pub fn background_count(&self, session_id: &str) -> usize {
         let root = self.families.root_of(session_id);
-        let activity = self.thread_activity.get(root).map(String::as_str);
-        if activity == Some("idle") { return 0; }
         self.background_jobs.get(root).copied().unwrap_or(0)
     }
 
@@ -398,7 +420,7 @@ impl App {
 
     /// The row the activity line takes (its top margin and line), including an optimistic send's reservation.
     pub fn activity_row_height(&self) -> f32 {
-        let lines = self.activity.as_ref().map_or(1, |a| 1 + usize::from(a.retry_warning.is_some()) + usize::from(a.queued > 0) + usize::from(a.background > 0));
+        let lines = self.activity.as_ref().map_or(1, |a| 1 + usize::from(a.retry_warning.is_some()) + usize::from(a.queued > 0) + usize::from(a.has_background_line()));
         let session = self.activity.as_ref().map(|a| a.session.as_str()).or_else(|| match &self.active_tab().kind {
             crate::tabs::TabKind::Agent { session } => session.as_deref(),
             _ => None,
@@ -410,41 +432,54 @@ impl App {
     pub fn tick_activity(&mut self) -> (bool, bool) {
         let session = match &self.active_tab().kind { crate::tabs::TabKind::Agent { session: Some(id) } => Some(id.clone()), _ => None };
         let mut state = session.as_deref().and_then(|id| self.activity_state(id));
-        let background = session.as_deref().map_or(0, |id| self.background_count(id));
+        let mut background = session.as_deref().map_or(0, |id| self.background_count(id));
         let queued = session.as_deref().and_then(|id| self.sessions.get(id)).map_or(0, |s| s.queued_prompts);
         let id = session.as_deref().unwrap_or_default();
-        let warning = self.sessions.get(id).filter(|_| self.session_live(id)).and_then(|s| s.retry_warning.as_ref());
-        if self.is_neo() && state == Some(State::Generating) && warning.is_none() && queued == 0 && background == 0
-            && self.sessions.get(id).and_then(|s| s.messages.last()).is_some_and(|m|
-                m.kind == HistoryMessageKind::Assistant && (!m.text.trim().is_empty() || !m.attachments.is_empty())) {
-            state = None;
+        let warning = self.sessions.get(id).filter(|_| state != Some(State::Compacting) && self.session_live(id)).and_then(|s| s.retry_warning.as_ref());
+        if state == Some(State::Compacting) {
+            background = 0;
+        } else if self.is_neo() {
+            if state == Some(State::Generating) && warning.is_none() && queued == 0
+                && self.sessions.get(id).and_then(|s| s.messages.last()).is_some_and(|m|
+                    m.kind == HistoryMessageKind::Assistant && (!m.text.trim().is_empty() || !m.attachments.is_empty())) {
+                state = (background > 0).then_some(State::Background);
+            }
+            // A new prompt takes the slot until the reply starts. Never render a second
+            // status under the dots, or treat a background count as a reason to type.
+            if state != Some(State::Background) { background = 0; }
         }
         // Keep the background clock by family, not in the disposable on-screen activity line.
         // A server snapshot replaces this fallback with the oldest running job's real start.
         let start = if state == Some(State::Background) {
             let root = self.families.root_of(id).to_owned();
             Some(*self.background_started.entry(root).or_insert_with(Instant::now))
+        } else if state == Some(State::Compacting) {
+            self.sessions.get(id).and_then(|s| s.compaction_started)
         } else { self.turn_started(id) };
         let turn = start
-            .or_else(|| self.activity.as_ref().filter(|a| a.session == id).map(|a| a.turn))
+            .or_else(|| self.activity.as_ref().filter(|a| a.session == id && (Some(a.state) == state || !a.state.composer_status())).map(|a| a.turn))
             .unwrap_or_else(Instant::now);
         let structure = match (state, &mut self.activity) {
             (None, None) => false,
             (None, Some(_)) => { self.activity = None; true }
-            (Some(state), Some(current)) if current.session == id && current.state == state && current.background == background && current.queued == queued => {
+            (Some(state), Some(current)) if current.session == id && current.state == state => {
                 current.turn = turn;
-                let changed = current.retry_warning.as_ref() != warning;
-                if changed { current.retry_warning = warning.cloned(); }
+                let changed = current.retry_warning.as_ref() != warning || current.background != background || current.queued != queued;
+                if changed {
+                    current.retry_warning = warning.cloned();
+                    current.background = background;
+                    current.queued = queued;
+                }
                 changed
             }
             (Some(state), current) => {
-                // The same word keeps its letters where they are; only a new one scrambles in.
-                let changed = current.as_ref().filter(|c| c.session == id && c.state == state).map(|c| c.changed);
                 let mut activity = Activity::new(id, state, turn);
+                // Changes to the job list must not resize the slot mid-compaction.
+                activity.reserve_job_line = state == State::Compacting && current.as_ref()
+                    .is_some_and(|a| a.session == id && a.has_background_line());
                 activity.background = background;
                 activity.queued = queued;
                 activity.retry_warning = warning.cloned();
-                if let Some(changed) = changed { activity.changed = changed; }
                 self.activity = Some(activity);
                 true
             }
@@ -601,6 +636,31 @@ mod tests {
             app.tick_activity();
             assert_eq!(app.activity.as_ref().unwrap().turn, started, "switching tabs must not restart the timer");
         }
+    }
+
+    #[test]
+    fn task_list_can_lead_catalog_without_replaying_old_counts() {
+        use neoism_protocol::agent::{AgentRuntimeSnapshot, AgentServerMessage as M, BackgroundJobRuntime};
+        let mut app = App::new();
+        app.load_fixture("jobs", "Tasks", "[]");
+        let jobs = |revision, count| M::BackgroundTasksUpdated { session_id:"jobs".into(), epoch:"host".into(), revision,
+            tasks:(0..count).map(|i| BackgroundJobRuntime { job_id:i.to_string(), session_id:"jobs".into(), started_at:1 }).collect() };
+        app.note_activity("jobs", "idle", false);
+        app.apply_agent(jobs(3,2));
+        assert_eq!(app.activity_state("jobs"), Some(State::Background));
+        app.note_activity("jobs", "background", false);
+        app.apply_agent(M::RuntimeSnapshot {session_id:"jobs".into(), snapshot:AgentRuntimeSnapshot {
+            root_session_id:"jobs".into(), running_background_tasks:Some(Vec::new()), ..Default::default()
+        }});
+        assert_eq!(app.background_count("jobs"), 2);
+        app.apply_agent(jobs(4,0));
+        assert_eq!(app.activity_state("jobs"), None);
+        app.apply_agent(jobs(3,2));
+        assert_eq!(app.activity_state("jobs"), None);
+        app.note_activity("jobs", "idle", false);
+        app.note_activity("jobs", "background", false);
+        assert_eq!(app.activity_state("jobs"), Some(State::Background));
+        assert_eq!(app.background_count("jobs"), 0);
     }
 
     #[test]

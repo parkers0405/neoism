@@ -52,6 +52,7 @@ pub struct TextEdit {
     /// The input method's composition (`TextEdit::preedit`).
     composition: ime::Composition,
     pub focused: bool,
+    pub(crate) display_source: Option<Arc<[usize]>>,
     marks: Vec<MarkRange>,
     blocks: Vec<Block>,
     /// Line indices (`> 0`) created by `Shift+Return` (`<br>`): indented with their block,
@@ -165,6 +166,7 @@ impl TextEdit {
             revealed: false,
             line_mode: LineMode::Default,
             rich: false,
+            display_source: None,
             allowed_marks: None,
             allowed_blocks: None,
             edited_tag: EditedTag::default(),
@@ -518,6 +520,8 @@ impl TextEdit {
             if self.text.is_empty() { 0 } else { MULTILINE_SECURE_MASK.len() }
         } else if self.secure && !self.revealed {
             self.text[..byte.min(self.text.len())].chars().count() * '•'.len_utf8()
+        } else if let Some(map) = &self.display_source {
+            map.partition_point(|&source| source < byte).min(map.len() - 1)
         } else {
             byte.min(self.text.len())
         }
@@ -527,6 +531,8 @@ impl TextEdit {
             self.text.len()
         } else if self.secure && !self.revealed {
             self.text.char_indices().nth(byte / '•'.len_utf8()).map_or(self.text.len(), |(i, _)| i)
+        } else if let Some(map) = &self.display_source {
+            Self::clamp_char_boundary(&self.text, map[byte.min(map.len() - 1)])
         } else {
             byte.min(self.text.len())
         }

@@ -55,7 +55,7 @@ impl Operation {
     }
 }
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 struct Command { operation: Operation, id: String, revision: String, source: String, origin: Option<String> }
 
 #[derive(Deserialize)]
@@ -123,6 +123,17 @@ impl Schedule {
 }
 
 impl Workflow {
+    fn versioned(&self) -> bool {
+        self.source_hash.as_deref().is_some_and(|hash| !hash.trim().is_empty())
+    }
+
+    // local-prompt updates require the source origin as well as the revision.
+    fn editable(&self) -> bool {
+        self.project.is_none() && self.versioned() && !self.source_path.trim().is_empty()
+            && self.source_origin.as_deref().is_some_and(|origin| !origin.trim().is_empty())
+            && create::supports_schedule(&self.definition.schedule)
+    }
+
     fn status(&self) -> &'static str {
         if self.project.is_some() { return "Read-only"; }
         if self.active { "Active" }
@@ -228,6 +239,7 @@ impl Panel {
     }
 
     pub(crate) fn step_inside(&mut self, forward: bool) -> bool {
+        if !self.can_step(forward) { return false; }
         if forward {
             if self.forward_detail {
                 self.forward_detail = false;
@@ -273,7 +285,8 @@ impl Panel {
     fn command(&self, operation: Operation) -> Option<Command> {
         let matching = self.matching();
         let workflow = matching.get(self.selected)?;
-        if workflow.project.is_some() { return None; }
+        if workflow.project.is_some() || !workflow.versioned() { return None; }
+        if operation == Operation::Update && !workflow.editable() { return None; }
         Some(Command { operation, id: workflow.definition.id.clone(), revision: format!("sha256:{}", workflow.source_hash.as_deref()?), source: workflow.source_path.clone(), origin: workflow.source_origin.clone() })
     }
 }
@@ -475,10 +488,11 @@ impl App {
     }
 
     fn workflow_operation(&mut self, operation: Operation) {
-        let Some(panel) = self.workflows.as_mut().filter(|panel| panel.pending.is_none()) else { return };
+        let Some(panel) = self.workflows.as_mut().filter(|panel| panel.pending.is_none() && panel.draft.is_none()) else { return };
         let Some(command) = panel.command(operation) else { return };
         if operation == Operation::Update {
-            if !panel.inspecting { return; }
+            if !panel.inspecting || self.server.remote() || self.pending_cd.is_some()
+                || panel.workspace != self.workspace_id || panel.root != self.cwd { return; }
             panel.forward_draft = None;
             panel.forward_detail = false;
             panel.draft = create::Draft::existing(&panel.matching()[panel.selected].definition, command);
@@ -516,7 +530,7 @@ impl App {
         }
         match event.key {
             Key::Escape if panel.inspecting => { panel.step_inside(false); }
-            Key::Enter if self.chat_first && !panel.inspecting => { let index = panel.selected; self.inspect_automation(index); }
+            Key::Enter if self.chat_first && !panel.inspecting => { let index = panel.selected; self.open_automation_row(index); }
             Key::Escape => self.close_workflows(),
             Key::Up | Key::Down if !panel.inspecting => {
                 let count = panel.matching().len();
@@ -623,7 +637,9 @@ fn detail(app: &App, panel: &Panel) -> El {
         let d = &w.definition;
         let mut title = row().w_full().center_y().child(text(d.name.clone()).font(app.ty.sans(17.0, 600.0)).color(rgb(p.fg)).wrap().grow(1.0).shrink().min_w(0.0));
         if app.chat_first && let Some(command) = panel.command(Operation::Source) {
-            let mut actions = vec![Operation::Update, Operation::Source];
+            let mut actions = Vec::new();
+            if w.editable() && !app.server.remote() { actions.push(Operation::Update); }
+            actions.push(Operation::Source);
             if w.active && w.activation_id.is_some() { actions.push(Operation::Pause); }
             else if w.can_activate && w.source_origin.is_some() { actions.push(Operation::Activate); }
             if d.directory.is_none() && d.skill.is_none() { actions.push(Operation::Run); }
@@ -679,7 +695,7 @@ fn detail(app: &App, panel: &Panel) -> El {
 
 const FIXTURE: &str = r#"{
     "workflows": [
-    {"definition":{"id":"daily-summary","name":"Daily summary","agent":"build","prompt":"Summarize yesterday’s changes and draft a short handoff for the team. Do not modify files.","schedule":{"frequency":"daily","interval":1,"time":"09:00","timezone":"America/New_York"}},"active":true,"activationID":"daily-summary-activation","sourcePath":".neoism/workflows/daily-summary.md","sourceHash":"fixture-daily"},
+    {"definition":{"id":"daily-summary","name":"Daily summary","agent":"build","prompt":"Summarize yesterday’s **changes** and draft a short handoff for the team.\n- Include `git log` highlights.\n- Do not modify files.","schedule":{"frequency":"daily","interval":1,"time":"09:00","timezone":"America/New_York"}},"active":true,"activationID":"daily-summary-activation","sourcePath":".neoism/workflows/daily-summary.md","sourceHash":"fixture-daily","sourceOrigin":"fixture-origin"},
         {"definition":{"id":"weekly-review","name":"Weekly review","prompt":"Summarize this week’s merged changes and list follow-ups.","schedule":{"frequency":"weekly","interval":1,"weekdays":["fri"],"time":"14:30","timezone":"UTC"}},"active":false,"activationID":"weekly-review-activation","sourcePath":".neoism/workflows/weekly-review.md"}
     ], "diagnostics": []
 }"#;

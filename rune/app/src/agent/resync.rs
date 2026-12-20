@@ -47,9 +47,21 @@ impl App {
     pub(crate) fn agent_resync(&mut self, reconnected: bool) {
         if reconnected {
             self.composer.prompts.reconnect();
+            // The new socket hydrates families independently. Don't replay the old
+            // socket's background row while waiting for the catalog and job list.
+            if self.paired_chat_device() {
+                self.background_jobs.clear();
+                self.background_started.clear();
+                self.background_job_versions.clear();
+                self.thread_activity.retain(|_, state| state != "background");
+                for thread in &mut self.threads {
+                    if thread.catalog_activity.as_deref() == Some("background") { thread.catalog_activity = None; }
+                }
+            }
             // Whatever was asked on the old socket and not answered never will be: an older
             // page still marked as on its way would never be asked for again.
             for session in self.sessions.values_mut() {
+                if session.compacting { session.set_compacting(false); }
                 session.loading_older = false;
                 session.reset_history_edits();
             }

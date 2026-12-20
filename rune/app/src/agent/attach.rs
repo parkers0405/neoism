@@ -412,11 +412,26 @@ impl App {
         if bytes.len() > MAX_BYTES { return Err("File exceeds the 20 MiB attachment limit."); }
         let index = self.active;
         if !matches!(self.tabs.get(index).map(|t| &t.kind), Some(TabKind::Agent { .. })) { return Err("Open an agent chat first."); }
-        if self.paired_chat_device() {
+        let paired = self.paired_chat_device();
+        if paired {
             // The first prompt still owns this tab's attachment list until ThreadCreated.
             if self.tabs[index].pending_prompt.is_some() { return Err("Wait for the new chat to open before attaching another photo."); }
             Self::mobile_photo_type(name, mime)?;
         }
+        // iOS prepares picks in the provider callback, not on the UI thread.
+        #[cfg(not(target_os = "ios"))]
+        let converted = if paired {
+            self.attachment_budget(index, Some(&[]))?;
+            crate::mobile_photo::paired_jpeg(name, &bytes)
+        } else { None };
+        #[cfg(not(target_os = "ios"))]
+        let (name, mime, bytes) = match converted {
+            Some((ref filename, jpeg)) => {
+                Self::mobile_photo_type(filename, "image/jpeg")?;
+                (filename.as_str(), "image/jpeg", jpeg)
+            }
+            None => (name, mime, bytes),
+        };
         self.attachment_budget(index, Some(&bytes))?;
         let tab = self.tabs[index].id;
         let list = self.attach.pending.entry(tab).or_default();
@@ -445,8 +460,11 @@ impl App {
         });
         let size = live.clone().map(|a| a.bytes.len()).sum::<usize>() + additional.map_or(0, |bytes| bytes.len());
         if self.paired_chat_device() {
-            if size > MOBILE_PHOTO_MAX_BYTES || live.clone().count() + usize::from(additional.is_some()) > MOBILE_PHOTO_MAX_COUNT {
-                return Err("Paired mobile chat allows up to four photos and 4 MiB total. Remove or resize a photo.");
+            if live.clone().count() + usize::from(additional.is_some()) > MOBILE_PHOTO_MAX_COUNT {
+                return Err("Paired mobile chat allows up to four photos. Remove one before adding another.");
+            }
+            if size > MOBILE_PHOTO_MAX_BYTES {
+                return Err("Photos exceed the 4 MiB message limit. Choose a smaller photo or send photos separately.");
             }
             for a in live { Self::mobile_photo_type(&a.name, &a.mime)?; }
             return Ok(());
@@ -922,6 +940,40 @@ mod tests {
         rt.state.open_image_gallery(vec![photo], 0);
         assert_eq!(rt.state.attach.photo_zoom.scale.get(), 1.0);
         assert_eq!(rt.state.attach.photo_zoom.offset.get(), [0.0; 2]);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "ios"))]
+    fn paired_photo_fits_four_slots_and_distinguishes_rejections() {
+        let mut app = App::new();
+        app.chat_first = true;
+        app.server.link.current = Some(crate::servers::Selection {
+            endpoint: "wss://desk.example.ts.net/mobile-device/session".into(),
+            ..Default::default()
+        });
+        app.open_tab(TabKind::Agent { session: None });
+        let tab = app.active_tab().id;
+        let mut source = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2560, 1280).write_to(&mut source, image::ImageFormat::Bmp).unwrap();
+        assert!(source.get_ref().len() > MOBILE_PHOTO_MAX_BYTES);
+        app.add_attachment("IMG.42.bmp", "image/bmp", source.into_inner()).unwrap();
+        let photo = &app.attach.pending[&tab][0];
+        assert_eq!(photo.name, "IMG.42.jpg");
+        assert_eq!(photo.mime, "image/jpeg");
+        assert!(photo.bytes.len() <= MOBILE_PHOTO_MAX_BYTES / MOBILE_PHOTO_MAX_COUNT);
+        let decoded = image::load_from_memory_with_format(&photo.bytes, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2048, 1024));
+        let jpeg = photo.bytes.to_vec();
+        let size = app.add_attachment("bad.jpg", "image/jpeg", vec![0; MOBILE_PHOTO_MAX_BYTES]).unwrap_err();
+        assert!(size.contains("4 MiB") && !size.contains("four"));
+        for _ in 1..MOBILE_PHOTO_MAX_COUNT {
+            app.add_attachment("small.jpg", "image/jpeg", jpeg.clone()).unwrap();
+        }
+        let draft = app.active_tab().draft.text.clone();
+        let count = app.add_attachment("fifth.jpg", "image/jpeg", jpeg).unwrap_err();
+        assert!(count.contains("four") && !count.contains("MiB"));
+        assert_eq!(app.active_tab().draft.text, draft);
+        assert_eq!(app.attach.pending[&tab].len(), MOBILE_PHOTO_MAX_COUNT);
     }
 
     #[test]

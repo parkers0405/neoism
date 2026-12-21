@@ -112,6 +112,8 @@ impl App {
             TabKind::Agent { .. } => ("AGENT", p.red),
             TabKind::Database { .. } => ("DATABASE", p.blue),
             TabKind::GitDiff => ("DIFF", p.blue),
+            TabKind::Skills => ("SKILLS", p.blue),
+            TabKind::Automations => ("AUTOMATIONS", p.blue),
             TabKind::Image { .. } => ("IMAGE", p.cyan),
             TabKind::Terminal => ("TERMINAL", p.green),
             TabKind::Editor { .. } if self.active_buffer().is_some_and(|b| b.prompt.is_some()) => ("COMMAND", p.green),

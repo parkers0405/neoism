@@ -37,7 +37,7 @@ impl App {
     pub(crate) fn active_session(&self) -> Option<String> {
         match &self.active_tab().kind {
             TabKind::Agent { session } => session.clone(),
-            TabKind::Home | TabKind::Terminal | TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Database { .. } | TabKind::GitDiff => None,
+            TabKind::Home | TabKind::Terminal | TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Database { .. } | TabKind::GitDiff | TabKind::Skills | TabKind::Automations => None,
         }
     }
 
@@ -63,7 +63,9 @@ impl App {
     pub(crate) fn slash_connected(&mut self) {
         let request_id = self.composer.request_id("models");
         self.agent_send(Client::ListModelCatalog { request_id, directory: Some(self.cwd.clone()) });
-        self.agent_send(Client::ListAgents { directory: Some(self.cwd.clone()) });
+        if !self.paired_chat_device() {
+            self.agent_send(Client::ListAgents { directory: Some(self.cwd.clone()) });
+        }
     }
 
     // -- the composer --------------------------------------------------------------------
@@ -481,6 +483,8 @@ impl App {
 
     /// Close any picker and give the composer its focus back.
     pub fn close_prompt_picker(&mut self) {
+        // Sidebar, palette and chrome focus changes dismiss popovers, not an editor tab.
+        if self.skills_page().is_some() && self.tabs.get(self.active).is_some_and(|t| t.kind == TabKind::Skills) { return; }
         self.composer.picker = None;
         self.composer.card_modal = false;
         self.composer.connect_from_model = false;
@@ -831,6 +835,11 @@ impl App {
 
     /// A picker key from its own query field.
     pub fn picker_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if event.key == Key::Escape && self.active_tab().kind == TabKind::Skills
+            && self.skills_page().is_some_and(|p| p.skill_form.is_none()) {
+            self.close_tab(self.active);
+            return true;
+        }
         let Some(picker) = self.composer.picker.as_mut() else { return false };
         if picker.skill_form.is_some() {
             if event.key == Key::Escape { self.cancel_skill_form(); return true; }

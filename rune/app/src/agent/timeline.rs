@@ -62,7 +62,11 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
             return col().key("agent-pane").w_full().h_full().justify_center().items_center().px(composer_pad).pb(10.0).gap(22.0)
                 .on_layout(move |a: &mut App, r| { a.rects.insert(format!("agent-area:{tab_id}"), r); })
                 .child(crate::shells::chat_first::welcome(app).w_full())
-                .child(composer(app, composer_max).key("agent-composer-shell"));
+                .child(composer(app, composer_max).key("agent-composer-shell"))
+                .child_if(!cfg!(target_os = "ios") && available >= 260.0, || {
+                    crate::shells::chat_first::splash_links(app, available - 2.0 * composer_pad)
+                        .w_full().max_w(composer_max).mt(-12.0)
+                });
         }
         return col().key("agent-pane").w_full().h_full().fill(app.surface(p.bg)).items_center().justify_center()
             .on_layout(move |a: &mut App, r| { a.rects.insert(format!("agent-area:{tab_id}"), r); })
@@ -96,6 +100,21 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     let activity_pin = composer_top(app, tab_id).zip(app.rects.get(&format!("agent-area:{tab_id}")))
         .filter(|_| activity && app.activity_pinned && !composer_pin)
         .map(|(card_top, area)| (card_top - area[1] - app.activity_row_height() - 6.0).max(0.0));
+    if cfg!(any(target_os = "ios", test)) && app.chat_first && app.paired_chat_device() {
+        let link = app.daemon.as_ref().map_or(0, |d| d.link_number);
+        let connected = app.connection == crate::app::Connection::Connected;
+        let state = app.activity.as_ref().filter(|a| a.session == session_id).map(|a| a.state);
+        let placement = if !activity { "off" } else if composer_pin { "composer" }
+            else if activity_pin.is_some() { "pinned" } else { "inline" };
+        let streaming = session.is_some_and(|s| s.streaming);
+        let snapshot = (link, connected, app.workspace_ready, app.agent_resync_due, streaming, state, placement);
+        thread_local! {
+            static LAST: std::cell::Cell<Option<(u32, bool, bool, bool, bool, Option<super::activity::State>, &'static str)>> = const { std::cell::Cell::new(None) };
+        }
+        if LAST.replace(Some(snapshot)) != Some(snapshot) {
+            crate::daemon::pair_trace(link, format_args!("chat connected={connected} ready={} resync={} streaming={streaming} state={state:?} row={placement}", app.workspace_ready, app.agent_resync_due));
+        }
+    }
     // A sub-agent's conversation is read, not written to: no input bar under it.
     let child = app.families.is_child(session_id);
     let rows_key: RowsKey = (session.map_or(0, |s| s.structure), messages.len(), live_from, activity, app.focused_view || app.is_neo());
@@ -157,7 +176,8 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     // Idle and the last wrap can land in the same commit. Include that layout, not
     // later interactions such as expanding Worked or opening a tool card.
     let final_layout = session.is_some_and(|s| s.neo_final_layout.take());
-    let rows = if session.is_none_or(|s| s.arriving() || ((s.streaming || final_layout) && app.is_neo())) {
+    let sending = app.neo_lights.sent.as_ref().is_some_and(|sent| messages.last().is_some_and(|m| m.id == sent.id));
+    let rows = if session.is_none_or(|s| s.arriving() || ((s.streaming || final_layout || sending) && app.is_neo())) {
         rows.instant_changes()
     } else { rows };
     let scroll_key = format!("conversation:{session_id}");
@@ -236,7 +256,16 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     };
     let timeline = if app.chat_first { timeline.clip_rounded(0.0) } else { timeline };
     let skeleton_bottom = if child { 0.0 } else if loading_crafting { foot + app.activity_row_height() } else { foot + rest_gap };
+    let welcome = app.chat_first && !child && messages.is_empty() && app.is_neo_session(session_id)
+        && !app.agent_resync_due && !app.server.link.verifying_reconnect
+        && (app.daemon.is_none() || (app.connection == crate::app::Connection::Connected && app.workspace_ready))
+        && session.is_some_and(|s| s.loaded && !s.resync && !s.loading_older && s.older_cursor.is_none()
+            && !s.streaming && !s.compacting && s.neo_waiting.is_none() && s.queued_prompts == 0)
+        && app.activity_state(session_id).is_none();
     let pane = pane.child(timeline)
+        .child_if(welcome, || {
+            crate::shells::chat_first::neo_welcome(app, available, fade_top, foot)
+        })
         // Outside virtual rows and the scroll view: never seed heights, anchors or scroll range.
         .children(session.and_then(|s| super::skeleton::view(app, s, available - 2.0 * pad))
             .map(|loading| loading.pin(Some(pad), Some(fade_top), Some(pad), Some(skeleton_bottom))))
@@ -449,6 +478,9 @@ fn user_row(app: &App, session_id: &str, session: &super::Session, message: &His
         let bubble = if let Some(failure) = delivery {
             super::user::failed(app, message, timeline_width(app), &sid, failure).pt(26.0).arrives_whole()
         } else { message_row(app, message, false) };
+        let bubble = if let Some(sent) = app.neo_lights.sent.as_ref().filter(|s| s.id == mid) {
+            bubble.live_offset(&sent.offset).live_opacity(&sent.opacity)
+        } else { bubble };
         bubble
             // Questions report where their row sits in the transcript while it is mounted; the
             // rail reveals a row never mounted by its key instead. Bookkeeping only: it
@@ -1088,7 +1120,9 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                 for card in super::pdf::link_cards(app, &message.id, &message.text, width) { body = body.child(card); }
             }
             if portrait.is_some() {
+                let ease = fade && placement.is_none() && photos.is_empty() && message.attachments.is_empty() && !pdf_links;
                 if fade { body = body.fade_appends(0.30); }
+                if ease { body = body.growth_fill().clip_rounded(0.0); }
                 let bubble_width = width + 2.0 * pad;
                 let activity = |choice| super::focus::activity(app, &tasks, choice, bubble_width);
                 if footer {
@@ -1098,7 +1132,7 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                         .child(activity(NeoPlacement::Footer));
                 }
                 body = col().max_w(bubble_width)
-                    .child(super::user::reply_tail(scale, rgb(incoming.surface)).key("neo-reply-tail"))
+                    .child(super::user::reply_tail(scale, rgb(incoming.surface)).key("neo-reply-tail").growth_bottom())
                     .child(body);
                 if strip.is_some() || !photos.is_empty() {
                     let mut stack = col().items_start().gap(8.0 * scale);
@@ -1111,13 +1145,14 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                     body = stack;
                 }
                 let mut reply = row().w_full().items_end().gap(crate::ui::neo::REPLY_GAP * scale)
-                    .child(crate::ui::neo::reply_avatar(app, &message.id, arriving, streaming)).child(body);
+                    .child(crate::ui::neo::reply_avatar(app, &message.id, arriving, streaming).growth_bottom()).child(body);
                 if let Some(choice @ (NeoPlacement::Above | NeoPlacement::Below)) = placement {
                     let line = row().w_full().pl(crate::ui::neo::REPLY_LANE * scale).child(col().w(bubble_width).child(activity(choice)));
                     reply = if choice == NeoPlacement::Above { col().w_full().child(line).child(reply) }
                         else { col().w_full().child(reply).child(line) };
                 }
                 let reply = reply.key(key).pt(10.0 * scale);
+                let reply = if ease { reply.ease_appends(0.12) } else { reply };
                 if placement.is_some() { reply.instant_changes().transition(rune::Transition::none()) }
                 else if streaming { reply.instant_changes() } else { reply }
             } else {

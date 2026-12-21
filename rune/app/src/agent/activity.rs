@@ -306,11 +306,15 @@ impl Activity {
             text(warning.to_owned()).key("activity-retry-warning").font(app.ty.sans(13.0, 400.0)).color(rgb(p.red))
                 .w_full().h(LINE_H * s).pl(3.3 * s).truncate()
         });
-        let queued = (self.queued > 0).then(|| {
+        let inline = !self.state.composer_status() && app.desktop_neo(&self.session);
+        let mut queued = (self.queued > 0).then(|| {
             let label = if self.queued == 1 { "Queued".into() } else { format!("Queued x{}", self.queued) };
             let branch = if self.has_background_line() { "\u{251c}\u{2500}" } else { "\u{2570}\u{2500}" };
-            text(format!("{branch} {label}")).key("activity-queued").font(app.ty.sized(13.0).italic()).color(rgb(p.accent))
-                .h(LINE_H * s).pl(3.3 * s)
+            let label = text(if inline { label } else { format!("{branch} {label}") }).key("activity-queued").font(app.ty.sized(13.0).italic()).color(rgb(p.accent))
+                .h(LINE_H * s).pl(3.3 * s);
+            if let Some(entry) = app.neo_lights.queued.as_ref().filter(|q| q.id == self.session && crate::shells::chat_first::desktop_chat(app)) {
+                label.live_offset(&entry.offset).live_opacity(&entry.opacity)
+            } else { label }
         });
         // Under it, how many background tasks are still running (`╰─ 2 background tasks running`).
         let background = self.has_background_line().then(|| {
@@ -321,7 +325,13 @@ impl Activity {
             text(label).key("activity-background").font(app.ty.sized(13.0)).color(rgb(p.muted))
                 .h(LINE_H * s).pl(3.3 * s).truncate()
         });
-        let rows = rune::col().key("activity").w_full().pt(app.activity_top_padding(&self.session)).live_opacity(&self.opacity).child(line).children(warning).children(queued).children(background);
+        let rows = rune::col().key("activity").w_full().pt(app.activity_top_padding(&self.session)).live_opacity(&self.opacity);
+        if inline {
+            // Keep the same parent, baseline and height when the queue changes.
+            return rows.children(warning).child(rune::row().center_y().gap(6.0*s).child(line).children(queued.take()))
+                .instant_changes().transition(rune::Transition::none());
+        }
+        let rows = rows.child(line).children(warning).children(queued).children(background);
         if self.state.composer_status() { rows.instant_changes().transition(rune::Transition::none()) } else { rows }
     }
 
@@ -332,6 +342,10 @@ impl Activity {
 }
 
 impl App {
+    pub(super) fn desktop_neo(&self, id: &str) -> bool {
+        crate::shells::chat_first::desktop_chat(self) && !self.paired_chat_device() && self.is_neo_session(id)
+    }
+
     pub(crate) fn neo_typing(&self) -> bool {
         self.activity.as_ref().is_some_and(|a| !a.state.composer_status())
     }
@@ -341,7 +355,8 @@ impl App {
     pub fn activity_state(&self, session_id: &str) -> Option<State> {
         if let Some(s) = self.sessions.get(session_id) {
             if self.paired_chat_device()
-                && (self.connection != crate::app::Connection::Connected || self.agent_resync_due) { return None; }
+                && (self.connection != crate::app::Connection::Connected || self.agent_resync_due
+                    || self.server.link.verifying_reconnect || s.awaiting_turn_status) { return None; }
             if s.compacting { return Some(State::Compacting); }
             if s.neo_stopped { return None; }
             if !s.streaming && let Some((id, at)) = &s.neo_waiting
@@ -368,6 +383,12 @@ impl App {
             // A refresh can leave an empty part, hidden notice or handoff after the
             // answer. A new prompt, not the last stored row, starts another turn.
             let prompt = live.iter().rposition(|m| m.kind == HistoryMessageKind::User);
+            // Commentary, tool completion and a gap between calls are not turn boundaries.
+            // A late snapshot for an already settled prompt must not revive the indicator.
+            if session.streaming && self.desktop_neo(session_id) {
+                if prompt.is_some_and(|i| session.neo_settled_prompt.as_ref() == Some(&live[i].id)) { return background; }
+                return Some(State::Generating);
+            }
             let turn = &live[prompt.map_or(0, |i| i + 1)..];
             if let Some(reply) = turn.iter().rev().find(|m| m.kind == HistoryMessageKind::Assistant
                 && (!m.text.trim().is_empty() || !m.attachments.is_empty())) {
@@ -436,7 +457,10 @@ impl App {
 
     /// The row the activity line takes (its top margin and line), including an optimistic send's reservation.
     pub fn activity_row_height(&self) -> f32 {
-        let lines = self.activity.as_ref().map_or(1, |a| 1 + usize::from(a.retry_warning.is_some()) + usize::from(a.queued > 0) + usize::from(a.has_background_line()));
+        let lines = self.activity.as_ref().map_or(1, |a| {
+            let separate_queue = a.queued > 0 && (a.state.composer_status() || !self.desktop_neo(&a.session));
+            1 + usize::from(a.retry_warning.is_some()) + usize::from(separate_queue) + usize::from(a.has_background_line())
+        });
         let session = self.activity.as_ref().map(|a| a.session.as_str()).or_else(|| match &self.active_tab().kind {
             crate::tabs::TabKind::Agent { session } => session.as_deref(),
             _ => None,
@@ -446,6 +470,18 @@ impl App {
 
     pub(crate) fn poll_chat_animation(&mut self, clock: f64) -> (Option<std::time::Duration>, bool) {
         let (busy, changed) = self.tick_activity();
+        if self.neo_lights.queued.is_some() || self.neo_lights.sent.is_some() {
+            let current = self.active_session();
+            if let Some(entry) = &self.neo_lights.queued
+                && (current.as_deref() != Some(entry.id.as_str()) || !self.desktop_neo(&entry.id)) {
+                self.neo_lights.finish_queue_entry();
+            }
+            if let Some(sent) = &self.neo_lights.sent
+                && (!self.is_neo() || !current.as_ref().and_then(|id| self.sessions.get_mut(id))
+                    .is_some_and(|s| s.message_position(&sent.id).is_some())) {
+                self.neo_lights.finish_send();
+            }
+        }
         let lights = self.chat_first && self.is_neo() && self.tick_neo_lights(clock, self.neo_typing());
         let wait = if busy { Some(std::time::Duration::ZERO) }
             else if lights { Some(std::time::Duration::from_millis(16)) } else { None };
@@ -526,7 +562,8 @@ impl App {
             activity.tick(self.pal, self.ty.scale(), self.wordmark.fire_enabled && std::env::var("NEOISM_REDUCED_MOTION").as_deref() != Ok("1"));
         }
         // Following the end of an overflowing transcript, the line pins above the composer.
-        let pinned = self.activity.is_some() && session.as_deref().is_some_and(|id| self.activity_follows_end(id));
+        let pinned = self.activity.is_some() && (self.activity_follows_end(id)
+            || (self.neo_typing() && self.desktop_neo(id) && self.sessions.get(id).is_some_and(|s| s.scroll.get().1 <= 1.0)));
         let flipped = pinned != self.activity_pinned;
         self.activity_pinned = pinned;
         (self.activity.is_some(), structure || flipped || step_changed)

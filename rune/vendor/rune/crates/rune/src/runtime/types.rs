@@ -477,8 +477,18 @@ pub(super) struct RevealState {
     pub(super) fade: f32,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct AppendMotion {
+    pub row: NodeId,
+    pub width: f32,
+    pub height: f32,
+    pub start: f64,
+    pub lag: f32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Stack {
+    pub append: Option<AppendMotion>,
     /// Row ids in presented order, including rows still closing after removal.
     pub(super) order: Vec<NodeId>,
     /// Removed rows: when their space starts closing.

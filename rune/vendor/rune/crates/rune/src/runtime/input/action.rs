@@ -190,6 +190,7 @@ pub(super) fn merge(tx: &mut Tx, one: Tx) {
     }
     tx.scroll_to.extend(one.scroll_to);
     tx.scroll_bottom.extend(one.scroll_bottom);
+    tx.follow_input_caret |= one.follow_input_caret;
     tx.scroll_pages.extend(one.scroll_pages);
     tx.scroll_offsets.extend(one.scroll_offsets);
     tx.keep_on_screen.extend(one.keep_on_screen);

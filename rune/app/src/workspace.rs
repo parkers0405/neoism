@@ -624,6 +624,7 @@ impl App {
         if index == self.workspace_active || index >= self.workspaces.len() {
             return;
         }
+        self.park_management_tab();
         self.workflows = None;
         if self.skills_page().is_some() { self.close_prompt_picker(); }
         let old = self.workspace_active;
@@ -636,6 +637,7 @@ impl App {
         self.workspaces[old].state = Some(incoming);
         self.workspace_active = index;
         self.render_tab.set(None);
+        self.restore_management_tab();
         // Labels are window fields; the actual prompt selection belongs to the workspace.
         // Refresh them with the incoming composer before the next frame draws its chips.
         self.sync_chips();

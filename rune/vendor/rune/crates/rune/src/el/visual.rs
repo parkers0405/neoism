@@ -14,6 +14,9 @@ use crate::text::Icon;
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct VisualCold {
+    pub(crate) append_duration: f32,
+    pub(crate) growth_bottom: bool,
+    pub(crate) growth_fill: bool,
     pub surface: Option<(crate::NativeSurface, crate::SurfaceFit)>,
     /// Where a surface or `pixels_fit` image sits in the rect (`El::surface_anchor`, `El::surface_unscaled`).
     pub(crate) surface_place: crate::native_surface::place::SurfacePlace,
@@ -132,6 +135,9 @@ impl Empty for VisualCold {
         blur_motion: None,
         clip: None,
         clip_radius: None,
+        append_duration: 0.0,
+        growth_bottom: false,
+        growth_fill: false,
         clip_corners: None,
         cutout: None,
         icon: None,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::markdown_field;
 use serde_json::{Value, json};
 mod controls;
 mod schedule;
@@ -20,6 +21,8 @@ pub(super) struct Draft {
     timestamp: Option<TextEdit>,
     name: TextEdit,
     prompt: TextEdit,
+    prompt_vi: markdown_field::Vi,
+    scroll: markdown_field::FormScroll,
     action: &'static str,
     shell: TextEdit,
     code: TextEdit,
@@ -36,6 +39,14 @@ pub(super) struct Draft {
 }
 
 impl Draft {
+    fn markdown(app: &mut App) -> Option<(&mut TextEdit, &mut markdown_field::Vi)> {
+        let panel = app.workflows.as_mut()?;
+        if panel.mutation_pending { return None; }
+        let draft = panel.draft.as_mut()?;
+        if draft.action != "Prompt" || !draft.prompt.focused { return None; }
+        Some((&mut draft.prompt, &mut draft.prompt_vi))
+    }
+
     pub(super) fn preview(&mut self,layout:u8) {
         self.name=TextEdit::new("Release review");
         self.prompt=TextEdit::new("Review the latest changes and summarize anything that could block the release.");
@@ -51,6 +62,8 @@ impl Draft {
         let options = Options::default();
         let date = TextEdit::new(&options.month.to_string());
         Self { options, original: None, timestamp: None, name: TextEdit::default(), prompt: TextEdit::default(), frequency: "once",
+            prompt_vi: Default::default(),
+            scroll: Default::default(),
             action: "Prompt", shell: TextEdit::default(), code: TextEdit::default(), tools: TextEdit::default(),
             date, time: TextEdit::new("09:00"), timezone: TextEdit::new("UTC"),
             interval: TextEdit::new("1"), minute: TextEdit::new("0"), day: TextEdit::new("1"),
@@ -158,6 +171,13 @@ impl Draft {
 }
 
 impl Panel {
+    pub(crate) fn reset_markdown_vi(&mut self) {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.prompt_vi = Default::default();
+            if let Some(previous) = draft.options.previous.as_mut() { previous.prompt_vi = Default::default(); }
+        }
+    }
+
     pub(super) fn dismiss_options(&mut self) -> bool {
         self.draft.as_mut().is_some_and(|d| {
             if let Some(previous) = d.options.previous.take() { *d = *previous; return true; }
@@ -213,10 +233,17 @@ pub(super) fn view(app: &App, panel: &Panel, draft: &Draft, width: f32) -> El {
         let input = rune::text_input(value, app.ty.chat_sized(14.0)).key(format!("automation-input:{name}"))
             .label(name).placeholder(hint, rgb(p.muted)).color(rgb(p.fg)).w_full()
             .caret(rgb(p.fg), crate::ui::cursor::selection(app))
-            .on_edit(move |a: &mut App| get(edit(a)))
-            .on_input_key(|a: &mut App,e,tx| a.workflows_key(e,tx));
+            .on_edit(move |a: &mut App| match a.workflows.as_mut().and_then(|p| p.draft.as_mut()) {
+                Some(d) => get(d), None => &mut a.dismissed_picker_query,
+            })
+            .on_input_key(move |a: &mut App,e,tx| {
+                if name == "Prompt" && a.workflows.as_ref().and_then(|p| p.draft.as_ref())
+                    .is_some_and(|d| d.options.menu.is_none() && d.options.previous.is_none())
+                    && markdown_field::key(a, e, tx, Draft::markdown, App::save_automation) { return true; }
+                a.workflows_key(e,tx)
+            });
         if name == "Prompt" {
-            return crate::ui::markdown_field::field(app, name, value, input);
+            return markdown_field::field(app, name, value, input, &draft.prompt_vi);
         }
         col().min_w(0.0).gap(5.0*s).grow(1.0).shrink().child(label(name))
             .child(col().w_full().padding(10.0*s).radius(7.0*s).fill(rgb(p.surface))
@@ -248,8 +275,7 @@ pub(super) fn view(app: &App, panel: &Panel, draft: &Draft, width: f32) -> El {
         fields = fields.child(label("Saved as a workspace file. An operator must review and activate it outside this page.").wrap().w_full());
     }
     let sections = fields.w_full();
-    let fields = col().key("automation-fields").w_full().grow(1.0).shrink().min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false }).py(10.0*s).child(sections);
+    let fields = draft.scroll.fields("automation-fields").py(10.0*s).child(sections);
     let saving = panel.mutation_pending;
     let mut page = col().key("automation-create").min_h(0.0).fill(rgb(p.bg)).padding(if narrow {10.0*s} else {20.0*s}).gap(6.0*s)
         .child(text(if editing { "Edit Automation" } else { "New Automation" }).font(app.ty.sans(18.0,600.0)).color(rgb(p.fg)))

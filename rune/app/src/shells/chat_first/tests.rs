@@ -6,6 +6,111 @@ use crate::tabs::TabKind;
 use crate::ui::theme::rgb;
 
 #[test]
+fn desktop_splash_click_opens_neo_and_waits_for_empty_history() {
+    use crate::daemon::{Daemon, Target};
+    use neoism_protocol::agent::AgentServerMessage as M;
+    let mut app = App::new_surface(String::new(), true);
+    app.window = [1120.0, 740.0];
+    let (daemon, requests) = Daemon::capture_requests();
+    let endpoint = "wss://phone.test/mobile-device/session".to_owned();
+    daemon.retarget(Target { url: endpoint.clone(), ..Default::default() });
+    app.server.link.current = Some(crate::servers::Selection { endpoint, ..Default::default() });
+    app.daemon = Some(daemon);
+    app.connection = crate::app::Connection::Connected;
+    app.workspace_ready = true;
+    let mut rt = rune::Runtime::new(app, root, (1120.0, 740.0), rune::Env::default());
+    for _ in 0..12 { rt.frame(1.0/60.0); }
+    let bar = rt.presented("agent-composer-shell").unwrap().0;
+    let shortcut = rt.presented("switch-to-neo").unwrap().0;
+    let label = rt.presented("switch-to-neo-label").unwrap().0;
+    assert!((shortcut[0] - bar[0]).abs() < 1.0);
+    assert!((shortcut[1] - bar[1] - bar[3] - 10.0).abs() < 1.0);
+    let (x,y) = (shortcut[0] + 4.0, shortcut[1] + 4.0);
+    for (px, py, hovered) in [(0.0, 0.0, false), (x,y,true), (0.0,0.0,false), (x,y,true)] {
+        rt.pointer_move(px,py);
+        for _ in 0..24 { rt.frame(1.0/60.0); }
+        assert_eq!(rt.presented("switch-to-neo-label").unwrap().0, label);
+        assert_eq!(rt.presented("switch-to-neo").unwrap().0, shortcut);
+        let (line, opacity) = rt.presented("switch-to-neo-underline").unwrap();
+        assert_eq!(line[2], label[2]);
+        assert_eq!(opacity > 0.5, hovered);
+        assert!(rt.presented("splash-settings-underline").unwrap().1 < 0.5);
+    }
+    rt.pointer_down(x,y);
+    rt.pointer_up(x,y);
+    rt.update(|a,tx| { a.poll_neo(tx); });
+    rt.frame(1.0/60.0);
+    let sent = requests();
+    assert!(!sent.iter().any(|(_,m)| m.get("CreateThread").is_some()));
+    let request_id = sent.iter().find_map(|(_,m)| m["OpenNeo"]["request_id"].as_u64()).unwrap();
+    assert!(rt.find("neo-welcome").is_none());
+    rt.update(|a,_| { a.apply_agent(M::NeoOpened { request_id, session_id:Some("assistant".into()) }); });
+    rt.frame(1.0/60.0);
+    assert!(rt.state.is_neo());
+    assert!(rt.find("history-skeleton").is_some());
+    assert!(rt.find("neo-welcome").is_none());
+    let empty = || M::HistoryChunk { session_id:"assistant".into(), messages:vec![], next_cursor:None };
+    rt.update(|a,_| { a.apply_agent(empty()); });
+    rt.frame(1.0/60.0);
+    assert!(rt.find("neo-welcome-avatar").is_some());
+    assert!(rt.find("agent-composer-overlay").is_some());
+    assert!(rt.find("switch-to-neo").is_none());
+    rt.update(|a,_| { a.agent_resync(true); });
+    rt.frame(1.0/60.0);
+    assert!(rt.find("neo-welcome").is_none());
+    rt.update(|a,_| { a.apply_agent(empty()); });
+    rt.frame(1.0/60.0);
+    assert!(rt.find("neo-welcome").is_some());
+    rt.update(|a,_| { a.submit_prompt("assistant", "Hello".into()); });
+    rt.frame(1.0/60.0);
+    assert!(rt.find("neo-welcome").is_none());
+    assert!(rt.find("agent-composer-overlay").is_some());
+}
+
+#[test]
+fn desktop_splash_settings_aligns_and_opens_preferences() {
+    for (width, font_size) in [(1120.0, 14.0), (320.0, 14.0), (260.0, 17.0)] {
+        let mut app = App::new_surface(String::new(), true);
+        app.window = [width, 740.0];
+        app.ty.size = font_size;
+        app.chat_chrome.chat_width_percent = Some(75);
+        app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+        let mut rt = rune::Runtime::new(app, root, (width, 740.0), rune::Env::default());
+        rt.text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
+        for _ in 0..12 { rt.frame(1.0/60.0); }
+        let bar = rt.presented("agent-composer-shell").unwrap().0;
+        let left = rt.presented("switch-to-neo").unwrap().0;
+        let right = rt.presented("splash-settings").unwrap().0;
+        assert!(left[0] + left[2] <= right[0] || left[1] + left[3] <= right[1]);
+        if width >= 320.0 {
+            assert_eq!(left[1], right[1], "width={width} bar={bar:?} left={left:?} right={right:?}");
+            assert!((right[0] + right[2] - bar[0] - bar[2]).abs() < 1.0);
+        }
+        let (x,y) = rt.find("splash-settings").unwrap();
+        rt.pointer_move(x,y);
+        for _ in 0..24 { rt.frame(1.0/60.0); }
+        assert_eq!(rt.presented("splash-settings").unwrap().0, right);
+        assert_eq!(rt.presented("switch-to-neo").unwrap().0, left);
+        assert!(rt.presented("splash-settings-underline").unwrap().1 > 0.5);
+        assert!(rt.presented("switch-to-neo-underline").unwrap().1 < 0.5);
+        rt.pointer_down(x,y);
+        rt.pointer_up(x,y);
+        rt.frame(1.0/60.0);
+        assert!(rt.state.settings.is_some());
+    }
+}
+
+#[test]
+fn empty_regular_chat_named_neo_has_no_greeting() {
+    let mut app = App::new_surface(String::new(), true);
+    app.load_fixture("regular", "Neo", "[]");
+    let mut rt = rune::Runtime::new(app, root, (320.0, 520.0), rune::Env::default());
+    rt.frame(1.0/60.0);
+    assert!(rt.find("neo-welcome").is_none());
+    assert!(rt.find("agent-composer-overlay").is_some());
+}
+
+#[test]
 fn delivery_alert_and_sheet_are_separate_tap_targets() {
     for (width, choice) in [(320.0, 0), (390.0, 1), (1120.0, 0)] {
         let mut app = App::new_surface(String::new(), true);
@@ -141,6 +246,9 @@ fn phone_background_jobs_hold_their_slot_and_do_not_repin_history() {
         settle(&mut rt, 3);
         assert!(rt.state.activity.is_none());
         rt.update(|a,_| { a.apply_agent(jobs(6,2)); });
+        settle(&mut rt, 3);
+        assert!(rt.state.activity.is_none());
+        rt.update(|a,_| { a.apply_inbound(crate::daemon::Inbound::PairedRecovered); });
         settle(&mut rt, 3);
         assert_eq!(rt.state.activity.as_ref().unwrap().background, 2);
         assert!(!rt.state.sessions["jobs"].following_bottom.get());
@@ -693,6 +801,68 @@ fn desktop_linked_build_returns_to_neo_reading_position() {
 }
 
 #[test]
+fn paired_foreground_status_tracks_link_and_completion() {
+    use crate::{app::Connection, daemon::Inbound};
+    use neoism_protocol::agent::AgentServerMessage as M;
+    for (neo, long) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut app = App::new_surface(String::new(), true);
+        app.window = [390.0,844.0];
+        app.server.link.current = Some(crate::servers::Selection {
+            endpoint:"wss://phone.invalid/mobile-device/session".into(), name:"Test computer".into(),
+            auth_token:Some("fixture".into()), ..Default::default()
+        });
+        app.apply_inbound(Inbound::Connected { again:false });
+        let mut rows: Vec<_> = (0..if long { 80 } else { 0 }).map(|i| serde_json::json!({
+            "id":format!("a{i}"), "kind":"Assistant", "role":"Assistant", "text":"Earlier reply."
+        })).collect();
+        rows.push(serde_json::json!({"id":"ask","kind":"User","role":"User","text":"Check the guide."}));
+        app.load_fixture("active", "Active", &serde_json::to_string(&rows).unwrap());
+        if neo { app.sessions.get_mut("active").unwrap().selection.get_or_insert_with(Default::default).agent="neo".into(); }
+        let running = || M::CatalogActivity {session_id:"active".into(),activity:"running".into(),neo_completed:false};
+        let mut rt = rune::Runtime::new(app, |a, cx| root(a, cx).child(super::device_trigger(a).absolute(0.0, 0.0)), (390.0,844.0),rune::Env::default());
+        rt.poll = Some(|a,clock,tx| {
+            a.conversations_keep_scroll(tx);
+            let (wait,changed) = a.poll_chat_animation(clock);
+            if let Some(delay) = wait { tx.wake_after(delay); }
+            changed
+        });
+        let key = if neo { "neo-typing" } else if long { "activity-pinned" } else { "activity" };
+        for _ in 0..20 { rt.frame(1.0/60.0); }
+        for step in 0..=13 {
+            rt.update(|a,_| { match step {
+                9 if neo => {
+                    // Neo can resume with only a runtime snapshot, no QueueUpdate.
+                    a.apply_agent(M::RuntimeSnapshot { session_id: "active".into(), snapshot: neoism_protocol::agent::AgentRuntimeSnapshot {
+                        execution: Some(neoism_protocol::agent::ExecutionActivity { root_session_id: "active".into(), ..Default::default() }),
+                        ..Default::default()
+                    }});
+                }
+                0 | 2 | 9 => { a.apply_agent(running()); }
+                1 => { a.apply_inbound(Inbound::Woke); }
+                3 | 6 | 10 => { a.apply_inbound(Inbound::Disconnected("lost".into())); }
+                4 => { a.apply_inbound(Inbound::Connecting); }
+                5 | 7 | 11 => { a.apply_inbound(Inbound::Connected { again:true }); }
+                8 | 13 => { a.apply_inbound(Inbound::PairedRecovered); }
+                _ => { a.apply_agent(M::SessionIdle {session_id:"active".into()}); }
+            }});
+            let online = matches!(step,0..=2|8|9|13);
+            let working = matches!(step,0..=2|9);
+            for frame in 0..if step == 2 { 180 } else { 6 } {
+                if step == 2 && frame % 10 == 0 { rt.update(|a,_| { a.apply_agent(running()); }); }
+                rt.frame(1.0/60.0);
+                assert_eq!(rt.state.connection == Connection::Connected && rt.state.workspace_ready, !matches!(step,3|4|6|10));
+                assert!(rt.find(if online { "selector-green" } else { "selector-gray" }).is_some());
+                if !long || frame > 1 || !working {
+                    // presented also includes exiting nodes, find only includes mounted rows.
+                    assert_eq!(rt.find(key).is_some(), working, "{key} step {step} frame {frame}");
+                    if step == 2 { assert!(rt.presented(key).is_some_and(|(_, opacity)| opacity > 0.0)); }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn regular_phone_crafting_pins_only_during_initial_history() {
     use neoism_protocol::agent::AgentServerMessage as M;
     for returning in [false, true] {
@@ -805,7 +975,9 @@ fn neo_finished_replies_do_not_restart_typing_on_late_rows_or_refresh() {
                 }
                 rt.frame(1.0/60.0);
                 if frame == 22 { assert!(rt.find("neo-typing").is_some(),"{width} turn {n}"); }
-                if frame >= 30 {
+                if width > 600.0 && (30..62).contains(&frame) {
+                    assert!(rt.state.neo_typing() && rt.find("neo-typing").is_some());
+                } else if frame >= 30 {
                     assert!(!rt.state.neo_typing() && rt.find("neo-typing").is_none(),"{width} turn {n} frame {frame}");
                 }
             }
@@ -934,11 +1106,119 @@ fn phone_neo_completion_keeps_the_last_line_above_the_composer() {
         let final_frame = if case == "late" { 150 } else { 110 };
         let settled = samples.last().unwrap();
         if case != "short" { assert!(settled.2 > samples[0].2 + 10.0, "{case}: final line missing"); }
+        let mut previous = samples[0].1;
         for &(frame, top, _, bottom, card) in &samples {
-            let expected = if frame < final_frame { samples[0].1 } else { settled.1 };
-            assert!((top - expected).abs() < 0.5 && (bottom - samples[0].3).abs() < 0.5 && card == samples[0].4,
-                "{case} frame {frame}: top {top} expected {expected}, bottom {bottom}, composer {card}");
+            let floor = if frame < final_frame { samples[0].1 } else { settled.1 };
+            let ceiling = if frame >= final_frame + 8 { settled.1 } else { previous };
+            assert!(top >= floor - 0.5 && top <= ceiling + 0.5 && (bottom - samples[0].3).abs() < 0.5 && card == samples[0].4,
+                "{case} frame {frame}: top {top} expected {floor}..{ceiling}, bottom {bottom}, composer {card}");
+            previous = top;
         }
+    }
+}
+
+#[test]
+fn desktop_neo_queue_keeps_dots_and_promotes_once() {
+    use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
+    for (echo_first, reduced, history_first) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+        let mut app = App::new_surface(String::new(), true);
+        app.window = [1160.0, 760.0];
+        app.neo_lights.reduced = reduced;
+        app.load_fixture("local", "Neo", r#"[{"id":"first","kind":"User","role":"User","text":"Check this"}]"#);
+        app.sessions.get_mut("local").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+        app.daemon = Some(crate::daemon::Daemon::capture_requests().0);
+        app.connection = crate::app::Connection::Connected;
+        app.workspace_ready = true;
+        let running = || M::CatalogActivity {session_id:"local".into(),activity:"running".into(),neo_completed:false};
+        app.apply_agent(running());
+        let mut rt = rune::Runtime::new(app, root, (1160.0,760.0), rune::Env::default());
+        rt.poll = Some(|a, clock, tx| {
+            let scroll = a.conversations_keep_scroll(tx);
+            let (delay, changed) = a.poll_chat_animation(clock);
+            if let Some(delay) = delay { tx.wake_after(delay); }
+            scroll || changed
+        });
+        for _ in 0..24 { rt.frame(1.0/60.0); }
+        let dots = rt.presented("neo-typing").unwrap().0;
+        rt.update(|a,_| a.submit_prompt("local", "And this".into()));
+        let prompt = rt.state.sessions["local"].pending_prompts.values().next().unwrap().clone();
+        let key = format!("msg:{}", prompt.id);
+        let queue = |action: &str, count| M::SessionEvent {session_id:"local".into(),kind:"session.queue.updated".into(),
+            properties:serde_json::json!({"action":action,"queue":{"count":count},"request":{"messageId":prompt.id}})};
+        let echo = || M::MessageUpdated {session_id:"local".into(),message:prompt.clone(),parent_message_id:None};
+        let mut alpha = Vec::new();
+        for frame in 0..80 {
+            rt.update(|a,_| {
+                match frame {
+                    0 | 3 => { a.apply_agent(queue("enqueue",1)); }
+                    6 => { a.apply_agent(M::ContentDelta {session_id:"local".into(),message_id:"note".into(),text:"On it.".into(),kind:ContentKind::Text,parent_message_id:None}); }
+                    12 | 20 => { a.apply_agent(M::MessageUpdated { session_id:"local".into(), parent_message_id:None,
+                        message:serde_json::from_value(serde_json::json!({"id":"tool","role":"Assistant","kind":"Tool","tool":"read","status":if frame==12 {"running"} else {"completed"}})).unwrap() }); }
+                    30 if history_first => {
+                        let mut messages = a.sessions["local"].messages.clone();
+                        messages.push(prompt.clone());
+                        a.apply_agent(M::HistoryChunk {session_id:"local".into(), messages, next_cursor:None});
+                    }
+                    30 => { a.apply_agent(if echo_first { echo() } else { queue("dequeue",0) }); }
+                    33 => { a.apply_agent(if echo_first { queue("dequeue",0) } else { echo() }); }
+                    36 | 48 => { a.apply_agent(echo()); a.apply_agent(queue("dequeue",0)); }
+                    56 => { a.apply_agent(M::SessionIdle {session_id:"local".into()}); }
+                    63 => { a.apply_agent(running()); }
+                    _ => {}
+                }
+            });
+            rt.frame(1.0/60.0);
+            if frame < 56 {
+                let (rect, ink) = rt.presented("neo-typing").unwrap_or_else(|| panic!("dots missing at {frame}"));
+                assert!(ink > 0.95 && (rect[1]-dots[1]).abs()<1.0, "frame {frame}: {rect:?} vs {dots:?}, ink {ink}");
+            } else { assert!(rt.find("neo-typing").is_none(), "stale dots at {frame}"); }
+            if frame < 30 {
+                assert!(rt.find(&key).is_none());
+                assert!(rt.find("activity-queued").is_some());
+            } else {
+                assert_eq!(rt.state.sessions["local"].messages.iter().filter(|m| m.id == prompt.id).count(),1);
+                alpha.push(rt.presented(&key).unwrap().1);
+            }
+        }
+        if history_first || reduced || crate::glass_cursor::reduce_motion() { assert!(alpha.iter().all(|&a| a == 1.0)); }
+        else { assert!(alpha[0] > 0.5 && alpha[0] < alpha[4] && alpha.windows(2).all(|w| w[0] <= w[1]), "{alpha:?}"); }
+        assert!(alpha[10..].iter().all(|&a| a == 1.0));
+    }
+}
+
+#[test]
+fn neo_direct_send_lifts_once_through_ack() {
+    use neoism_protocol::agent::AgentServerMessage as M;
+    for (neo, reduced) in [(true, false), (true, true), (false, false)] {
+        let mut app = App::new_surface(String::new(), true);
+        app.load_fixture("direct", "Test", "[]");
+        app.neo_lights.reduced = reduced;
+        if neo { app.sessions.get_mut("direct").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into(); }
+        app.daemon = Some(crate::daemon::Daemon::capture_requests().0);
+        app.connection = crate::app::Connection::Connected;
+        app.workspace_ready = true;
+        let mut rt = rune::Runtime::new(app, root, (390.0, 844.0), rune::Env::default());
+        for _ in 0..10 { rt.frame(1.0/60.0); }
+        rt.update(|a,_| a.submit_prompt("direct", "Hi there".into()));
+        let message = rt.state.sessions["direct"].messages[0].clone();
+        let key = format!("msg:{}", message.id);
+        let mut opacity = vec![];
+        for i in 0..20 {
+            rt.update(|a,_| {
+                if i == 3 || i == 14 {
+                    a.apply_agent(M::MessageUpdated {session_id:"direct".into(), message:message.clone(), parent_message_id:None});
+                }
+                a.poll_chat_animation(i as f64 / 60.0);
+            });
+            rt.frame(1.0/60.0);
+            assert_eq!(rt.state.sessions["direct"].messages.len(), 1);
+            opacity.push(rt.presented(&key).unwrap().1);
+        }
+        if neo && !reduced && !crate::glass_cursor::reduce_motion() {
+            assert!(opacity[0] > 0.5 && opacity[0] < opacity[4], "{opacity:?}");
+            assert!(opacity.windows(2).all(|a| a[0] <= a[1]));
+        } else { assert!(rt.state.neo_lights.sent.is_none()); }
+        assert!(opacity[10..].iter().all(|a| *a == 1.0));
     }
 }
 
@@ -988,7 +1268,11 @@ fn phone_neo_stream_grows_up_without_reversing_at_wraps() {
         }
     }
     let reversed: Vec<_> = samples.windows(2).filter(|w| w[1].1-w[0].1 > 0.5).collect();
-    let wraps = samples.windows(2).filter(|w| w[1].2-w[0].2 > 10.0).count();
+    let steps: Vec<_> = samples.windows(2).map(|w| w[1].2-w[0].2).collect();
+    let wraps = steps.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+    if !rt.state.neo_lights.reduced && !crate::glass_cursor::reduce_motion() {
+        assert!(steps.iter().all(|step| *step < 12.0), "abrupt line growth: {steps:?}");
+    }
     eprintln!("{wraps} wraps, {} reversals, first {:?}, last {:?}, examples {:?}",reversed.len(),samples.first(),samples.last(),reversed.iter().take(3).collect::<Vec<_>>());
     assert!(wraps >= 6 && reversed.is_empty());
     assert!(samples.iter().all(|s| (s.3-samples[0].3).abs() < 0.5 && s.4 == samples[0].4));
@@ -1724,7 +2008,6 @@ fn page_arrows_round_trip_through_list_and_chat() {
         for (arrow, has_list, has_detail) in [("desktop-prev-tab",true,false),("desktop-prev-tab",false,false),
             ("desktop-next-tab",true,false),("desktop-next-tab",true,true)] {
             let [x,y,w,h] = rt.elements().iter().find(|e|e.key.as_deref()==Some(arrow)).unwrap().rect;
-            assert_eq!(rt.state.page_arrow(arrow=="desktop-next-tab"), Some(true), "{arrow} before {list}");
             rt.pointer_move(x+w/2.0,y+h/2.0);
             rt.pointer_down(x+w/2.0,y+h/2.0);
             rt.pointer_up(x+w/2.0,y+h/2.0);
@@ -1732,7 +2015,7 @@ fn page_arrows_round_trip_through_list_and_chat() {
             let visible = |key: &str| rt.elements().iter().any(|e|e.key.as_deref()==Some(key));
             assert_eq!(visible(detail),has_detail,"{detail} after {arrow}");
             if !has_detail { assert_eq!(visible(list),has_list,"{list} after {arrow}"); }
-            assert_eq!(rt.state.active_tab().id,tab);
+            assert_eq!(rt.state.active_tab().id == tab, has_list || has_detail);
             assert_eq!(rt.state.cwd,root_dir);
         }
     }
@@ -1798,8 +2081,214 @@ fn exercise_live_markdown(rt: &mut rune::Runtime<App>, key: &str, first: &str, l
 }
 
 #[test]
+fn management_markdown_paints_one_caret_after_file_switch() {
+    use rune::Key;
+    use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
+    type Rt = rune::Runtime<App>;
+    fn settle(rt: &mut Rt) { for _ in 0..12 { rt.frame(1.0/60.0); } }
+    fn click(rt: &mut Rt, key: &str) {
+        let (x,y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_move(x,y);
+        rt.pointer_down(x,y);
+        rt.pointer_up(x,y);
+        rt.frame(1.0/60.0);
+        if matches!(rt.state.active_tab().kind, TabKind::Skills | TabKind::Automations) {
+            let old = rt.presented("window-cursor");
+            assert!(!rt.state.cursor.placed() && old.is_none_or(|(_, alpha)| alpha == 0.0), "{key} first frame: {old:?}");
+        }
+        settle(rt);
+    }
+    let mut capture = std::env::var_os("NEOISM_RUNE_CARET_PNG").map(|dir| {
+        let gpu = Gpu::headless();
+        let target = Offscreen::with_format(&gpu.device, 1200, 900, OFFSCREEN_FORMAT);
+        let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        (std::path::PathBuf::from(dir), gpu, target, renderer)
+    });
+    let mut check = |rt: &mut Rt, key: &str, mode: &str| {
+        settle(rt);
+        let fields: Vec<_> = rt.elements().into_iter().filter(|e| e.caret.is_some()).collect();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].key.as_deref(), Some(key));
+        assert!(rt.state.active_buffer().is_none() && rt.state.cursor_target().is_none());
+        assert!(rt.presented("window-cursor").is_none() && !rt.state.cursor.placed());
+        let [x,y,w,h] = fields[0].rect;
+        let marks: Vec<_> = rt.instances.iter().filter(|i| {
+            let [a,b,width,height] = i.rect;
+            i.params[1] == 0.0 && i.fill[3] > 0.95 && a>x && a<x+w && b>y && b<y+h
+                && width > 0.0 && width < 30.0 && height > 9.0
+        }).map(|i| i.rect).collect();
+        if let Some((dir, gpu, target, renderer)) = &mut capture {
+            renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (1200,900));
+            renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc, &target.view, [0.0,0.0,0.0,1.0]);
+            target.copy(&mut enc);
+            renderer.submit(&gpu.queue,enc);
+            let path = dir.join(format!("{}-{mode}.png",key.split(':').next().unwrap()));
+            write_png(&path,1200,900,&target.read(&gpu.device)).unwrap();
+        }
+        assert_eq!(marks.len(), 1, "{key} {mode}: {marks:?}");
+        assert_eq!(marks[0][2] > 2.0, matches!(mode, "normal" | "visual"), "{key} {mode}: {marks:?}");
+    };
+    let mut app = App::new_surface(String::new(), true);
+    open_history(&mut app);
+    app.chat_chrome.show_skills = true;
+    app.chat_chrome.show_automations = true;
+    app.editor_vi = true;
+    app.open_file("notes.md",None);
+    app.apply_opened_file("notes.md", b"# File cursor");
+    let file = format!("pane-tab:{}",app.active_tab().id);
+    let mut rt = Rt::with_text(app,root,(1200.0,900.0),rune::Env::new(true,1.0),
+        rune::text::TextSystem::new(crate::FONTS,(crate::ui::fonts::CHAT_SLOT,crate::ui::fonts::MONO)));
+    rt.on_key = Some(super::navigation::on_key);
+    rt.poll = Some(|a,_,_| {
+        a.cursor.tick(a.cursor_target(),std::time::Instant::now());
+        a.cursor.place(a.cursor_clip())
+    });
+    settle(&mut rt);
+    for (sidebar,add,key) in [("sidebar-skills","add:New Skill","skill-input:Instructions"),
+        ("sidebar-automations","add:New Automation","automation-input:Prompt")] {
+        assert!(rt.state.cursor.placed() && rt.find("window-cursor").is_some());
+        click(&mut rt,sidebar);
+        assert!(!rt.state.cursor.placed());
+        click(&mut rt,add);
+        click(&mut rt,key);
+        rt.key(Key::Text("i".into()).into());
+        rt.key(Key::Text("Review the **changes**.".into()).into());
+        rt.key(Key::Escape.into());
+        rt.key(Key::Text("0".into()).into());
+        check(&mut rt,key,"normal");
+        rt.key(Key::Text("v".into()).into());
+        rt.key(Key::Text("l".into()).into());
+        check(&mut rt,key,"visual");
+        rt.key(Key::Escape.into());
+        rt.key(Key::Text("i".into()).into());
+        check(&mut rt,key,"insert");
+        rt.update(|a,_| { a.set_editor_vi(false); });
+        check(&mut rt,key,"off");
+        rt.update(|a,_| { a.set_editor_vi(true); });
+        click(&mut rt,&file);
+        assert!(rt.elements().iter().all(|e| e.caret.is_none()));
+    }
+}
+
+#[test]
+fn management_tabs_preserve_markdown_and_keyboard_ownership() {
+    use rune::{Key, KeyEvent, Mods};
+    use crate::tabs::TabKind;
+    type Rt = rune::Runtime<App>;
+    fn settle(rt: &mut Rt) { for _ in 0..24 { rt.frame(0.016); } }
+    fn click(rt: &mut Rt, key: &str) {
+        let [x,y,w,h] = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key} on {:?}", rt.state.active_tab().kind)).rect;
+        let (x,y) = (x+w/2.0,y+h/2.0);
+        rt.pointer_move(x,y);
+        rt.pointer_down(x,y);
+        rt.pointer_up(x,y);
+        settle(rt);
+    }
+    fn switch(rt: &mut Rt, key: Key) {
+        rt.key(KeyEvent { key, mods: Mods { ctrl: true, shift: true, ..Default::default() } });
+        settle(rt);
+    }
+    fn text(rt: &Rt, key: &str) -> String {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().text.unwrap()
+    }
+    let skill = "skill-input:Instructions";
+    let prompt = "automation-input:Prompt";
+    for vi in [false, true] {
+        let mut app = App::new_surface(String::new(), true);
+        open_history(&mut app);
+        app.chat_chrome.show_skills = true;
+        app.chat_chrome.show_automations = true;
+        app.editor_vi = vi;
+        app.open_file("notes.md", None);
+        app.apply_opened_file("notes.md", b"# Notes");
+        let file = app.active_tab().id;
+        assert!(app.active_buffer().is_some());
+        let count = app.tabs.len();
+        let mut rt = Rt::new(app, root, (1440.0, 1050.0), rune::Env::default());
+        rt.on_key = Some(super::navigation::on_key);
+        settle(&mut rt);
+        let mut ids = vec![];
+        for (sidebar, add, field, value) in [("sidebar-skills", "add:New Skill", skill, "Review"),
+            ("sidebar-automations", "add:New Automation", prompt, "Summary")] {
+            click(&mut rt, sidebar);
+            assert!(rt.state.active_buffer().is_none());
+            assert!(!rt.state.active_tab().draft.focused);
+            ids.push(rt.state.active_tab().id);
+            click(&mut rt, add);
+            click(&mut rt, field);
+            if vi {
+                rt.key(Key::Text("l".into()).into());
+                rt.frame(0.016);
+                assert!(!text(&rt, field).contains('l'));
+                rt.key(Key::Text("i".into()).into());
+            }
+            rt.key(Key::Text(value.into()).into());
+            if vi { rt.key(Key::Escape.into()); }
+            settle(&mut rt);
+            assert_eq!(text(&rt, field), value);
+        }
+        click(&mut rt, &format!("pane-tab:{file}"));
+        assert_eq!(rt.state.active_tab().id, file, "{:?}", rt.state.active_tab().kind);
+        assert_eq!(rt.state.active_buffer().unwrap().doc.lines, ["# Notes"]);
+        if vi { rt.key(Key::Text("A".into()).into()); }
+        rt.key(Key::Text("!".into()).into());
+        settle(&mut rt);
+        assert!(rt.state.active_buffer().unwrap().doc.lines[0].contains('!'));
+        switch(&mut rt, Key::Right);
+        assert_eq!(rt.state.active_tab().kind, TabKind::Skills);
+        assert_eq!(text(&rt, skill), "Review");
+        switch(&mut rt, Key::Right);
+        assert_eq!(rt.state.active_tab().kind, TabKind::Automations);
+        assert_eq!(text(&rt, prompt), "Summary");
+        click(&mut rt, prompt);
+        if vi { rt.key(Key::Text("i".into()).into()); }
+        rt.key(KeyEvent { key: Key::Left, mods: Mods { shift: true, ..Default::default() } });
+        settle(&mut rt);
+        let selected = rt.state.focused_field_mut().unwrap().selected().to_owned();
+        assert!(!selected.is_empty());
+        switch(&mut rt, Key::Left);
+        assert_eq!(rt.state.active_tab().kind, TabKind::Skills);
+        switch(&mut rt, Key::Right);
+        assert_eq!(rt.state.focused_field_mut().unwrap().selected(), selected);
+        rt.key(Key::Text("!".into()).into());
+        settle(&mut rt);
+        assert!(text(&rt, prompt).contains('!'));
+        switch(&mut rt, Key::Left);
+        click(&mut rt, "sidebar-skills");
+        assert_eq!(rt.state.tabs.len(), count+2);
+        assert_eq!(text(&rt, skill), "Review");
+        for (id, field, other) in [(ids[0], skill, ids[1]), (ids[1], prompt, ids[0])] {
+            click(&mut rt, &format!("pane-tab:{id}"));
+            click(&mut rt, field);
+            if vi && field == skill { rt.key(Key::Text("i".into()).into()); }
+            rt.key(Key::Text("line\n".repeat(100)).into());
+            settle(&mut rt);
+            let top = |rt: &Rt| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(field)).unwrap().rect[1];
+            let before = top(&rt);
+            rt.wheel(810.0, 720.0, 250.0);
+            settle(&mut rt);
+            if (top(&rt)-before).abs() < 5.0 {
+                rt.wheel(810.0, 720.0, -250.0);
+                settle(&mut rt);
+            }
+            let scrolled = top(&rt);
+            assert!((before-scrolled).abs() > 5.0, "scroll {field}: {before} -> {scrolled}");
+            click(&mut rt, &format!("pane-tab:{other}"));
+            click(&mut rt, &format!("pane-tab:{id}"));
+            assert!((top(&rt)-scrolled).abs() < 2.0, "restore {field}: {scrolled} -> {}", top(&rt));
+        }
+        for id in ids { click(&mut rt, &format!("pane-close:{id}")); }
+        assert_eq!(rt.state.tabs.len(), count);
+    }
+}
+
+#[test]
 fn skill_live_markdown() {
     let mut app = App::new_surface(String::new(), true);
+    app.editor_vi = false;
     super::skills::edit_scene(&mut app);
     let mut rt = rune::Runtime::new(app, root, (1300.0, 760.0), rune::Env::default());
     rt.frame(0.0);
@@ -1809,6 +2298,7 @@ fn skill_live_markdown() {
 #[test]
 fn automations_inspect_then_create_native_draft() {
     let mut app = App::new_surface(String::new(), true);
+    app.editor_vi = false;
     fixture(&mut app);
     open_history(&mut app);
     app.chat_chrome.show_automations = true;

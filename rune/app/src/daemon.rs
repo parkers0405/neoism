@@ -60,6 +60,8 @@ pub enum Inbound {
     Disconnected(String),
     /// The machine slept and woke, and the connection it had before is still answering.
     Woke,
+    /// The replacement paired socket answered a post-handshake probe.
+    PairedRecovered,
     Agent(Box<AgentServerMessage>),
     Editor(Box<neoism_protocol::editor::EditorServerMessage>),
     Database { request_id: u64, message: Result<Box<neoism_protocol::database::DatabaseReply>, String> },
@@ -78,13 +80,17 @@ enum Outbound {
     Close(u64, String, Sender<()>),
 }
 
+type LocalAuth = Arc<Mutex<Option<(url::Url, String)>>>;
+
 /// Cheap, cloneable sender the UI keeps in its state.
 #[derive(Clone)]
 pub struct Daemon {
+    pub(crate) link_number: u32,
     outbound: Sender<Outbound>,
     sequence: Arc<std::sync::atomic::AtomicU64>,
     /// Where the thread dials next (`retarget`); `None` is the published local daemon.
     target: Arc<Mutex<Option<Target>>>,
+    local_auth: LocalAuth,
     _lifetime: Arc<()>,
 }
 
@@ -98,7 +104,7 @@ impl Daemon {
     #[cfg(test)]
     pub(crate) fn capture_numbered_requests() -> (Self, impl Fn() -> Vec<(u64, Family, Value)>) {
         let (outbound, requests) = channel();
-        let daemon = Self { outbound, sequence: Arc::new(1.into()), target: Default::default(), _lifetime: Arc::new(()) };
+        let daemon = Self { link_number: 0, outbound, sequence: Arc::new(1.into()), target: Default::default(), local_auth: Default::default(), _lifetime: Arc::new(()) };
         (daemon, move || requests.try_iter().filter_map(|message| match message {
             Outbound::Request(id, family, value, _) => Some((id, family, value)),
             Outbound::Prompt(id, family, _, prompt) => Some((id, family, serde_json::to_value(prompt).unwrap())),
@@ -123,16 +129,36 @@ impl Daemon {
         let alive = Arc::downgrade(&lifetime);
         let target = Arc::new(Mutex::new(target));
         let dial = target.clone();
+        let local_auth = LocalAuth::default();
+        let connected_auth = local_auth.clone();
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let link_number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::thread::Builder::new()
             .name("neoism-daemon".into())
-            .spawn(move || run(rx, thread_inbox, wake, dial, alive))
+            .spawn(move || run(rx, thread_inbox, wake, dial, alive, link_number, connected_auth))
             .expect("spawn daemon thread");
-        (Daemon { outbound, sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)), target, _lifetime: lifetime }, inbox)
+        (Daemon { link_number, outbound, sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)), target, local_auth, _lifetime: lifetime }, inbox)
     }
 
     /// The server moved (an SSH tunnel dialed again lands on another local port): the next
     /// connection attempt goes to `target`.
-    pub fn retarget(&self, target: Target) { *self.target.lock().unwrap() = Some(target); }
+    pub fn retarget(&self, target: Target) {
+        *self.target.lock().unwrap() = Some(target);
+        *self.local_auth.lock().unwrap() = None;
+    }
+
+    pub(crate) fn neo_endpoint(&self, target: Option<&Target>) -> Result<(url::Url, Option<String>), String> {
+        let route = root_agent_http_endpoint(target)?;
+        if target.is_some() || std::env::var_os("NEOISM_GPUIX_DAEMON_URL").is_some() || route.1.is_some() {
+            return Ok(route);
+        }
+        // Temporary discovery files can disappear while the authenticated socket
+        // stays open. Reuse only its own bearer, never across endpoints.
+        let auth = self.local_auth.lock().unwrap();
+        let (_, bearer) = auth.as_ref().filter(|(origin, _)| origin == &route.0)
+            .ok_or("The local daemon credential is unavailable. Reconnect before opening Neo.")?;
+        Ok((route.0, Some(bearer.clone())))
+    }
 
     pub fn send(&self, family: Family, message: Value) {
         self.request(family, message, None);
@@ -334,7 +360,10 @@ pub(crate) fn root_agent_http_endpoint(target: Option<&Target>) -> Result<(url::
 }
 
 fn scoped_agent_http_endpoint(target: Option<&Target>, workspace: Option<&str>) -> Result<(url::Url, Option<String>), String> {
-    let endpoint = discover(target)?;
+    agent_route(discover(target)?, workspace)
+}
+
+fn agent_route(endpoint: Endpoint, workspace: Option<&str>) -> Result<(url::Url, Option<String>), String> {
     let mut url = url::Url::parse(&endpoint.url).map_err(|_| "Invalid daemon address")?;
     let scheme = match url.scheme() { "ws" => "http", "wss" => "https", _ => return Err("Unsupported daemon address".into()) };
     url.set_scheme(scheme).map_err(|_| "Invalid daemon address")?;
@@ -462,9 +491,19 @@ impl Liveness {
         }
     }
 
-    /// Anything arrived: the connection is not quiet. What was already buffered when the
-    /// machine went to sleep arrives too, so only the answer itself settles a ping.
+    /// Anything arrived: the connection is not quiet.
     fn heard(&mut self, now: Instant) { self.heard = now; }
+
+    // The paired host sends chat events and pongs over the same ordered socket. A
+    // delayed pong must not tear down a flowing stream. After sleep, buffered events
+    // aren't proof of life: still require the matching wake nonce.
+    fn paired_event(&mut self, now: Instant) {
+        self.heard(now);
+        if !self.waking {
+            self.asked = None;
+            self.confirming = false;
+        }
+    }
 
     /// The answer to ping `nonce`. Returns whether it was asked because the machine woke.
     fn answered(&mut self, nonce: u64, now: Instant) -> bool {
@@ -509,12 +548,42 @@ fn push(inbox: &Inbox, wake: &dyn Fn(), event: Inbound) {
     wake();
 }
 
-fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<Option<Target>>>, alive: std::sync::Weak<()>) {
+// Only fixed labels, process-local counters and flags. Never format an Inbound,
+// destination, WebSocket close frame or error into the device console.
+pub(crate) fn pair_trace(link: u32, fields: std::fmt::Arguments<'_>) {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    #[cfg(target_os = "ios")]
+    {
+        use objc2_foundation::NSString;
+        unsafe extern "C" { fn NSLog(format: *const NSString, ...); }
+        let line = NSString::from_str(&format!("[pair-link] ms={} link={link} {fields}", START.elapsed().as_millis()));
+        // The constant format is independent of the log contents.
+        unsafe { NSLog(&*NSString::from_str("%@"), &*line as *const NSString); }
+    }
+    #[cfg(not(target_os = "ios"))]
+    if std::env::var_os("NEOISM_PAIR_TRACE").is_some() {
+        eprintln!("[pair-link] ms={} link={link} {fields}", START.elapsed().as_millis());
+    }
+}
+
+fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<Option<Target>>>, alive: std::sync::Weak<()>, link: u32, local_auth: LocalAuth) {
     let mut connected_before = false;
     while alive.strong_count() > 0 {
         push(&inbox, &wake, Inbound::Connecting);
         let target = target.lock().unwrap().clone();
-        let result = discover(target.as_ref()).and_then(|endpoint| connect(&endpoint).map(|socket| (socket, endpoint.pairing_token)));
+        let paired = target.as_ref().is_some_and(|t| crate::device_pair::is_session(&t.url));
+        let trace = |kind: &'static str| if paired { pair_trace(link, format_args!("wire={kind}")); };
+        trace("dial");
+        let mut candidate = None;
+        let result = discover(target.as_ref()).and_then(|endpoint| {
+            let socket = connect(&endpoint)?;
+            let pairing = endpoint.pairing_token.clone();
+            if target.is_none() && std::env::var_os("NEOISM_GPUIX_DAEMON_URL").is_none()
+                && let Ok((url, Some(token))) = agent_route(endpoint, None)
+                && url.host_str().is_some_and(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+            { candidate = Some((url, token)); }
+            Ok::<_, String>((socket, pairing))
+        });
         let (mut socket, pairing_token) = match result {
             Ok(connected) => connected,
             Err(error) => {
@@ -531,18 +600,20 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                     },
                     Some(_) => error,
                 };
+                trace("dial-failed");
                 push(&inbox, &wake, Inbound::Disconnected(error));
                 std::thread::sleep(Duration::from_secs(2));
                 continue;
             }
         };
         let mut hello = json!({"Workspace": {"request_id": 0, "message": {"Hello": {"token": pairing_token, "client_name": "neoism-rune"}}}});
-        if target.as_ref().is_some_and(|t| crate::device_pair::is_session(&t.url)) {
+        if paired {
             hello["Workspace"]["message"]["Hello"]["neo_appearance"] = true.into();
             hello["Workspace"]["message"]["Hello"]["neo_profile"] = true.into();
             hello["Workspace"]["message"]["Hello"]["mobile_prompt"] = true.into();
         }
         if socket.send(Message::text(hello.to_string())).is_err() {
+            trace("hello-write");
             continue;
         }
         let mut live = Liveness::new(Instant::now(), SystemTime::now());
@@ -550,10 +621,13 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
         // starting (minutes, on a first Windows run) answers when it is ready, or not at all.
         let greeted = Instant::now();
         let mut acknowledged = false;
+        let mut recovery_probe = None;
         let mut profile_session = None;
         let mut mobile_prompt = false;
         let mut next_avatar = Instant::now();
         let mut last_avatar = None;
+        let mut events = 0u32;
+        let mut pongs = 0u32;
         let reason = 'session: loop {
             // Don't spend queued requests on an unaccepted socket. Bound each
             // batch so queued writes cannot starve HelloAck or heartbeat replies.
@@ -562,6 +636,7 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
             for _ in 0..write_budget {
                 match rx.try_recv() {
                     Ok(Outbound::Close(id, workspace, done)) => {
+                        *local_auth.lock().unwrap() = None;
                         close_socket(&mut socket, id, &workspace);
                         let _ = done.send(());
                         return;
@@ -594,6 +669,10 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                 Ok(Message::Text(text)) => {
                     live.heard(Instant::now());
                     if let Some(event) = parse(text.as_str()) {
+                        if paired && acknowledged && matches!(&event, Inbound::Agent(_)) {
+                            events = events.saturating_add(1);
+                            live.paired_event(Instant::now());
+                        }
                         if matches!(&event, Inbound::Agent(m) if matches!(m.as_ref(), AgentServerMessage::MobilePromptReady)) {
                             mobile_prompt = true;
                         }
@@ -603,6 +682,13 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                         // A ping's answer is this thread's business: the window is told only
                         // when it means the machine woke with its connection intact.
                         if let Some(nonce) = pong_nonce(&event) {
+                            pongs = pongs.saturating_add(1);
+                            if nonce == 0 && matches!(recovery_probe, Some((_, true))) {
+                                recovery_probe = None;
+                                trace("recovered");
+                                push(&inbox, &wake, Inbound::PairedRecovered);
+                                continue;
+                            }
                             if live.answered(nonce, Instant::now()) { push(&inbox, &wake, Inbound::Woke); }
                             continue;
                         }
@@ -613,7 +699,15 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                             if ack["accepted"].as_bool() == Some(false) {
                                 break 'session ack["reason"].as_str().map_or_else(|| "The daemon refused the connection".to_owned(), |why| format!("The daemon refused the connection: {why}"));
                             }
+                            trace(if acknowledged { "duplicate-ack" } else { "ack" });
+                            if paired && acknowledged { continue; }
+                            // Resubscribe immediately, but don't advertise recovery on
+                            // sockets that only survive the Hello and initial replay.
+                            if paired && connected_before {
+                                recovery_probe = Some((Instant::now() + Duration::from_secs(1), false));
+                            }
                             acknowledged = true;
+                            if candidate.is_some() { *local_auth.lock().unwrap() = candidate.take(); }
                             if target.is_none() { crate::startup::daemon_answered(); }
                             live = Liveness::new(Instant::now(), SystemTime::now());
                             push(&inbox, &wake, Inbound::Connected { again: std::mem::replace(&mut connected_before, true) });
@@ -638,6 +732,13 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                     push(&inbox, &wake, Inbound::LocalNeo(avatar));
                 }
             }
+            // Ordinary liveness nonces start at one. This independent round trip
+            // must not settle a wake probe or extend a silent peer's deadline.
+            if recovery_probe.is_some_and(|(at, _)| Instant::now() >= at) {
+                let ping = json!({"Workspace":{"request_id":0,"message":{"Ping":{"nonce":"rune-0"}}}});
+                if let Err(e) = socket.send(Message::text(ping.to_string())) { break 'session format!("Daemon write failed: {e}"); }
+                recovery_probe = Some((Instant::now() + Liveness::ANSWER, true));
+            }
             match live.tick(Instant::now(), SystemTime::now()) {
                 Beat::Quiet => {}
                 Beat::Ping(nonce) => {
@@ -647,6 +748,19 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                 Beat::Dead => break 'session "Daemon stopped answering".into(),
             }
         };
+        if paired {
+            let end = match reason.as_str() {
+                "Daemon closed the connection" => "peer-close",
+                "Daemon stopped answering" if live.waking => "wake-timeout",
+                "Daemon stopped answering" => "quiet-timeout",
+                "The daemon did not complete its handshake" => "hello-timeout",
+                s if s.starts_with("Daemon write failed") => "write",
+                s if s.starts_with("Daemon disconnected") => "read",
+                _ => "refused",
+            };
+            pair_trace(link, format_args!("wire={end} age_ms={} quiet_ms={} events={events} pongs={pongs}", greeted.elapsed().as_millis(), live.heard.elapsed().as_millis()));
+        }
+        *local_auth.lock().unwrap() = None;
         push(&inbox, &wake, Inbound::Disconnected(reason));
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -761,6 +875,59 @@ mod cleanup_tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
+    fn neo_uses_authenticated_local_link_if_runtime_token_disappears() {
+        // Isolate discovery from both the user's daemon and concurrent tests.
+        if std::env::var_os("RUNE_TEST_NEO_PRIVATE_RUNTIME").is_none() {
+            let tmp = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "daemon::cleanup_tests::neo_uses_authenticated_local_link_if_runtime_token_disappears"])
+                .env_clear().env("HOME",tmp.path()).env("XDG_RUNTIME_DIR",tmp.path())
+                .env("RUNE_TEST_NEO_PRIVATE_RUNTIME", tmp.path()).env("NEOISM_RUNE_NO_DAEMON", "1")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os("RUNE_TEST_NEO_PRIVATE_RUNTIME").unwrap());
+        assert_eq!(token_file(), root.join("neoism/daemon-token"));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::fs::create_dir(token_file().parent().unwrap()).unwrap();
+        let publish = |addr| std::fs::write(endpoint_file(), json!({"address":addr}).to_string()).unwrap();
+        publish(address);
+        std::fs::write(token_file(),"fixture\n").unwrap();
+        let (d, inbox) = Daemon::start(|| {});
+        let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+        socket.read().unwrap();
+        socket.send(Message::text(r#"{"WorkspaceReply":{"request_id":0,"message":{"HelloAck":{"accepted":true}}}}"#)).unwrap();
+        let wait = |connected| {
+            let start = Instant::now();
+            while !inbox.lock().unwrap().iter().any(|e| match e {
+                Inbound::Connected {..} => connected, Inbound::Disconnected(_) => !connected, _ => false,
+            }) {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(true);
+        std::fs::remove_file(token_file()).unwrap();
+        assert!(root_agent_http_endpoint(None).unwrap().1.is_none());
+        let (url, bearer) = d.neo_endpoint(None).unwrap();
+        assert_eq!(url.path(), "/agent/system");
+        assert!(bearer.as_deref() == Some("fixture"));
+        assert!(!token_file().exists());
+        std::fs::write(token_file(), "replacement").unwrap();
+        assert!(d.neo_endpoint(None).unwrap().1.as_deref() == Some("replacement"));
+        std::fs::remove_file(token_file()).unwrap();
+        publish("127.0.0.1:1".parse().unwrap());
+        assert!(d.neo_endpoint(None).is_err());
+        publish(address);
+        socket.close(None).unwrap();
+        wait(false);
+        assert!(d.neo_endpoint(None).is_err());
+    }
+
+    #[test]
     fn closing_a_join_flushes_terminal_close_and_waits_for_workspace_reply() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("ws://{}/session", listener.local_addr().unwrap());
@@ -825,6 +992,83 @@ mod cleanup_tests {
         daemon.send(Family::Agent, json!({"ResumeStream":{"session_id":"s"}}));
         wait(true);
         server.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "wall-clock loopback exercise; requires OpenSSL 3+"]
+    fn paired_tls_cycles() {
+        use base64::{Engine, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
+        let output = std::process::Command::new("openssl").args([
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+            "-keyout", "-", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+            "-addext", "basicConstraints=critical,CA:FALSE",
+        ]).output().unwrap();
+        assert!(output.status.success());
+        let pem = String::from_utf8(output.stdout).unwrap();
+        let der = |kind| {
+            let body = pem.split_once(&format!("-----BEGIN {kind}-----")).unwrap().1;
+            STANDARD.decode(body.split("-----").next().unwrap().split_whitespace().collect::<String>()).unwrap()
+        };
+        let cert = der("CERTIFICATE");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = Target {
+            url: format!("wss://{}/mobile-device/session#{}", listener.local_addr().unwrap(), URL_SAFE_NO_PAD.encode(&cert)),
+            auth_token: Some("fixture".into()), ..Default::default()
+        };
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions().unwrap().with_no_client_auth()
+            .with_single_cert(vec![cert.into()], rustls::pki_types::PrivatePkcs8KeyDer::from(der("PRIVATE KEY")).into()).unwrap();
+        let config = Arc::new(config);
+        let start = Instant::now();
+        let server = std::thread::spawn(move || {
+            for pass in 0..2 {
+                let (tcp, _) = listener.accept().unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(14))).unwrap();
+                let tls = rustls::StreamOwned::new(rustls::ServerConnection::new(config.clone()).unwrap(), tcp);
+                let mut ws = tungstenite::accept(tls).unwrap();
+                assert!(ws.read().unwrap().to_text().unwrap().contains("mobile_prompt"));
+                ws.send(Message::text(r#"{"WorkspaceReply":{"request_id":0,"message":{"HelloAck":{"accepted":true}}}}"#)).unwrap();
+                for _ in 0..if pass == 0 { 3 } else { 1 } {
+                    for _ in 0..40 {
+                        ws.send(Message::text(r#"{"AgentReply":{"request_id":0,"message":{"CatalogActivity":{"session_id":"active","activity":"running","neo_completed":false}}}}"#)).unwrap();
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    let ping: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                    let nonce = ping["Workspace"]["message"]["Ping"]["nonce"].as_str().unwrap();
+                    eprintln!("{:?} pong", start.elapsed());
+                    ws.send(Message::text(json!({"WorkspaceReply":{"request_id":0,"message":{"Pong":{"nonce":nonce}}}}).to_string())).unwrap();
+                }
+                if pass == 1 {
+                    ws.send(Message::text(r#"{"AgentReply":{"request_id":0,"message":{"SessionIdle":{"session_id":"active"}}}}"#)).unwrap();
+                }
+                eprintln!("{:?} peer close", start.elapsed());
+                ws.close(None).unwrap();
+            }
+        });
+        let (_daemon, inbox) = Daemon::start_to(Some(target), || {});
+        let (mut connects, mut closes, mut running, mut idle) = (0, 0, 0, 0);
+        while closes < 2 {
+            assert!(start.elapsed() < Duration::from_secs(90));
+            for event in inbox.lock().unwrap().drain(..) {
+                match event {
+                    Inbound::Connected { .. } => { connects += 1; eprintln!("{:?} connected", start.elapsed()); }
+                    Inbound::Disconnected(_) => {
+                        closes += 1;
+                        eprintln!("{:?} disconnected running={running} idle={idle}", start.elapsed());
+                        assert_eq!(running, if closes == 1 { 120 } else { 160 });
+                    }
+                    Inbound::Agent(m) => match *m {
+                        AgentServerMessage::CatalogActivity { .. } => running += 1,
+                        AgentServerMessage::SessionIdle { .. } => idle += 1,
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        server.join().unwrap();
+        assert_eq!((connects, idle), (2, 1));
     }
 
     #[test]
@@ -920,6 +1164,46 @@ mod cleanup_tests {
     }
 
     #[test]
+    fn paired_foreground_traffic_during_delayed_pong_keeps_the_connection() {
+        let start = Instant::now();
+        let wall = SystemTime::now();
+        let mut live = Liveness::new(start, wall);
+        let mut pings = Vec::new();
+        for sec in 1..=45 {
+            let elapsed = Duration::from_secs(sec);
+            let now = start + elapsed;
+            if (11..=23).contains(&sec) {
+                live.paired_event(now);
+            }
+            match live.tick(now, wall + elapsed) {
+                Beat::Quiet => {}
+                Beat::Ping(n) => pings.push((sec,n)),
+                Beat::Dead => {
+                    assert_eq!(sec,45,"redial while active or before the silent peer's deadlines");
+                    assert_eq!(pings, [(10,1),(33,2),(41,2)]);
+                    return;
+                }
+            }
+        }
+        panic!("the silent host never went offline");
+    }
+
+    #[test]
+    fn paired_wake_still_requires_a_current_pong() {
+        let start = Instant::now();
+        let wall = SystemTime::now();
+        let mut live = Liveness::new(start, wall);
+        let resumed = wall + Duration::from_secs(60);
+        assert_eq!(live.tick(start, resumed), Beat::Ping(1));
+        for sec in 1..=8 {
+            let elapsed = Duration::from_secs(sec);
+            live.paired_event(start + elapsed);
+            let expected = match sec { 4 => Beat::Ping(1), 8 => Beat::Dead, _ => Beat::Quiet };
+            assert_eq!(live.tick(start + elapsed, resumed + elapsed), expected);
+        }
+    }
+
+    #[test]
     fn waking_from_sleep_asks_at_once_and_says_so_when_answered() {
         let start = Instant::now();
         let wall = SystemTime::now();
@@ -930,7 +1214,7 @@ mod cleanup_tests {
         let wall = wall + Duration::from_secs(3600);
         assert_eq!(live.tick(woke, wall), Beat::Ping(1));
         // What was buffered before the sleep arrives first and proves nothing.
-        live.heard(woke);
+        live.paired_event(woke);
         assert_eq!(live.tick(woke + Duration::from_secs(1), wall + Duration::from_secs(1)), Beat::Quiet);
         assert!(live.answered(1, woke + Duration::from_secs(1)), "the window is told it woke");
         assert!(!live.answered(1, woke + Duration::from_secs(1)), "once");

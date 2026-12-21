@@ -82,6 +82,7 @@ pub enum Adopt {
 /// workspace (`workspace::State`); the default is the local daemon.
 #[derive(Default)]
 pub struct Link {
+    pub(crate) verifying_reconnect: bool,
     /// `None` is Local Server.
     pub current: Option<Selection>,
     tunnel: Option<crate::ssh_hosts::DaemonAttach>,
@@ -352,7 +353,7 @@ impl App {
                 (crate::workspace::new_id(), selection.name.clone(), cwd, adopt)
             }
         };
-        self.open_workspace(crate::workspace::Opening { id, title, cwd, target: Some(target), link: Link { current: Some(selection), tunnel, adopt, redial: None } });
+        self.open_workspace(crate::workspace::Opening { id, title, cwd, target: Some(target), link: Link { current: Some(selection), tunnel, adopt, ..Default::default() } });
     }
 
     /// The workspace tab on server `id` (`None`: a local one), nearest the active tab first.

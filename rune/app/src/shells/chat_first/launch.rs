@@ -11,6 +11,9 @@ use super::{
 use crate::app::{App, Sidebar};
 use rune::AppSpec;
 
+#[cfg(debug_assertions)]
+mod motion;
+
 const WINDOW_SIZE: (f32, f32) = if cfg!(target_os = "ios") { (390.0, 844.0) } else { (1252.0, 674.0) };
 
 pub fn run() {
@@ -24,14 +27,20 @@ pub fn run() {
         families: (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO),
         setup: Some(crate::setup),
         poll: Some(|app, clock, tx| {
+            #[cfg(debug_assertions)]
+            let fixture = motion::advance(app, clock);
+            #[cfg(not(debug_assertions))]
+            let fixture = false;
             #[cfg(target_os = "ios")]
             let header = native_header::poll(app);
             #[cfg(not(target_os = "ios"))]
             let header = false;
-            crate::poll(app, clock, tx) | header
+            crate::poll(app, clock, tx) | header | fixture
         }),
         on_key: Some(on_key),
         scenes: &[
+            #[cfg(debug_assertions)]
+            ("neo-desktop-motion", motion::start),
             ("welcome", |_| {}),
             ("composer-zoom", |app| { app.ty.size = 32.0; app.tabs[0].draft.focused = true; }),
             ("composer-zoom-chat", |app| { fixture(app); app.ty.size = 40.0; app.tabs[app.active].draft.focused = true; }),
@@ -71,6 +80,8 @@ pub fn run() {
             ("skills", super::skills::scene),
             ("skill-new", |a| { super::skills::scene(a); a.new_skill(); }),
             ("skill-edit", super::skills::edit_scene),
+            ("tabs-skills", |a| management_tabs(a, true)),
+            ("tabs-automations", |a| management_tabs(a, false)),
             ("automation-detail", |app| { automations(app); crate::workflows::detail_scene(app); }),
             ("automation-edit", |app| { automations(app); crate::workflows::edit_scene(app); }),
             ("automation-new", |app| { automations(app); app.draft_automation(); }),
@@ -248,6 +259,11 @@ pub fn run() {
                 if let Ok(theme) = std::env::var("NEOISM_PREVIEW_NEO_THEME") { app.pal = crate::ui::theme::palette(&theme); }
                 app.restore_composer_selection();
                 app.tabs[app.active].draft.focused = false;
+            }),
+            ("neo-empty", |app| {
+                fixture(app);
+                app.load_fixture("preview-neo", "Neo", "[]");
+                app.sessions.get_mut("preview-neo").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
             }),
             ("neo", |app| {
                 app.ty.size = DEFAULT_FONT_SIZE;
@@ -522,6 +538,16 @@ fn context_fixture(app: &mut App) {
     }], catalog_status: None, request_id: None });
     app.composer.selection.model = "openai/gpt-6.1-sol".into();
     app.tabs[app.active].draft.focused = false;
+}
+
+fn management_tabs(app: &mut App, skills: bool) {
+    app.editor_vi = true;
+    super::skills::edit_scene(app);
+    let skill = app.active_tab().id;
+    while app.tabs.len() > 2 { app.close_tab_now(0); }
+    crate::workflows::scene(app);
+    crate::workflows::edit_scene(app);
+    if skills { app.select_tab(skill); }
 }
 
 fn automations(app: &mut App) {

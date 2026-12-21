@@ -23,7 +23,6 @@ pub(crate) fn is_runtime_system_notification(system: &str) -> bool {
     system.contains(SUBTASK_COMPLETION_NOTIFICATION_KIND)
         || system.contains(BACKGROUND_TASK_COMPLETION_NOTIFICATION_KIND)
         || system == crate::session_messaging::SYSTEM
-        || system == crate::session_messaging::DIRECT
 }
 
 pub(crate) fn provider_messages(messages: &[MessageWithParts]) -> Vec<ProviderMessage> {

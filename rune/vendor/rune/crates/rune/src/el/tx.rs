@@ -49,6 +49,7 @@ pub struct Tx {
     pub(crate) scroll_to: Vec<crate::runtime::ScrollReveal>,
     /// Scroll viewports to send to their bottom: (key, animated).
     pub(crate) scroll_bottom: Vec<(String, bool)>,
+    pub(crate) follow_input_caret: bool,
     /// Scroll viewports to page: (key, pages).
     pub(crate) scroll_pages: Vec<(String, i32)>,
     /// Scroll viewports to move to offsets (`Tx::scroll_to` and kin).
@@ -174,7 +175,7 @@ impl Tx {
     /// Work only a frame carries out that changes its pixels without a model change: a scroll
     /// or a text flight. A `wake_after` only schedules.
     pub(crate) fn frame_work(&self) -> bool {
-        !self.pick_reads.is_empty() || !self.scroll_to.is_empty() || !self.scroll_bottom.is_empty() || !self.scroll_pages.is_empty() || !self.scroll_offsets.is_empty()
+        self.follow_input_caret || !self.pick_reads.is_empty() || !self.scroll_to.is_empty() || !self.scroll_bottom.is_empty() || !self.scroll_pages.is_empty() || !self.scroll_offsets.is_empty()
             || !self.keep_on_screen.is_empty() || !self.text_flights.is_empty() || !self.launches.is_empty() || self.select.is_some()
     }
 
@@ -462,6 +463,12 @@ impl Tx {
     /// use [`Tx::settle`] to land running tracks.
     pub fn instant(&mut self) {
         self.instant = true;
+    }
+
+    /// Reveal the focused input's caret after a custom key handler moves it directly.
+    /// Like native typing, this scrolls only as far as necessary after layout.
+    pub fn follow_input_caret(&mut self) {
+        self.follow_input_caret = true;
     }
     /// Animate this change even where the runtime would apply it at once, as it does a drag's
     /// moves: the rows a dragged row passes step aside on their springs, while the dragged row

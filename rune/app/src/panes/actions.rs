@@ -14,17 +14,19 @@ impl App {
         let Some(tab) = self.layout.focused().active_tab() else { return };
         if let Some(index) = self.tabs.iter().position(|t| t.id == tab) {
             if self.active != index {
+                self.park_management_tab();
                 for t in &mut self.tabs { if t.id != tab { t.draft.focused = false; } }
             }
             self.active = index;
         }
         self.restore_composer_selection();
+        self.restore_management_tab();
     }
 
     /// Show a tab (by id) in its pane and focus that pane.
     pub fn select_tab(&mut self, tab: u64) {
         if self.active_tab().id != tab { self.discard_build_link(); }
-        if self.active_tab().id != tab || self.skills_page().is_some() || self.workflows.is_some() {
+        if self.active_tab().id != tab {
             self.close_automations();
         }
         self.layout.select(tab);

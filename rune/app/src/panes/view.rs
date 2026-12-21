@@ -104,6 +104,8 @@ pub(crate) fn tab_row(app: &App, pane: &Pane, framed: bool) -> El {
             TabKind::Home => (glyph::HOME, rgb(p.fg)),
             TabKind::Database { .. } => ("\u{f1c0}", rgb(p.blue)),
             TabKind::GitDiff => ("\u{e725}", rgb(p.blue)),
+            TabKind::Skills => ("\u{f02d}", rgb(p.blue)),
+            TabKind::Automations => ("\u{f017}", rgb(p.blue)),
             TabKind::Image { .. } => (crate::image_viewer::ICON, rgb(p.cyan)),
             TabKind::Terminal => ("\u{f489}", rgb(p.accent)),
             TabKind::Agent { .. } => ("\u{f0a1e}", rgb(p.fg)),
@@ -206,6 +208,7 @@ fn content(app: &App, pane: &Pane, focused: bool, cx: &mut Cx<App>) -> El {
         TabKind::Image { path } => crate::image_viewer::view(app, path),
         TabKind::Database { .. } => crate::database::view(app),
         TabKind::GitDiff => crate::git::review(app),
+        TabKind::Skills | TabKind::Automations => el(), // chat-first only
     }
     .key(format!("pane-content:{}", tab.id))
     .grow(1.0)

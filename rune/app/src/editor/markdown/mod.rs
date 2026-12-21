@@ -201,8 +201,8 @@ fn ink(app: &App, line: &Line) -> Vec<Span> {
 }
 
 /// Adapt the file editor's line projections to one native, source-backed form input.
-pub(crate) fn live_input(app: &App, edit: &rune::TextEdit, input: El) -> El {
-    let active = if edit.focused {
+pub(crate) fn live_input(app: &App, edit: &rune::TextEdit, mut input: El, inserting: bool, block: Option<usize>) -> El {
+    let active = if edit.focused && inserting {
         edit.text.bytes().take(edit.focus).filter(|&b| b == b'\n').count()
     } else { usize::MAX };
     let lines: Vec<_> = edit.text.split('\n').map(str::to_owned).collect();
@@ -224,6 +224,15 @@ pub(crate) fn live_input(app: &App, edit: &rune::TextEdit, input: El) -> El {
             span.start += start as u32;
             span.end += start as u32;
             spans.push(span);
+        }
+        // Replace only the native beam, not the selection, IME or caret geometry.
+        // Without a projected glyph (e.g. a blank line) keep the native beam.
+        if let Some(cursor) = block.filter(|b| (offset..=offset + raw.len()).contains(b))
+            && let Some((byte, glyph)) = line.text.grapheme_indices(true)
+                .min_by_key(|(i, _)| line.source[*i].abs_diff(cursor - offset)) {
+            input = input.caret(rune::Color::TRANSPARENT, crate::ui::cursor::selection(app));
+            spans.push(Span::new(start + byte, start + byte + glyph.len())
+                .bg(rgb(app.pal.fg), 0.0).color(rgb(app.pal.surface)));
         }
         source.extend(line.source.into_iter().map(|byte| offset + byte));
         offset += raw.len() + 1;
@@ -831,7 +840,23 @@ pub fn before_key(app: &mut App, key: Key, shift: bool) -> bool {
     if key == Key::Enter && buffer.doc.mode == Mode::Normal && buffer.doc.vim.pending.showcmd().is_empty()
         && links::follow(app) { return true; }
     let Some(buffer) = app.active_buffer_mut() else { return false };
-    if buffer.doc.mode == Mode::Normal && buffer.doc.vim.pending.showcmd().is_empty() {
+    let handled = source_key(buffer, key, shift);
+    if handled { app.editor_follow = true; }
+    handled
+}
+
+/// Form fields borrow the Markdown editing rules, never a file tab or its save target.
+pub(crate) fn field_buffer(source: &str) -> Buffer {
+    let mut buffer = Buffer::new("field.md".into(), String::new(), None);
+    buffer.loaded = true;
+    // A final empty input line is editable, not a disk line-ending preference.
+    buffer.doc.lines = source.split('\n').map(str::to_owned).collect();
+    buffer.doc.set_shared_history(true);
+    buffer
+}
+
+pub(crate) fn source_key(buffer: &mut Buffer, key: Key, shift: bool) -> bool {
+    if buffer.prompt.is_none() && buffer.doc.mode == Mode::Normal && buffer.doc.vim.pending.showcmd().is_empty() {
         let visible = visible_offsets(buffer);
         let i = visible.partition_point(|s| *s <= buffer.doc.cursor_col).saturating_sub(1);
         match key {
@@ -839,21 +864,17 @@ pub fn before_key(app: &mut App, key: Key, shift: bool) -> bool {
                 let target = if matches!(key, Key::Left | Key::Char('h')) { i.saturating_sub(1) } else { (i + 1).min(visible.len().saturating_sub(1)) };
                 buffer.doc.key(key, &mut buffer.prompt, None);
                 buffer.doc.cursor_col = visible.get(target).copied().unwrap_or(0);
-                app.editor_follow = true;
                 return true;
             }
             Key::Char('i' | 'a') => {
                 buffer.doc.cursor_col = visible.get(i).copied().unwrap_or(buffer.doc.lines[buffer.doc.cursor_line].len());
                 buffer.doc.key(key, &mut buffer.prompt, None);
-                app.editor_follow = true;
                 return true;
             }
             _ => {}
         }
     }
-    let handled = edit::key(buffer, key, shift);
-    if handled { app.editor_follow = true; }
-    handled
+    edit::key(buffer, key, shift)
 }
 
 pub fn normalize(buffer: &mut Buffer) {

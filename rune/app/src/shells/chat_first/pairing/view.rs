@@ -67,12 +67,25 @@ pub(crate) fn device_trigger(app: &App) -> El {
         Some(device) => Some(device.name.as_str()).filter(|name| !name.is_empty()),
         None => app.mobile_pairing.local_name.as_deref(),
     };
-    let connected = matches!(app.connection, Connection::Connected) && app.workspace_ready;
+    let connected = matches!(app.connection, Connection::Connected) && app.workspace_ready
+        && !app.server.link.verifying_reconnect;
+    if cfg!(any(target_os = "ios", test)) && app.paired_chat_device() {
+        thread_local! { static LAST: std::cell::Cell<Option<(u32, bool)>> = const { std::cell::Cell::new(None) }; }
+        let link = app.daemon.as_ref().map_or(0, |d| d.link_number);
+        if LAST.replace(Some((link, connected))) != Some((link, connected)) {
+            crate::daemon::pair_trace(link, format_args!("selector green={connected}"));
+        }
+    }
     row().key("mobile-systems").label("Choose device").h(44.0).mx(12.0).mb(4.0).px(4.0).gap(8.0).radius(6.0).center_y()
         .hover(rgb(p.hover))
         .child(crate::ui::feather::view(app, Icon::Server, 15.0, p.dim))
         .child(text(current.unwrap_or("Choose device")).font(app.ty.sans(13.0, 550.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
-        .child_if(current.is_some(), || el().w(6.0).h(6.0).radius(3.0).fill(rgb(if connected { p.green } else { p.muted })))
+        .child_if(current.is_some(), || {
+            let dot = el().w(6.0).h(6.0).radius(3.0).fill(rgb(if connected { p.green } else { p.muted }));
+            #[cfg(test)]
+            let dot = dot.key(if connected { "selector-green" } else { "selector-gray" });
+            dot
+        })
         .child(crate::ui::feather::view(app, if open { Icon::Up } else { Icon::Down }, 14.0, p.dim))
         .on_layout(|a: &mut App, r| { a.rects.insert("mobile-systems".into(), r); })
         .on_press(open_systems)

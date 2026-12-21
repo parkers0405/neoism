@@ -133,7 +133,7 @@ impl Buffer {
 }
 
 /// Map a window key to an editor key.
-fn editor_key(event: &rune::KeyEvent) -> Option<Key> {
+pub(crate) fn editor_key(event: &rune::KeyEvent) -> Option<Key> {
     use rune::Key as K;
     let m = event.mods;
     if m.alt || m.logo { return None; }
@@ -466,6 +466,15 @@ impl App {
     pub(crate) fn set_editor_vi(&mut self, enabled: bool) -> bool {
         if self.editor_vi == enabled { return false; }
         self.editor_vi = enabled;
+        if let Some(form) = self.composer.picker.as_mut().and_then(|p| p.skill_form.as_mut()) {
+            form.reset_markdown_vi();
+        }
+        if let Some(form) = self.chat_navigation.skills.as_mut().and_then(|p| p.skill_form.as_mut()) {
+            form.reset_markdown_vi();
+        }
+        for panel in self.workflows.iter_mut().chain(self.automation_cache.iter_mut()).chain(self.chat_navigation.automations.as_deref_mut()) {
+            panel.reset_markdown_vi();
+        }
         for buffer in self.buffers.values_mut() {
             buffer.doc.end_insert_group();
             buffer.doc.mode = if enabled { Mode::Normal } else { Mode::Insert };

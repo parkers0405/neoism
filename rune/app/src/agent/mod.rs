@@ -208,6 +208,8 @@ pub struct Session {
     pub loading_older: bool,
     pub older_limit: u32,
     pub streaming: bool,
+    /// Cached work may have completed while this paired socket was down.
+    pub(super) awaiting_turn_status: bool,
     /// When the running turn began: the server's time when it reports one (`QueueUpdate`),
     /// else when this client saw it start. It belongs to the conversation, not to the status
     /// line, so the timer counts the whole turn whether or not it is on screen.
@@ -917,6 +919,7 @@ impl App {
         // A sub-agent starting before any of its rows arrived is still a turn seen live.
         if streaming && self.families.is_child(session_id) { self.sessions.entry(session_id.to_owned()).or_default(); }
         let Some(session) = self.sessions.get_mut(session_id) else { return };
+        session.awaiting_turn_status = false;
         if !streaming {
             if ending_neo && session.streaming {
                 session.neo_final_layout.set(true);
@@ -1021,6 +1024,7 @@ impl App {
         if idle || paired {
             session.messages.push(echo.clone());
             if idle && mode.as_deref() == Some("neo") {
+                if self.chat_first { self.neo_lights.direct_send(&message_id); }
                 session.neo_stopped = false;
                 session.neo_waiting = None;
             } else if idle { session.activity_reveal = Some((message_id.clone(), None)); }
@@ -1160,7 +1164,13 @@ impl App {
         };
         if let AgentServerMessage::SessionEvent { session_id, kind, properties } = &message {
             if kind == "session.queue.updated" {
+                let animate = self.active_session().as_deref() == Some(session_id.as_str()) && self.desktop_neo(session_id);
                 let session = self.sessions.entry(session_id.clone()).or_default();
+                if animate && let Some((_, count)) = queue {
+                    if count == 0 || (count > session.queued_prompts && properties["action"] == "enqueue") {
+                        self.neo_lights.queue_entry(session_id, count > 0);
+                    }
+                }
                 match properties["action"].as_str() {
                     Some("dequeue") => {
                         let id = properties["messageID"].as_str()
@@ -1168,6 +1178,9 @@ impl App {
                             .or_else(|| properties["request"]["messageID"].as_str())
                             .or_else(|| properties["request"]["messageId"].as_str());
                         if let Some(prompt) = id.and_then(|id| session.pending_prompts.remove(id)) {
+                            if animate && session.message_position(&prompt.id).is_none() {
+                                self.neo_lights.direct_send(&prompt.id);
+                            }
                             session.note_message(&prompt);
                             session.upsert_message(prompt);
                             session.rebase_live();
@@ -1189,6 +1202,16 @@ impl App {
             return true;
         }
         // The runtime snapshot also counts the family's background tasks (when it reports them).
+        // A resumed Neo stream may hydrate only the runtime, without a queue
+        // update. Confirm cached work, never start a new turn from a snapshot.
+        if let AgentServerMessage::RuntimeSnapshot { session_id, snapshot } = &message
+            && let Some(run) = &snapshot.execution
+            && !run.finished && run.root_session_id == *session_id
+            && let Some(session) = self.sessions.get_mut(session_id)
+            && session.awaiting_turn_status && session.streaming
+        {
+            session.awaiting_turn_status = false;
+        }
         if let AgentServerMessage::RuntimeSnapshot { session_id, snapshot } = &message
             && let Some(jobs) = &snapshot.running_background_tasks
         {
@@ -1378,6 +1401,7 @@ impl App {
                 self.agent_history_edited(&session_id, error, messages, next_cursor);
             }
             AgentServerMessage::MessageUpdated { session_id, mut message, parent_message_id } => {
+                let local_echo = message.kind == HistoryMessageKind::User && self.active_session().as_deref() == Some(session_id.as_str()) && self.desktop_neo(&session_id);
                 if message.tool == "neo_task" && self.is_neo_session(&session_id) { self.refresh_neo_tasks(); }
                 let live = self.session_live(&session_id);
                 let session = self.sessions.entry(session_id.clone()).or_default();
@@ -1392,7 +1416,12 @@ impl App {
                 {
                     return false;
                 }
-                session.pending_prompts.remove(&message.id);
+                // Some hosts echo before dequeue. Only the first insertion owns the lift;
+                // immediate sends, history hydration and subsequent acknowledgements don't.
+                if message.kind == HistoryMessageKind::User && session.pending_prompts.remove(&message.id).is_some()
+                    && local_echo && session.message_position(&message.id).is_none() {
+                    self.neo_lights.direct_send(&message.id);
+                }
                 settle_task_card(&self.families, &mut message, session.streaming);
                 let at = session.message_position(&message.id);
                 let previous = at.map(|at| &session.messages[at]);

@@ -31,6 +31,10 @@ impl App {
     }
 
     fn toggle_skills(&mut self) {
+        if !cfg!(target_os = "ios") {
+            if self.window[0] < 640.0 { super::close_history(self); }
+            return self.open_management_tab(crate::tabs::TabKind::Skills);
+        }
         if self.skills_page().is_some() { self.close_prompt_picker(); return; }
         self.close_automations();
         if self.workflows.is_some() { return; }

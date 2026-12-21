@@ -5,16 +5,19 @@ use rune::{Cx, El, el, text};
 
 /// Report the focused field's caret line (and its font) so `poll` can trail the block to it.
 pub(crate) fn track_caret(app: &App, cx: &mut Cx<App>) {
-    let line = if app.chat_first && app.picker.is_none() && app.finder.is_none()
-        && matches!(app.active_tab().kind, TabKind::Agent { .. }) {
-        cx.caret(&format!("composer:{}", app.active_tab().id))
+    let line = if app.chat_first && app.picker.is_none() && app.finder.is_none() {
+        match app.active_tab().kind {
+            TabKind::Agent { .. } => cx.caret(&format!("composer:{}", app.active_tab().id)),
+            TabKind::Skills | TabKind::Automations => None,
+            _ => cx.caret("app-shell"),
+        }
     } else { cx.caret("app-shell") };
     let font = if app.picker.is_some() {
         app.ty.sized(14.0).size
     } else {
         match app.active_tab().kind {
             TabKind::Agent { .. } => app.ty.chat_composer().size,
-            TabKind::Home | TabKind::Terminal | TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Database { .. } | TabKind::GitDiff => app.ty.small().size,
+            TabKind::Home | TabKind::Terminal | TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Database { .. } | TabKind::GitDiff | TabKind::Skills | TabKind::Automations => app.ty.small().size,
         }
     };
     app.cursor.caret_font.set(font);

@@ -234,6 +234,12 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub(crate) fn has_page_step(&self, forward: bool) -> bool {
+        if forward { self.forward_detail || self.forward_draft.is_some() } else { self.inspecting || self.draft.is_some() }
+    }
+
+    pub(crate) fn mutation_pending(&self) -> bool { self.mutation_pending }
+
     pub(crate) fn can_step(&self, forward: bool) -> bool {
         !self.mutation_pending && (!forward || self.forward_detail || self.forward_draft.is_some())
     }
@@ -383,6 +389,11 @@ impl App {
     pub fn poll_workflows(&mut self) -> bool {
         if self.chat_first && let Some(panel) = &self.workflows {
             if !self.chat_chrome.show_automations && !panel.mutation_pending {
+                if self.active_tab().kind == crate::tabs::TabKind::Automations {
+                    if panel.draft.is_some() || panel.forward_draft.is_some() { return false; }
+                    self.close_tab(self.active);
+                    return true;
+                }
                 self.workflows = None;
                 return true;
             }
@@ -531,6 +542,7 @@ impl App {
         match event.key {
             Key::Escape if panel.inspecting => { panel.step_inside(false); }
             Key::Enter if self.chat_first && !panel.inspecting => { let index = panel.selected; self.open_automation_row(index); }
+            Key::Escape if self.tabs[self.active].kind == crate::tabs::TabKind::Automations => self.close_tab(self.active),
             Key::Escape => self.close_workflows(),
             Key::Up | Key::Down if !panel.inspecting => {
                 let count = panel.matching().len();
@@ -713,7 +725,10 @@ pub fn scene(app: &mut App) {
             })).unwrap());
         }
     }
-    app.workflows = Some(panel);
+    if app.chat_first && !cfg!(target_os = "ios") {
+        app.chat_navigation.automations = Some(Box::new(panel));
+        app.open_management_tab(crate::tabs::TabKind::Automations);
+    } else { app.workflows = Some(panel); }
 }
 
 pub fn detail_scene(app: &mut App) {

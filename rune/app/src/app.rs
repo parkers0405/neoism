@@ -629,6 +629,7 @@ impl App {
                 self.workspace_ready = false;
                 self.agent_resync_due |= again;
                 self.server.link.answered();
+                self.server.link.verifying_reconnect = again && self.paired_chat_device();
                 if self.paired_chat_device() {
                     self.reset_paired_tree();
                     // The isolated chat socket does not register or switch daemon workspaces.
@@ -649,6 +650,7 @@ impl App {
             // The lid opened on a connection that survived it: nothing was lost on the way
             // here, but the agent behind the daemon may have moved on meanwhile.
             Inbound::Woke => self.agent_resync(false),
+            Inbound::PairedRecovered => self.server.link.verifying_reconnect = false,
             Inbound::LocalNeo(avatar) => self.neo_lights.set_local(avatar),
             Inbound::Disconnected(reason) => { self.neo_profile.disconnect(); self.paired_neo_disconnected(); self.reset_paired_tree(); self.goal_celebration.cancel(); self.connection.disconnected(reason, std::time::Instant::now()); self.tunnel_lost(); self.git_disconnected(); self.database_disconnected(); self.directory_disconnected(); self.editor_save_error(None, "Connection lost; buffer kept open. Verify the file before retrying."); },
             Inbound::Agent(message) => { self.apply_agent(*message); }

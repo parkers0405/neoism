@@ -34,7 +34,7 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     // The image preview is modal over everything.
     if app.image_preview_key(event, tx) { return true; }
     if app.modal.is_some() { return crate::ui::modal::keys(app, event, tx); }
-    if app.workflows.is_some() {
+    if app.workflows.is_some() && (!app.chat_first || app.focus == Focus::Content) {
         if !app.chat_first { return shortcut(app, event, tx); }
         if app.project_menu.is_none() && app.settings.is_none() && app.picker.is_none() && app.project_add.is_none()
             && !app.conv_query.focused && app.context.is_none() && app.prompt.is_none() {
@@ -302,7 +302,7 @@ pub(crate) fn focus_up(app: &mut App) {
         Focus::Buffers(i) if app.chat_first && !app.chat_chrome.workspace_tabs => Focus::Buffers(i),
         Focus::Buffers(_) => Focus::Workspaces(app.workspace_active),
         Focus::Content if app.focus_split_toward(Direction::Up) => Focus::Content,
-        Focus::Content | Focus::Sidebar | Focus::Details if app.chat_first && !app.chat_chrome.content_tabs => {
+        Focus::Content | Focus::Sidebar | Focus::Details if app.chat_first && !app.content_tabs_visible() => {
             if app.chat_chrome.workspace_tabs { Focus::Workspaces(app.workspace_active) } else { focus }
         }
         Focus::Content | Focus::Sidebar | Focus::Details => Focus::Buffers(app.active),
@@ -311,7 +311,7 @@ pub(crate) fn focus_up(app: &mut App) {
 
 pub(crate) fn focus_down(app: &mut App) {
     app.focus = match app.focus {
-        Focus::Workspaces(_) if app.chat_first && !app.chat_chrome.content_tabs => Focus::Content,
+        Focus::Workspaces(_) if app.chat_first && !app.content_tabs_visible() => Focus::Content,
         Focus::Workspaces(_) => Focus::Buffers(app.active),
         Focus::Content => { app.focus_split_toward(Direction::Down); Focus::Content }
         _ => Focus::Content,
@@ -416,6 +416,9 @@ impl App {
                 self.rects.get(&key).map(|r| tab_bar(*r, if self.chat_first { 6.0 } else { 14.0 }, scale, i >= self.workspaces.len()))
             }
             Focus::Content if matches!(self.active_tab().kind, TabKind::Editor { .. }) => self.active_buffer().and_then(|b| crate::editor::view::cursor_rect(self, b)),
+            // Form inputs paint their own caret, including the projected Vi block. Never
+            // trail the window (or native glass) cursor from the previous file into one.
+            Focus::Content if matches!(self.active_tab().kind, TabKind::Skills | TabKind::Automations) => None,
             Focus::Sidebar if self.active_tree().is_some_and(|tree| tree.query.focused) => None,
             Focus::Sidebar if self.active_tree().is_some() => self.rects.get("tree-row").map(|r| crate::tree::view::cursor_rect(self, *r)),
             Focus::Sidebar if self.sidebar == Some(crate::app::Sidebar::Conversations) && (self.conv_header.is_some() || !self.threads.is_empty()) => self.conversation_cursor(),
@@ -517,7 +520,7 @@ impl App {
         let overlay = covered || picker_owns_focus || self.block_filter_focused();
         let prompt_changed = self.sync_prompt_focus(self.focus == Focus::Content && !overlay);
         // On iOS, content focus alone must not summon or reopen the software keyboard.
-        let want = self.focus == Focus::Content && !overlay && !self.question_prompt() && !matches!(self.active_tab().kind, TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Database { .. } | TabKind::GitDiff)
+        let want = self.focus == Focus::Content && !overlay && !self.question_prompt() && !matches!(self.active_tab().kind, TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Database { .. } | TabKind::GitDiff | TabKind::Skills | TabKind::Automations)
             && (!cfg!(target_os = "ios") || self.active_tab().draft.focused);
         let active = self.active;
         let mut changed = prompt_changed | refocused | git_changed;

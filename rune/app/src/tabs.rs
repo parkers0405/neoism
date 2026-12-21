@@ -16,6 +16,8 @@ pub enum TabKind {
     Image { path: String },
     Database { path: String },
     GitDiff,
+    Skills,
+    Automations,
 }
 
 #[cfg(test)]
@@ -70,6 +72,9 @@ pub struct Tab {
 
 #[derive(Default)]
 pub(crate) struct ChatNavigation {
+    pub(crate) skills: Option<Box<crate::agent::slash::Picker>>,
+    pub(crate) skill_history: crate::shells::chat_first::PageForward,
+    pub(crate) automations: Option<Box<crate::workflows::Panel>>,
     pub(crate) view: Option<u64>,
     pub(crate) parked: Option<String>,
     pub(crate) drafts: std::collections::BTreeMap<Option<String>, ChatDraft>,
@@ -83,6 +88,59 @@ pub(crate) struct ChatDraft {
 }
 
 impl App {
+    pub(crate) fn content_tabs_visible(&self) -> bool {
+        self.chat_chrome.content_tabs || self.tabs.iter().any(|t| matches!(t.kind, TabKind::Skills | TabKind::Automations))
+    }
+
+    pub(crate) fn open_management_tab(&mut self, kind: TabKind) {
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.kind == kind) {
+            self.select_tab(tab.id);
+        } else {
+            self.open_tab(kind);
+        }
+        self.focus = crate::app::Focus::Content;
+    }
+
+    // Only the visible page belongs in the global input/clipboard dispatch slots.
+    pub(crate) fn park_management_tab(&mut self) {
+        match self.tabs.get(self.active).map(|t| &t.kind) {
+            Some(TabKind::Skills) => {
+                if self.skills_page().is_some() {
+                    self.chat_navigation.skills = self.composer.picker.take().map(Box::new);
+                    self.chat_navigation.skill_history = std::mem::take(&mut self.page_forward);
+                }
+            }
+            Some(TabKind::Automations) if self.workflows.is_some() => {
+                self.chat_navigation.automations = self.workflows.take().map(Box::new);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn restore_management_tab(&mut self) {
+        let skills = match self.tabs[self.active].kind {
+            TabKind::Skills if self.skills_page().is_none() => true,
+            TabKind::Automations if self.workflows.is_none() => false,
+            _ => return,
+        };
+        // A pointer dispatch can commit the new tab before the next cursor poll.
+        self.cursor.tick(None, std::time::Instant::now());
+        self.cursor.caret_line.set(None);
+        self.conv_query.focused = false;
+        self.tree.query.focused = false;
+        self.close_prompt_picker();
+        self.tabs[self.active].draft.focused = false;
+        if skills {
+            self.page_forward = std::mem::take(&mut self.chat_navigation.skill_history);
+            self.composer.picker = self.chat_navigation.skills.take().map(|p| *p);
+            if self.skills_page().is_none_or(|p| p.loading && p.skill_form.is_none()) { self.load_skills_page(); }
+        } else if let Some(panel) = self.chat_navigation.automations.take() {
+            self.workflows = Some(*panel);
+        } else {
+            self.open_workflows();
+        }
+    }
+
     pub(crate) fn single_chat_view(&self) -> bool {
         self.chat_first && (cfg!(target_os = "ios") || !self.chat_chrome.content_tabs)
     }
@@ -139,9 +197,9 @@ impl App {
     }
 
     pub(crate) fn open_tab_with_terminal_command(&mut self, kind: TabKind, command: Option<(&'static str, &'static [&'static str])>) -> usize {
-        self.close_automations();
         if self.chat_first && !(matches!(kind, TabKind::Agent { .. }) || (!cfg!(target_os = "ios")
-            && matches!(kind, TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Terminal | TabKind::GitDiff))) { return self.active; }
+            && matches!(kind, TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Terminal | TabKind::GitDiff | TabKind::Skills | TabKind::Automations))) { return self.active; }
+        self.close_automations();
         let id = self.next_tab;
         self.discard_build_link();
         self.next_tab += 1;
@@ -153,6 +211,7 @@ impl App {
         self.tabs[self.active].draft.focused = !cfg!(target_os = "ios");
         self.layout.open(id);
         self.restore_composer_selection();
+        self.restore_management_tab();
         if terminal { self.open_terminal_with_command(id, command); }
         self.active
     }
@@ -161,6 +220,10 @@ impl App {
     pub fn close_tab(&mut self, index: usize) {
         let Some(tab) = self.tabs.get(index) else { return };
         let (dirty, can_save) = match &tab.kind {
+            TabKind::Automations if self.workflows.as_ref().or(self.chat_navigation.automations.as_deref())
+                .is_some_and(|p| p.mutation_pending()) => return,
+            TabKind::Skills if self.skills_page().or(self.chat_navigation.skills.as_deref())
+                .and_then(|p| p.skill_form.as_ref()).is_some_and(|f| f.busy()) => return,
             TabKind::Editor { path } => (self.buffers.get(path).is_some_and(|b| b.dirty()), true),
             TabKind::Database { path } => {
                 if let Some(db) = self.databases.get_mut(path) {
@@ -179,8 +242,18 @@ impl App {
 
     pub(crate) fn close_tab_now(&mut self, index: usize) {
         if index >= self.tabs.len() { return; }
+        if self.active == index { self.park_management_tab(); }
         let removed = self.tabs.remove(index);
+        match removed.kind {
+            TabKind::Skills => {
+                self.chat_navigation.skills = None;
+                self.chat_navigation.skill_history = Default::default();
+            }
+            TabKind::Automations => self.chat_navigation.automations = None,
+            _ => {}
+        }
         if self.active == index { self.discard_build_link(); }
+        if self.active > index { self.active -= 1; }
         if self.chat_navigation.view == Some(removed.id) { self.chat_navigation.view = None; }
         self.attach.pending.remove(&removed.id);
         self.clear_draft_attachment_images(removed.id);
@@ -222,6 +295,8 @@ impl App {
             TabKind::Home | TabKind::Terminal if let Some(program) = self.tab_program(tab.id) => crate::home::program_title(program).into(),
             TabKind::Home => "Home".into(),
             TabKind::Terminal => "Terminal".into(),
+            TabKind::Skills => "Skills".into(),
+            TabKind::Automations => "Automations".into(),
             TabKind::GitDiff => match (self.git_panel.pulls.viewing, self.git_panel.issues.open) {
                 (Some(n), _) => format!("Pull request #{n}"),
                 (_, Some(n)) => format!("Issue #{n}"),
@@ -274,7 +349,7 @@ impl App {
                 self.submit_prompt(&session_id, text)
             }
             TabKind::Agent { session: None } => self.create_thread(index, text),
-            TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Database { .. } | TabKind::GitDiff => {}
+            TabKind::Skills | TabKind::Automations | TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Database { .. } | TabKind::GitDiff => {}
         }
     }
 

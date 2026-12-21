@@ -26,12 +26,17 @@ pub(super) async fn last_runs(commands: Vec<(usize, Command)>, base: (url::Url, 
 
 impl App {
     pub(crate) fn close_automations(&mut self) {
+        self.park_management_tab();
         self.page_forward = Default::default();
         if self.skills_page().is_some() { self.close_prompt_picker(); }
         if self.chat_first { self.close_workflows(); }
     }
 
     fn toggle_automations(&mut self) {
+        if !cfg!(target_os = "ios") {
+            if self.window[0] < 640.0 { crate::shells::chat_first::close_history(self); }
+            return self.open_management_tab(crate::tabs::TabKind::Automations);
+        }
         if self.workflows.is_some() { self.close_workflows(); return; }
         self.conv_query.focused = false;
         self.tabs[self.active].draft.focused = false;

@@ -63,7 +63,59 @@ impl Default for Pose {
     }
 }
 
+pub(crate) struct Sent {
+    pub id: String,
+    start: Option<f64>,
+    pub offset: Live<[f32; 2]>,
+    pub opacity: Live<f32>,
+}
+
+impl Sent {
+    fn finish(slot: &mut Option<Self>) {
+        if let Some(old) = slot.take() {
+            old.offset.set([0.0, 0.0]);
+            old.opacity.set(1.0);
+        }
+    }
+
+    fn begin(slot: &mut Option<Self>, id: &str, reduced: bool) {
+        Self::finish(slot);
+        if !reduced && !crate::glass_cursor::reduce_motion() {
+            *slot = Some(Self { id: id.into(), start: None, offset: Live::new([0.0, 9.0]), opacity: Live::new(0.62) });
+        }
+    }
+
+    fn tick(slot: &mut Option<Self>, clock: f64, reduced: bool) {
+        let Some(sent) = slot else { return };
+        let elapsed = clock - *sent.start.get_or_insert(clock);
+        let left = if elapsed < 0.0 || reduced || crate::glass_cursor::reduce_motion() { 0.0 }
+            else { (1.0 - elapsed as f32 / 0.15).clamp(0.0, 1.0).powi(3) };
+        sent.offset.set([0.0, left * 9.0]);
+        sent.opacity.set(1.0 - left * 0.38);
+        if left == 0.0 { *slot = None; }
+    }
+}
+
+impl Lights {
+    pub(crate) fn finish_send(&mut self) { Sent::finish(&mut self.sent); }
+    pub(crate) fn finish_queue_entry(&mut self) { Sent::finish(&mut self.queued); }
+
+    pub(crate) fn direct_send(&mut self, id: &str) {
+        Sent::begin(&mut self.sent, id, self.reduced);
+    }
+
+    pub(crate) fn queue_entry(&mut self, session: &str, entering: bool) {
+        if entering {
+            Sent::begin(&mut self.queued, session, self.reduced);
+        } else if self.queued.as_ref().is_some_and(|q| q.id == session) {
+            self.finish_queue_entry();
+        }
+    }
+}
+
 pub(crate) struct Lights {
+    pub(crate) sent: Option<Sent>,
+    pub(crate) queued: Option<Sent>,
     local: Option<NeoAvatar>,
     pub(crate) player: reactions::Player,
     pub name: String,
@@ -91,7 +143,7 @@ impl Default for Lights {
     fn default() -> Self {
         let NeoAvatar { name, look } = checked(std::fs::read(crate::config::dir().join("neo-avatar.json")).ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default());
-        Self { look, name, local: None, rename: None, open: false,
+        Self { look, name, local: None, rename: None, open: false, sent: None, queued: None,
             player: reactions::Player::default(),
             last: None, elapsed: 0.0, working: false, did_work: false, attention: false, tracking: [0.0; 2], focus: 0.0,
             small: Pose::default(), large: Pose::default(),
@@ -104,6 +156,9 @@ impl Default for Lights {
 
 impl App {
     pub(crate) fn tick_neo_lights(&mut self, clock: f64, busy: bool) -> bool {
+        let reduced = self.neo_lights.reduced;
+        Sent::tick(&mut self.neo_lights.sent, clock, reduced);
+        Sent::tick(&mut self.neo_lights.queued, clock, reduced);
         if self.neo_lights.reduced { return false; }
         let attention = self.has_prompt() || self.activity.as_ref().is_some_and(|a| a.retry_warning.is_some());
         let background = self.activity.as_ref().is_some_and(|a| a.background > 0);
@@ -264,8 +319,9 @@ fn message_avatar(app: &App, transition: bool, working: bool, streaming: bool) -
     if !transition || (lights.reduced && !working) { return face; }
     let mut dots = rune::row().w(size).h(size).center().gap(4.0 * s);
     let light = !super::theme::is_dark(app.pal.bg);
-    for offset in &lights.dots {
+    for (index, offset) in lights.dots.iter().enumerate() {
         let dot = el().w(6.0*s).h(6.0*s).radius(3.0*s).fill(super::theme::rgb(COLORS[lights.look.color].1));
+        let dot = if working { dot.key(["neo-dot-1", "neo-dot-2", "neo-dot-3"][index]) } else { dot };
         let dot = if light { dot.border(0.75 * s, rune::Color::BLACK) } else { dot };
         dots = dots.child(if lights.reduced { dot } else { dot.live_offset(offset) });
     }

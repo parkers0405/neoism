@@ -26,7 +26,7 @@ pub(crate) use pairing::{
 pub(crate) use preferences::{
     DEFAULT_FONT_SIZE, DesktopChrome, HeaderStyle, InputBarStyle, NeoPlacement, header_palette, save_zoom, theme_path,
 };
-pub(crate) use view::{composer_footer, welcome};
+pub(crate) use view::{composer_footer, neo_welcome, splash_links, welcome};
 
 pub(crate) fn desktop_chat(app: &crate::app::App) -> bool {
     app.chat_first && !cfg!(target_os = "ios") && !navigation::compact_width(app.window[0])

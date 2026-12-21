@@ -1,6 +1,7 @@
 //! Where a frame presents each growth row: its top offset, its height and its bottom feather
 //! mask, per node index, from its stack's tracks.
 use super::*;
+use crate::runtime::types::AppendMotion;
 
 impl<S: 'static> Runtime<S> {
     /// Fills `row_dy`, `row_h` and `row_mask` for this frame's nodes.
@@ -13,12 +14,13 @@ impl<S: 'static> Runtime<S> {
         self.row_mask.clear();
         self.row_mask.resize(n_nodes, -1.0);
         self.row_lifts.clear();
-        for (cid, stack) in &self.stacks {
+        for (cid, stack) in &mut self.stacks {
             let Some(&ci) = self.node_index.get(cid) else { continue };
             let Some(spec) = self.nodes[ci].growth.as_deref().copied() else { continue };
             let origin = self.virtuals.get(&self.nodes[ci].path).map_or(0.0, |v| v.before);
             self.row_dy[ci] = grid(origin, s);
             let mut y = stack.pad_top - origin;
+            let mut append = None;
             let mut first_row = true;
             for id in &stack.order {
                 let Some(g) = self.grows.get(id) else { continue };
@@ -29,6 +31,7 @@ impl<S: 'static> Runtime<S> {
                 if let Some(&ri) = self.node_index.get(id) {
                     self.row_dy[ri] = cur - top_rel;
                     self.row_h[ri] = g.h;
+                    if self.nodes[ri].vis.append_duration > 0.0 { append = Some(ri); }
                     let withheld = if g.streaming { (self.nodes[ri].local.h - g.target).max(0.0) } else { 0.0 };
                     let rewrap = stack.pending_heights.contains_key(id) && self.nodes[ri].local.h > g.h + 0.01;
                     let overflows = spec.edge.overflow && (g.streaming || g.paced);
@@ -46,6 +49,35 @@ impl<S: 'static> Runtime<S> {
             self.row_h[ci] = y + stack.pad_bottom;
             for (id, dy) in stack.slides.shifts() {
                 if let Some(&i) = self.node_index.get(&id) { self.row_dy[i] += dy; }
+            }
+            let Some(ri) = append.filter(|_| !self.reduced_motion) else { stack.append = None; continue };
+            let Some(scroll) = self.nodes[ci].parent.and_then(|i| self.scrolls.get(&self.nodes[i].id))
+                .filter(|s| matches!(s.mode, ScrollMode::Pinned)) else { stack.append = None; continue };
+            let row = &self.nodes[ri];
+            let height = self.row_h[ri];
+            let track = stack.append.get_or_insert(AppendMotion {
+                row: row.id, width: row.local.w, height, start: self.clock, lag: 0.0,
+            });
+            let duration = (row.vis.append_duration as f64).max((track.lag as f64 / 360.0).min(0.20));
+            let mut lag = track.lag * (1.0 - ((self.clock - track.start) / duration).clamp(0.0, 1.0) as f32).powi(2);
+            if track.row != row.id || track.width != row.local.w || track.height != height {
+                let step = height - track.height;
+                lag = if track.row == row.id && track.width == row.local.w && (0.0..=80.0).contains(&step) {
+                    (lag + step).min(80.0)
+                } else { 0.0 };
+                *track = AppendMotion { row: row.id, width: row.local.w, height, start: self.clock, lag };
+            }
+            if lag < 0.25 { continue; }
+            self.loops_active = true;
+            // Take up free space first. Once pinned, undo just the portion
+            // already scrolled, keeping the lower edge fixed at the composer.
+            self.row_dy[ci] += lag.min(scroll.max as f32);
+            self.row_h[ri] -= lag;
+            for i in ri+1..n_nodes {
+                let n = &self.nodes[i];
+                if n.parent.is_none_or(|p| p < ri) { break; }
+                if n.vis.growth_bottom { self.row_dy[i] -= lag; }
+                if n.vis.growth_fill { self.row_h[i] = (n.local.h - lag).max(0.0); }
             }
         }
         // A fold's lifted contents (`GrowTrack::hide_above`) draw that far up inside it, all but

@@ -78,7 +78,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let git_width = if show_git { crate::ui::sidebar::width(app, "git", git_default, 180.0, git_max) } else { 0.0 };
     let chat_width = (available - studio_width - git_width - if docked && !pairing { sidebar_width } else { 0.0 }).max(0.0);
     let workspace_tabs = desktop_chrome && app.chat_chrome.workspace_tabs;
-    let content_tabs = desktop_chrome && app.chat_chrome.content_tabs;
+    let content_tabs = desktop_chrome && app.content_tabs_visible();
     let tabs_visible = workspace_tabs || content_tabs;
     let nav_height = if workspace_tabs && content_tabs { 84.0 } else { HEADER_HEIGHT };
     let titlebar_height = if native_titlebar { chrome.height } else if desktop_chrome { 30.0 } else { 0.0 };
@@ -372,6 +372,38 @@ fn sidebar_settings(app: &App) -> El {
         .child(text("Settings").font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)).grow(1.0))
         .child(crate::ui::feather::view(app, Icon::Right, 14.0, p.dim))
         .on_press(open_settings)
+}
+
+pub(crate) fn splash_links(app: &App, width: f32) -> El {
+    let p = app.pal;
+    let compact = width < 310.0;
+    let link = |key: &'static str, label: &'static str, icon: El| {
+        row().key(key).label(label).h(40.0).px(if compact { 4.0 } else { 12.0 })
+            .gap(if compact { 5.0 } else { 8.0 }).center_y().hover_group().cursor(rune::Cursor::Pointer)
+            .child(icon)
+            .child(col().child(text(label).key(format!("{key}-label"))
+                .font(app.ty.sans(if compact { 12.0 } else { 14.0 }, 550.0)).color(rgb(p.fg)))
+                .child(el().key(format!("{key}-underline")).h(1.0).fill(rgb(p.fg)).group_opacity(0.0, 1.0)
+                    .pin(Some(0.0), None, Some(0.0), Some(-1.0))))
+    };
+    let mut arrow = el().w(17.0).h(17.0);
+    if let Some(images) = &app.images {
+        let svg = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path d="M3 4v4a5 5 0 0 0 5 5h9m-4-4 4 4-4 4" fill="none" stroke="#{:06x}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##, p.dim);
+        arrow = arrow.pixels(images.svg(svg.into_bytes(), 17.0, 2.0).pixels());
+    }
+    row().justify_between().flex_wrap()
+        .child(link("switch-to-neo", "Switch to agent chat", arrow).on_press(App::open_neo))
+        .child(link("splash-settings", "Settings", crate::ui::feather::view(app, Icon::Settings, 15.0, p.dim)).on_press(open_settings))
+}
+
+pub(crate) fn neo_welcome(app: &App, available: f32, fade_top: f32, foot: f32) -> El {
+    let p = app.pal;
+    let compact = available < 480.0 || app.window[1] - foot < 340.0;
+    let size = if compact { 68.0 } else { 96.0 };
+    col().key("neo-welcome").pin(Some(12.0), Some(fade_top), Some(12.0), Some(foot))
+        .items_center().justify_center().gap(if compact { 8.0 } else { 14.0 }).clip_rounded(0.0)
+        .child(crate::ui::neo::portrait(app, size, app.neo_lights.look, true).key("neo-welcome-avatar"))
+        .child(text("What’s on your mind?").font(app.ty.sans(if compact { 18.0 } else { 23.0 }, 550.0)).color(rgb(p.fg)))
 }
 
 pub(crate) fn welcome(app: &App) -> El {

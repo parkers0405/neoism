@@ -75,10 +75,15 @@ impl App {
 
     pub(super) fn page_arrow(&self, forward: bool) -> Option<bool> {
         if let Some(picker) = self.skills_page() {
+            if self.active_tab().kind == crate::tabs::TabKind::Skills && picker.skill_form.is_none()
+                && !(forward && self.owns_page_history() && self.page_forward.skill.is_some()) { return None; }
             return Some(if forward { self.owns_page_history() && self.page_forward.skill.is_some() }
                 else { picker.skill_form.as_ref().is_none_or(|form| !form.busy()) });
         }
-        if let Some(panel) = &self.workflows { return Some(panel.can_step(forward)); }
+        if let Some(panel) = &self.workflows {
+            if self.active_tab().kind == crate::tabs::TabKind::Automations && !panel.has_page_step(forward) { return None; }
+            return Some(panel.can_step(forward));
+        }
         if forward && self.owns_page_history() && self.composer.picker.is_none() {
             if self.page_forward.skills.is_some() && self.chat_chrome.show_skills { return Some(true); }
             if self.page_forward.automations.is_some() && self.chat_chrome.show_automations { return Some(true); }

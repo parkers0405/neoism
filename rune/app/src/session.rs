@@ -58,6 +58,8 @@ pub enum SavedTab {
     Editor { path: String },
     Database { path: String },
     GitDiff,
+    Skills,
+    Automations,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
@@ -216,6 +218,8 @@ pub(crate) fn capture_workspace(name: &str, cwd: &str, tabs: &[Tab], active: usi
             TabKind::Editor { path } | TabKind::Image { path } => SavedTab::Editor { path: path.clone() },
             TabKind::Database { path } => SavedTab::Database { path: path.clone() },
             TabKind::GitDiff => SavedTab::GitDiff,
+            TabKind::Skills => SavedTab::Skills,
+            TabKind::Automations => SavedTab::Automations,
         }
     }).collect();
     let sidebar = sidebar.map(|s| match s { Sidebar::Conversations => "conversations", Sidebar::Files => "files", Sidebar::Notes => "notes" }.to_owned());
@@ -329,6 +333,10 @@ impl App {
             let pills = match &tab { SavedTab::Agent { pills, .. } => pills.clone(), _ => Vec::new() };
             let (kind, draft) = match tab {
                 SavedTab::Home { draft } => (TabKind::Home, draft),
+                SavedTab::Skills | SavedTab::Automations => {
+                    if !self.chat_first || cfg!(target_os = "ios") { ids.push(None); continue; }
+                    (if matches!(tab, SavedTab::Skills) { TabKind::Skills } else { TabKind::Automations }, String::new())
+                }
                 SavedTab::Terminal { draft } => (TabKind::Terminal, draft),
                 SavedTab::Agent { session, draft, .. } => (TabKind::Agent { session }, draft),
                 SavedTab::Editor { path } => {
@@ -377,8 +385,10 @@ impl App {
             if !self.layout.panes().iter().any(|p| p.tabs.contains(&tab)) { self.layout.open(tab); }
         }
         let focused = self.layout.focused().active_tab();
+        self.park_management_tab();
         self.active = focused.and_then(|id| self.tabs.iter().position(|t| t.id == id))
             .unwrap_or(saved.active.min(self.tabs.len() - 1));
+        self.restore_management_tab();
         self.sidebar = match saved.sidebar.as_deref() {
             Some("conversations") => Some(Sidebar::Conversations),
             Some("files") => Some(Sidebar::Files),

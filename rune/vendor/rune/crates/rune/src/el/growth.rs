@@ -4,6 +4,22 @@
 use super::*;
 
 impl El {
+    /// Ease small increases in this row's painted height without deferring
+    /// measurement, virtual placement or scroll range. Use with instant rows.
+    pub fn ease_appends(mut self, seconds: f32) -> Self {
+        self.vis.cold_mut().append_duration = seconds;
+        self
+    }
+    /// Keep this descendant on the painted bottom of an `ease_appends` row.
+    pub fn growth_bottom(mut self) -> Self {
+        self.vis.cold_mut().growth_bottom = true;
+        self
+    }
+    /// Size this descendant with the painted height of an `ease_appends` row.
+    pub fn growth_fill(mut self) -> Self {
+        self.vis.cold_mut().growth_fill = true;
+        self
+    }
     /// Make this column a growth stack (see [`GrowthSpec`]). Required alongside
     /// [`El::virtualize`] on the same element.
     pub fn growth(mut self, spec: GrowthSpec) -> Self {

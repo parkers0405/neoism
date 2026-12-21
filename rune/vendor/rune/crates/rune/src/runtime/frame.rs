@@ -600,7 +600,7 @@ impl<S: 'static> Runtime<S> {
         }
         #[cfg(debug_assertions)]
         self.watch_frame(commits0, scroll_offsets.iter().find(|r| r.glide.is_none()).map(|r| r.key.as_str()));
-        let follow = std::mem::take(&mut self.caret_follow);
+        let follow = std::mem::take(&mut self.caret_follow) || tx.follow_input_caret;
         let destination = !scroll_bottom.is_empty() || !scroll_pages.is_empty() || !scroll_offsets.is_empty();
         if !scroll_to.is_empty() || destination || follow {
             self.drop_scroll_holds();

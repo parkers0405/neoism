@@ -1,5 +1,7 @@
 //! Root Neo identity and transport only; its presentation belongs to the shell.
-use crate::{app::{App, Connection}, daemon::{self, Target}};
+use crate::{app::{App, Connection}, daemon::Target};
+#[cfg(test)]
+use crate::daemon;
 use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -123,7 +125,7 @@ impl App {
             self.neo.workspace = self.workspace_id.clone();
             return;
         }
-        let base = match daemon::root_agent_http_endpoint(target.as_ref()) {
+        let base = match daemon.neo_endpoint(target.as_ref()) {
             Ok(base) => base,
             Err(error) => return self.neo_error(error),
         };

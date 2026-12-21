@@ -61,6 +61,9 @@ impl App {
             // Whatever was asked on the old socket and not answered never will be: an older
             // page still marked as on its way would never be asked for again.
             for session in self.sessions.values_mut() {
+                if self.server.link.verifying_reconnect {
+                    session.awaiting_turn_status = session.streaming || session.neo_waiting.is_some();
+                }
                 if session.compacting { session.set_compacting(false); }
                 session.loading_older = false;
                 session.reset_history_edits();

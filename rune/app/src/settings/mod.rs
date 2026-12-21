@@ -540,7 +540,10 @@ impl App {
     /// Config has no push subscription. Fetch on the daemon thread at most once a second,
     /// including while Settings is closed; never read or parse the file on a frame.
     pub(crate) fn poll_config_reload(&mut self, tx: &mut rune::Tx) {
-        if self.daemon.is_none() || (self.chat_first && self.uses_shared_desktop_settings() && self.server.remote()) { return; }
+        // The paired chat socket has no Config service. Don't keep waking an idle
+        // phone to request desktop preferences the host will reject.
+        if self.daemon.is_none() || (self.chat_first && self.server.remote()
+            && (self.uses_shared_desktop_settings() || self.paired_chat_device())) { return; }
         let interval = std::time::Duration::from_secs(1);
         let now = std::time::Instant::now();
         let elapsed = self.config_poll_at.map(|at| now.duration_since(at));
@@ -567,9 +570,11 @@ impl App {
             // The compact preview only uses the local galleries, which need no schema to render.
             if self.chat_first { settings.loading = false; }
         }
+        let chat_only = self.paired_chat_device();
+        if chat_only { settings.loading = false; }
         self.settings = Some(settings);
         if let Some(daemon) = &self.daemon {
-            if !(self.chat_first && self.uses_shared_desktop_settings() && self.server.remote()) {
+            if !chat_only && !(self.chat_first && self.uses_shared_desktop_settings() && self.server.remote()) {
                 daemon.send(Family::Config, json!("GetConfig"));
                 if !self.chat_first { daemon.send(Family::Config, json!("GetConfigSchema")); }
             }

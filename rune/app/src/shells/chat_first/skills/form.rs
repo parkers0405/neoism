@@ -1,5 +1,6 @@
 use super::*;
 use crate::daemon::{Daemon, Family};
+use crate::ui::markdown_field;
 use rune::{Key, TextEdit};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -26,6 +27,8 @@ pub(crate) struct Form {
     name: TextEdit,
     description: TextEdit,
     instructions: TextEdit,
+    scroll: markdown_field::FormScroll,
+    instructions_vi: markdown_field::Vi,
     files: Attachments,
     metadata: serde_yaml_ng::Mapping,
     original: Option<String>,
@@ -36,6 +39,14 @@ pub(crate) struct Form {
 }
 
 impl Form {
+    pub(crate) fn reset_markdown_vi(&mut self) { self.instructions_vi = Default::default(); }
+
+    fn markdown(app: &mut App) -> Option<(&mut TextEdit, &mut markdown_field::Vi)> {
+        let form = app.composer.picker.as_mut()?.skill_form.as_mut()?;
+        if form.busy() || !form.instructions.focused { return None; }
+        Some((&mut form.instructions, &mut form.instructions_vi))
+    }
+
     pub(crate) fn busy(&self) -> bool { self.pending.is_some() || self.local_io.is_some() || self.files.reading() }
     pub(crate) fn focused(&mut self) -> Option<&mut TextEdit> {
         [&mut self.name, &mut self.description, &mut self.instructions].into_iter().find(|e| e.focused)
@@ -49,6 +60,7 @@ impl Form {
         self.name = TextEdit::new(metadata.get("name").and_then(|v| v.as_str()).ok_or("Missing skill name.")?);
         self.description = TextEdit::new(metadata.get("description").and_then(|v| v.as_str()).unwrap_or_default());
         self.instructions = TextEdit::new(self.files.parse(body).trim_end_matches('\n'));
+        self.reset_markdown_vi();
         self.metadata = metadata;
         self.original = Some(source.to_owned());
         self.path = path.into();
@@ -102,9 +114,12 @@ impl Form {
                 .on_edit(move |a: &mut App| match a.composer.picker.as_mut().and_then(|p| p.skill_form.as_mut()) {
                     Some(form) => get(form), None => &mut a.dismissed_picker_query,
                 })
-                .on_input_key(|a: &mut App,e,_| { if e.key == Key::Escape { a.cancel_skill_form(); true } else { false } });
+                .on_input_key(move |a: &mut App,e,tx| {
+                    if label == "Instructions" && markdown_field::key(a, e, tx, Form::markdown, App::save_skill) { return true; }
+                    if e.key == Key::Escape { a.cancel_skill_form(); true } else { false }
+                });
             if label == "Instructions" {
-                return crate::ui::markdown_field::field(app, label, value, input);
+                return markdown_field::field(app, label, value, input, &self.instructions_vi);
             }
             col().w_full().gap(5.0*s)
                 .child(text(label).font(app.ty.sans(12.0,550.0)).color(rgb(p.dim)))
@@ -119,8 +134,7 @@ impl Form {
             .child(text(if editing { "Edit Skill" } else { "New Skill" }).font(app.ty.sans(18.0,600.0)).color(rgb(p.fg)))
             .child(text(if Path::new(&self.path).is_absolute() { format!("Personal skill: {}",self.path) } else { format!("Workspace: {}",self.root) }).font(app.ty.chat_sized(12.0)).color(rgb(p.dim)).truncate());
         let unavailable = editing && self.original.is_none();
-        let mut fields = col().key("skill-fields").w_full().grow(1.0).shrink().min_h(0.0).gap(12.0*s).py(10.0*s)
-            .scroll(ScrollSpec {stick_bottom:false});
+        let mut fields = self.scroll.fields("skill-fields").gap(12.0*s).py(10.0*s);
         if !unavailable {
             fields = fields.child(field("Name","code-review",&self.name,|f| &mut f.name))
                 .child(field("Description","When should the agent use this skill?",&self.description,|f| &mut f.description))
@@ -173,10 +187,19 @@ impl App {
     }
 
     pub(crate) fn skill_file_reply(&mut self, id: u64, message: &Value) -> bool {
-        let Some(form) = self.composer.picker.as_mut().and_then(|p| p.skill_form.as_mut()) else { return false };
+        // A daemon reply can arrive after switching tabs. Finish the original request
+        // without installing its picker over the newly focused editor.
+        let parked = self.chat_navigation.skills.as_deref_mut().and_then(|p| p.skill_form.as_mut());
+        let background = parked.as_ref().is_some_and(|f| f.pending.as_ref().is_some_and(|(request,_)| *request == id));
+        let Some(form) = (if background { parked } else {
+            self.composer.picker.as_mut().and_then(|p| p.skill_form.as_mut())
+        }) else { return false };
         if !form.pending.as_ref().is_some_and(|(request,_)| *request == id) { return false; }
         let (_,step) = form.pending.take().unwrap();
-        if self.cwd != form.root { self.cancel_skill_form(); return true; }
+        if self.cwd != form.root {
+            if background { self.chat_navigation.skills = None; } else { self.cancel_skill_form(); }
+            return true;
+        }
         if let Some(error) = message["Error"]["message"].as_str() { form.error = Some(error.into()); return true; }
         match step {
             Step::Load | Step::Check if message["FileContent"]["path"] == form.path => {
@@ -198,7 +221,9 @@ impl App {
                 form.files.items[i].bytes = None;
                 form.copy_next(self.daemon.as_ref());
             }
-            Step::Write if message["FileWritten"]["path"] == form.path => self.load_skills_page(),
+            Step::Write if message["FileWritten"]["path"] == form.path => {
+                if background { self.chat_navigation.skills = None; } else { self.load_skills_page(); }
+            }
             _ => form.error = Some("Unexpected workspace response.".into()),
         }
         true

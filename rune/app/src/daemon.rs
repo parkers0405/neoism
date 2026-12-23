@@ -993,9 +993,14 @@ mod cleanup_tests {
         // Isolate discovery from both the user's daemon and concurrent tests.
         if std::env::var_os("RUNE_TEST_NEO_PRIVATE_RUNTIME").is_none() {
             let tmp = tempfile::tempdir().unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_clear();
+            // Winsock needs SystemRoot to load its providers in the isolated child.
+            #[cfg(windows)]
+            child.env("SystemRoot", std::env::var_os("SystemRoot").expect("Windows system root"));
+            let status = child
                 .args(["--exact", "daemon::cleanup_tests::neo_uses_authenticated_local_link_if_runtime_token_disappears"])
-                .env_clear().env("HOME",tmp.path()).env("XDG_RUNTIME_DIR",tmp.path())
+                .env("HOME",tmp.path()).env("XDG_RUNTIME_DIR",tmp.path())
                 .env("TMP",tmp.path()).env("TEMP",tmp.path()).env("USERNAME","Test User!")
                 .env("NEOISM_DAEMON_TOKEN", "")
                 .env("RUNE_TEST_NEO_PRIVATE_RUNTIME", tmp.path()).env("NEOISM_RUNE_NO_DAEMON", "1")

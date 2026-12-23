@@ -7,6 +7,7 @@ use std::{cell::{Cell, OnceCell}, time::{Duration, Instant}};
 
 #[derive(Default)]
 pub(super) struct FirstHistory {
+    pub(super) live_fragment: bool,
     requested: Cell<Option<Instant>>,
     bands: OnceCell<[Live<f32>; 6]>,
     timed_out: bool,
@@ -47,11 +48,17 @@ impl FirstHistory {
 fn pending(session: &Session) -> bool {
     !session.loaded && !session.loading_older
         && session.first_history.requested.get().is_some()
-        && !session.messages.iter().enumerate().any(|(i, m)| {
+        && (unanchored(session) || !session.messages.iter().enumerate().any(|(i, m)| {
             super::tools::visible(m, i, session.live_from.unwrap_or(usize::MAX))
                 && (m.kind != neoism_protocol::agent::HistoryMessageKind::Assistant
                     || !m.text.trim().is_empty() || !m.attachments.is_empty())
-        })
+        }))
+}
+
+// A phone joining mid-sentence can receive only a suffix before the first
+// page. Don't paint it as a standalone answer, or hide a local user echo.
+pub(super) fn unanchored(session: &Session) -> bool {
+    session.first_history.live_fragment && !session.messages.iter().any(|m| m.kind == neoism_protocol::agent::HistoryMessageKind::User)
 }
 
 pub(super) fn showing(session: &Session, width: f32) -> bool {

@@ -11,7 +11,8 @@ pub(crate) struct Outbox {
     dir: Option<PathBuf>,
     items: Vec<Item>,
     pub(super) ready: bool,
-    negotiating: bool,
+    legacy_after: Option<Instant>,
+    recovering: bool,
     sheet: Option<(String, String, Failure)>,
 }
 
@@ -53,6 +54,10 @@ pub(crate) fn forget(endpoint: &str, token: &str, root: &Path) {
 }
 
 impl Item {
+    fn has_photos(&self) -> bool {
+        matches!(&self.prompt, Request::SubmitPrompt { attachments, .. } if !attachments.is_empty())
+    }
+
     fn ids(&self) -> (&str, &str) {
         let Request::SubmitPrompt { session_id, message_id, .. } = &self.prompt else { unreachable!() };
         (session_id, message_id)
@@ -104,17 +109,23 @@ impl Outbox {
 
     pub(crate) fn connected(&mut self) {
         self.ready = false;
-        self.negotiating = true;
-        self.resume();
+        self.legacy_after = None;
+        self.recovering = self.items.iter().any(|m| m.state == State::Reliable);
     }
 
-    // A capable host sends Ready immediately after HelloAck, before any
-    // subscription or request reply. Silence is not evidence of a legacy host.
-    pub(crate) fn received_reply(&mut self) { self.negotiating = false; }
+    // Silence isn't a legacy signal. Give Ready time to follow an early
+    // subscription reply, without letting continuous events extend the wait.
+    pub(crate) fn received_reply(&mut self) {
+        if !self.ready && self.legacy_after.is_none() {
+            self.legacy_after = Some(Instant::now() + Duration::from_secs(2));
+        }
+    }
 
     pub(super) fn resume(&mut self) {
         for item in &mut self.items {
-            if item.state == State::Reliable { item.due = None; }
+            // Repeated short-lived connections must not restart a large upload
+            // every time Hello succeeds, exhausting the retry budget.
+            if item.state == State::Reliable && !item.has_photos() { item.due = None; }
         }
     }
 
@@ -127,7 +138,7 @@ impl Outbox {
     pub(super) fn overlay(&self, session_id: &str, session: &mut Session) {
         for item in &self.items {
             let (sid, id) = item.ids();
-            if sid == session_id && session.message_position(id).is_none() {
+            if sid == session_id && !session.pending_prompts.contains_key(id) && session.message_position(id).is_none() {
                 session.upsert_message(item.echo());
                 session.structure += 1;
             }
@@ -239,30 +250,50 @@ impl App {
 
     pub(crate) fn poll_mobile_outbox(&mut self, tx: &mut rune::Tx, now: Instant) -> bool {
         if self.mobile_outbox.items.is_empty() || !self.paired_chat_device() || self.connection != Connection::Connected
-            || !self.workspace_ready || self.agent_resync_due { return false; }
+            || !self.workspace_ready || self.agent_resync_due || self.server.link.verifying_reconnect { return false; }
         let Some(daemon) = &self.daemon else { return false };
         let Some(target) = daemon.http_target() else { return false };
         let Some(token) = &target.auth_token else { return false };
         if !self.server.link.current.as_ref().is_some_and(|s| s.endpoint == target.url && s.auth_token == target.auth_token) { return false; }
         let queue = &mut self.mobile_outbox;
         if let Some(dir) = &queue.dir && dir.file_name() != directory(&target.url, token, Path::new("")).file_name() { return false; }
-        if !queue.ready && queue.negotiating { return false; }
+        if !queue.ready {
+            let Some(until) = queue.legacy_after else { return false };
+            if now < until { tx.wake_after(until - now); return false; }
+        }
+        // The worker may still have the original envelope. Let a receipt or
+        // resynced history settle it before replaying the same reliable ID.
+        let mut check_history = std::collections::HashSet::new();
+        if std::mem::take(&mut queue.recovering) {
+            let grace = now + Duration::from_secs(2);
+            for item in &mut queue.items {
+                if item.state == State::Reliable {
+                    if !queue.ready { check_history.insert(item.ids().0.to_owned()); }
+                    if item.attempts != 0 { item.due = Some(item.due.unwrap_or(grace).max(grace)); }
+                }
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         let mut changed = false;
         for item in &mut queue.items {
             // Serialize submissions within each conversation, not across conversations.
-            if !seen.insert(item.ids().0.to_owned()) || matches!(item.state, State::Failed(_)) { continue; }
-            if let Some(due) = item.due && due > now { tx.wake_after(due - now); continue; }
+            if matches!(item.state, State::Failed(_)) || seen.contains(item.ids().0) { continue; }
+            if let Some(due) = item.due && due > now {
+                seen.insert(item.ids().0.to_owned());
+                tx.wake_after(due - now);
+                continue;
+            }
             // A legacy submit gets one chance to reconcile silently. Never send it twice.
             if item.state == State::Unconfirmed {
-                changed |= item.due.take().is_some();
+                if item.due.take().is_some() {
+                    check_history.insert(item.ids().0.to_owned());
+                    changed = true;
+                }
                 continue;
             }
-            if !queue.ready && item.state == State::Reliable {
-                item.state = State::Failed("Update the paired host".into());
-                changed = true;
-                continue;
-            }
+            // A missing Ready cannot authorize a legacy replay. Keep the
+            // original reliable item eligible for a late Ready or history.
+            if !queue.ready && item.state == State::Reliable { continue; }
             changed = true;
             if item.attempts >= 8 {
                 item.state = State::Failed("No confirmation".into());
@@ -278,16 +309,38 @@ impl App {
                 }
             }
             let family = if queue.ready { Family::MobilePrompt } else { Family::Agent };
+            seen.insert(item.ids().0.to_owned());
             daemon.paired_prompt(family, target.clone(), item.prompt.clone());
-            if item.attempts == 0 && queue.ready
+            if item.attempts == 0
                 && let Request::SubmitPrompt { session_id, message_id, mode, .. } = &item.prompt
                 && mode.as_deref() == Some("neo") && let Some(s) = self.sessions.get_mut(session_id) {
                 s.neo_dispatched(message_id, now);
             }
-            let delay = Duration::from_secs(2 << item.attempts.min(4));
+            // A single binary photo can expand almost fourfold in the JSON
+            // frame. Give the socket time to finish before queueing a replay.
+            let mut delay = Duration::from_secs(2 << item.attempts.min(4));
+            if queue.ready && let Request::SubmitPrompt { attachments, .. } = &item.prompt
+                && !attachments.is_empty() {
+                // Allow ~200 KiB/s on the wire, including older, larger queued photos.
+                let bytes = attachments.iter().map(|a| a.bytes.len()).sum::<usize>();
+                let seconds = bytes.div_ceil(50 * 1024) as u64;
+                delay = delay.max(Duration::from_secs(seconds.clamp(15, 90)));
+            }
             item.attempts += 1;
             item.due = Some(now + delay);
             tx.wake_after(delay);
+        }
+        if changed {
+            for item in &queue.items {
+                let (sid, id) = item.ids();
+                if matches!(item.state, State::Failed(_)) && let Some(session) = self.sessions.get_mut(sid)
+                    && let Some(prompt) = session.pending_prompts.remove(id) {
+                    session.upsert_message(prompt);
+                }
+            }
+        }
+        for sid in check_history {
+            if self.sessions.get(&sid).is_some_and(|s| !s.resync) { self.refresh_transcript(&sid); }
         }
         changed
     }
@@ -296,6 +349,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::Inbound;
     use neoism_protocol::agent::AgentServerMessage as M;
     const URL: &str = "wss://desk.invalid/mobile-device/session#pin";
 
@@ -361,6 +415,30 @@ mod tests {
     }
 
     #[test]
+    fn delayed_neo_work_and_failed_steer_keep_their_own_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = phone(dir.path());
+        connect(&mut app);
+        app.submit_prompt("personal", "Check the guide".into());
+        let first = app.sessions["personal"].messages[0].id.clone();
+        poll(&mut app, Instant::now() - Duration::from_secs(45));
+        assert!(app.tick_activity().0);
+        app.apply_agent(receipt(&first, true, false));
+        assert!(app.tick_activity().0);
+        app.apply_agent(M::CatalogActivity { session_id: "personal".into(), activity: "running".into(), neo_completed: false });
+        app.submit_prompt("personal", "Another check".into());
+        let id = app.sessions["personal"].pending_prompts.keys().next().unwrap().clone();
+        poll(&mut app, Instant::now());
+        assert_eq!(app.sessions["personal"].messages.len(), 1);
+        app.apply_agent(receipt(&id, false, false));
+        assert_eq!(app.sessions["personal"].messages.last().unwrap().id, id);
+        assert!(matches!(app.mobile_outbox.failure("personal", &id), Some(Failure::Rejected)));
+        assert!(app.tick_activity().0);
+        app.apply_agent(M::SessionIdle {session_id:"personal".into()});
+        assert!(!app.tick_activity().0);
+    }
+
+    #[test]
     fn neo_typing_starts_on_dispatch_not_queue_and_survives_ack_until_reply() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _sent) = phone(dir.path());
@@ -389,6 +467,130 @@ mod tests {
         assert!(app.tick_activity().0);
         app.apply_agent(M::SessionEvent { session_id: "personal".into(), kind: "session.error".into(), properties: serde_json::json!({}) });
         assert!(!app.tick_activity().0, "error before first running event");
+    }
+
+    #[test]
+    fn paired_photo_survives_slow_loopback_reader_with_one_receipt() {
+        use crate::daemon::{Daemon, Inbound, Target};
+        use tungstenite::Message;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = phone(dir.path());
+        let pixels = image::RgbImage::from_fn(1600, 1200, |x, y| {
+            let [r, g, b, _] = (x + 1600 * y).wrapping_mul(2654435761).to_le_bytes();
+            image::Rgb([r, g, b])
+        });
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 97).encode_image(&pixels).unwrap();
+        assert!(bytes.len() > 1024 * 1024);
+        assert!(app.attach_bytes("phone.jpg", "image/jpeg", bytes));
+        app.tabs[app.active].draft.paste("describe this");
+        app.submit();
+        connect(&mut app);
+        poll(&mut app, Instant::now());
+        assert!(app.mobile_outbox.items[0].state == State::Reliable);
+        let expected_id = app.mobile_outbox.items[0].ids().1.to_owned();
+        let prompt = app.mobile_outbox.items[0].prompt.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = Target { url: format!("ws://{}/session", listener.local_addr().unwrap()), ..Default::default() };
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            let mut socket = tungstenite::accept(tcp).unwrap();
+            socket.read().unwrap();
+            socket.send(Message::text(r#"{"WorkspaceReply":{"request_id":0,"message":{"HelloAck":{}}}}"#)).unwrap();
+            socket.send(Message::text(r#"{"AgentReply":{"request_id":0,"message":"MobilePromptReady"}}"#)).unwrap();
+            std::thread::sleep(Duration::from_millis(2300));
+            let frame = socket.read().unwrap();
+            assert!(frame.len() <= 1024 * 1024 + 4096);
+            let wire: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            let body = &wire["MobilePrompt"]["message"]["SubmitPrompt"];
+            assert!(body["text"].as_str().unwrap().contains("describe this"));
+            let data: Vec<u8> = serde_json::from_value(body["attachments"][0]["bytes"].clone()).unwrap();
+            image::load_from_memory_with_format(&data, image::ImageFormat::Jpeg).unwrap();
+            let ack = receipt(body["message_id"].as_str().unwrap(), true, false);
+            socket.send(Message::text(serde_json::json!({"AgentReply":{
+                "request_id":wire["MobilePrompt"]["request_id"],"message":ack
+            }}).to_string())).unwrap();
+        });
+        let (daemon, inbox) = Daemon::start_to(Some(target.clone()), || {});
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            assert!(Instant::now() < deadline, "photo receipt timed out");
+            let event = inbox.lock().unwrap().pop_front();
+            match event {
+                Some(Inbound::Agent(m)) if matches!(*m, M::MobilePromptReady) => {
+                    daemon.paired_prompt(Family::MobilePrompt, target.clone(), prompt.clone());
+                }
+                Some(Inbound::Agent(m)) if matches!(m.as_ref(), M::MobilePromptReceipt {
+                    session_id, message_id, accepted: true, ..
+                } if session_id == "personal" && message_id == &expected_id) => {
+                    assert!(app.apply_agent(*m));
+                    assert!(app.mobile_outbox.items.is_empty());
+                    break;
+                }
+                Some(Inbound::Disconnected(reason)) => panic!("disconnect before receipt: {reason}"),
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn paired_photo_waits_out_reconnects_and_reuses_the_exact_submission() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, sent) = phone(dir.path());
+        connect(&mut app);
+        let mut jpg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpg)
+            .encode_image(&image::RgbImage::new(320, 200)).unwrap();
+        assert!(app.attach_bytes("phone.jpg", "image/jpeg", jpg));
+        app.submit();
+        let now = Instant::now();
+        poll(&mut app, now);
+        let original = sent();
+        assert_eq!(original.len(), 1);
+        let prompt = &original[0].1["SubmitPrompt"];
+        assert_eq!(prompt["mode"], "neo");
+        assert_eq!(prompt["attachments"][0]["kind"], "image/jpeg");
+        let id = prompt["message_id"].as_str().unwrap();
+        for tick in 1..=10 {
+            connect(&mut app);
+            app.server.link.verifying_reconnect = true;
+            poll(&mut app, now + Duration::from_secs(tick));
+            assert!(sent().is_empty(), "resubmitted photo on unverified socket {tick}");
+        }
+        app.server.link.verifying_reconnect = false;
+        poll(&mut app, now + Duration::from_secs(11));
+        assert!(sent().is_empty(), "reconnect erased upload backoff");
+        poll(&mut app, now + Duration::from_secs(32));
+        assert_eq!(sent(), original);
+        assert!(app.apply_agent(receipt(id, true, false)));
+        connect(&mut app);
+        poll(&mut app, now + Duration::from_secs(90));
+        assert!(sent().is_empty());
+        assert!(app.mobile_outbox.items.is_empty());
+    }
+
+    #[test]
+    fn existing_large_photo_keeps_its_bytes_and_waits_for_a_slow_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, sent) = phone(dir.path());
+        app.submit_prompt("personal", "[image1]".into());
+        let Request::SubmitPrompt { attachments, .. } = &mut app.mobile_outbox.items[0].prompt else { unreachable!() };
+        attachments.push(neoism_protocol::agent::Attachment {
+            path: Some("legacy.jpg".into()), kind: "image/jpeg".into(), bytes: vec![211; 1024 * 1024],
+        });
+        connect(&mut app);
+        let now = Instant::now();
+        poll(&mut app, now);
+        let first = sent();
+        assert_eq!(first.len(), 1);
+        let id = first[0].1["SubmitPrompt"]["message_id"].as_str().unwrap();
+        assert_eq!(first[0].1["SubmitPrompt"]["attachments"][0]["bytes"].as_array().unwrap().len(), 1024 * 1024);
+        poll(&mut app, now + Duration::from_secs(20));
+        assert!(sent().is_empty());
+        assert!(app.apply_agent(receipt(id, true, false)));
     }
 
     #[test]
@@ -421,11 +623,11 @@ mod tests {
         app.apply_agent(receipt(id, false, true));
         poll(&mut app, now + Duration::from_secs(1));
         assert!(sent().is_empty());
-        poll(&mut app, now + Duration::from_secs(2));
+        poll(&mut app, now + Duration::from_secs(15));
         assert_eq!(sent(), first);
         assert!(app.apply_agent(receipt(id, true, false)));
         assert!(!app.apply_agent(receipt(id, true, false)));
-        poll(&mut app, now + Duration::from_secs(3));
+        poll(&mut app, now + Duration::from_secs(16));
         assert_eq!(sent()[0].1["SubmitPrompt"]["text"], "Second");
         assert_eq!(app.active_tab().draft.text, "not sent");
         assert!(app.modal.is_none());
@@ -443,6 +645,8 @@ mod tests {
         app.apply_inbound(crate::daemon::Inbound::Disconnected("lost".into()));
         connect(&mut app);
         poll(&mut app, now);
+        assert!(sent().is_empty());
+        poll(&mut app, now + Duration::from_secs(2));
         assert_eq!(sent(), original);
         let page = |messages| M::HistoryChunk { session_id: "personal".into(), messages, next_cursor: None };
         let row = app.sessions["personal"].messages[0].clone();
@@ -460,6 +664,136 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_waits_for_verification_and_ready_without_spending_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, sent) = phone(dir.path());
+        app.submit_prompt("personal", "First".into());
+        let now = Instant::now();
+        for _ in 0..10 {
+            app.apply_inbound(Inbound::Connected { again: true });
+            app.apply_inbound(Inbound::Agent(Box::new(M::MobilePromptReady)));
+            app.apply_inbound(Inbound::Agent(Box::new(M::NeoAppearance(Default::default()))));
+            poll(&mut app, now);
+            assert!(sent().is_empty());
+            assert_eq!(app.mobile_outbox.items[0].attempts, 0);
+            app.apply_inbound(Inbound::Disconnected("lost".into()));
+        }
+        app.apply_inbound(Inbound::Connected { again: true });
+        assert!(app.workspace_ready && !app.agent_resync_due);
+        app.apply_inbound(Inbound::PairedRecovered);
+        app.apply_inbound(Inbound::Agent(Box::new(M::NeoAppearance(Default::default()))));
+        poll(&mut app, now);
+        assert!(sent().is_empty());
+        app.apply_inbound(Inbound::Agent(Box::new(M::MobilePromptReady)));
+        app.agent_resync_due = true;
+        poll(&mut app, now);
+        assert!(sent().is_empty());
+        app.workspace_chat_ready();
+        poll(&mut app, now);
+        let first = sent();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, Family::MobilePrompt);
+        let id = first[0].1["SubmitPrompt"]["message_id"].as_str().unwrap();
+        app.apply_inbound(Inbound::Disconnected("lost".into()));
+        app.apply_inbound(Inbound::Connected { again: true });
+        app.apply_inbound(Inbound::PairedRecovered);
+        app.apply_inbound(Inbound::Agent(Box::new(M::NeoAppearance(Default::default()))));
+        poll(&mut app, now + Duration::from_secs(10));
+        assert!(sent().is_empty());
+        app.apply_inbound(Inbound::Agent(Box::new(M::MobilePromptReady)));
+        poll(&mut app, now + Duration::from_secs(10));
+        assert!(sent().is_empty());
+        poll(&mut app, now + Duration::from_secs(12));
+        assert_eq!(sent(), first);
+        assert!(app.apply_inbound(Inbound::Agent(Box::new(receipt(id, true, false)))));
+        poll(&mut app, now + Duration::from_secs(60));
+        assert!(sent().is_empty() && app.mobile_outbox.items.is_empty());
+    }
+
+    #[test]
+    fn lost_steer_receipt_reconciles_on_verified_reconnect_without_replay() {
+        for history in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, sent) = phone(dir.path());
+            let event = |app: &mut App, m| app.apply_inbound(Inbound::Agent(Box::new(m)));
+            app.apply_inbound(Inbound::Connected { again: false });
+            event(&mut app, M::MobilePromptReady);
+            event(&mut app, M::CatalogActivity { session_id: "personal".into(), activity: "running".into(), neo_completed: false });
+            app.submit_prompt("personal", "Already received".into());
+            let now = Instant::now();
+            poll(&mut app, now);
+            let first = sent();
+            assert_eq!(first.len(), 1);
+            let id = first[0].1["SubmitPrompt"]["message_id"].as_str().unwrap();
+            let row = app.sessions["personal"].pending_prompts[id].clone();
+            app.apply_inbound(Inbound::Disconnected("lost ack".into()));
+            app.apply_inbound(Inbound::Connected { again: true });
+            event(&mut app, M::MobilePromptReady);
+            let later = now + Duration::from_secs(30);
+            poll(&mut app, later);
+            app.apply_inbound(Inbound::PairedRecovered);
+            poll(&mut app, later);
+            assert!(sent().is_empty());
+            if history {
+                event(&mut app, M::HistoryChunk { session_id: "personal".into(), messages: vec![row], next_cursor: None });
+            } else {
+                event(&mut app, M::MessageUpdated { session_id: "personal".into(), message: row, parent_message_id: None });
+            }
+            assert!(app.mobile_outbox.items.is_empty());
+            assert!(app.sessions["personal"].pending_prompts.is_empty());
+            assert_eq!(app.sessions["personal"].messages.iter().filter(|m| m.id == id).count(), 1);
+            assert!(!event(&mut app, receipt(id, true, false)));
+            poll(&mut app, later + Duration::from_secs(60));
+            assert!(sent().is_empty());
+            assert!(phone(dir.path()).0.mobile_outbox.items.is_empty());
+        }
+    }
+
+    #[test]
+    fn pending_send_cannot_cross_credentials_even_when_current_and_socket_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, sent) = phone(dir.path());
+        app.submit_prompt("personal", "Only for one".into());
+        let now = Instant::now();
+        for token in ["other", "one"] {
+            app.server.link.current.as_mut().unwrap().auth_token = Some(token.into());
+            app.daemon.as_ref().unwrap().retarget(crate::daemon::Target {
+                url: URL.into(), auth_token: Some(token.into()), ..Default::default()
+            });
+            app.apply_inbound(Inbound::Connected { again: true });
+            app.apply_inbound(Inbound::Agent(Box::new(M::MobilePromptReady)));
+            app.apply_inbound(Inbound::PairedRecovered);
+            poll(&mut app, now);
+            assert_eq!(sent().len(), usize::from(token == "one"));
+        }
+    }
+
+    #[test]
+    fn failed_and_unconfirmed_heads_stay_visible_but_do_not_block_next_send() {
+        for legacy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, sent) = phone(dir.path());
+            app.apply_inbound(Inbound::Connected { again: false });
+            let event = if legacy { M::NeoAppearance(Default::default()) } else { M::MobilePromptReady };
+            app.apply_inbound(Inbound::Agent(Box::new(event)));
+            app.submit_prompt("personal", "First".into());
+            app.submit_prompt("personal", "Next".into());
+            let now = Instant::now() + Duration::from_secs(5);
+            poll(&mut app, now);
+            let first = sent();
+            assert_eq!(first.len(), 1);
+            let id = first[0].1["SubmitPrompt"]["message_id"].as_str().unwrap();
+            if !legacy { app.apply_inbound(Inbound::Agent(Box::new(receipt(id, false, false)))); }
+            poll(&mut app, now + Duration::from_secs(5));
+            let next = sent();
+            assert_eq!(next.len(), 1);
+            assert_eq!(next[0].1["SubmitPrompt"]["text"], "Next");
+            assert!(app.mobile_outbox.failure("personal", id).is_some());
+            assert_eq!(app.mobile_outbox.items.len(), 2);
+        }
+    }
+
+    #[test]
     fn slow_handshake_does_not_downgrade_or_confirm_another_session() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, sent) = phone(dir.path());
@@ -469,6 +803,7 @@ mod tests {
         poll(&mut app, now);
         assert!(sent().is_empty());
         app.apply_inbound(crate::daemon::Inbound::Agent(Box::new(M::MobilePromptReady)));
+        app.apply_inbound(Inbound::PairedRecovered);
         poll(&mut app, now);
         let first = sent();
         assert_eq!(first[0].0, Family::MobilePrompt);

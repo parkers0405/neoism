@@ -53,6 +53,7 @@ pub(crate) struct InnerState {
     pub(crate) statuses: RwLock<HashMap<String, SessionStatus>>,
     pub(crate) session_coordinator: crate::session_coordinator::SessionCoordinator,
     pub(crate) session_messaging: Mutex<crate::session_messaging::Traffic>,
+    pub(crate) direct_prompt: Mutex<Option<crate::session_messaging::DirectPrompt>>,
     pub(crate) composition_pauses: crate::tool_composition::ActivePauses,
     pub(crate) composition_background: crate::tool_composition::background::BackgroundRuns,
     pub(crate) pending_session_moves:
@@ -1195,6 +1196,7 @@ impl AppState {
                 statuses: RwLock::new(HashMap::new()),
                 session_coordinator: Default::default(),
                 session_messaging: Default::default(),
+                direct_prompt: Default::default(),
                 composition_pauses: Default::default(),
                 composition_background: Default::default(),
                 pending_session_moves: Mutex::new(HashMap::new()),
@@ -5717,6 +5719,14 @@ impl SessionStore {
     pub(crate) async fn first_user_message(&self, session_id: &str) -> anyhow::Result<Option<MessageWithParts>> {
         let row = self.db.fetch_optional(
             "SELECT message_json FROM messages WHERE session_id = ? AND json_extract(message_json, '$.info.role') = 'user' ORDER BY position ASC LIMIT 1",
+            vec![text(session_id)],
+        ).await?;
+        row.map(|row| decode_json(row.get_str("message_json")?)).transpose()
+    }
+
+    pub(crate) async fn latest_user_message(&self, session_id: &str) -> anyhow::Result<Option<MessageWithParts>> {
+        let row = self.db.fetch_optional(
+            "SELECT message_json FROM messages WHERE session_id = ? AND json_extract(message_json, '$.info.role') = 'user' ORDER BY position DESC LIMIT 1",
             vec![text(session_id)],
         ).await?;
         row.map(|row| decode_json(row.get_str("message_json")?)).transpose()

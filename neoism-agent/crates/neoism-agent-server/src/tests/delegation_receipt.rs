@@ -1,0 +1,90 @@
+use super::*;
+use crate::session_messaging::{execute_native, DELEGATED};
+use neoism_agent_core::{PermissionAction, PermissionRule};
+use neoism_agent_service_api::daemon_credential::{issue, DaemonCredentialClaims};
+
+#[tokio::test]
+async fn idle_build_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "isolated-receipt-key";
+    if std::env::var_os("NEOISM_RECEIPT_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::delegation_receipt::idle_build_receipt", "--nocapture"])
+            .env_clear().env("HOME", dir.path()).env("XDG_RUNTIME_DIR", dir.path())
+            .env("NEOISM_AGENT_STATE_DIR", dir.path()).env("NEOISM_DAEMON_TOKEN", key)
+            .env("NEOISM_RECEIPT_CHILD", "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    std::fs::write(dir.path().join("agent.json"), r#"{"model":"neoism/stub"}"#).unwrap();
+    let services = crate::standard_services().with_config(std::sync::Arc::new(
+        neoism_agent_service_api::StandardConfigSourceService::new(dir.path()),
+    ));
+    let state = AppState::open_database_with_services(dir.path().join("agent.db"), services).await.unwrap();
+    let neo = crate::neo::session(&state, None).await.unwrap();
+    let sid = neo.id.as_str();
+    state.inner.session_coordinator.install_run(sid, crate::state::SessionRun {
+        id: "isolated".into(), started_at: 0, cancel: Default::default(),
+    }).await;
+    let token = issue(&DaemonCredentialClaims::system_workflow((now_millis()/1000) as i64, 60).unwrap(), key.as_bytes()).unwrap();
+    let text = "Ask Build to update examples.\nOnly after the patch lands.";
+    for (route, signed) in [("mobile-prompt", true), ("prompt", true), ("mobile-prompt", false), ("prompt", false)] {
+        let mut build = store_test_session(&neoism_agent_core::new_session_id(), now_millis());
+        build.directory = dir.path().to_string_lossy().into_owned();
+        build.agent = Some("build".into());
+        build.model = model_ref_from_config("neoism/stub");
+        state.inner.store.insert_session(&build).await.unwrap();
+        let tid = build.id.as_str();
+        let rules = ["session_message", "session_message_wake"].map(|permission| PermissionRule {
+            permission: permission.into(), pattern: tid.into(), action: PermissionAction::Allow,
+        });
+        let id = Id::ascending(IdKind::Message);
+        let body = json!({"messageId":id,"author":"Phone","parts":[{"type":"text","text":text}],"delivery":"steer"});
+        if signed {
+            let mut req = request(Method::POST, &format!("/v2/sessions/{sid}/{route}"), Some(body));
+            req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+            let response = app(state.clone()).oneshot(req).await.unwrap();
+            assert!(response.status().is_success(), "{}", response.status());
+        } else {
+            use axum::{extract::{Path, State}, Json};
+            let payload = Json(serde_json::from_value(body).unwrap());
+            let _ = if route == "prompt" {
+                crate::v2_routes::v2_prompt(State(state.clone()), Path(sid.into()), None, payload).await
+            } else {
+                crate::v2_routes::v2_mobile_prompt(State(state.clone()), Path(sid.into()), None, payload).await
+            }.unwrap();
+        }
+        assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(&state, sid).await, 1);
+        let aid = crate::provider_stream_message::start_assistant_step(&state, &neo.id, sid, &id,
+            &neo.directory, now_millis(), "primary".into(), "neo".into(), "model".into(), "provider".into(), true).await.unwrap().assistant_id;
+        let input = json!({"action":"send","target":tid,"message":"Update examples only after the patch lands","delegate":true,"wake":true});
+        let send = || execute_native(&state, sid, &aid, &input, &rules);
+        let result = send().await;
+        eprintln!("{route} signed={signed}: {:?}", result.as_ref().err());
+        if !signed && route == "mobile-prompt" {
+            assert_eq!(result.err().unwrap(), "Requires the current direct personal Neo turn");
+            assert!(state.inner.store.list_queued_prompt_entries(tid).await.unwrap().is_empty());
+            continue;
+        }
+        result.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let messages = state.inner.store.list_messages(tid).await.unwrap();
+                if messages.iter().any(|m| matches!(&m.info, MessageInfo::Assistant(a) if a.time.completed.is_some() && a.error.is_none())) { break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(send().await.unwrap().metadata.unwrap()["status"], "delivered");
+        let messages = state.inner.store.list_messages(tid).await.unwrap();
+        let rendered = crate::message_model::provider_messages(&messages);
+        let receipts: Vec<_> = rendered.iter().filter_map(|m| m.content.strip_prefix(DELEGATED)).collect();
+        assert_eq!(receipts.len(), 1);
+        let envelope: Value = serde_json::from_str(receipts[0]).unwrap();
+        assert_eq!(envelope["recipient_session_id"], tid);
+        assert_eq!(envelope["sender_session_id"], sid);
+        assert_eq!(envelope["message"], input["message"]);
+        assert!(envelope.get("user_authorization").is_none());
+        assert!(!receipts[0].contains("Ask Build"));
+        assert!(state.inner.store.list_queued_prompt_entries(tid).await.unwrap().is_empty());
+    }
+}

@@ -39,9 +39,34 @@ use std::path::PathBuf;
 /// against (see [`crate::auth::verify`]).
 pub const DAEMON_TOKEN_ENV: &str = "NEOISM_DAEMON_TOKEN";
 
+static MANAGED_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn provisioned() -> bool {
+    std::env::var(DAEMON_TOKEN_ENV).is_ok_and(|s| !s.trim().is_empty())
+}
+
+pub(crate) fn ensure_managed_token() -> PathBuf {
+    let managed = !provisioned();
+    let path = ensure_daemon_token();
+    if managed {
+        let _ = MANAGED_PATH.set(path.clone());
+    }
+    path
+}
+
+/// A new desktop can arrive after temp cleanup. Only the managed owner may
+/// restore file provisioning. Never export an operator's environment secret.
+pub(crate) fn repair_managed_token() {
+    if let Some(path) = MANAGED_PATH.get() {
+        if let Err(error) = load_or_create_daemon_token(path) {
+            tracing::warn!(%error, "could not restore managed daemon credential");
+        }
+    }
+}
+
 /// Ensure `NEOISM_DAEMON_TOKEN` is set for the rest of the process.
 ///
-/// If the env var is already present (operator-provisioned, or inherited
+/// If the env var is nonblank (operator-provisioned, or inherited
 /// from a parent that ran the embedded daemon) we leave it untouched.
 /// Otherwise we load the persisted token from
 /// `$XDG_RUNTIME_DIR/neoism/daemon-token` or mint + persist a fresh one,
@@ -52,7 +77,7 @@ pub const DAEMON_TOKEN_ENV: &str = "NEOISM_DAEMON_TOKEN";
 /// reachable — we just can't persist it across restarts in that case.
 pub fn ensure_daemon_token() -> PathBuf {
     let path = daemon_token_path();
-    if std::env::var_os(DAEMON_TOKEN_ENV).is_some() {
+    if provisioned() {
         // Already provisioned by the operator or a parent process; do
         // not clobber it. Still report the canonical path so the log
         // line is informative either way.
@@ -96,13 +121,28 @@ fn load_or_create_daemon_token(path: &PathBuf) -> io::Result<String> {
         }
     }
 
+    // An existing valid credential should not need write access to the directory.
+    if let Ok(existing) = fs::read_to_string(path) {
+        if !existing.trim().is_empty() {
+            return Ok(existing.trim().to_owned());
+        }
+    }
+    // Serialize repair with first creation, including the interval before write_all.
+    let guard = OpenOptions::new().create(true).truncate(false).write(true)
+        .open(path.with_extension("lock"))?;
+    guard.lock()?;
     match fs::read_to_string(path) {
         Ok(existing) => {
             let existing = existing.trim().to_string();
             if !existing.is_empty() {
                 return Ok(existing);
             }
-            // Empty file — fall through to mint a fresh token below.
+            // A crashed creator can leave a blank file. Never write through
+            // an existing link or inherit an old file's permissions.
+            if !fs::symlink_metadata(path)?.is_file() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            fs::remove_file(path)?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -170,7 +210,7 @@ pub fn accepted_daemon_tokens() -> Vec<String> {
         }
     }
     if let Ok(env) = std::env::var(DAEMON_TOKEN_ENV) {
-        if !env.is_empty() && !tokens.contains(&env) {
+        if !env.trim().is_empty() && !tokens.contains(&env) {
             tokens.push(env);
         }
     }
@@ -190,6 +230,57 @@ fn windows_daemon_token_path(username: Option<&str>) -> PathBuf {
 mod tests {
     use super::*;
     use std::sync::{Mutex, OnceLock};
+
+    #[test]
+    fn managed_desktop_bootstrap_and_recovery() {
+        const CHILD: &str = "NEOISM_TEST_MANAGED_RUNTIME";
+        let Some(root) = std::env::var_os(CHILD) else {
+            for case in ["fresh", "empty-file", "blank-env", "operator"] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", "daemon_token::tests::managed_desktop_bootstrap_and_recovery"])
+                    .env_clear()
+                    .env(CHILD, dir.path()).env("HOME", dir.path())
+                    .env("XDG_RUNTIME_DIR", dir.path()).env("TMP", dir.path()).env("TEMP", dir.path())
+                    .env("USERNAME", "Test User!").env("TEST_CASE", case);
+                if case == "operator" { child.env(DAEMON_TOKEN_ENV, "operator-fixture"); }
+                if case == "blank-env" { child.env(DAEMON_TOKEN_ENV, "  "); }
+                assert!(child.status().unwrap().success());
+            }
+            return;
+        };
+        let path = daemon_token_path();
+        assert_eq!(path, PathBuf::from(root).join(if cfg!(windows) {
+            "neoism-Test-User-/daemon-token"
+        } else { "neoism/daemon-token" }));
+        let case = std::env::var("TEST_CASE").unwrap();
+        if case == "empty-file" {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "").unwrap();
+        }
+        ensure_managed_token();
+        if case == "operator" {
+            repair_managed_token();
+            assert!(!path.exists());
+            assert!(crate::auth::verify(Some("operator-fixture")).is_ok());
+            return;
+        }
+        let read = || fs::read_to_string(&path).unwrap().trim().to_owned();
+        let initial = read();
+        assert!(!initial.is_empty() && crate::auth::verify(Some(&initial)).is_ok());
+        assert!(crate::cloud_auth::legacy_daemon_token_matches(&initial));
+        repair_managed_token();
+        assert!(read() == initial);
+        fs::remove_file(&path).unwrap();
+        repair_managed_token();
+        assert!(!read().is_empty() && crate::auth::verify(Some(&read())).is_ok());
+        assert!(crate::cloud_auth::legacy_daemon_token_matches(&read()));
+        fs::write(&path, " \r\n").unwrap();
+        repair_managed_token();
+        assert!(!read().is_empty() && crate::auth::verify(Some(&read())).is_ok());
+        assert!(crate::auth::verify(None).is_err());
+        assert!(crate::auth::verify(Some("wrong")).is_err());
+    }
 
     // `XDG_RUNTIME_DIR` + `NEOISM_DAEMON_TOKEN` are process-global; the
     // tests that mutate them must not race each other.

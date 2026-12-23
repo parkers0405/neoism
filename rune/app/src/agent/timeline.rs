@@ -59,13 +59,14 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     let composer_max = if custom.is_some() { available.max(1.0) } else { CHAT_COLUMN_MAX };
     let Some(session_id) = session else {
         if app.chat_first {
-            return col().key("agent-pane").w_full().h_full().justify_center().items_center().px(composer_pad).pb(10.0).gap(22.0)
+            let tight = available < 640.0 && app.window[1] < 450.0;
+            return col().key("agent-pane").w_full().h_full().justify_center().items_center().px(composer_pad).pb(if tight { 0.0 } else { 10.0 }).gap(if tight { 0.0 } else { 22.0 })
                 .on_layout(move |a: &mut App, r| { a.rects.insert(format!("agent-area:{tab_id}"), r); })
-                .child(crate::shells::chat_first::welcome(app).w_full())
+                .child_if(!tight, || crate::shells::chat_first::welcome(app).w_full())
                 .child(composer(app, composer_max).key("agent-composer-shell"))
-                .child_if(!cfg!(target_os = "ios") && available >= 260.0, || {
+                .child_if(available >= 260.0, || {
                     crate::shells::chat_first::splash_links(app, available - 2.0 * composer_pad)
-                        .w_full().max_w(composer_max).mt(-12.0)
+                        .w_full().max_w(composer_max).mt(if tight { 0.0 } else { -12.0 })
                 });
         }
         return col().key("agent-pane").w_full().h_full().fill(app.surface(p.bg)).items_center().justify_center()
@@ -118,7 +119,8 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     // A sub-agent's conversation is read, not written to: no input bar under it.
     let child = app.families.is_child(session_id);
     let rows_key: RowsKey = (session.map_or(0, |s| s.structure), messages.len(), live_from, activity, app.focused_view || app.is_neo());
-    let items = session.map_or_else(Default::default, |s| s.row_items(rows_key));
+    let items = session.filter(|s| !(super::skeleton::unanchored(s) && super::skeleton::showing(s, available - 2.0 * pad)))
+        .map_or_else(Default::default, |s| s.row_items(rows_key));
     let question_rows = session.map_or_else(Default::default, |s| s.question_rows.borrow().clone());
     // Even a full-width chat needs a left gutter when the question rail is present.
     let rail_min = if question_rows.len() >= 2 { CHAT_COLUMN_PAD * app.ty.scale() } else { 0.0 };

@@ -68,6 +68,11 @@ pub(crate) async fn session_upgrade(
     // production deployment should rely on bearer auth or the first-frame
     // `Hello { token }` handshake below.
     let token = master_bearer.or_else(|| params.get("token").cloned());
+    if token.is_none() && peer_addr.ip().is_loopback() {
+        // Restore disk discovery for subsequent authenticated requests only.
+        // This upgrade still has no credential and must pass the usual Hello.
+        let _ = tokio::task::spawn_blocking(crate::daemon_token::repair_managed_token).await;
+    }
     let upgrade_auth_reason = match token.as_deref() {
         Some(token) => {
             if let Err(err) = auth::verify(Some(token)) {

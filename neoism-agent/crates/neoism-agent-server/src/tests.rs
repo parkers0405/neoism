@@ -4,6 +4,7 @@ mod subtask_recovery;
 #[path = "tests_neo.rs"]
 mod neo_tests;
 mod live_messages;
+mod delegation_receipt;
 #[path = "tests_shell.rs"]
 mod shell_tests;
 

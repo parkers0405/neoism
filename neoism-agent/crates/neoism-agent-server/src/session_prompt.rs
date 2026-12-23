@@ -535,6 +535,11 @@ pub(crate) async fn append_prompt_admission(
     }
     if !create_stub_reply {
         if let Some((id, _, delivery)) = admission {
+            if info.is_neo() && delivery == "steer" {
+                if let Some(run) = state.inner.session_coordinator.active_run(&session_id_text).await {
+                    crate::session_messaging::bind_direct_run(state, &session_id, &message_id, &run.id).await;
+                }
+            }
             if delivery == "steer" && !peer_message && info.task_parent_id().is_some() {
                 crate::session_actions::bind_consumed_subtask_steer(
                     state, &session_id_text, &message_id,
@@ -577,6 +582,9 @@ pub(crate) async fn append_prompt_admission(
             .store
             .handoff_prompt_admission(id, &session_id_text, &run_id)
             .await?;
+        if info.is_neo() {
+            crate::session_messaging::bind_direct_run(state, &session_id, &message_id, &run_id).await;
+        }
         // This prompt is now the running turn, not a waiting queue item.
         // Emit before any provider work, not when the entire reply returns.
         crate::session_queue::publish_prompt_queue_changed(

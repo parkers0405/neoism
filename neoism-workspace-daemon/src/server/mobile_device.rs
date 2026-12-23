@@ -546,10 +546,17 @@ async fn session(mut socket: WebSocket, endpoint: String, label: String, file_sc
     // The profile subscription supersedes the legacy read-only appearance stream.
     let profile = neo_profile.then(|| Uuid::new_v4().to_string());
     let mut previous = None;
+    // Keep one read in flight across select turns. A slow filesystem or a busy
+    // blocking pool must not stop the session from answering heartbeats.
+    let mut refresh = None;
     loop {
         let reply = tokio::select! {
-            _ = avatar_tick.tick(), if neo_appearance || neo_profile => {
-                let current = read_avatar(&avatar_path).await;
+            _ = avatar_tick.tick(), if (neo_appearance || neo_profile) && refresh.is_none() => {
+                refresh = Some(Box::pin(read_avatar(&avatar_path)));
+                continue;
+            }
+            current = async { refresh.as_mut().unwrap().await }, if refresh.is_some() => {
+                refresh = None;
                 if previous.as_ref() == Some(&current) { continue; }
                 previous = Some(current.clone());
                 if let Some(session) = &profile {
@@ -574,6 +581,8 @@ async fn session(mut socket: WebSocket, endpoint: String, label: String, file_sc
                         workspace_reply(request_id, WorkspaceServerMessage::Pong { nonce }),
                     Ok(Input::NeoProfile { request_id, message }) => {
                         if let Some(session) = &profile {
+                            // Never publish a pre-edit snapshot after the edit response.
+                            refresh = None;
                             let result = if message.session != *session || request_id == 0 {
                                 Err("Invalid Neo profile session or request ID")
                             } else {
@@ -861,6 +870,9 @@ async fn listen(host: super::AppState, addr: SocketAddr, origin: Url, operator_k
 }
 
 #[cfg(test)]
+mod idle_profile;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use futures::{SinkExt, StreamExt};
@@ -1075,6 +1087,43 @@ mod tests {
         assert!(operator_allowed(&state, Some(ConnectInfo("127.0.0.1:12345".parse().unwrap())), &headers));
         headers.insert(header::ORIGIN, "https://other.example".parse().unwrap());
         assert!(!operator_allowed(&state, None, &headers));
+    }
+
+    #[tokio::test]
+    async fn mobile_idle_heartbeat_and_control_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state();
+        state.workspace_root = dir.path().to_owned();
+        state.avatar_path = dir.path().join("profile.json");
+        let now = Instant::now();
+        let code = state.credentials.lock().mint("test", now, None).unwrap();
+        let token = state.credentials.lock().claim(&code, "fixture".into(), "test", now).unwrap();
+        let (addr, task) = serve(phone_router(state)).await;
+        let mut request = format!("ws://{addr}/mobile-device/session").into_client_request().unwrap();
+        request.headers_mut().insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        let (mut socket, _) = connect_async(request).await.unwrap();
+        let workspace = |message: Value| Frame::Text(json!({"Workspace":{"request_id":0,"message":message}}).to_string());
+        socket.send(workspace(json!({"Hello":{"client_name":"neoism-rune","neo_profile":true,"neo_appearance":true,"mobile_prompt":true}}))).await.unwrap();
+        for i in 0..4u64 {
+            let nonce = format!("rune-{i}");
+            let payload = i.to_be_bytes().to_vec();
+            socket.send(workspace(json!({"Ping":{"nonce":nonce}}))).await.unwrap();
+            socket.send(Frame::Ping(payload.clone())).await.unwrap();
+            timeout(Duration::from_secs(3), async {
+                let (mut control, mut app) = (false, false);
+                while !control || !app {
+                    match socket.next().await.unwrap().unwrap() {
+                        Frame::Pong(bytes) => control |= bytes == payload,
+                        Frame::Text(text) => {
+                            let reply: Value = serde_json::from_str(&text).unwrap();
+                            app |= reply["WorkspaceReply"]["message"]["Pong"]["nonce"] == nonce;
+                        }
+                        _ => panic!("unexpected mobile frame"),
+                    }
+                }
+            }).await.expect("both pongs must arrive without another request");
+        }
+        task.abort();
     }
 
     #[tokio::test]
@@ -1317,9 +1366,22 @@ mod tests {
                     }
                 }
             }
-            for (i, text, expected) in [(4,"hello",StatusCode::OK),(5,"hello",StatusCode::OK),(6,"different",StatusCode::CONFLICT)] {
+            let mut jpeg = Vec::new();
+            image_rs::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+                .encode_image(&image_rs::RgbImage::new(1280, 960)).unwrap();
+            let photo = json!([{"kind":"image/jpeg","path":"phone.jpg","bytes":jpeg}]);
+            let empty = json!([]);
+            for (i, id, text, attachments, expected) in [
+                (4,id,"hello",&empty,StatusCode::OK),
+                (5,id,"hello",&empty,StatusCode::OK),
+                (6,id,"different",&empty,StatusCode::CONFLICT),
+                (7,"msg_photo","",&photo,StatusCode::OK),
+                (8,"msg_photo","",&photo,StatusCode::OK),
+                (9,"msg_photo","different",&photo,StatusCode::CONFLICT),
+                (10,"msg_caption","[image1] describe",&photo,StatusCode::OK),
+            ] {
                 socket.send(frame(json!({"MobilePrompt":{"request_id":i,"message":{"SubmitPrompt":{
-                    "session_id":session,"message_id":id,"text":text,"mode":"neo","attachments":[],"delivery":"steer"
+                    "session_id":session,"message_id":id,"text":text,"mode":"neo","attachments":attachments,"delivery":"steer"
                 }}}}))).await.unwrap();
                 let reply = socket.next().await.unwrap().unwrap();
                 let value: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();

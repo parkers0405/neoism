@@ -390,15 +390,6 @@ fn owns_agent_server(readiness_nonce: Option<&str>) -> bool {
 }
 
 async fn run(cli: Cli, nonce: Option<String>, hosted_nonce: Option<String>) -> StandaloneResult {
-    // Phase 0: make sure the daemon has a `NEOISM_DAEMON_TOKEN` before
-    // anything binds. We log only the path, never the token value.
-    let token_path = crate::daemon_token::ensure_daemon_token();
-    tracing::info!(
-        token_path = %token_path.display(),
-        require_auth = handshake::require_auth_enabled(),
-        "daemon token ready (read the secret from this file; never logged)",
-    );
-
     let _managed_owner = if cli.auto_port {
         if !cli.addr.ip().is_loopback() {
             return Err("automatic ports require a loopback daemon address".into());
@@ -412,6 +403,13 @@ async fn run(cli: Cli, nonce: Option<String>, hosted_nonce: Option<String>) -> S
             Err(error) => return Err(error.into()),
         }
     } else { None };
+    // A second launcher must not provision credentials for an existing owner.
+    let token_path = if cli.auto_port {
+        crate::daemon_token::ensure_managed_token()
+    } else {
+        crate::daemon_token::ensure_daemon_token()
+    };
+    tracing::info!(token_path = %token_path.display(), require_auth = handshake::require_auth_enabled(), "daemon token ready");
     // Publish the location before slow initialization, but clients must still
     // require HelloAck. Keep both the listener and ownership guard alive.
     let mut early_listener = if cli.auto_port || nonce.is_some() || hosted_nonce.is_some() {

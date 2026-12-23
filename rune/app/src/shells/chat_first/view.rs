@@ -376,9 +376,10 @@ fn sidebar_settings(app: &App) -> El {
 
 pub(crate) fn splash_links(app: &App, width: f32) -> El {
     let p = app.pal;
-    let compact = width < 310.0;
+    let phone = cfg!(target_os = "ios") || super::navigation::compact_width(app.window[0]);
+    let compact = width < 310.0 || (phone && width < 370.0);
     let link = |key: &'static str, label: &'static str, icon: El| {
-        row().key(key).label(label).h(40.0).px(if compact { 4.0 } else { 12.0 })
+        row().key(key).role("button").label(label).h(if phone { 44.0 } else { 40.0 }).px(if compact { 4.0 } else { 12.0 })
             .gap(if compact { 5.0 } else { 8.0 }).center_y().hover_group().cursor(rune::Cursor::Pointer)
             .child(icon)
             .child(col().child(text(label).key(format!("{key}-label"))
@@ -401,6 +402,7 @@ pub(crate) fn neo_welcome(app: &App, available: f32, fade_top: f32, foot: f32) -
     let compact = available < 480.0 || app.window[1] - foot < 340.0;
     let size = if compact { 68.0 } else { 96.0 };
     col().key("neo-welcome").pin(Some(12.0), Some(fade_top), Some(12.0), Some(foot))
+        .instant_changes().transition(rune::Transition::none())
         .items_center().justify_center().gap(if compact { 8.0 } else { 14.0 }).clip_rounded(0.0)
         .child(crate::ui::neo::portrait(app, size, app.neo_lights.look, true).key("neo-welcome-avatar"))
         .child(text("What’s on your mind?").font(app.ty.sans(if compact { 18.0 } else { 23.0 }, 550.0)).color(rgb(p.fg)))

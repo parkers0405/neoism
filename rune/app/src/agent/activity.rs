@@ -306,13 +306,13 @@ impl Activity {
             text(warning.to_owned()).key("activity-retry-warning").font(app.ty.sans(13.0, 400.0)).color(rgb(p.red))
                 .w_full().h(LINE_H * s).pl(3.3 * s).truncate()
         });
-        let inline = !self.state.composer_status() && app.desktop_neo(&self.session);
+        let inline = !self.state.composer_status() && app.chat_first && app.is_neo_session(&self.session);
         let mut queued = (self.queued > 0).then(|| {
             let label = if self.queued == 1 { "Queued".into() } else { format!("Queued x{}", self.queued) };
             let branch = if self.has_background_line() { "\u{251c}\u{2500}" } else { "\u{2570}\u{2500}" };
             let label = text(if inline { label } else { format!("{branch} {label}") }).key("activity-queued").font(app.ty.sized(13.0).italic()).color(rgb(p.accent))
                 .h(LINE_H * s).pl(3.3 * s);
-            if let Some(entry) = app.neo_lights.queued.as_ref().filter(|q| q.id == self.session && crate::shells::chat_first::desktop_chat(app)) {
+            if let Some(entry) = app.neo_lights.queued.as_ref().filter(|q| q.id == self.session && inline) {
                 label.live_offset(&entry.offset).live_opacity(&entry.opacity)
             } else { label }
         });
@@ -341,6 +341,36 @@ impl Activity {
     }
 }
 
+impl super::Session {
+    // Use the same visibility rules as the transcript. Empty parts and internal
+    // notices are not a handoff, and an older tool cannot outrank newer prose.
+    fn paired_reply(&self) -> Option<&neoism_protocol::agent::HistoryMessage> {
+        use HistoryMessageKind as K;
+        for (i, m) in self.messages.iter().enumerate().rev() {
+            if m.kind == K::User { break; }
+            if !super::tools::visible(m, i, 0) { continue; }
+            match m.kind {
+                K::Assistant if !m.text.trim().is_empty() || !m.attachments.is_empty() => return Some(m),
+                K::Tool if matches!(m.tool.as_str(), "task" | "neo_task") => continue,
+                K::Reasoning | K::Tool => break,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub(super) fn paired_work_resumed(&mut self) {
+        // Thinking can start before a new timeline part. Remember exactly which
+        // commentary was on screen, not a sticky flag for the entire turn.
+        self.neo_work_after = self.paired_reply().map(|m| (m.id.clone(), m.text.len()));
+    }
+
+    fn showing_paired_reply(&self) -> bool {
+        self.paired_reply().is_some_and(|m| !self.neo_work_after.as_ref()
+            .is_some_and(|(id, len)| id == &m.id && *len == m.text.len()))
+    }
+}
+
 impl App {
     pub(super) fn desktop_neo(&self, id: &str) -> bool {
         crate::shells::chat_first::desktop_chat(self) && !self.paired_chat_device() && self.is_neo_session(id)
@@ -361,10 +391,14 @@ impl App {
             if s.neo_stopped { return None; }
             if !s.streaming && let Some((id, at)) = &s.neo_waiting
                 && self.connection == crate::app::Connection::Connected && !self.agent_resync_due
-                && at.elapsed().as_secs() < 30 && s.queued_prompts == 0
-                && s.messages.last().is_some_and(|m| m.id == *id)
                 && self.mobile_outbox.failure(session_id, id).is_none() {
-                return Some(State::Generating);
+                // A promoted prompt can have other prompts queued behind it.
+                let waiting = if self.paired_chat_device() {
+                    !s.showing_paired_reply() && s.messages.iter().rev().any(|m| m.kind == HistoryMessageKind::User && m.id == *id)
+                } else {
+                    at.elapsed().as_secs() < 30 && s.queued_prompts == 0 && s.messages.last().is_some_and(|m| m.id == *id)
+                };
+                if waiting { return Some(State::Generating); }
             }
         }
         // A new window sees catalog activity before the per-family task snapshot. Show the
@@ -385,11 +419,17 @@ impl App {
             let prompt = live.iter().rposition(|m| m.kind == HistoryMessageKind::User);
             // Commentary, tool completion and a gap between calls are not turn boundaries.
             // A late snapshot for an already settled prompt must not revive the indicator.
+            let turn = &live[prompt.map_or(0, |i| i + 1)..];
+            if session.streaming && self.paired_chat_device() {
+                if prompt.is_some_and(|i| session.neo_settled_prompt.as_ref() == Some(&live[i].id))
+                    || session.showing_paired_reply() { return background; }
+                if turn.last().is_some_and(|m| super::tools::live_subagent(m) || m.tool == "neo_task") { return background; }
+                return Some(State::Generating);
+            }
             if session.streaming && self.desktop_neo(session_id) {
                 if prompt.is_some_and(|i| session.neo_settled_prompt.as_ref() == Some(&live[i].id)) { return background; }
                 return Some(State::Generating);
             }
-            let turn = &live[prompt.map_or(0, |i| i + 1)..];
             if let Some(reply) = turn.iter().rev().find(|m| m.kind == HistoryMessageKind::Assistant
                 && (!m.text.trim().is_empty() || !m.attachments.is_empty())) {
                 let settled = prompt.is_some_and(|i| session.neo_settled_prompt.as_ref() == Some(&live[i].id));
@@ -458,7 +498,7 @@ impl App {
     /// The row the activity line takes (its top margin and line), including an optimistic send's reservation.
     pub fn activity_row_height(&self) -> f32 {
         let lines = self.activity.as_ref().map_or(1, |a| {
-            let separate_queue = a.queued > 0 && (a.state.composer_status() || !self.desktop_neo(&a.session));
+            let separate_queue = a.queued > 0 && (a.state.composer_status() || !self.chat_first || !self.is_neo_session(&a.session));
             1 + usize::from(a.retry_warning.is_some()) + usize::from(separate_queue) + usize::from(a.has_background_line())
         });
         let session = self.activity.as_ref().map(|a| a.session.as_str()).or_else(|| match &self.active_tab().kind {
@@ -473,7 +513,7 @@ impl App {
         if self.neo_lights.queued.is_some() || self.neo_lights.sent.is_some() {
             let current = self.active_session();
             if let Some(entry) = &self.neo_lights.queued
-                && (current.as_deref() != Some(entry.id.as_str()) || !self.desktop_neo(&entry.id)) {
+                && (current.as_deref() != Some(entry.id.as_str()) || !self.is_neo_session(&entry.id)) {
                 self.neo_lights.finish_queue_entry();
             }
             if let Some(sent) = &self.neo_lights.sent
@@ -563,7 +603,8 @@ impl App {
         }
         // Following the end of an overflowing transcript, the line pins above the composer.
         let pinned = self.activity.is_some() && (self.activity_follows_end(id)
-            || (self.neo_typing() && self.desktop_neo(id) && self.sessions.get(id).is_some_and(|s| s.scroll.get().1 <= 1.0)));
+            || (self.neo_typing() && self.chat_first && self.is_neo_session(id)
+                && self.sessions.get(id).is_some_and(|s| s.scroll.get().1 <= 1.0)));
         let flipped = pinned != self.activity_pinned;
         self.activity_pinned = pinned;
         (self.activity.is_some(), structure || flipped || step_changed)

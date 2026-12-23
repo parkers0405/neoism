@@ -172,7 +172,7 @@ pub(crate) async fn enqueue_prompt_request_with_delivery(
     let session_id = session_id.to_string();
     let delivery = delivery.to_string();
     tokio::spawn(
-        async move { admit_prompt(&state, &session_id, request, &delivery, None).await },
+        async move { admit_prompt(&state, &session_id, request, &delivery, None, None).await },
     )
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
@@ -180,17 +180,22 @@ pub(crate) async fn enqueue_prompt_request_with_delivery(
 }
 
 /// None means a durable replay: don't wake the worker or publish another enqueue.
-pub(crate) async fn enqueue_mobile_prompt(
+pub(crate) async fn enqueue_client_prompt(
     state: &AppState,
     session_id: &str,
     request: PromptRequest,
     delivery: &str,
+    mobile: bool,
+    direct: Option<neoism_agent_core::Id>,
 ) -> Result<Option<usize>, ApiError> {
     use sha2::{Digest, Sha256};
     let state = state.clone();
     let session_id = session_id.to_owned();
     let delivery = delivery.to_owned();
     tokio::spawn(async move {
+        if !mobile {
+            return admit_prompt(&state, &session_id, request, &delivery, None, direct).await;
+        }
         let id = request.message_id.as_ref()
             .ok_or_else(|| ApiError::bad_request("missing messageId"))?.to_string();
         // The event journal is pruned. Retain only a fingerprint of the effective
@@ -198,7 +203,7 @@ pub(crate) async fn enqueue_mobile_prompt(
         let mut value = json!([delivery, request]);
         value.sort_all_objects();
         let digest = format!("{:x}", Sha256::digest(value.to_string()));
-        admit_prompt(&state, &session_id, request, &delivery, Some((&id, &digest))).await
+        admit_prompt(&state, &session_id, request, &delivery, Some((&id, &digest)), direct).await
     }).await.map_err(|error| ApiError::internal(error.to_string()))?
 }
 
@@ -220,6 +225,7 @@ async fn admit_prompt(
     mut request: PromptRequest,
     delivery: &str,
     receipt: Option<(&str, &str)>,
+    mut direct: Option<neoism_agent_core::Id>,
 ) -> Result<Option<usize>, ApiError> {
     let _execution_admission =
         crate::execution_activity::admission_guard(state, session_id).await;
@@ -277,8 +283,12 @@ async fn admit_prompt(
             wake_prompt_queue(state, session_id).await;
             return Ok(Some(queued.len()));
         }
-        if receipt.is_some() && state.inner.store.message_id_exists(message_id.as_str()).await? {
-            return Err(ApiError::conflict("messageId already exists"));
+        if (receipt.is_some() || direct.is_some()) && state.inner.store.message_id_exists(message_id.as_str()).await? {
+            if receipt.is_some() { return Err(ApiError::conflict("messageId already exists")); }
+            direct = None;
+        }
+        if direct.is_some() && receipt.is_none() && state.inner.store.mobile_prompt_receipt(message_id.as_str()).await?.is_some() {
+            return Err(ApiError::conflict("messageId already used by mobile prompt"));
         }
     }
     #[cfg(test)]
@@ -292,6 +302,12 @@ async fn admit_prompt(
     {
         let _ = started.send(());
     }
+    // Serialize provenance with the commit, including for an already running
+    // consumer. Never take the traffic lock here: peer sends hold it on enqueue.
+    let mut provenance = match direct {
+        Some(source) => Some((source, state.inner.direct_prompt.lock().await)),
+        None => None,
+    };
     let commit = state
         .enqueue_prompt_with_event(
             session_id,
@@ -320,6 +336,9 @@ async fn admit_prompt(
             return Err(error.into());
         }
     };
+    if let Some((source, mut slot)) = provenance.take() {
+        crate::session_messaging::record_direct(&mut slot, source, &request);
+    }
     wake_prompt_queue(state, session_id).await;
     let queue_len = state
         .inner

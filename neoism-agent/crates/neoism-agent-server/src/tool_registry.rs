@@ -466,7 +466,7 @@ pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
                 "properties": {
                     "action": { "type": "string", "enum": ["send", "list", "read", "configure"] },
                     "target": { "type": "string", "description": "Recipient session ID; defaults to parent." },
-                    "delegate": { "type": "boolean", "description": "Personal Neo only: for clear direct user instructions to an existing Build chat, send with wake:true on the first step or immediately after list. Forwards the entire current prompt verbatim to one recipient, separate from agent output. No permission override." },
+                    "delegate": { "type": "boolean", "description": "Personal Neo only: during the current direct user turn, send with wake:true separately to each intended local native chat. Include only that chat's task and conditions. This is agent output, not user authority. Retries are deduplicated per prompt and recipient." },
                     "message": { "type": "string", "maxLength": 4000 },
                     "wake": { "type": "boolean", "description": "Defaults to false." },
                     "request_reply": { "type": "boolean", "description": "Ask another conversation for a reply. Does not wake it. Omit for your children." },

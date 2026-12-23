@@ -21,7 +21,7 @@ use tokio::sync::broadcast;
 use crate::error::ApiError;
 use crate::session_message_routes::{message_list, MessageListQuery};
 use crate::session_queue::{
-    enqueue_prompt_request_with_delivery, publish_prompt_queue_changed,
+    publish_prompt_queue_changed,
     publish_prompt_queue_status,
 };
 use crate::state::AppState;
@@ -1112,7 +1112,10 @@ async fn submit_prompt(
     mut request: V2PromptRequest,
     mobile: bool,
 ) -> Result<Response, ApiError> {
-    let operator = !mobile && claims.as_ref().is_none_or(|Extension(c)| !c.is_system_workflow() && crate::neo::root_operator(c));
+    // The local daemon authenticates both interactive bridges as SystemWorkflow.
+    // The mobile endpoint itself (or the displayed device label) proves nothing.
+    // Keep the legacy local no-auth path confined to desktop submissions.
+    let operator = claims.as_ref().map_or(!mobile, |Extension(c)| crate::neo::root_operator(c));
     if let Some(Extension(claims)) = claims {
         // Access-control identity remains `claims.subject`; message author is
         // the participant's presence display label.
@@ -1130,9 +1133,10 @@ async fn submit_prompt(
             .filter(|id| !id.as_str().trim().is_empty())
             .ok_or_else(|| ApiError::bad_request("mobile-prompt requires messageId"))?;
         // Even noReply must go through the atomic receipt + queue commit.
-        ensure_session(&state, &session_id).await?;
-        if let Some(len) = crate::session_queue::enqueue_mobile_prompt(
-            &state, &session_id, prompt.clone(), &delivery,
+        let info = ensure_session(&state, &session_id).await?;
+        let direct = operator && crate::neo::personal(&state, &info).await?;
+        if let Some(len) = crate::session_queue::enqueue_client_prompt(
+            &state, &session_id, prompt.clone(), &delivery, true, direct.then_some(info.id),
         ).await? {
             publish_prompt_queue_changed(&state, &session_id, "enqueue", Some(&prompt), Some(&delivery), 0).await;
             publish_prompt_queue_status(&state, &session_id, len).await;
@@ -1396,26 +1400,16 @@ mod authenticated_author_tests {
 async fn enqueue_v2_prompt(
     state: &AppState,
     session_id: &str,
-    mut request: PromptRequest,
+    request: PromptRequest,
     delivery: &str,
     operator: bool,
 ) -> Result<(), ApiError> {
     let info = ensure_session(state, session_id).await?;
-    // Only a new direct admission can attest origin. Never infer it from the
-    // displayed author, a recovered queue entry or an idempotent client retry.
-    let direct = if operator && crate::neo::personal(state, &info).await? {
-        let id = request.message_id.get_or_insert_with(|| neoism_agent_core::Id::ascending(neoism_agent_core::IdKind::Message));
-        !state.inner.store.message_id_exists(id.as_str()).await?
-            && !state.inner.store.list_queued_prompt_entries(session_id).await?.iter()
-                .any(|(r, _)| r.message_id.as_ref() == Some(&*id))
-    } else { false };
+    let direct = operator && crate::neo::personal(state, &info).await?;
     let event_request = request.clone();
-    let (_, queue_len) =
-        enqueue_prompt_request_with_delivery(state, session_id, request, delivery)
-            .await?;
-    if direct {
-        crate::session_messaging::record_direct(state, info.id, &event_request).await;
-    }
+    let queue_len = crate::session_queue::enqueue_client_prompt(
+        state, session_id, request, delivery, false, direct.then_some(info.id),
+    ).await?.unwrap_or_default();
     publish_prompt_queue_changed(
         state,
         session_id,

@@ -5,6 +5,9 @@ use crate::app::{App, Focus};
 use crate::tabs::TabKind;
 use crate::ui::theme::rgb;
 
+#[path = "phone_neo_tests.rs"]
+mod phone_neo;
+
 #[test]
 fn desktop_splash_click_opens_neo_and_waits_for_empty_history() {
     use crate::daemon::{Daemon, Target};

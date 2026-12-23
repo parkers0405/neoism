@@ -158,7 +158,7 @@ fn provider_messages_with_options(
                             && user.author.as_deref() == Some("Neo")
                             && serde_json::from_str::<Value>(&text).is_ok_and(|body| {
                                 body["recipient_session_id"] == user.session_id.as_str()
-                                    && body["user_authorization"]["scope"].is_string()
+                                    && body["delegation"] == true
                             })
                         {
                             crate::session_messaging::DELEGATED

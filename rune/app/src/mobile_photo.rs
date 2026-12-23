@@ -10,7 +10,9 @@ pub(crate) fn paired_jpeg(name: &str, bytes: &[u8]) -> Option<(String, Vec<u8>)>
     use image::{ImageDecoder, ImageFormat, ImageReader, codecs::jpeg::JpegEncoder};
     use std::io::Cursor;
 
-    const SHARE: usize = MOBILE_PHOTO_MAX_BYTES / MOBILE_PHOTO_MAX_COUNT;
+    // The paired socket encodes bytes as JSON integers. Aim for at most
+    // 1 MiB on the wire per still, even on hosts without a binary codec.
+    const SHARE: usize = MOBILE_PHOTO_MAX_BYTES / MOBILE_PHOTO_MAX_COUNT / 4;
     if bytes.len() <= SHARE { return None; }
     const MAX_DECODED: u64 = 160 * 1024 * 1024;
     let mut limits = image::Limits::default();
@@ -47,7 +49,7 @@ pub(crate) fn paired_jpeg(name: &str, bytes: &[u8]) -> Option<(String, Vec<u8>)>
         photo = image::DynamicImage::ImageRgba8(rgba);
     }
     let mut rgb = photo.into_rgb8();
-    for (edge, quality) in [(2048, 86), (1600, 78), (1024, 72), (640, 65)] {
+    for (edge, quality) in [(2048, 86), (1600, 78), (1280, 72), (1024, 68), (800, 64), (640, 60), (480, 55)] {
         if rgb.width().max(rgb.height()) > edge {
             rgb = image::DynamicImage::ImageRgb8(rgb).thumbnail(edge, edge).into_rgb8();
         }
@@ -382,7 +384,7 @@ mod tests {
         assert!(original.len() > MOBILE_PHOTO_MAX_BYTES);
         let (name, bytes) = paired_jpeg("IMG_001.JPG", &original).unwrap();
         assert_eq!(name, "IMG_001.jpg");
-        assert!(bytes.len() <= MOBILE_PHOTO_MAX_BYTES / MOBILE_PHOTO_MAX_COUNT);
+        assert!(serde_json::to_vec(&bytes).unwrap().len() <= 1024 * 1024 + 1);
         let photo = image::load_from_memory(&bytes).unwrap();
         assert!((photo.width() * 2).abs_diff(photo.height() * 3) <= 3);
         assert!(paired_jpeg(&name, &bytes).is_none());

@@ -1,6 +1,121 @@
 use super::*;
 
 #[tokio::test]
+async fn authenticated_personal_prompt_delegation() {
+    use crate::session_messaging::execute_native;
+    use neoism_agent_core::{PermissionAction, PermissionRule};
+    use neoism_agent_service_api::daemon_credential::{issue, DaemonCredentialClaims};
+    let dir = tempfile::tempdir().unwrap();
+    let key = "isolated-prompt-test-key";
+    let state = {
+        let _guard = env_lock();
+        let previous = std::env::var_os("NEOISM_DAEMON_TOKEN");
+        std::env::set_var("NEOISM_DAEMON_TOKEN", key);
+        let opened = AppState::open_database(dir.path().join("agent.db")).await;
+        match previous {
+            Some(value) => std::env::set_var("NEOISM_DAEMON_TOKEN", value),
+            None => std::env::remove_var("NEOISM_DAEMON_TOKEN"),
+        }
+        opened.unwrap()
+    };
+    let router = app(state.clone());
+    let neo = crate::neo::session(&state, None).await.unwrap();
+    let sid = neo.id.as_str();
+    let mut targets = Vec::new();
+    for title in ["Documentation", "Review"] {
+        let mut build = store_test_session(&neoism_agent_core::new_session_id(), now_millis());
+        build.directory = dir.path().to_string_lossy().into_owned();
+        build.agent = Some("build".into());
+        build.title = title.into();
+        state.inner.store.insert_session(&build).await.unwrap();
+        targets.push(build.id);
+    }
+    for id in [&neo.id, &targets[0], &targets[1]] {
+        state.inner.session_coordinator.install_run(id.as_str(), crate::state::SessionRun {
+            id: "isolated-test".into(), started_at: 0, cancel: Default::default(),
+        }).await;
+    }
+    let rules = ["session_message", "session_message_wake"].map(|permission| PermissionRule {
+        permission: permission.into(), pattern: "*".into(), action: PermissionAction::Allow,
+    });
+    let now = (now_millis() / 1000) as i64;
+    let operator = issue(&DaemonCredentialClaims::system_workflow(now, 60).unwrap(), key.as_bytes()).unwrap();
+    let peer = issue(&DaemonCredentialClaims::local_agent(now, 60).unwrap(), key.as_bytes()).unwrap();
+    for route in ["mobile-prompt", "prompt"] {
+        let url = format!("/v2/sessions/{sid}/{route}");
+        let submit = |token: &str, body: Value| {
+            let mut req = request(Method::POST, &url, Some(body));
+            req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+            router.clone().oneshot(req)
+        };
+        let prompt = Id::ascending(IdKind::Message);
+        let text = "After the fix lands, ask Documentation to update examples and Review to inspect tests. Private note: surprise party.";
+        let body = json!({"messageId":prompt,"parts":[{"type":"text","text":text}],"author":"Phone","delivery":"steer"});
+        assert!(!submit(&peer, body.clone()).await.unwrap().status().is_success());
+        let response = submit(&operator, body.clone()).await.unwrap();
+        assert!(response.status().is_success(), "{route}: {}", response.status());
+        if route == "mobile-prompt" {
+            assert_eq!(response_json::<Value>(response).await["acceptedMessageId"], json!(prompt));
+        }
+        assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(&state, sid).await, 1);
+        let step = || crate::provider_stream_message::start_assistant_step(&state, &neo.id, sid, &prompt,
+            &neo.directory, now_millis(), "primary".into(), "neo".into(), "model".into(), "provider".into(), true);
+        let mut delayed = state.inner.store.get_message(sid, prompt.as_str()).await.unwrap().unwrap();
+        if let MessageInfo::User(user) = &mut delayed.info { user.time.created -= 600_000; }
+        state.inner.store.update_message(sid, &delayed).await.unwrap();
+        let list = json!({"action":"list"});
+        for _ in 0..3 {
+            let lookup = step().await.unwrap().assistant_id;
+            assert!(execute_native(&state, sid, &lookup, &list, &[]).await.is_err());
+            execute_native(&state, sid, &lookup, &list, &rules).await.unwrap();
+        }
+        let tasks = ["Update examples after the fix lands", "Inspect tests after the fix lands"];
+        for (target, task) in targets.iter().zip(tasks) {
+            let aid = step().await.unwrap().assistant_id;
+            let mut send = json!({"action":"send","wake":true,"delegate":true,"target":target,"message":task});
+            let mut scoped = rules.clone();
+            scoped[0].pattern = targets[0].to_string();
+            if target != &targets[0] {
+                assert!(execute_native(&state, sid, &aid, &send, &scoped).await.is_err());
+            }
+            scoped[0].pattern = target.to_string();
+            scoped[1].pattern = target.to_string();
+            assert!(execute_native(&state, sid, &aid, &send, &scoped[..1]).await.is_err());
+            execute_native(&state, sid, &aid, &send, &scoped).await.unwrap();
+            send["idempotency_key"] = json!("different-retry-key");
+            execute_native(&state, sid, &aid, &send, &scoped).await.unwrap();
+            let tid = target.as_str();
+            assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(&state, tid).await, 1);
+            let messages = state.inner.store.list_messages(tid).await.unwrap();
+            let rendered = crate::message_model::provider_messages(&messages);
+            let envelope: Value = serde_json::from_str(rendered.last().unwrap().content.strip_prefix(crate::session_messaging::DELEGATED).unwrap()).unwrap();
+            assert_eq!(envelope, json!({"sender_session_id":sid,"recipient_session_id":tid,"delegation":true,"message":task,"wake":true}));
+            assert_eq!(execute_native(&state, sid, &aid, &send, &scoped).await.unwrap().metadata.unwrap()["status"], "delivered");
+            send["message"] = json!("Expand this request");
+            assert!(execute_native(&state, sid, &aid, &send, &scoped).await.is_err());
+            assert!(state.inner.store.list_queued_prompt_entries(tid).await.unwrap().is_empty());
+        }
+        if route == "mobile-prompt" {
+            assert_eq!(submit(&operator, body.clone()).await.unwrap().status(), StatusCode::OK);
+            let mut changed = body.clone();
+            changed["parts"][0]["text"] = json!("Change scope");
+            assert_eq!(submit(&operator, changed).await.unwrap().status(), StatusCode::CONFLICT);
+            assert!(state.inner.store.list_queued_prompt_entries(sid).await.unwrap().is_empty());
+        }
+        let aid = step().await.unwrap().assistant_id;
+        let replay = json!({"action":"send","wake":true,"delegate":true,"target":targets[0],"message":tasks[0]});
+        assert!(state.inner.session_coordinator.finish_run(sid, "isolated-test").await);
+        state.inner.session_coordinator.install_run(sid, crate::state::SessionRun {
+            id: format!("replacement-{route}"), started_at: 0, cancel: Default::default(),
+        }).await;
+        assert!(execute_native(&state, sid, &aid, &replay, &rules).await.is_err());
+        state.inner.session_coordinator.install_run(sid, crate::state::SessionRun {
+            id: "isolated-test".into(), started_at: 0, cancel: Default::default(),
+        }).await;
+    }
+}
+
+#[tokio::test]
 async fn mobile_prompt_commits_once_across_concurrent_queue_claim_and_clear() {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::open_database(dir.path().join("agent.db")).await.unwrap();

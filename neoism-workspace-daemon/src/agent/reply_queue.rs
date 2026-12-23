@@ -19,6 +19,7 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     closed: Notify,
+    drained: Notify,
 }
 
 struct Envelope {
@@ -32,6 +33,8 @@ impl Drop for Envelope {
         let mut state = self.shared.state.lock();
         state.messages -= 1;
         state.bytes -= self.bytes;
+        drop(state);
+        self.shared.drained.notify_waiters();
     }
 }
 
@@ -73,6 +76,25 @@ impl io::Write for CountBytes {
 }
 
 impl AgentReplySender {
+    // Catalog attach replays two records per root, independent of page size.
+    // Pace that producer before taking the activity lock. Leave room for live
+    // events and concurrent history replies; send still enforces the hard caps.
+    pub(super) async fn catalog_ready(&self) -> bool {
+        loop {
+            let drained = self.shared.drained.notified();
+            {
+                let state = self.shared.state.lock();
+                if state.closed {
+                    return false;
+                }
+                if state.messages < MAX_MESSAGES / 2 && state.bytes < MAX_BYTES / 2 {
+                    return true;
+                }
+            }
+            drained.await;
+        }
+    }
+
     pub fn is_closed(&self) -> bool {
         self.shared.state.lock().closed || self.tx.is_closed()
     }
@@ -96,8 +118,12 @@ impl AgentReplySender {
             || bytes.is_none()
             || (state.messages != 0 && bytes.unwrap() > MAX_BYTES)
         {
+            if !state.closed {
+                tracing::warn!(pending = state.messages, bytes = state.bytes, incoming = count.0, counted, "agent reply queue invalidated");
+            }
             state.closed = true;
             drop(state);
+            self.shared.drained.notify_waiters();
             self.shared.closed.notify_waiters();
             return Err(mpsc::error::SendError(message));
         }
@@ -161,6 +187,7 @@ impl AgentReplyReceiver {
 impl Drop for AgentReplyReceiver {
     fn drop(&mut self) {
         self.shared.state.lock().closed = true;
+        self.shared.drained.notify_waiters();
         self.shared.closed.notify_waiters();
         // rx's subsequent drop releases all queued envelopes and their budgets.
     }
@@ -190,6 +217,25 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(AgentServerMessage::Pong)));
         let state = tx.shared.state.lock();
         assert_eq!((state.messages, state.bytes), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn catalog_waits_for_drain_or_shutdown() {
+        let (tx, mut rx) = channel();
+        for _ in 0..MAX_MESSAGES / 2 {
+            tx.send(AgentServerMessage::Pong).unwrap();
+        }
+        let ready = tx.catalog_ready();
+        tokio::pin!(ready);
+        assert!(futures::poll!(&mut ready).is_pending());
+        rx.recv().await.unwrap();
+        assert!(ready.await);
+        tx.send(AgentServerMessage::Pong).unwrap();
+        let ready = tx.catalog_ready();
+        tokio::pin!(ready);
+        assert!(futures::poll!(&mut ready).is_pending());
+        drop(rx);
+        assert!(!ready.await);
     }
 
     #[tokio::test]

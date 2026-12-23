@@ -683,12 +683,13 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
         let reason = 'session: loop {
             // Don't spend queued requests on an unaccepted socket. Bound each
             // batch so queued writes cannot starve HelloAck or heartbeat replies.
-            if (!acknowledged || held_prompt.is_some()) && alive.strong_count() == 0 { return; }
+            if (!acknowledged || held_prompt.is_some()) && alive.strong_count() == 0 { trace("owner-dropped"); return; }
             let write_budget = if acknowledged && upload.is_none() { 16 } else { 0 };
             for _ in 0..write_budget {
                 if held_prompt.is_some() && recovery_probe.is_some() { break; }
                 match held_prompt.take().map_or_else(|| rx.try_recv(), Ok) {
                     Ok(Outbound::Close(id, workspace, done)) => {
+                        trace("local-close");
                         *local_auth.lock().unwrap() = None;
                         close_socket(&mut socket, id, &workspace);
                         let _ = done.send(());
@@ -725,14 +726,14 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                         }
                     }
                     Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return,
+                    Err(TryRecvError::Disconnected) => { trace("worker-retired"); return; }
                 }
             }
             // One logical text message. Give inbound activity and heartbeat replies a
             // turn between fragments; no other data message can interleave with it.
             if let Some((bytes, offset)) = &mut upload {
                 use tungstenite::protocol::frame::{Frame, coding::{Data, OpCode}};
-                if alive.strong_count() == 0 { return; }
+                if alive.strong_count() == 0 { trace("owner-dropped"); return; }
                 let end = (*offset + CHUNK).min(bytes.len());
                 let last = end == bytes.len();
                 let kind = if *offset == 0 { Data::Text } else { Data::Continue };
@@ -798,14 +799,30 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                         push(&inbox, &wake, event);
                     }
                 }
-                Ok(Message::Close(_)) => break 'session "Daemon closed the connection".into(),
+                Ok(Message::Close(frame)) => {
+                    if paired {
+                        let code = frame.map_or(0, |frame| u16::from(frame.code));
+                        pair_trace(link, format_args!("wire=close-frame code={code}"));
+                    }
+                    break 'session "Daemon closed the connection".into();
+                }
                 Ok(Message::Pong(payload)) if control_probe.is_some_and(|n: u64| payload == n.to_be_bytes()) => {
                     pongs = pongs.saturating_add(1);
                     if live.answered(control_probe.take().unwrap(), Instant::now()) { push(&inbox, &wake, Inbound::Woke); }
                 }
                 Ok(_) => live.heard(Instant::now()),
                 Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
-                Err(e) => break 'session format!("Daemon disconnected: {e}"),
+                Err(e) => {
+                    trace(match &e {
+                        tungstenite::Error::Capacity(_) => "read-capacity",
+                        tungstenite::Error::Io(e) if e.kind() == ErrorKind::UnexpectedEof => "read-eof",
+                        tungstenite::Error::Io(e) if e.kind() == ErrorKind::ConnectionReset => "read-reset",
+                        tungstenite::Error::Io(_) => "read-io",
+                        tungstenite::Error::Protocol(_) => "read-protocol",
+                        _ => "read-other",
+                    });
+                    break 'session format!("Daemon disconnected: {e}");
+                }
             }
             if !acknowledged {
                 if greeted.elapsed() >= HANDSHAKE { break 'session "The daemon did not complete its handshake".into(); }
@@ -993,9 +1010,14 @@ mod cleanup_tests {
         // Isolate discovery from both the user's daemon and concurrent tests.
         if std::env::var_os("RUNE_TEST_NEO_PRIVATE_RUNTIME").is_none() {
             let tmp = tempfile::tempdir().unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_clear();
+            // Winsock needs SystemRoot to load its providers in the isolated child.
+            #[cfg(windows)]
+            child.env("SystemRoot", std::env::var_os("SystemRoot").expect("Windows system root"));
+            let status = child
                 .args(["--exact", "daemon::cleanup_tests::neo_uses_authenticated_local_link_if_runtime_token_disappears"])
-                .env_clear().env("HOME",tmp.path()).env("XDG_RUNTIME_DIR",tmp.path())
+                .env("HOME",tmp.path()).env("XDG_RUNTIME_DIR",tmp.path())
                 .env("TMP",tmp.path()).env("TEMP",tmp.path()).env("USERNAME","Test User!")
                 .env("NEOISM_DAEMON_TOKEN", "")
                 .env("RUNE_TEST_NEO_PRIVATE_RUNTIME", tmp.path()).env("NEOISM_RUNE_NO_DAEMON", "1")
@@ -1127,6 +1149,68 @@ mod cleanup_tests {
         daemon.send(Family::Agent, json!({"ResumeStream":{"session_id":"s"}}));
         wait(true);
         server.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "run via mobile_open_sync in the workspace daemon"]
+    fn paired_open_sync_client() {
+        let url = std::env::var("OPEN_FIXTURE_URL").unwrap();
+        assert!(url.starts_with("wss://127.0.0.1:"));
+        let target = Target { url, auth_token: Some(std::env::var("OPEN_FIXTURE_TOKEN").unwrap()), ..Default::default() };
+        let (daemon, inbox) = Daemon::start_to(Some(target), || {});
+        let start = Instant::now();
+        let mut connected = false;
+        let mut profile = false;
+        let mut catalog = false;
+        let mut baseline = (0, 0);
+        let mut synced = None;
+        let mut ping = false;
+        loop {
+            for event in inbox.lock().unwrap().drain(..) {
+                match event {
+                    Inbound::Connected { again } => {
+                        assert!(!again && !connected);
+                        connected = true;
+                        for msg in [json!({"ListSessionProjects":{"catalog_identity":"test","generation":1}}),
+                            json!({"GetConfigDefaults":{"directory":"/fixture"}}),
+                            json!({"ListModelCatalog":{"request_id":"fixture"}}), json!({"ResumeStream":{"session_id":"test"}}),
+                            json!({"GetHistory":{"session_id":"test","limit":80}})] {
+                            daemon.send(Family::Agent, msg);
+                        }
+                        for i in 0..12 {
+                            daemon.send(Family::Agent, json!({"ListProjectSessions":{"catalog_identity":"test","directory":format!("/fixture/{i}"),"generation":1}}));
+                            daemon.send(Family::Agent, json!({"ResumeStream":{"session_id":format!("root_{i}")}}));
+                        }
+                    }
+                    Inbound::Agent(m) => match *m {
+                        AgentServerMessage::NeoProfile { .. } => profile = true,
+                        AgentServerMessage::SessionProjects { .. } => catalog = true,
+                        AgentServerMessage::CatalogActivity { .. } => baseline.0 += 1,
+                        AgentServerMessage::CatalogFamily { .. } => baseline.1 += 1,
+                        AgentServerMessage::HistoryChunk { messages, .. } => {
+                            let bytes = serde_json::to_vec(&messages).unwrap().len();
+                            eprintln!("history bytes={bytes} elapsed={:?}", start.elapsed());
+                            assert!(bytes >= 2 << 20);
+                            synced = Some(Instant::now());
+                        }
+                        AgentServerMessage::Pong if ping => {
+                            assert!(profile && catalog && connected);
+                            assert_eq!(baseline, (512, 512));
+                            return;
+                        }
+                        _ => {}
+                    },
+                    Inbound::Disconnected(_) => panic!("socket lost at {:?}", start.elapsed()),
+                    _ => {}
+                }
+            }
+            if !ping && synced.is_some_and(|at| at.elapsed() >= Duration::from_secs(24)) {
+                ping = true;
+                daemon.send(Family::Agent, json!("Ping"));
+            }
+            assert!(start.elapsed() < Duration::from_secs(55));
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn paired_tls_fixture() -> (std::net::TcpListener, Target, Arc<rustls::ServerConfig>) {

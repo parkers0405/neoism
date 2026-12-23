@@ -468,7 +468,7 @@ async fn upgrade(State(state): State<MobileState>, uri: Uri, headers: HeaderMap,
         let session_alive = alive.clone();
         tokio::select! {
             biased;
-            _ = alive.changed() => {},
+            _ = alive.changed() => tracing::debug!("mobile chat ended: credential invalidated"),
             _ = session(socket, state.agent_endpoint, label, file_scope, state.avatar_path, session_alive) => {},
         }
     }))
@@ -498,8 +498,16 @@ enum WorkspaceInput {
 }
 
 async fn send(socket: &mut WebSocket, reply: ServiceServerMessage) -> bool {
-    let Ok(text) = serde_json::to_string(&reply) else { return false; };
-    matches!(timeout(Duration::from_secs(10), socket.send(Message::Text(text))).await, Ok(Ok(())))
+    let Ok(text) = serde_json::to_string(&reply) else {
+        tracing::warn!("mobile chat ended: serialization failed");
+        return false;
+    };
+    let bytes = text.len();
+    match timeout(Duration::from_secs(10), socket.send(Message::Text(text))).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) => { tracing::debug!(bytes, "mobile chat ended: write failed"); false }
+        Err(_) => { tracing::warn!(bytes, "mobile chat ended: write timeout"); false }
+    }
 }
 
 fn workspace_reply(request_id: u64, message: WorkspaceServerMessage) -> ServiceServerMessage {
@@ -568,7 +576,7 @@ async fn session(mut socket: WebSocket, endpoint: String, label: String, file_sc
             }
             event = rx.recv() => match event {
                 Some(message) => agent_reply(0, message),
-                None => return,
+                None => { tracing::warn!("mobile chat ended: reply queue closed"); return; }
             },
             result = agent.reap(), if agent.has_jobs() => match result {
                 Some((request_id, message)) => agent_reply(request_id, message),
@@ -619,7 +627,16 @@ async fn session(mut socket: WebSocket, endpoint: String, label: String, file_sc
                     _ => workspace_reply(0, WorkspaceServerMessage::Error { message: "Not allowed on mobile chat".into() }),
                 },
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                _ => return,
+                other => {
+                    let reason = match other {
+                        Some(Ok(Message::Close(_))) => "peer-close",
+                        Some(Err(_)) => "read-error",
+                        None => "eof",
+                        _ => "unsupported-frame",
+                    };
+                    tracing::debug!(reason, "mobile chat ended");
+                    return;
+                }
             },
         };
         if !send(&mut socket, reply).await { return; }
@@ -852,22 +869,30 @@ async fn listen(host: super::AppState, addr: SocketAddr, origin: Url, operator_k
             };
             let Ok(permit) = connections.clone().try_acquire_owned() else { continue; };
             let acceptor = acceptor.read().clone();
-            let service = TowerToHyperService::new(app.clone().layer(axum::Extension(ConnectInfo(peer))));
+            let app = app.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ = stream.set_nodelay(true);
-                let Ok(Ok(stream)) = timeout(Duration::from_secs(5), acceptor.accept(stream)).await else { return; };
-                let mut http = http1::Builder::new();
-                // Disabling keep-alive makes Hyper overwrite the WebSocket's Connection: Upgrade.
-                let connection = http.timer(hyper_util::rt::TokioTimer::new())
-                    .header_read_timeout(Duration::from_secs(5))
-                    .serve_connection(TokioIo::new(stream), service).with_upgrades();
-                let _ = timeout(Duration::from_secs(10), connection).await;
+                serve_phone(stream, peer, acceptor, app).await;
             });
         }
     });
     Ok((state, Listener(task)))
 }
+
+async fn serve_phone(stream: tokio::net::TcpStream, peer: SocketAddr, acceptor: tokio_rustls::TlsAcceptor, app: Router) {
+    let service = TowerToHyperService::new(app.layer(axum::Extension(ConnectInfo(peer))));
+    let _ = stream.set_nodelay(true);
+    let Ok(Ok(stream)) = timeout(Duration::from_secs(5), acceptor.accept(stream)).await else { return; };
+    let mut http = http1::Builder::new();
+    // Disabling keep-alive makes Hyper overwrite the WebSocket's Connection: Upgrade.
+    let connection = http.timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(5))
+        .serve_connection(TokioIo::new(stream), service).with_upgrades();
+    let _ = timeout(Duration::from_secs(10), connection).await;
+}
+
+#[cfg(test)]
+mod open_sync;
 
 #[cfg(test)]
 mod idle_profile;

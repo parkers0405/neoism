@@ -388,6 +388,7 @@ async fn run_event_stream_inner(
                         if let Ok(value) = serde_json::from_str::<Value>(payload) {
                             let event = normalize_v2_event(value);
                             if catalog {
+                                if !inner.tx.catalog_ready().await { return; }
                                 inner.activity_evidence.forward(&inner.tx, event);
                             } else if !hydrated && event.get("type").and_then(Value::as_str)
                                 .is_some_and(|kind| kind.starts_with("question.") || kind.starts_with("permission."))

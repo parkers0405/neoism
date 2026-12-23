@@ -336,6 +336,64 @@ fn neo_sent_text_wraps_inside_the_reply_gutter_and_short_text_hugs_the_right() {
 }
 
 #[test]
+fn desktop_neo_clay_choices_survive_reload_and_preserve_classic() {
+    // A separate process keeps config isolation independent of parallel tests.
+    if std::env::var_os("NEO_CLAY_TEST_CHILD").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("desktop_neo_clay_choices_survive_reload_and_preserve_classic")
+            .env("NEOISM_CONFIG_HOME",home.path()).env("NEO_CLAY_TEST_CHILD","1")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    use neoism_protocol::agent::NeoProfileChange;
+    let mut app = App::new_surface(String::new(),true);
+    fixture(&mut app);
+    let mut look = app.neo_lights.look;
+    assert_eq!(look.clay,Some(0));
+    look.dough_color=5;
+    look.dough_rgb=Some([59,176,189]);
+    look.dough_plain=true;
+    look.shape=7;
+    look.shape_rgb=Some([15,120,230]);
+    look.clay_shapes=0b10101010;
+    look.color=4;
+    look.face=10;
+    for id in neoism_protocol::agent::NeoLook::CLAY_IDS.into_iter().map(Some).chain([None,Some(0)]) {
+        look.clay=id;
+        app.edit_neo_profile(NeoProfileChange::Look(look));
+        assert_eq!(app.neo_lights.look,look);
+        assert_eq!(crate::ui::neo::Lights::default().look,look);
+    }
+    app.load_fixture("assistant", "Neo", "[]");
+    app.sessions.get_mut("assistant").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+    app.neo_lights.open = true;
+    let mut rt = rune::Runtime::new(app, root, (1060.0,840.0), rune::Env::default());
+    for _ in 0..5 { rt.frame(1.0/60.0); }
+    for key in ["neo-option-Dough", "neo-done", "neo-option-Cloud", "neo-style-Textured",
+                "neo-done", "neo-option-Cloud", "neo-option-Dough"] {
+        let (x,y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_move(x,y);
+        rt.pointer_down(x,y);
+        rt.pointer_up(x,y);
+        for _ in 0..5 { rt.frame(1.0/60.0); }
+        if key == "neo-done" {
+            assert!(rt.find("neo-sheet").is_none());
+            continue;
+        }
+        let dough = key == "neo-option-Dough";
+        assert_eq!(rt.state.neo_lights.look.clay,dough.then_some(0));
+        assert!(rt.find("neo-custom-colour").is_some());
+        assert_eq!(rt.find("neo-style-Smooth").is_some(),!dough);
+        assert_eq!(rt.find("neo-style-Textured").is_some(),!dough);
+    }
+    look.shape = 6;
+    look.clay_shapes |= 1 << 6;
+    assert_eq!(crate::ui::neo::Lights::default().look,look);
+}
+
+#[test]
 fn phone_neo_avatar_touch_opens_paired_studio_and_returns_to_draft() {
     use neoism_protocol::agent::{AgentServerMessage::NeoProfile, NeoAvatar};
     let mut app = App::new_surface(String::new(), true);
@@ -352,9 +410,11 @@ fn phone_neo_avatar_touch_opens_paired_studio_and_returns_to_draft() {
     app.sessions.get_mut("assistant").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
     app.tabs[app.active].draft.text = "keep me".into();
     let mut avatar = NeoAvatar { name: "Neo".into(), ..Default::default() };
+    avatar.look.clay = Some(51);
+    avatar.look.dough_plain = true;
     let snapshot = |request_id, avatar| NeoProfile { request_id, avatar, session: "socket".into(), error: None };
     assert!(app.apply_agent(snapshot(0, avatar.clone())));
-    let mut rt = rune::Runtime::new(app, root, (390.0, 844.0), rune::Env::default());
+    let mut rt = rune::Runtime::new(app, root, (320.0, 568.0), rune::Env::default());
     for _ in 0..10 { rt.frame(1.0 / 60.0); }
     for (i, key) in ["neo-avatar", "neo-close", "mobile-chat-title"].iter().enumerate() {
         let (x, y) = rt.find(key).unwrap();
@@ -374,12 +434,24 @@ fn phone_neo_avatar_touch_opens_paired_studio_and_returns_to_draft() {
         for _ in 0..5 { rt.frame(1.0 / 60.0); }
     };
     let edits = || requests().into_iter().filter(|(_, family, _)| *family == crate::daemon::Family::NeoProfile).collect::<Vec<_>>();
+    assert_eq!(rt.state.neo_lights.avatar(),avatar);
+    assert!(rt.find("neo-option-Loki").is_none());
+    for name in crate::ui::neo::CLAY.into_iter().filter(|&name| name != "Loki") {
+        assert!(rt.find(&format!("neo-option-{name}")).is_some(),"missing {name}");
+    }
+    assert!(rt.find("neo-sheet").is_none());
     tap(&mut rt, "neo-option-Cloud", 3.0);
+    assert!(rt.find("neo-sheet").is_some());
+    tap(&mut rt,"neo-style-Textured",3.2);
     let sent = edits();
     assert_eq!(sent[0].2["change"]["Look"]["shape"], 6);
+    assert!(sent[0].2["change"]["Look"].get("clay").is_none());
     assert_eq!(rt.state.neo_lights.look.shape, 0, "wait for confirmation");
+    avatar.look.clay = None;
     avatar.look.shape = 6;
     assert!(rt.state.apply_agent(snapshot(sent[0].0, avatar.clone())));
+    tap(&mut rt,"neo-done",3.5);
+    assert!(rt.find("neo-sheet").is_none());
     tap(&mut rt, "neo-rename", 4.0);
     rt.state.neo_lights.rename.as_mut().unwrap().replace_text("Sky");
     tap(&mut rt, "neo-save-name", 5.0);
@@ -389,7 +461,85 @@ fn phone_neo_avatar_touch_opens_paired_studio_and_returns_to_draft() {
     avatar.name = "Sky".into();
     assert!(rt.state.apply_agent(snapshot(sent[0].0, avatar.clone())));
     assert_eq!(rt.state.neo_lights.avatar(), avatar);
-    tap(&mut rt, "neo-option-Pebble", 6.0);
+    assert!(rt.find("neo-option-Snail").is_some());
+    for retired in ["Sardines", "Sprout", "Sunny", "Cooper"] {
+        assert!(rt.find(&format!("neo-option-{retired}")).is_none());
+    }
+    tap(&mut rt,"neo-option-Cloud",5.05);
+    assert!(edits().is_empty(),"reopening should not write");
+    let (_,before) = rt.find("neo-option-Circle").unwrap();
+    let (_,fixed) = rt.find("neo-style-Smooth").unwrap();
+    for (phase,y,t) in [(rune::TouchPhase::Started,before,5.06), (rune::TouchPhase::Moved,before-32.0,5.07),
+                        (rune::TouchPhase::Ended,before-32.0,5.08)] {
+        rt.touch(1,phase,40.0,y,t);
+        rt.frame(1.0/60.0);
+    }
+    assert!(rt.find("neo-option-Circle").unwrap().1 < before);
+    assert_eq!(rt.find("neo-style-Smooth").unwrap().1,fixed);
+    assert!(rt.find("neo-colour-Cream").is_some());
+    assert!(rt.find("neo-style-Smooth").is_some());
+    tap(&mut rt,"neo-style-Textured",5.1);
+    let sent = edits();
+    avatar.look.set_clay_style(true);
+    assert_eq!(sent[0].2["change"]["Look"],serde_json::json!(avatar.look));
+    assert!(rt.state.apply_agent(snapshot(sent[0].0,avatar.clone())));
+    tap(&mut rt,"neo-custom-colour",5.16);
+    rt.state.neo_lights.colour_edit.as_mut().unwrap().replace_text("#147D92");
+    tap(&mut rt,"neo-apply-colour",5.24);
+    let sent = edits();
+    avatar.look.shape_rgb=Some([20,125,146]);
+    assert_eq!(sent[0].2["change"]["Look"],serde_json::json!(avatar.look));
+    assert!(rt.state.apply_agent(snapshot(sent[0].0,avatar.clone())));
+    for (i,(key,clay,color)) in [
+        ("neo-option-Dough",Some(0),0), ("neo-colour-Mint",Some(0),6),
+        ("neo-custom-colour",Some(0),6), ("neo-option-Snail",Some(50),6),
+        ("neo-option-Wizard",Some(38),6), ("neo-option-Donut",Some(18),6),
+        ("neo-option-Cloud",None,6), ("neo-option-Dough",Some(0),6),
+        ("neo-option-Cloud",None,6),
+    ].into_iter().enumerate() {
+        let (_,y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        if key.starts_with("neo-option-") {
+            let (_,start) = rt.find("neo-option-Circle").unwrap();
+            rt.update(|_,tx| tx.scroll_to_instant("neo-look",0.0,(y-start-10.0).max(0.0)));
+            for _ in 0..5 { rt.frame(1.0/60.0); }
+        }
+        tap(&mut rt,key,5.4+i as f64*0.15);
+        if key=="neo-custom-colour" {
+            rt.state.neo_lights.colour_edit.as_mut().unwrap().replace_text("#3BB0BD");
+            tap(&mut rt,"neo-apply-colour",5.4+i as f64*0.15+0.07);
+            avatar.look.dough_rgb=Some([59,176,189]);
+        }
+        let sent = edits();
+        assert_eq!(sent.len(),1,"{key} {:?}",rt.find(key));
+        avatar.look.clay = clay;
+        avatar.look.dough_color = color;
+        assert_eq!(sent[0].2["change"]["Look"], serde_json::json!(avatar.look),"{key}");
+        assert!(rt.state.apply_agent(snapshot(sent[0].0, avatar.clone())));
+        for _ in 0..5 { rt.frame(1.0/60.0); }
+        assert_eq!(rt.find("neo-colour-Cream").is_some(),matches!(clay,None|Some(0)));
+        assert_eq!(rt.find("neo-style-Smooth").is_some(),clay.is_none());
+        assert_eq!(rt.find("neo-style-Textured").is_some(),clay.is_none());
+        assert_eq!(rt.find("neo-custom-colour").is_some(),matches!(clay,None|Some(0)));
+        if key=="neo-option-Dough" {
+            assert!(rt.state.neo_lights.look.clay_style());
+            for _ in 0..30 { rt.frame(1.0/60.0); }
+            let gap = rt.find("neo-custom-colour").unwrap().1 - rt.find("neo-done").unwrap().1;
+            assert!(gap < 55.0, "Dough colour row gap: {gap}");
+            let time = 5.4+i as f64*0.15;
+            let (x,y) = rt.find("neo-sheet-handle").unwrap();
+            rt.touch(1,rune::TouchPhase::Started,x,y,time+0.06);
+            rt.touch(1,rune::TouchPhase::Moved,x,y+70.0,time+0.07);
+            rt.touch(1,rune::TouchPhase::Ended,x,y+70.0,time+0.08);
+            for _ in 0..5 { rt.frame(1.0/60.0); }
+            assert!(rt.find("neo-sheet").is_none());
+            tap(&mut rt,key,time+0.09);
+            assert!(rt.find("neo-sheet").is_some());
+            assert!(edits().is_empty());
+        }
+    }
+    rt.update(|_,tx| tx.scroll_to_instant("neo-look",0.0,0.0));
+    for _ in 0..5 { rt.frame(1.0/60.0); }
+    tap(&mut rt, "neo-option-Pebble", 8.0);
     let pending = edits()[0].0;
     rt.state.apply_inbound(crate::daemon::Inbound::Disconnected("offline".into()));
     rt.state.connection = crate::app::Connection::Connected;
@@ -2393,6 +2543,33 @@ fn automations_sidebar_opens_in_place_and_respects_visibility() {
     for _ in 0..30 { rt.frame(1.0 / 60.0); }
     assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("sidebar-skills")));
     assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("sidebar-automations")));
+}
+
+#[test]
+fn added_project_button_is_visible_and_tappable_without_chats() {
+    for (width, sidebar) in [(1252.0, 220.0), (1252.0, 320.0), (390.0, 320.0)] {
+        let mut app = App::new_surface("/empty".into(), true);
+        app.sidebar_widths.insert("chat-shell", sidebar);
+        open_history(&mut app);
+        let mut rt = rune::Runtime::new(app, root, (width, 844.0), rune::Env::default());
+        for _ in 0..30 { rt.frame(0.016); }
+        let rect = |key: &str| {
+            let elements = rt.elements();
+            let mut found = elements.iter().filter(|e| e.key.as_deref() == Some(key));
+            let r = found.next().unwrap().rect;
+            assert!(found.next().is_none());
+            r
+        };
+        let [left, _, span, _] = rect("sidebar-heading");
+        let [filter, _, fw, _] = rect("project-directory");
+        let [x, y, w, h] = rect("add-project");
+        let [chat, _, cw, _] = rect("new-chat");
+        assert!(filter >= left && filter + fw <= x && w > 0.0 && x + w <= chat && chat + cw <= left + span);
+        rt.touch(1, rune::TouchPhase::Started, x + w / 2.0, y + h / 2.0, 0.0);
+        rt.touch(1, rune::TouchPhase::Ended, x + w / 2.0, y + h / 2.0, 0.05);
+        rt.frame(0.016);
+        assert!(rt.find("project-add").is_some());
+    }
 }
 
 #[test]

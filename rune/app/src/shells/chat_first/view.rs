@@ -110,9 +110,10 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
                     .on_press(|a: &mut App| {
                         a.tabs[a.active].draft.focused = false;
                         a.neo_lights.rename = None;
+                        super::studio::dismiss(a);
                         a.neo_lights.open = !a.neo_lights.open;
                     });
-                header.gap(7.0).center_y().child(crate::ui::neo::avatar(app, 34.0, app.neo_typing()).key("neo-avatar")
+                header.gap(7.0).center_y().child(crate::ui::neo::navigation_avatar(app, 34.0, app.neo_typing()).key("neo-avatar")
                     .on_layout(|a: &mut App, rect| { a.rects.insert("neo-avatar".into(), rect); })).child(title.shrink())
             } else { title }
         })

@@ -510,7 +510,7 @@ pub fn conversations(app: &App) -> El {
                 s.conv_query.focused = false;
                 if s.project_menu.is_some() { s.close_project_menu(); } else { s.open_project_menu(); }
             }))
-        .child(header_button(app, ConvHeader::AddProject, glyph::FOLDER_PLUS_LINE, 14.5, app.project_add.is_some()).key("add-project")
+        .child(header_button(app, ConvHeader::AddProject, glyph::FOLDER_PLUS_LINE, 14.5, app.project_add.is_some()).key("add-project").label("Add project")
             .on_press(|s: &mut App| { s.conv_query.focused = false; s.open_project_add(); }));
     let header = header
         .child(header_button(app, ConvHeader::NewChat, glyph::COMPOSE, 12.5, false).key("new-chat")
@@ -530,7 +530,7 @@ pub fn conversations(app: &App) -> El {
             .children(show_neo.then(|| col().w_full().px(8.0 * s).py(4.0 * s).child(
             crate::shells::chat_first::neo_sidebar_entry(
                 app,
-                crate::ui::neo::avatar(app, 28.0 * s, app.is_neo() && app.neo_typing()),
+                crate::ui::neo::navigation_avatar(app, 28.0 * s, app.is_neo() && app.neo_typing()),
                 text(app.neo_lights.name.clone()).font(app.ty.sans(15.0, 600.0)).color(rgb(p.fg)).shrink().truncate(),
             ).key("open-neo").label(app.neo_lights.name.clone()).w_full()
                 .cursor(rune::Cursor::Pointer)

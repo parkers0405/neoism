@@ -284,7 +284,9 @@ pub fn run() {
                 ]"#);
                 app.sessions.get_mut("preview-neo").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
                 if std::env::var_os("NEOISM_PREVIEW_PAIRED_STUDIO").is_some() {
-                    app.neo_lights.set_paired(Some(Default::default()));
+                    let mut avatar = app.neo_lights.avatar();
+                    if let Ok(id) = std::env::var("NEOISM_PREVIEW_CLAY") { avatar.look.clay = id.parse().ok(); }
+                    app.neo_lights.set_paired(Some(avatar));
                     app.neo_lights.open = true;
                 }
                 app.restore_composer_selection();

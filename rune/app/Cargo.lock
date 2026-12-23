@@ -2892,7 +2892,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-agent-service-api"
-version = "0.7.185"
+version = "0.7.186"
 dependencies = [
  "base64 0.22.1",
  "dirs",
@@ -2912,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-protocol"
-version = "0.7.185"
+version = "0.7.186"
 dependencies = [
  "serde",
  "serde_json",

@@ -27,6 +27,8 @@ pub struct Saved {
     pub version: u32,
     pub active: usize,
     pub workspaces: Vec<SavedWorkspace>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_projects: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -281,7 +283,8 @@ impl App {
         };
         // The active tab's place among the saved ones (a remote tab: the local one before it).
         let before = (0..self.workspace_active.min(self.workspaces.len())).filter(|i| local(*i)).count();
-        Saved { version: VERSION, active: before.min(workspaces.len().saturating_sub(1)), workspaces }
+        let local_projects = self.added_projects.get(&None).cloned().unwrap_or_default();
+        Saved { version: VERSION, active: before.min(workspaces.len().saturating_sub(1)), workspaces, local_projects }
     }
 
     /// Write the snapshot when it changed, at most once a second (`force` on quit). A throttled
@@ -308,6 +311,7 @@ impl App {
     /// Rebuild the window from a snapshot: the first workspace replaces the starting one, the
     /// rest open after it, then the saved one is selected.
     pub fn restore_session(&mut self, saved: Saved) {
+        self.added_projects.insert(None, saved.local_projects);
         for (index, workspace) in saved.workspaces.into_iter().enumerate() {
             if index > 0 { self.new_workspace(); }
             self.restore_workspace(workspace);

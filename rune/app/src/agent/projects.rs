@@ -1,12 +1,13 @@
 //! The project filter. A rounded popover anchored 6 pt from the trigger,
 //! 300 pt wide: a "Search projects…" field over an accent rule, then
 //! up to six 46 pt rows, each a name over its path. Rows (`conversation_project_rows`): the `~` dashboard, the current
-//! root, the window's other workspace roots and every project that has chats (most recent
+//! root, the window's other workspace roots, confirmed folder choices and projects with chats (most recent
 //! first), then "Add workspace…" on the dashboard. The current one carries a check badge; the
 //! highlight and the list glide on the navigator's 0.12 s springs. Choosing a row re-roots the
 //! workspace (the dashboard is the home directory).
 
 use crate::app::App;
+use crate::workspace::normalize_root;
 use crate::ui::theme::{glyph, rgb};
 use rune::{Color, El, Key, KeyEvent, Spring, TextEdit, Tx, col, el, row, text};
 
@@ -83,9 +84,32 @@ impl ProjectMenu {
     }
 }
 
-fn trimmed(path: &str) -> String { path.trim_end_matches('/').to_owned() }
+// Compare Windows host paths independently of the client's OS. Keep the host's spelling for selection.
+fn project_key(path: &str) -> String {
+    if path.as_bytes().get(1) == Some(&b':') || path.starts_with(r"\\") {
+        path.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
+    } else { path.trim_end_matches('/').to_owned() }
+}
 
 impl App {
+    pub(crate) fn remember_project(&mut self, root: &str) {
+        let host = self.server.link.current.as_ref().map(|s| s.id.clone());
+        let paths = self.added_projects.entry(host).or_default();
+        let key = project_key(root);
+        paths.retain(|p| project_key(p) != key);
+        paths.insert(0, root.to_owned());
+        paths.truncate(100);
+
+        // The filter may already be open when the host confirms the directory change.
+        if self.project_menu.is_some() {
+            let rows = self.project_rows();
+            if let Some(menu) = &mut self.project_menu {
+                menu.rows = rows;
+                menu.reset_selection();
+            }
+        }
+    }
+
     pub(crate) fn new_chat_directory(&self) -> Option<String> {
         if self.paired_chat_device() && (self.cwd == "/" || !crate::startup::absolute(&self.cwd)) { None }
         else { Some(self.cwd.clone()) }
@@ -94,13 +118,13 @@ impl App {
     /// The project rows (`openProjectPicker`): `~`, then the current root, the window's other
     /// roots and the projects chats live in (newest first), then "Add workspace…" on `~`.
     pub fn project_rows(&self) -> Vec<ProjectRow> {
-        let home = trimmed(&crate::startup::home());
-        let current = trimmed(&self.cwd);
+        let home = normalize_root(&crate::startup::home());
+        let current = normalize_root(&self.cwd);
         let mut rows = vec![ProjectRow {
             value: ALL_PROJECTS.into(), title: "All projects".into(),
             description: String::new(),
             footer: if home.is_empty() { "Unavailable".into() } else { String::new() },
-            current: self.conv_all || (!home.is_empty() && current == home), disabled: false,
+            current: self.conv_all || (!home.is_empty() && project_key(&current) == project_key(&home)), disabled: false,
         }];
         if cfg!(target_os = "ios") && self.paired_chat_device() && self.sidebar.is_none() {
             rows[0] = ProjectRow { value: "project:~".into(), title: "Home".into(), description: "Host's default folder".into(),
@@ -108,19 +132,22 @@ impl App {
         }
         let mut discovered: Vec<(u64, String)> = Vec::new();
         for thread in &self.threads {
-            let Some(directory) = thread.directory.as_deref().map(trimmed) else { continue };
+            let Some(directory) = thread.directory.as_deref().map(normalize_root) else { continue };
             match discovered.iter_mut().find(|(_, d)| *d == directory) {
                 Some((at, _)) => *at = (*at).max(thread.updated_at),
                 None => discovered.push((thread.updated_at, directory)),
             }
         }
         discovered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let mut seen = std::collections::HashSet::from([home.clone()]);
-        let paths = std::iter::once(current.clone()).chain(self.window_roots()).chain(discovered.into_iter().map(|(_, d)| d))
+        let mut seen = std::collections::HashSet::from([project_key(&home)]);
+        let host = self.server.link.current.as_ref().map(|s| s.id.clone());
+        let added = self.added_projects.get(&host).filter(|_| self.chat_first && !self.paired_chat_device());
+        let paths = std::iter::once(current.clone()).chain(self.window_roots())
+            .chain(added.into_iter().flatten().cloned()).chain(discovered.into_iter().map(|(_, d)| d))
             // Projects the catalog knows of whose chats are not loaded yet.
             .chain(self.catalog.directories().iter().cloned());
         for path in paths {
-            if path.is_empty() || path == "/" || (self.paired_chat_device() && !crate::startup::absolute(&path)) || !seen.insert(path.clone()) { continue; }
+            if path.is_empty() || path == "/" || (self.paired_chat_device() && !crate::startup::absolute(&path)) || !seen.insert(project_key(&path)) { continue; }
             let title = super::sidebar::project_name(&path);
             rows.push(ProjectRow { value: format!("project:{path}"), title, description: path.clone(), footer: String::new(), current: !self.conv_all && path == current, disabled: false });
         }

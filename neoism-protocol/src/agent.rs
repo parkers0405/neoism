@@ -564,7 +564,7 @@ mod neo_profile;
 pub use neo_profile::*;
 
 /// Public presentation settings only, never the rest of the host configuration.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NeoAvatar {
     pub name: String,
@@ -572,16 +572,76 @@ pub struct NeoAvatar {
     pub look: NeoLook,
 }
 
+// Only an unconfigured profile starts on Dough. Flattened legacy profiles
+// deserialize through NeoLook's Classic defaults, even when clay is absent.
+impl Default for NeoAvatar {
+    fn default() -> Self {
+        Self { name: "Neo".into(), look: NeoLook { clay: Some(0), ..NeoLook::default() } }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NeoLook {
     pub shape: usize, pub face: usize, pub color: usize, pub speed: usize,
     pub follow: bool, pub blink: bool,
+    /// None selects the original shapes; named characters retain the shape settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clay: Option<usize>,
+    #[serde(deserialize_with = "NeoLook::deserialize_dough_color")]
+    pub dough_color: usize,
+    pub dough_rgb: Option<[u8;3]>,
+    /// Kept for older clients and profile comparisons. Dough is always sculpted.
+    pub dough_plain: bool,
+    /// One bit per original shape. Legacy profiles use Classic for every shape.
+    pub clay_shapes: u8,
+    /// Optional override of the shared original-shape palette selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape_rgb: Option<[u8;3]>,
+}
+
+impl NeoLook {
+    pub fn clay_style(&self) -> bool {
+        match self.clay {
+            None => self.clay_shapes & (1 << self.shape) != 0,
+            Some(_) => true,
+        }
+    }
+
+    pub fn set_clay_style(&mut self, clay: bool) {
+        match self.clay {
+            None if clay => self.clay_shapes |= 1 << self.shape,
+            None => self.clay_shapes &= !(1 << self.shape),
+            Some(_) => (),
+        }
+    }
+
+    pub const DOUGH_COLOR_COUNT: usize = 8;
+
+    fn deserialize_dough_color<'de, D: serde::Deserializer<'de>>(de: D) -> Result<usize, D::Error> {
+        let color = usize::deserialize(de)?;
+        if color >= Self::DOUGH_COLOR_COUNT { return Err(serde::de::Error::custom("Unsupported Dough color")); }
+        Ok(color)
+    }
+
+    /// Number of selectable options, not an exclusive ID bound.
+    pub const CLAY_COUNT: usize = 48;
+    // Atlas order is dense, but retired IDs 19 and 28..=30 must not be reused.
+    pub const CLAY_IDS: [usize; Self::CLAY_COUNT] = [
+        0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,
+        20,21,22,23,24,25,26,27,31,32,33,34,35,36,37,38,
+        39,40,41,42,43,44,45,46,47,48,49,50,51,
+    ];
+
+    pub fn valid_clay(id: usize) -> bool {
+        Self::CLAY_IDS.contains(&id)
+    }
 }
 
 impl Default for NeoLook {
     fn default() -> Self {
-        Self { shape: 0, face: 0, color: 0, speed: 1, follow: true, blink: true }
+        Self { shape: 0, face: 0, color: 0, speed: 1, follow: true, blink: true, clay: None,
+            dough_color: 0, dough_rgb: None, dough_plain: false, clay_shapes: 0, shape_rgb: None }
     }
 }
 

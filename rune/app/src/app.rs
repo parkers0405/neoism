@@ -238,6 +238,8 @@ pub struct App {
     pub conv_header: Option<crate::agent::ConvHeader>,
     /// The conversations panel's project dropdown, while open.
     pub project_menu: Option<crate::agent::ProjectMenu>,
+    /// Confirmed folder choices by server ID; None is this machine.
+    pub added_projects: std::collections::HashMap<Option<String>, Vec<String>>,
     /// The "Add project" card, while open.
     pub project_add: Option<crate::agent::ProjectAdd>,
     /// A create or clone the daemon is doing for the card.
@@ -527,6 +529,7 @@ impl App {
             fork_pending: None,
             conv_header: None,
             project_menu: None,
+            added_projects: Default::default(),
             project_add: None,
             project_job: None,
             conv_follow: Default::default(),

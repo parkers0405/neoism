@@ -1,4 +1,6 @@
-//! Cached vector layers; the frame clock only changes live transforms.
+//! Cached vector and clay layers; the frame clock only changes live transforms.
+mod clay;
+pub(crate) use clay::CLAY;
 mod presets;
 mod profile;
 pub(crate) use profile::Profile;
@@ -15,6 +17,8 @@ pub(crate) use neoism_protocol::agent::NeoLook as Look;
 use neoism_protocol::agent::NeoAvatar;
 
 fn checked(mut avatar: NeoAvatar) -> NeoAvatar {
+    if avatar.look.dough_color >= COLORS.len() { avatar.look.dough_color = 0; }
+    avatar.look.clay = avatar.look.clay.filter(|&i| Look::valid_clay(i));
     let s = avatar.look;
     if s.shape >= SHAPES.len() || s.face >= FACES.len() || s.color >= COLORS.len() || s.speed >= SPEEDS.len() {
         avatar.look = Look::default();
@@ -52,6 +56,8 @@ impl Lights {
 }
 
 struct Pose {
+    jaw: Live<[f32; 2]>,
+    pupils: [Live<[f32; 2]>; 2],
     body: Live<[f32; 2]>,
     scale: Live<f32>,
     eyes: Live<[f32; 2]>,
@@ -59,7 +65,7 @@ struct Pose {
 
 impl Default for Pose {
     fn default() -> Self {
-        Self { body: Live::new([0.0; 2]), scale: Live::new(1.0), eyes: Live::new([0.0; 2]) }
+        Self { jaw: Live::new([0.0; 2]), pupils: std::array::from_fn(|_| Live::new([0.0; 2])), body: Live::new([0.0; 2]), scale: Live::new(1.0), eyes: Live::new([0.0; 2]) }
     }
 }
 
@@ -120,6 +126,8 @@ pub(crate) struct Lights {
     pub(crate) player: reactions::Player,
     pub name: String,
     pub rename: Option<rune::TextEdit>,
+    pub colour_edit: Option<rune::TextEdit>,
+    pub customizing: Option<&'static str>,
     pub look: Look,
     pub open: bool,
     last: Option<f64>,
@@ -141,14 +149,15 @@ pub(crate) struct Lights {
 
 impl Default for Lights {
     fn default() -> Self {
-        let NeoAvatar { name, look } = checked(std::fs::read(crate::config::dir().join("neo-avatar.json")).ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default());
-        Self { look, name, local: None, rename: None, open: false, sent: None, queued: None,
+        let path = crate::config::dir().join("neo-avatar.json");
+        let NeoAvatar { name, look } = checked(neoism_protocol::agent::read_neo_avatar(&path)
+            .unwrap_or_else(|_| NeoAvatar { look: Look::default(), ..NeoAvatar::default() }));
+        Self { look, name, local: None, rename: None, colour_edit: None, customizing: None, open: false, sent: None, queued: None,
             player: reactions::Player::default(),
             last: None, elapsed: 0.0, working: false, did_work: false, attention: false, tracking: [0.0; 2], focus: 0.0,
             small: Pose::default(), large: Pose::default(),
             lids: std::array::from_fn(|_| std::array::from_fn(|i| Live::new(if i==6 {1.0} else {0.0}))),
-            reduced: std::env::var("NEOISM_REDUCED_MOTION").as_deref() == Ok("1"),
+            reduced: std::env::var("NEOISM_REDUCED_MOTION").as_deref() == Ok("1") || crate::glass_cursor::reduce_motion(),
             morph: Morph::new(), arriving: None,
             dots: std::array::from_fn(|_| Live::new([0.0; 2])), gaze: [0.0; 2] }
     }
@@ -225,11 +234,14 @@ impl App {
         };
         let frame = (at*20.0).min(47.0);
         let i = frame as usize;
+        let mut first_level = 6;
         for eye in 0..2 {
             let a = clip[i][eye] as f32;
             let b = clip[(i+1).min(47)][eye] as f32;
             let height = ((a+(b-a)*frame.fract())/40.0).clamp(if l.look.blink {0.0} else {1.0},1.16);
-            let level = (6.0*height*(1.0-closed)).round() as usize;
+            let mut level = (6.0*height*(1.0-closed)).round() as usize;
+            if eye == 0 { first_level = level; }
+            if eye == 1 && l.look.clay.is_some_and(clay::single_eye) { level = first_level.min(level); }
             for (j, opacity) in l.lids[eye].iter().enumerate() {
                 opacity.set(if j==level {1.0} else {0.0});
             }
@@ -244,8 +256,16 @@ impl App {
         for (pose,k) in [(&l.small,1.0), (&l.large,3.45)] {
             pose.body.set([k*(dx*0.26 + orbit*(t*3.0).cos()),k*(breath*0.88 - 5.2*hop + f*(t*3.5).sin()*0.64)]);
             pose.scale.set(1.0 - 0.016*breath + 0.11*hop + if attention {0.036*(t*4.0).sin()} else {0.0});
-            let reach = if matches!(l.look.shape, 3|4|7) {0.58} else {1.0};
-            pose.eyes.set([k*reach*dx.clamp(-3.8,2.4), k*reach*(dy-1.6*hop).clamp(-2.2,3.0)]);
+            let gaze = [dx.clamp(-3.8,2.4), (dy-1.6*hop).clamp(-2.2,3.0)];
+            if let Some(i) = l.look.clay {
+                if i == clay::DENTURES {
+                    pose.jaw.set([0., k*(0.52+1.62*(t*21.).sin())]);
+                }
+                clay::track(pose,i,l.look.face,k,gaze);
+            } else {
+                let reach = if matches!(l.look.shape, 3|4|7) {0.58} else {1.0};
+                pose.eyes.set(gaze.map(|x| k*reach*x));
+            }
         }
         true
     }
@@ -320,7 +340,7 @@ fn message_avatar(app: &App, transition: bool, working: bool, streaming: bool) -
     let mut dots = rune::row().w(size).h(size).center().gap(4.0 * s);
     let light = !super::theme::is_dark(app.pal.bg);
     for (index, offset) in lights.dots.iter().enumerate() {
-        let dot = el().w(6.0*s).h(6.0*s).radius(3.0*s).fill(super::theme::rgb(COLORS[lights.look.color].1));
+        let dot = el().w(6.0*s).h(6.0*s).radius(3.0*s).fill(super::theme::rgb(shape_colour(lights.look)));
         let dot = if working { dot.key(["neo-dot-1", "neo-dot-2", "neo-dot-3"][index]) } else { dot };
         let dot = if light { dot.border(0.75 * s, rune::Color::BLACK) } else { dot };
         dots = dots.child(if lights.reduced { dot } else { dot.live_offset(offset) });
@@ -332,9 +352,13 @@ fn message_avatar(app: &App, transition: bool, working: bool, streaming: bool) -
         .child(dots.absolute(0.0,0.0).live_scale(&m.dots).live_opacity(&m.alpha))
 }
 
+pub(crate) fn shape_colour(look: Look) -> u32 {
+    look.shape_rgb.map(|[r,g,b]| u32::from_be_bytes([0,r,g,b])).unwrap_or(COLORS[look.color].1)
+}
+
 fn silhouette(look: Look) -> String {
     let d = ["M50 1a49 49 0 1 1 0 98a49 49 0 1 1 0-98", "M2 49C2 6 98 -12 98 41C98 71 73 95 49 95C25 95 2 73 2 49", "M50 3C94 3 97 6 97 50S94 97 50 97S3 94 3 50S6 3 50 3", "M31 19H69a31 31 0 0 1 0 62H31a31 31 0 0 1 0-62", "M35 15Q50 -8 65 15L96 70Q105 93 81 93H19Q-5 93 4 70Z", "M32 5H68Q76 5 80 13L97 43Q101 50 97 57L80 87Q76 95 68 95H32Q24 95 20 87L3 57Q-1 50 3 43L20 13Q24 5 32 5", "M15 39C15 18 36 6 54 18C69 9 88 24 87 41C113 64 86 91 70 85Q50 101 30 85C5 88 -9 55 15 39", "M47 5Q50 0 53 5L78 45C97 75 74 99 50 99S3 75 22 45Z"][look.shape];
-    let color = COLORS[look.color].1;
+    let color = shape_colour(look);
     format!(r##"<defs><radialGradient id="c" cx="27%" cy="18%" r="84%"><stop stop-color="white" stop-opacity=".48"/><stop offset=".63" stop-color="white" stop-opacity="0"/><stop offset=".92" stop-opacity=".02"/><stop offset="1" stop-opacity=".18"/></radialGradient></defs><path d="{d}" fill="#{color:06x}"/><path d="{d}" fill="url(#c)"/>"##)
 }
 
@@ -359,13 +383,19 @@ fn eye(look: Look, side: usize, step: usize) -> String {
 }
 
 pub(crate) fn portrait(app: &App, size: f32, look: Look, animate: bool) -> El {
+    if let Some(index) = look.clay {
+        return clay::portrait(&app.neo_lights, index, look, size, animate);
+    }
     let Some(images) = &app.images else { return el().w(size).h(size); };
     let layer = |content: String| {
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">{content}</svg>"#);
         el().w(size).h(size).pixels(images.svg(svg.into_bytes(), size, 2.0).pixels())
     };
     let lights = &app.neo_lights;
-    if !animate || lights.reduced { return layer(silhouette(look) + &eye(look,0,6) + &eye(look,1,6)); }
+    let body = if look.clay_style() { clay::shape(look,size) } else { layer(silhouette(look)) };
+    if !animate || lights.reduced {
+        return body.child(layer(eye(look,0,6) + &eye(look,1,6)).absolute(0.,0.));
+    }
     let pose = if size > 80.0 { &lights.large } else { &lights.small };
     let mut eyes = el().w(size).h(size).absolute(0.0,0.0).live_offset(&pose.eyes);
     for (side, levels) in lights.lids.iter().enumerate() {
@@ -373,7 +403,19 @@ pub(crate) fn portrait(app: &App, size: f32, look: Look, animate: bool) -> El {
             eyes = eyes.child(layer(eye(look,side,step)).absolute(0.0,0.0).live_opacity(opacity));
         }
     }
-    layer(silhouette(look)).live_scale(&pose.scale).live_offset(&pose.body).child(eyes)
+    body.live_scale(&pose.scale).live_offset(&pose.body).child(eyes)
+}
+
+// Loki is temporarily off the shelf. Never feed this display copy back into profile edits.
+pub(crate) fn picker_look(mut look: Look) -> Look {
+    if look.clay == Some(51) { look.clay = Some(0); }
+    look
+}
+
+pub(crate) fn navigation_avatar(app: &App, size: f32, working: bool) -> El {
+    let look = picker_look(app.neo_lights.look);
+    if look != app.neo_lights.look { return portrait(app,size,look,false); }
+    avatar(app,size,working)
 }
 
 pub(crate) fn avatar(app: &App, size: f32, working: bool) -> El {

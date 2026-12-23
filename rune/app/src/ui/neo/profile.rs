@@ -4,15 +4,18 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) struct Profile {
+    preview: Option<super::Look>,
     session: Option<String>,
     pending: Option<(u64, Instant, Option<String>)>,
     failure: Option<String>,
 }
 
 impl Profile {
+    pub(crate) fn preview(&self) -> Option<super::Look> { self.preview }
     pub(crate) fn ready(&self) -> bool { self.session.is_some() }
     pub(crate) fn saving(&self) -> bool { self.pending.is_some() }
     pub(crate) fn disconnect(&mut self) {
+        self.preview = None;
         self.session = None;
         if self.pending.take().is_some() {
             self.failure = Some("Lost connection before the host confirmed the change. Check Neo after reconnecting.".into());
@@ -30,6 +33,10 @@ impl App {
         } else {
             if profile.session.as_ref() != Some(&session) { return false; }
             let Some((_, _, name)) = profile.pending.take_if(|(id, _, _)| *id == request_id) else { return false; };
+            if error.is_none() && profile.preview.is_some_and(|look| look != avatar.look) {
+                profile.failure = Some("The host did not apply this avatar. Update Neoism on the paired desktop.".into());
+            }
+            profile.preview = None;
             if error.is_none() && name.is_some() && self.neo_lights.rename.as_ref().map(|edit| &edit.text) == name.as_ref() {
                 self.neo_lights.rename = None;
             }
@@ -44,6 +51,7 @@ impl App {
             if let Some(wait) = deadline.checked_duration_since(Instant::now()) { tx.wake_after(wait); }
             else {
                 self.neo_profile.pending = None;
+                self.neo_profile.preview = None;
                 self.neo_profile.failure = Some("The host did not confirm the change. Check the connection and review Neo before retrying.".into());
             }
         }
@@ -79,6 +87,7 @@ impl App {
         let session = self.neo_profile.session.clone().ok_or("Waiting for profile editing support. If this persists, update Neoism on the paired desktop.")?;
         if self.neo_profile.saving() { return Err("Wait for the host to confirm the previous change."); }
         let name = match &change { NeoProfileChange::Name(name) => Some(name.clone()), _ => None };
+        self.neo_profile.preview = match &change { NeoProfileChange::Look(look) => Some(*look), _ => None };
         let message = serde_json::json!(NeoProfileUpdate { session, expected, change });
         let id = daemon.request(Family::NeoProfile, message, None);
         self.neo_profile.pending = Some((id, Instant::now() + Duration::from_secs(12), name));

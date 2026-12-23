@@ -250,6 +250,9 @@ impl App {
         } else if filter_changed {
             self.refresh_threads();
         }
+        if self.chat_first && project_filter.is_none() && !self.paired_chat_device() {
+            self.remember_project(&normalized);
+        }
     }
 
     /// This window's view of the workspace moves to `root`: name, tree, notes, conversations and
@@ -281,7 +284,7 @@ impl App {
     }
 }
 
-fn normalize_root(root: &str) -> String {
+pub(crate) fn normalize_root(root: &str) -> String {
     let trimmed = root.trim_end_matches('/');
     if trimmed.is_empty() && root.starts_with('/') {
         "/".to_owned()
@@ -617,7 +620,7 @@ impl App {
     pub fn window_roots(&self) -> Vec<String> {
         let server = self.server.link.current.as_ref().map(|s| s.id.as_str());
         self.workspaces.iter().filter(|e| e.server.as_deref() == server).filter_map(|e| e.state.as_ref())
-            .map(|s| s.cwd.trim_end_matches('/').to_owned()).collect()
+            .map(|s| normalize_root(&s.cwd)).collect()
     }
 
     fn swap_workspace(&mut self, index: usize) {
@@ -1316,6 +1319,34 @@ mod tests {
         app.terminals.get_mut(&home).unwrap().shell.cwd = "/C:/Users/me/proj".into();
         assert!(app.follow_main_terminal());
         assert_eq!(app.cwd, "C:\\Users\\me\\proj", "a real cd moves to a path the daemon can open");
+    }
+
+    #[test]
+    fn added_project_reaches_open_filter_and_survives_without_chats() {
+        let mut app = App::new_surface("/old".into(), true);
+        app.pending_cd = Some(DirectoryChange::Workspace { request_id: 7, project_filter: None });
+        app.open_project_menu();
+        app.project_menu.as_mut().unwrap().query.text = "empty".into();
+        let path = r"C:\Work\Empty";
+        app.workspace_reply(7, &json!({"HostWorkspaceUpserted":{"workspace":{"id":app.workspace_id,"root_dir":path}}}));
+        let menu = app.project_menu.as_ref().unwrap();
+        assert_eq!(menu.visible().len(), 1);
+        assert_eq!(menu.visible()[0].description, path);
+        app.close_project_menu();
+        app.change_directory("c:/work/empty/");
+        app.activate_project("project:/other");
+        app.refresh_threads();
+        let snapshot = serde_json::to_string(&app.capture_session()).unwrap();
+        let mut restored = App::new_surface("/old".into(), true);
+        restored.restore_session(serde_json::from_str(&snapshot).unwrap());
+        restored.server.link.current = Some(crate::servers::Selection { id: "different".into(), ..Default::default() });
+        assert!(!restored.project_rows().iter().any(|r| r.title.eq_ignore_ascii_case("empty")));
+        restored.server.link.current = None;
+        let rows = restored.project_rows();
+        let matches: Vec<_> = rows.iter().filter(|r| r.title.eq_ignore_ascii_case("empty")).collect();
+        assert_eq!(matches.len(), 1);
+        restored.activate_project(&matches[0].value);
+        assert!(same_directory(&restored.cwd, path));
     }
 
     #[test]

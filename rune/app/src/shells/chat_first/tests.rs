@@ -1651,6 +1651,89 @@ fn desktop_neo_sidebar_uses_only_root_activity_and_waits_for_visible_reply() {
 }
 
 #[test]
+fn markdown_table_fits_desktop_and_overflows_on_narrow_phone() {
+    for (width, overflow) in [(1180.0, false), (320.0, true)] {
+        let mut app = App::new_surface(String::new(), true);
+        app.ty.size = 16.0;
+        app.load_fixture("fit", "Tables", r#"[{"id":"reply","kind":"Assistant","role":"Assistant","text":"| From | To | Amount | Reference |\n|---|---|---:|---|\n| Checking | Savings | $1,250.00 | Monthly reserve |"}]"#);
+        let key = format!("table-x:{}:reply:0", app.active_tab().id);
+        let mut rt = rune::Runtime::new(app, root, (width, 780.0), rune::Env::default());
+        for _ in 0..16 { rt.frame(1.0 / 60.0); }
+        let grid = rt.presented(&format!("{key}:grid")).unwrap().0;
+        if overflow {
+            let viewport = rt.presented(&key).unwrap().0;
+            assert!(grid[2] > viewport[2]);
+        } else {
+            assert!(rt.presented(&key).is_none());
+            assert!(grid[0] >= 0.0 && grid[0] + grid[2] <= width + 1.0);
+        }
+    }
+}
+
+#[test]
+fn markdown_table_scroll_round_trip() {
+    use rune::TouchPhase::{Started, Moved, Ended};
+    for (window, touch) in [((360.0, 840.0), true), ((1180.0, 840.0), false)] {
+        let mut app = App::new_surface(String::new(), true);
+        let table = format!("| From | Reference | Amount |\n|---|:---:|---:|\n| Checking | {} | $48.75 |", "Wide content ".repeat(18));
+        let rows = serde_json::json!([
+            {"id":"before","kind":"Assistant","role":"Assistant","text":"Earlier message\n\n".repeat(60)},
+            {"id":"reply","kind":"Assistant","role":"Assistant","text":format!("{table}\n\nNext\n\n{table}")}
+        ]);
+        app.load_fixture("tables", "Tables", &rows.to_string());
+        if touch {
+            app.sessions.get_mut("tables").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+            app.restore_composer_selection();
+        }
+        let prefix = format!("table-x:{}:reply", app.active_tab().id);
+        let key = format!("{prefix}:0");
+        let first = format!("{key}:grid");
+        let second = format!("{prefix}:2:grid");
+        let mut rt = rune::Runtime::new(app, root, window, rune::Env::default());
+        let mut frame = 0;
+        let mut settle = |rt: &mut rune::Runtime<App>| for _ in 0..30 {
+            frame += 1;
+            rt.update(|a,tx| {
+                a.scrollers.step(frame as f64 / 60.0, tx);
+                a.place_conversations(tx);
+                a.conversations_keep_scroll(tx);
+            });
+            rt.frame(1.0 / 60.0);
+        };
+        settle(&mut rt);
+        let [x,y,w,h] = rt.presented(&key).unwrap().0;
+        let grid = rt.presented(&first).unwrap().0;
+        let other = rt.presented(&second).unwrap().0[0];
+        assert!(grid[2] > w && (grid[0] - x).abs() < 1.0);
+        let mut time = 1.0;
+        let mut swipe = |rt: &mut rune::Runtime<App>, dx: f32, dy: f32| {
+            let (px,py) = (x + w * 0.5,y + h * 0.5);
+            if touch {
+                rt.touch(1, Started, px, py, time);
+                rt.touch(1, Moved, px + dx, py + dy, time + 0.1);
+                rt.touch(1, Ended, px + dx, py + dy, time + 0.3);
+                time += 1.0;
+            } else {
+                let mut e = rune::WheelEvent::new(dx, dy).precise(true).phase(rune::GesturePhase::Began);
+                (e.x, e.y) = (px, py);
+                rt.wheel_event(e);
+            }
+            settle(rt);
+        };
+        swipe(&mut rt, -grid[2], 0.0);
+        let end = rt.presented(&first).unwrap().0[0];
+        assert!((end + grid[2] - x - w).abs() < 1.0, "touch={touch} grid={grid:?} end={end} viewport={x},{y},{w},{h}");
+        assert_eq!(rt.presented(&second).unwrap().0[0], other);
+        swipe(&mut rt, grid[2], 0.0);
+        assert!((rt.presented(&first).unwrap().0[0] - x).abs() < 1.0);
+        // Virtualization refines the height above the reply; compare its visible position.
+        assert!((rt.presented(&first).unwrap().0[1] - y).abs() < 1.0);
+        swipe(&mut rt, 0.0, 80.0);
+        assert!(rt.presented(&first).unwrap().0[1] > y + 10.0, "touch={touch} y={y} -> {:?}", rt.presented(&first));
+    }
+}
+
+#[test]
 fn desktop_regular_tabs_keep_independent_scroll_positions() {
     let mut app = App::new_surface(String::new(), true);
     app.set_content_tabs_visible(true);

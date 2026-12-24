@@ -530,7 +530,13 @@ pub fn conversations(app: &App) -> El {
             .children(show_neo.then(|| col().w_full().px(8.0 * s).py(4.0 * s).child(
             crate::shells::chat_first::neo_sidebar_entry(
                 app,
-                crate::ui::neo::navigation_avatar(app, 28.0 * s, app.is_neo() && app.neo_typing()),
+                if crate::shells::chat_first::desktop_chat(app) {
+                    // The persistent sidebar has its own status mark; don't replay chat reactions on tab changes.
+                    let look = crate::ui::neo::picker_look(app.neo_lights.look);
+                    crate::ui::neo::portrait(app, 28.0 * s, look, false).key("neo-sidebar-avatar")
+                } else {
+                    crate::ui::neo::navigation_avatar(app, 28.0 * s, app.is_neo() && app.neo_typing())
+                },
                 text(app.neo_lights.name.clone()).font(app.ty.sans(15.0, 600.0)).color(rgb(p.fg)).shrink().truncate(),
             ).key("open-neo").label(app.neo_lights.name.clone()).w_full()
                 .cursor(rune::Cursor::Pointer)

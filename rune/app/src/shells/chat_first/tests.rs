@@ -394,6 +394,88 @@ fn desktop_neo_clay_choices_survive_reload_and_preserve_classic() {
 }
 
 #[test]
+fn desktop_neo_rename_real_input_keeps_focus_and_saves_or_cancels() {
+    // Exercise local persistence without writing another test's (or the user's) profile.
+    if std::env::var_os("NEO_RENAME_TEST_CHILD").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("desktop_neo_rename_real_input_keeps_focus_and_saves_or_cancels")
+            .env("NEOISM_CONFIG_HOME", home.path()).env("NEO_RENAME_TEST_CHILD", "1")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    use rune::{Key, KeyEvent, Mods};
+    let mut app = App::new_surface(String::new(), true);
+    fixture(&mut app);
+    app.load_fixture("assistant", "Neo", "[]");
+    app.sessions.get_mut("assistant").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+    app.tabs[app.active].draft.text = "keep me".into();
+    app.neo_lights.open = true;
+    let mut rt = rune::Runtime::new(app, root, (1060.0, 840.0), rune::Env::default());
+    rt.on_key = Some(super::navigation::on_key);
+    // Production polls this too: without it a field-only test misses the composer stealing focus.
+    rt.poll = Some(|a, _, _| a.sync_field_focus());
+    let frame = |rt: &mut rune::Runtime<App>| { for _ in 0..5 { rt.frame(1.0 / 60.0); } };
+    let click = |rt: &mut rune::Runtime<App>, name: &str| {
+        let (x, y) = rt.find(name).unwrap_or_else(|| panic!("missing {name}"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        frame(rt);
+    };
+    let key = |rt: &mut rune::Runtime<App>, key: Key| { rt.key(key.into()); frame(rt); };
+    let select_all = |rt: &mut rune::Runtime<App>| {
+        rt.key(KeyEvent { key: Key::Command('a'), mods: Mods { ctrl: true, cmd: true, ..Default::default() } });
+        frame(rt);
+    };
+    frame(&mut rt);
+    click(&mut rt, "neo-rename");
+    assert!(!rt.state.active_tab().draft.focused);
+    assert!(rt.state.neo_lights.rename.as_ref().unwrap().focused);
+    assert_eq!(rt.state.focused_field_mut().unwrap().selected().to_owned(), rt.state.neo_lights.name);
+    key(&mut rt, Key::Text("xSky!".into()));
+    assert_eq!(rt.state.neo_lights.rename.as_ref().unwrap().text, "xSky!");
+    // Re-click the real field, not its state: it must remain editable, not dismiss/reset.
+    click(&mut rt, "neo-name-input");
+    assert!(rt.state.neo_lights.open);
+    assert_eq!(rt.state.neo_lights.rename.as_ref().unwrap().text, "xSky!");
+    key(&mut rt, Key::Home);
+    key(&mut rt, Key::Delete);
+    key(&mut rt, Key::End);
+    key(&mut rt, Key::Backspace);
+    assert_eq!(rt.state.neo_lights.rename.as_ref().unwrap().text, "Sky");
+    select_all(&mut rt);
+    key(&mut rt, Key::Backspace);
+    click(&mut rt, "neo-save-name");
+    assert!(rt.state.neo_lights.rename.is_some());
+    assert!(rt.state.modal.is_none(), "an empty name is not submitted");
+    click(&mut rt, "neo-name-input");
+    key(&mut rt, Key::Text("Sky".into()));
+    key(&mut rt, Key::Enter);
+    assert!(rt.state.neo_lights.rename.is_none());
+    assert_eq!(crate::ui::neo::Lights::default().name, "Sky");
+    click(&mut rt, "neo-rename");
+    key(&mut rt, Key::Text("Pip".into()));
+    click(&mut rt, "neo-save-name");
+    assert!(rt.state.neo_lights.rename.is_none());
+    assert_eq!(crate::ui::neo::Lights::default().name, "Pip");
+    for cancel in 0..3 {
+        click(&mut rt, "neo-rename");
+        key(&mut rt, Key::Text("discard me".into()));
+        if cancel == 2 { click(&mut rt, "neo-preview"); }
+        if cancel == 1 { click(&mut rt, "neo-close"); } else { key(&mut rt, Key::Escape); }
+        assert!(rt.state.neo_lights.rename.is_none());
+        assert!(rt.state.neo_lights.open, "cancel leaves the studio open");
+        assert_eq!(rt.state.neo_lights.name, "Pip");
+        assert_eq!(crate::ui::neo::Lights::default().name, "Pip");
+    }
+    assert_eq!(rt.state.active_tab().draft.text, "keep me");
+    click(&mut rt, "neo-close");
+    assert!(!rt.state.neo_lights.open);
+}
+
+#[test]
 fn phone_neo_avatar_touch_opens_paired_studio_and_returns_to_draft() {
     use neoism_protocol::agent::{AgentServerMessage::NeoProfile, NeoAvatar};
     let mut app = App::new_surface(String::new(), true);

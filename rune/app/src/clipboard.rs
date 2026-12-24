@@ -36,6 +36,10 @@ impl App {
             return Some(&mut self.git_panel.message);
         }
         if self.project_add.is_some() { return self.project_add.as_mut().map(|add| &mut add.query); }
+        if self.chat_first && self.is_neo() && self.neo_lights.open
+            && self.neo_lights.rename.as_ref().is_some_and(|edit| edit.focused) {
+            return self.neo_lights.rename.as_mut();
+        }
         if self.focus == crate::app::Focus::Sidebar && self.conv_query.focused && self.project_menu.is_none() {
             return Some(&mut self.conv_query);
         }

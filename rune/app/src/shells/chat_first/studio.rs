@@ -26,6 +26,7 @@ fn target(look: Look) -> Option<&'static str> {
 
 fn save_name(app: &mut App) {
     let Some(edit) = &app.neo_lights.rename else { return; };
+    if edit.text.trim().is_empty() || app.neo_profile.saving() { return; }
     app.edit_neo_profile(NeoProfileChange::Name(edit.text.clone()));
 }
 
@@ -215,9 +216,14 @@ pub(super) fn panel(app: &App, width: f32) -> El {
     let font = app.ty.sans(14.0,600.0);
     let paired = app.paired_chat_device() || state.follows_host();
     let name = if let Some(edit) = &state.rename {
-        row().grow(1.0).shrink().center_y().child(rune::text_input(edit,font).key("neo-name-input").label("Display name")
-            .single_line().grow(1.0).shrink().color(rgb(p.fg)).caret(rgb(p.fg),crate::ui::cursor::selection(app))
+        row().key("neo-name-editor").grow(1.0).shrink().center_y().child(rune::text_input(edit,font).key("neo-name-input").label("Display name")
+            .single_line().h(44.0).grow(1.0).shrink().color(rgb(p.fg)).caret(rgb(p.fg),crate::ui::cursor::selection(app))
             .on_edit(|a: &mut App| a.neo_lights.rename.as_mut().expect("editing name"))
+            .on_input_key(|a: &mut App, e: &rune::KeyEvent, _: &mut rune::Tx| {
+                if e.key != rune::Key::Escape { return false; }
+                a.neo_lights.rename = None;
+                true
+            })
             .on_submit(|a: &mut App, _| save_name(a)))
             .child(row().key("neo-save-name").label("Save name").w(44.0).h(44.0).center().cursor(rune::Cursor::Pointer)
                 .child(feather::view(app,Icon::Check,20.0,if edit.text.trim().is_empty() { p.dim } else { p.blue })).on_press(save_name))
@@ -226,6 +232,8 @@ pub(super) fn panel(app: &App, width: f32) -> El {
             .child(el().w(16.0))
             .child(text(state.name.clone()).font(font).color(rgb(p.fg)).truncate().shrink())
             .child(feather::view(app,Icon::Edit,16.0,p.muted)).on_press(|a: &mut App| {
+                if a.neo_lights.rename.is_some() { return; }
+                a.focus = crate::app::Focus::Content;
                 a.tabs[a.active].draft.focused = false;
                 dismiss(a);
                 let mut edit = rune::TextEdit::new(&a.neo_lights.name);
@@ -243,7 +251,8 @@ pub(super) fn panel(app: &App, width: f32) -> El {
                 let size = if short {48.0} else if compact {66.0} else {118.0};
                 if look != state.look { portrait(app,size,picker_look(look),false) } else { navigation_avatar(app,size,app.activity.is_some()) }
             }.key("neo-preview").on_layout(|a: &mut App, rect| {a.rects.insert("neo-preview".into(),rect);}))
-            .child((if compact { row().w(if state.rename.is_some() {width-170.0} else {96.0}).shrink() } else { row().w_full().px(16.0) }).h(44.0).center().child(name))
+            // Replace the pencil row immediately: its outgoing hit target must not sit over the editor.
+            .child((if compact { row().w(if state.rename.is_some() {width-170.0} else {96.0}).shrink() } else { row().w_full().px(16.0) }).key("neo-name-slot").instant_changes().transition(rune::Transition::none()).h(44.0).center().child(name))
             .children((paired && app.neo_profile.saving()).then(|| text("Saving...").absolute(12.0,16.0).font(font).color(rgb(p.fg))))
             .child(row().key("neo-close").label(if state.rename.is_some() { "Cancel rename" } else { "Close studio" }).center().w(44.0).h(44.0).cursor(rune::Cursor::Pointer)
                 .absolute(width - 58.0, 3.0)

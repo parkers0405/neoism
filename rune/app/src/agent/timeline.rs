@@ -1004,7 +1004,7 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
             let portrait = app.is_neo().then_some(app.neo_lights.look);
             let arriving = app.neo_lights.arriving.as_deref() == Some(message.id.as_str());
             let source = message.text.as_str();
-            // Keep the same Markdown nodes on idle so their last few words finish painting.
+            // Keep the same text nodes on idle so their last few words finish painting.
             let fade = portrait.is_some() && !app.neo_lights.reduced
                 && app.stream_pace.live_append.as_ref().is_some_and(|(s, m, v)| s == &session_id && m == &message.id && *v == revision.1)
                 && !crate::glass_cursor::reduce_motion();
@@ -1032,14 +1032,16 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                 text = super::attach::display_attachment_text(&text, message.attachments.iter().any(|a| a.mime.starts_with("image/")), message.attachments.iter().any(super::pdf::is_pdf)).into();
             }
             let plain = text.trim();
-            // Keep the same width and Markdown tree as punctuation and line breaks arrive.
+            // A live append can stay marked for fading through idle. Size plain replies
+            // from their content just as we do when loading them from history.
             let footer = placement == Some(NeoPlacement::Footer);
-            let compact = neo && !footer && !streaming && !fade && !pdf_links && text.len() < 256
+            let simple = neo && !footer && !pdf_links && text.len() < 256
                 && !plain.contains(['\n', '`', '|', '[', '*', '_', '~', '<', '>', '\\', ':', '#'])
                 && !plain.starts_with(['-', '+']) && !plain.contains("www.")
                 && !plain.starts_with(|c: char| c.is_ascii_digit());
+            let compact = simple && !streaming && !fade;
             let mut body = if neo {
-                let bubble = col().px(pad).py(9.0 * scale).radius(20.0 * scale).fill(rgb(incoming.surface));
+                let bubble = col().key("neo-reply-body").px(pad).py(9.0 * scale).radius(20.0 * scale).fill(rgb(incoming.surface));
                 if compact {
                     let bubble = if rune::text::measure(plain, &[], app.ty.chat_body(), None).0 > width {
                         bubble.w(width + 2.0 * pad)
@@ -1047,6 +1049,10 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                     bubble.child(rune::text(plain.to_owned()).max_w(width)
                         .font(app.ty.chat_body()).color(ink).wrap_anywhere()
                         .selectable(true).selection_color(selection))
+                } else if simple {
+                    // Keep the Markdown nodes for append fades, including through idle.
+                    let measured = rune::text::measure(plain, &[], app.ty.chat_body(), None).0;
+                    bubble.w(measured.ceil().min(width) + 2.0 * pad)
                 } else { bubble.w(width + 2.0 * pad) }
             } else { col().w_full().pt(24.0) }.gap(BLOCK_GAP);
             // The row opens at once. Fade only appended glyphs, never the block or its layout.
@@ -1345,6 +1351,37 @@ mod send_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn neo_first_reply_hugs_live_text_and_wraps_in_a_narrow_column() {
+        use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
+        let mut app = App::new_surface(String::new(), true);
+        app.load_fixture("s", "Neo", "[]");
+        let session = app.sessions.get_mut("s").unwrap();
+        session.selection.get_or_insert_with(Default::default).agent = "neo".into();
+        session.width = 780.0;
+        session.streaming = true;
+        let greeting = "Hey! 👋 What's on your mind?";
+        let expected = rune::text::measure(greeting, &[], app.ty.chat_body(), None).0 + 24.0 * app.ty.scale();
+        app.apply_agent(M::ContentDelta { session_id: "s".into(), message_id: "a".into(),
+            kind: ContentKind::Text, parent_message_id: None, text: greeting.into() });
+        let mut rt = rune::Runtime::new(app, |a: &App, _: &mut Cx<App>| {
+            let s = &a.sessions["s"];
+            message_row(a, &s.messages[0], s.streaming)
+        }, (780.0, 460.0), rune::Env::new(true, 1.0));
+        rt.frame(0.016);
+        let rect = |rt: &rune::Runtime<App>| rt.elements().into_iter()
+            .find(|e| e.key.as_deref() == Some("neo-reply-body")).unwrap().rect;
+        let [_, _, w, h] = rect(&rt);
+        assert!((w - expected).abs() < 2.0, "live width {w}, expected {expected}");
+        rt.update(|a, tx| { a.apply_agent(M::SessionIdle { session_id: "s".into() }); tx.instant(); });
+        rt.frame(0.016);
+        assert_eq!(rect(&rt)[2], w);
+        rt.update(|a, tx| { a.sessions.get_mut("s").unwrap().width = 220.0; tx.instant(); });
+        rt.frame(0.016);
+        let [_, _, narrow, wrapped] = rect(&rt);
+        assert!(narrow < w && wrapped > h);
     }
 
     #[test]

@@ -242,6 +242,7 @@ pub(super) fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         if app.settings.is_some() { crate::settings::mobile_back(app); return true; }
         if app.mobile_pairing.adding { app.mobile_pairing.adding = false; return true; }
         if app.mobile_pairing.devices { app.mobile_pairing.devices = false; return true; }
+        if app.neo_lights.open && app.neo_lights.rename.take().is_some() { return true; }
         if app.neo_lights.open && app.neo_lights.customizing.is_some() {
             super::studio::dismiss(app);
             return true;

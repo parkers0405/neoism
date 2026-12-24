@@ -426,7 +426,7 @@ fn desktop_neo_rename_real_input_keeps_focus_and_saves_or_cancels() {
     };
     let key = |rt: &mut rune::Runtime<App>, key: Key| { rt.key(key.into()); frame(rt); };
     let select_all = |rt: &mut rune::Runtime<App>| {
-        rt.key(KeyEvent { key: Key::Command('a'), mods: Mods { ctrl: true, cmd: true, ..Default::default() } });
+        rt.key(KeyEvent { key: Key::Command('a'), mods: Mods { ctrl: !cfg!(target_os = "macos"), cmd: true, ..Default::default() } });
         frame(rt);
     };
     frame(&mut rt);
@@ -447,6 +447,7 @@ fn desktop_neo_rename_real_input_keeps_focus_and_saves_or_cancels() {
     assert_eq!(rt.state.neo_lights.rename.as_ref().unwrap().text, "Sky");
     select_all(&mut rt);
     key(&mut rt, Key::Backspace);
+    assert!(rt.state.neo_lights.rename.as_ref().unwrap().text.is_empty());
     click(&mut rt, "neo-save-name");
     assert!(rt.state.neo_lights.rename.is_some());
     assert!(rt.state.modal.is_none(), "an empty name is not submitted");

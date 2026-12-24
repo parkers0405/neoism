@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing nightly tag to rebuild from the selected branch
+        description: Existing release tag to rebuild (stable requires matching source)
         type: string
 
 permissions:
@@ -25,7 +25,7 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Validate an explicit nightly rebuild
+      - name: Validate an explicit daemon rebuild
         id: release
         if: inputs.release_tag != ''
         env:
@@ -33,8 +33,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          [[ "$REQUESTED_TAG" == "v$version" && "$REQUESTED_TAG" == *-nightly.* ]] || exit 1
+          [[ "$REQUESTED_TAG" == "v$version" ]] || exit 1
           gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$REQUESTED_TAG" >/dev/null
+          if [[ "$REQUESTED_TAG" != *-nightly.* ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main && "$REQUESTED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+            git fetch --depth=1 origin "refs/tags/$REQUESTED_TAG"
+            git diff --exit-code FETCH_HEAD HEAD -- . ':(exclude)Dockerfile' ':(exclude).github/workflows/docker-publish.yml'
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Provision compiler memory
@@ -58,7 +63,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
             type=raw,value=${{ steps.release.outputs.version }},enable=${{ inputs.release_tag != '' }}
-            type=raw,value=nightly,enable=${{ (contains(github.ref_name, '-nightly.') || inputs.release_tag != '') && !contains(github.ref_name, '-nightly.sillyscript.') && !contains(inputs.release_tag, '-nightly.sillyscript.') }}
+            type=raw,value=nightly,enable=${{ (contains(github.ref_name, '-nightly.') || contains(inputs.release_tag, '-nightly.')) && !contains(github.ref_name, '-nightly.sillyscript.') && !contains(inputs.release_tag, '-nightly.sillyscript.') }}
 
       - uses: docker/build-push-action@v6
         with:
@@ -66,6 +71,5 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # Docker uses the same pinned Blaze release as local and CI builds.
           cache-from: type=gha
           cache-to: type=gha,mode=max

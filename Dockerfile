@@ -7,13 +7,15 @@ RUN npm --prefix neoism-agent/sdk/typescript ci \
     && npm --prefix neoism-agent/sdk/typescript run gui:build \
     && node scripts/package-agent-gui.mjs neoism-agent/sdk/typescript/packages/gui/dist /gui
 
-FROM node:22-bookworm AS builder
+# Match rust-toolchain.toml. Blaze cannot lower the scheduler's async state machine.
+FROM rust:1.92.0-slim-bookworm AS builder
+ENV RUSTUP_TOOLCHAIN=1.92.0
 
 # CPU fonts and Agent computer-use libraries; no frontend GPU renderer.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential clang git curl pkg-config cmake python3 ninja-build libfontconfig1-dev \
-        libgbm-dev libxkbcommon-dev libwayland-dev \
+        libgbm-dev libxkbcommon-dev libwayland-dev libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -21,11 +23,10 @@ COPY . .
 # Initialize submodules on the host before docker build; .git is not in context.
 # Fail clearly rather than fetching an unpinned latest docs revision in the image.
 RUN test -f vendor/neoism-docs/manifest.json || (echo 'Run git submodule update --init --recursive vendor/neoism-docs before docker build' >&2; exit 1)
-# Blaze installs the pinned, checksum-verified compiler and its toolchain.
-# Docker already isolates the build; nested user namespaces are unavailable
-# under the default BuildKit seccomp policy.
-RUN CARGO_BUILD_JOBS=2 BLAZE_SANDBOX=off \
-    bash scripts/blaze.sh build --locked --release -p neoism-workspace-daemon -p neoism-agent
+# Use the desktop release's compiler memory limits on hosted runners.
+RUN CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_DEBUG=0 \
+    CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+    cargo build --locked --release -p neoism-workspace-daemon -p neoism-agent
 
 FROM debian:bookworm-slim AS runtime
 

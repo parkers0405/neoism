@@ -111,7 +111,27 @@ pub(super) fn shape(look: Look, size: f32) -> El {
     })
 }
 
+// Fit the visible silhouette to Classic Circle's 98-unit diameter. Ignore
+// resampling fringe when measuring, but keep the entire plate when drawing.
+fn fit(body: &image::RgbaImage) -> (f32, [f32; 2]) {
+    let side = body.width();
+    let (mut left, mut top, mut right, mut bottom) = (side, side, 0, 0);
+    for (x,y,p) in body.enumerate_pixels() {
+        if p[3] < 16 { continue; }
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x+1);
+        bottom = bottom.max(y+1);
+    }
+    if right == 0 { return (1., [0.;2]); }
+    let span = (right-left).max(bottom-top) as f32;
+    let scale = 0.98 * side as f32 / span;
+    let offset = [left+right,top+bottom].map(|sum| (1. - sum as f32 / side as f32) * 0.5 * scale);
+    (scale, offset)
+}
+
 struct Plate {
+    fit: (f32, [f32; 2]),
     jaw: Option<Pixels>,
     body: Pixels,
     small: Pixels,
@@ -145,6 +165,7 @@ impl Plate {
         let atlas = image::load_from_memory_with_format(PLATES[index],image::ImageFormat::WebP).unwrap().into_rgba8();
         let crop = |x,y,w,h| image::imageops::crop_imm(&atlas,x,y,w,h).to_image();
         let mut body = crop(0,0,288,288);
+        let fit = fit(&body);
         let mut skin = crop(0,288,192,96);
         if index == 0 { dough(&mut body,&mut skin,look); }
         // The dentures plate has a transparent gap exactly at the equator.
@@ -154,7 +175,7 @@ impl Plate {
             lower
         });
         let small = pixels(image::imageops::thumbnail(&body,84,84));
-        Self { jaw, body: pixels(body), small, pupil: pixels(crop(192,288,96,96)),
+        Self { fit, jaw, body: pixels(body), small, pupil: pixels(crop(192,288,96,96)),
                skin, lids: HashMap::new() }
     }
 
@@ -213,7 +234,10 @@ pub(super) fn portrait(lights: &Lights, id: usize, look: Look, size: f32, animat
                 body = body.child(lid);
             }
         }
-        if moving { body.live_scale(&pose.scale).live_offset(&pose.body) } else { body }
+        // Transform the whole rig, not the layout/hit box or the outer motion.
+        let (scale,[x,y]) = plate.fit;
+        let frame = el().w(size).h(size).child(body.absolute(x*size,y*size).scale(scale));
+        if moving { frame.live_scale(&pose.scale).live_offset(&pose.body) } else { frame }
     };
     if let (0,Some(rgb)) = (id,look.dough_rgb) {
         return CUSTOM.with_borrow_mut(|slot| {

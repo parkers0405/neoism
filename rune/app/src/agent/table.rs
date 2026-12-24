@@ -1,8 +1,5 @@
-//! Chat tables (`view/markdown.rs`, the table block): a data grid, not a prose column. A 1 pt
-//! outline and column/row rules in the text colour, columns sized to their content clamped to
-//! 320–520 pt and stretched to fill the message width, 14 × 12 pt cell padding, the header row
-//! muted, file references blue. Assistant markdown is split so tables render here and the rest
-//! through the markdown renderer.
+//! Assistant pipe tables share one inset, rounded viewport across header and body.
+//! Columns grow to fill spare room but never shrink to fit a narrow message.
 //!
 //! A table wider than the message keeps its columns and scrolls sideways (a trackpad swipe,
 //! or Shift with a wheel). While the pointer is over it, a scroll bar shows along its bottom
@@ -15,19 +12,14 @@ use crate::ui::theme::rgb;
 use rune::{El, Tx, WheelEvent, col, el, row};
 use rune_kit::markdown::{Markdown, MarkdownStyle};
 
-const LINE_H: f32 = 17.0;
-const ROW_PAD_Y: f32 = 12.0;
-const CELL_PAD_X: f32 = 14.0;
-const BLOCK_PAD_Y: f32 = 14.0;
-const MIN_COLUMN: f32 = 320.0;
-const MAX_COLUMN: f32 = 520.0;
+const ROW_PAD_Y: f32 = 6.0;
+const CELL_PAD_X: f32 = 9.0;
+const BLOCK_PAD_Y: f32 = 4.0;
 /// The scroll bar's grab strip and its rail (`MARKDOWN_HORIZONTAL_SCROLLBAR_H`, `rail_h`).
 const BAR_H: f32 = 16.0;
 const RAIL_H: f32 = 5.0;
-/// The shortest thumb, and the room past the last column at the far end of the scroll
-/// (`table_scroll_content_width`), so its closing rule isn't pinned to the edge.
+/// The shortest draggable thumb.
 const THUMB_MIN: f32 = 30.0;
-const END_REVEAL: f32 = 14.0;
 
 /// Keep diagonal noise from changing axes halfway through a trackpad gesture or its coast.
 #[derive(Default)]
@@ -70,11 +62,12 @@ pub(crate) fn thumb(track: f32, viewport: f32, content: f32, s: f32) -> (f32, f3
     (w, (track - w).max(0.0))
 }
 
+// The Markdown editor still uses fixed-pitch column budgets.
 pub(crate) fn column_widths(rows: &[Vec<String>], width: f32, s: f32, advance: f32) -> Vec<f32> {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
     let mut widths: Vec<f32> = (0..columns).map(|c| {
         let longest = rows.iter().filter_map(|r| r.get(c)).map(|t| t.chars().count()).max().unwrap_or(0);
-        (longest as f32 * advance + 28.0 * s).clamp(MIN_COLUMN * s, MAX_COLUMN * s)
+        (longest as f32 * advance + 28.0 * s).clamp(320.0 * s, 520.0 * s)
     }).collect();
     let total: f32 = widths.iter().sum();
     if total < width {
@@ -84,11 +77,17 @@ pub(crate) fn column_widths(rows: &[Vec<String>], width: f32, s: f32, advance: f
     widths
 }
 
+#[derive(Debug, PartialEq)]
+pub struct Table {
+    rows: Vec<Vec<String>>,
+    align: Vec<rune::Align>,
+}
+
 /// A run of assistant markdown: prose (rendered as markdown) or a pipe table.
 #[derive(Debug, PartialEq)]
 pub enum Segment<'a> {
     Text(&'a str),
-    Table(Vec<Vec<String>>),
+    Table(Table),
 }
 
 fn cells(line: &str) -> Vec<String> {
@@ -121,7 +120,12 @@ pub fn segments(source: &str) -> Vec<Segment<'_>> {
             rows.push(cells(lines[j].1));
             j += 1;
         }
-        out.push(Segment::Table(rows));
+        let align = cells(lines[i + 1].1).iter().map(|c| match (c.starts_with(':'), c.ends_with(':')) {
+            (true, true) => rune::Align::Center,
+            (false, true) => rune::Align::End,
+            _ => rune::Align::Start,
+        }).collect();
+        out.push(Segment::Table(Table { rows, align }));
         text_start = lines.get(j).map_or(source.len(), |l| l.0);
         i = j;
     }
@@ -131,47 +135,61 @@ pub fn segments(source: &str) -> Vec<Segment<'_>> {
 
 fn looks_like_file_ref(cell: &str) -> bool {
     let cell = cell.trim_matches('`');
-    !cell.contains(' ') && (cell.contains('/') || cell.rsplit_once('.').is_some_and(|(_, e)| !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric())))
+    !cell.contains(' ') && (cell.contains('/') || cell.rsplit_once('.').is_some_and(|(_, e)| e.chars().any(|c| c.is_ascii_alphabetic()) && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric())))
 }
 
 /// The table grid for `rows` in a `width` point column of `session`'s transcript.
 /// `scroll_key` names its sideways scroll; `foot` is how far above the transcript viewport's
 /// bottom the composer's top sits (the scroll bar holds there while the table runs on
 /// underneath).
-pub fn view(app: &App, rows: &[Vec<String>], width: f32, style: &MarkdownStyle, scroll_key: String, _foot: f32, session: &str) -> El {
+pub fn view(app: &App, table: &Table, width: f32, style: &MarkdownStyle, scroll_key: String, _foot: f32, session: &str) -> El {
     let p = app.pal;
     let s = app.ty.scale();
-    let advance = app.ty.size * 0.6;
-    // Content widths (monospace), clamped, then stretched to fill a small table's viewport.
-    let widths = column_widths(rows, width, s, advance);
-    let total: f32 = widths.iter().sum();
-    let border = rgb(p.fg);
-    let mut grid = col().border(1.0 * s, border);
+    let rows = &table.rows;
+    let font = |r: usize| app.ty.sans(13.0, if r == 0 { 600.0 } else { 400.0 }).lh(18.0 * s);
+    let mut widths = vec![48.0 * s; rows.iter().map(Vec::len).max().unwrap_or(1)];
+    let measured: Vec<Vec<f32>> = rows.iter().enumerate().map(|(r, cells)| {
+        cells.iter().enumerate().map(|(c, text)| {
+            let w = rune::text::measure(text, &[], font(r), None).0.ceil() + 1.0;
+            widths[c] = widths[c].max(w + 2.0 * CELL_PAD_X * s);
+            w
+        }).collect()
+    }).collect();
+    let natural: f32 = widths.iter().sum();
+    let extra = (width - natural).max(0.0) / widths.len() as f32;
+    let content = natural.max(width);
+    let radius = 10.0 * s;
+    let dark = crate::ui::theme::is_dark(p.bg);
+    let (base, ink) = if app.is_neo() {
+        (if dark { 0x1c1c1e } else { 0xfafafa }, super::timeline::incoming(p).ink)
+    } else { (p.surface, p.fg) };
+    let mut grid = col().key(format!("{scroll_key}:grid")).w(content).fill(rgb(base));
     for (r, cells) in rows.iter().enumerate() {
-        let mut line = row().w_full();
-        if r > 0 { line = line.border_sides([1.0 * s, 0.0, 0.0, 0.0], border); }
+        let tint = if r == 0 { 0.16 } else if r % 2 == 0 { 0.03 } else { 0.0 };
+        let mut line = row().w(content).fill(rgb(ink).alpha(tint));
         for (c, w) in widths.iter().enumerate() {
             let text = cells.get(c).cloned().unwrap_or_default();
-            let color = if r == 0 { p.muted } else if looks_like_file_ref(&text) { p.blue } else { p.fg };
-            // Column budgets above use Geist Mono's advance, not the chat prose face.
-            let cell_style = style.clone().text(rgb(color)).body_font(app.ty.body())
-                .heading_font(1, app.ty.heading(1)).heading_font(2, app.ty.heading(2)).heading_font(3, app.ty.heading(3));
-            let mut cell = col().w(*w).px(CELL_PAD_X * s).py(ROW_PAD_Y * s).min_h(LINE_H * s + 2.0 * ROW_PAD_Y * s)
-                .child(Markdown::new(text.clone()).highlights(super::prose::highlights(&text, p)).selectable(true)
+            let color = if r > 0 && looks_like_file_ref(&text) { p.blue } else { ink };
+            let cell_style = style.clone().text(rgb(color)).body_font(font(r));
+            let cell = col().w(*w + extra).px(CELL_PAD_X * s).py(ROW_PAD_Y * s).min_h(30.0 * s);
+            let cell = match table.align.get(c) {
+                Some(rune::Align::End) => cell.items_end(),
+                Some(rune::Align::Center) => cell.items_center(),
+                _ => cell.items_start(),
+            };
+            let body = Markdown::new(text.clone()).highlights(super::prose::highlights(&text, p)).selectable(true)
                     // A link in a cell opens like one in prose: the browser, or the file.
                     .on_link_tx(|a: &mut App, url: &str, _: &mut Tx| a.open_link(url))
-                    .render(&cell_style).selection_group(false));
-            if c > 0 { cell = cell.border_sides([0.0, 0.0, 0.0, 1.0 * s], border); }
-            line = line.child(cell);
+                    .render(&cell_style).selection_group(false);
+            line = line.child(cell.child(body.w(measured[r].get(c).copied().unwrap_or(1.0))));
         }
         grid = grid.child(line);
     }
-    if total <= width + 1.0 {
-        return col().w_full().py(BLOCK_PAD_Y * s).clip_rounded(0.0).child(grid);
+    if natural <= width {
+        return col().w_full().py(BLOCK_PAD_Y * s).child(col().w_full().clip_rounded(radius).child(grid));
     }
     // Wider than the message: the grid keeps its columns and scrolls sideways.
-    let content = total + END_REVEAL * s;
-    let max_scroll = (content - width).max(1.0);
+    let max_scroll = content - width;
     let track = (width - 2.0 * s).max(1.0);
     let (thumb_w, travel) = thumb(track, width, content, s);
     // The thumb follows the scroll as a live offset: no view re-runs for it.
@@ -182,7 +200,7 @@ pub fn view(app: &App, rows: &[Vec<String>], width: f32, style: &MarkdownStyle, 
     let (mirror, source) = (place.clone(), place);
     let (wheel_key, session, line_h) = (scroll_key.clone(), session.to_owned(), crate::editor::view::line_height(app));
     let wheeled = app.table_active.as_ref().is_some_and(|(key, _)| *key == scroll_key);
-    let viewport = el().key(scroll_key.clone()).w_full().scroll_x()
+    let viewport = el().key(scroll_key.clone()).w_full().scroll_x().clip_rounded(radius)
         .on_scroll_offset(move |at| {
             mirror.set((at.offset[0], at.max[0]));
             follow.set([travel * (at.offset[0] / at.max[0].max(1.0)).clamp(0.0, 1.0), 0.0]);
@@ -209,7 +227,7 @@ pub fn view(app: &App, rows: &[Vec<String>], width: f32, style: &MarkdownStyle, 
             tx.live_only();
             true
         })
-        .child(row().child(grid).child(el().w(END_REVEAL * s).h(1.0)));
+        .child(grid);
     let rail_y = (BAR_H - RAIL_H) * s / 2.0;
     let pill = |w: f32, color: rune::Color| el().w(w).h(RAIL_H * s).radius(RAIL_H * s / 2.0).fill(color);
     let grabbed = thumb_x.clone();
@@ -233,12 +251,11 @@ pub fn view(app: &App, rows: &[Vec<String>], width: f32, style: &MarkdownStyle, 
             }
             if travel > 0.0 { tx.scroll_to_x(scroll_key.clone(), ((drag.x - drag.data) / travel).clamp(0.0, 1.0) * max_scroll); }
         });
-    // Laid over the grid's last rows, held above the composer while the table runs under it,
-    // and shown while the pointer is over the table.
+    // Reserve a strip below the last row. Only float it over rows when the composer overlaps.
     // Shown while the pointer is over the table, and while the wheel turns over it: a scroll
     // holds hover on what was under the pointer when it began, so a table that slides under
     // the pointer mid-scroll would otherwise keep its bar hidden until the scroll stops.
-    let bar = el().w_full().h(BAR_H * s).mt(-BAR_H * s).live_offset(&bar_offset);
+    let bar = el().w_full().h(BAR_H * s).live_offset(&bar_offset);
     let bar = bar.opacity(if wheeled || hovered { 1.0 } else { 0.0 }).child(strip);
     let tab = app.active_tab().id;
     col().key(hover_key.clone()).w_full().py(BLOCK_PAD_Y * s).hover_group_shared(hover_key).child(viewport).child(bar)
@@ -300,7 +317,10 @@ mod tests {
         let parts = segments(src);
         assert_eq!(parts.len(), 3);
         assert_eq!(parts[0], Segment::Text("Intro\n\n"));
-        assert_eq!(parts[1], Segment::Table(vec![vec!["a".into(), "b".into()], vec!["`x`".into(), "y".into()], vec!["z".into(), "w".into()]]));
+        assert_eq!(parts[1], Segment::Table(Table {
+            rows: vec![vec!["a".into(), "b".into()], vec!["`x`".into(), "y".into()], vec!["z".into(), "w".into()]],
+            align: vec![rune::Align::Start, rune::Align::Center],
+        }));
         assert!(matches!(parts[2], Segment::Text(t) if t.starts_with("\nAfter") && t.contains("| not |")));
     }
 

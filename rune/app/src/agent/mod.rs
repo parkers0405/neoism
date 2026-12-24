@@ -603,8 +603,7 @@ impl App {
         self.agent_connected();
         if std::mem::take(&mut self.agent_resync_due) { self.agent_resync(true); }
         for message in std::mem::take(&mut self.composer.outbox) {
-            self.neo_dispatched(&message);
-            self.send_agent(message);
+            self.dispatch_prompt(message);
         }
     }
 
@@ -984,9 +983,24 @@ impl App {
         if self.recovering_chat() {
             self.composer.outbox.push(message);
         } else {
-            self.neo_dispatched(&message);
-            self.send_agent(message);
+            self.dispatch_prompt(message);
         }
+    }
+
+    fn dispatch_prompt(&mut self, message: AgentClientMessage) {
+        if let AgentClientMessage::SubmitPrompt { session_id, .. } = &message
+            && let Some(target) = self.workspace_neo_target(session_id).cloned() {
+            if self.daemon.as_ref().and_then(|d| d.http_target()).as_ref() != Some(&target) {
+                self.modal = Some(crate::ui::modal::Modal::notice("Neo message not sent", "Reconnect to the original paired system and retry."));
+                return;
+            }
+            self.neo_dispatched(&message);
+            // The socket thread checks the destination again before writing.
+            if let Some(daemon) = &self.daemon { daemon.paired_prompt(crate::daemon::Family::Agent, target, message); }
+            return;
+        }
+        self.neo_dispatched(&message);
+        self.send_agent(message);
     }
 
     /// The first prompt of a new conversation waits for `ThreadCreated`, then submits.

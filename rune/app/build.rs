@@ -38,6 +38,7 @@ fn build_mobile_qr() {
     println!("cargo:rerun-if-changed=native/MobileDictation.m");
     println!("cargo:rerun-if-changed=native/MobileHeader.m");
     println!("cargo:rerun-if-changed=native/MobileBrowser.m");
+    println!("cargo:rerun-if-changed=native/MobileCamera.m");
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let target = env::var("TARGET").unwrap();
     let (sdk, frameworks): (&str, &[&str]) = match os.as_str() {
@@ -80,7 +81,7 @@ fn build_mobile_qr() {
     let mut archive = Command::new("xcrun");
     archive.args(["--sdk", sdk, "ar", "crs"]).arg(out.join("libNeoismMobileQR.a")).arg(object);
     if os == "ios" {
-        for name in ["MobileDictation", "MobileHeader", "MobileBrowser"] {
+        for name in ["MobileDictation", "MobileHeader", "MobileBrowser", "MobileCamera"] {
             let object = out.join(format!("{name}.o"));
             let status = Command::new("xcrun").args(["--sdk", sdk, "clang", "-target", &clang_target, "-isysroot", sdk_path.trim(),
                 "-fobjc-arc", "-fblocks", "-O2", "-c", &format!("native/{name}.m"), "-o"])

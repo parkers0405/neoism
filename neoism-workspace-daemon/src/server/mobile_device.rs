@@ -560,7 +560,7 @@ async fn session(mut socket: WebSocket, endpoint: String, label: String, file_sc
     loop {
         let reply = tokio::select! {
             _ = avatar_tick.tick(), if (neo_appearance || neo_profile) && refresh.is_none() => {
-                refresh = Some(Box::pin(read_avatar(&avatar_path)));
+                refresh = Some(Box::pin(host_avatar(&avatar_path, previous.is_none())));
                 continue;
             }
             current = async { refresh.as_mut().unwrap().await }, if refresh.is_some() => {
@@ -646,8 +646,14 @@ async fn session(mut socket: WebSocket, endpoint: String, label: String, file_sc
 type AvatarResult = Result<NeoAvatar, &'static str>;
 
 async fn read_avatar(path: &FsPath) -> AvatarResult {
+    host_avatar(path, false).await
+}
+
+async fn host_avatar(path: &FsPath, initial: bool) -> AvatarResult {
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || read_neo_avatar(&path)).await.unwrap_or(Err("Cannot read Neo profile"))
+    tokio::task::spawn_blocking(move || if initial {
+        neoism_protocol::agent::initialize_neo_avatar(&path)
+    } else { read_neo_avatar(&path) }).await.unwrap_or(Err("Cannot read Neo profile"))
 }
 
 async fn update_avatar(path: PathBuf, alive: watch::Receiver<()>, message: NeoProfileUpdate) -> AvatarResult {
@@ -1265,6 +1271,8 @@ mod tests {
         let (addr, task) = serve(phone_router(state.clone())).await;
         let mut editor = open(addr, &token, json!({"neo_profile":true})).await;
         let initial = profile(&mut editor, 0).await;
+        let starter = fs::read(&path).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&starter).unwrap(), initial["avatar"]);
         assert_eq!(initial["avatar"]["name"], "Neo");
         Uuid::parse_str(initial["session"].as_str().unwrap()).unwrap();
 
@@ -1297,7 +1305,7 @@ mod tests {
         assert!(profile(&mut editor, 3).await["error"].is_string());
         editor.send(update(4, &initial, json!({"Look":{"color":99}}))).await.unwrap();
         assert!(profile(&mut editor, 4).await["error"].is_string());
-        assert!(!path.exists());
+        assert_eq!(fs::read(&path).unwrap(), starter);
 
         editor.send(update(5, &initial, json!({"Name":"Pip"}))).await.unwrap();
         let renamed = profile(&mut editor, 5).await;

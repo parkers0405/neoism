@@ -10,6 +10,7 @@ pub(super) fn start(app: &mut App) {
     super::super::close_history(app);
     app.ty.size = 17.0;
     app.neo_lights.look.color = 3;
+    app.neo_lights.look.shape_rgb = None;
     app.sessions.get_mut("wrap").unwrap().messages.last_mut().unwrap().text = "Can you check the frame timings?".into();
     STEP.set(Some(0));
 }

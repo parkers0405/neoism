@@ -4,6 +4,9 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) struct Profile {
+    pub(crate) local_edit: Option<Instant>,
+    // While pairing, keep only the chosen identity, not a fallback's colours or finish mask.
+    choice: Option<(crate::servers::Selection, Option<usize>, usize)>,
     preview: Option<super::Look>,
     session: Option<String>,
     pending: Option<(u64, Instant, Option<String>)>,
@@ -24,6 +27,28 @@ impl Profile {
 }
 
 impl App {
+    pub(crate) fn choose_neo_identity(&mut self, clay: Option<usize>, shape: usize) {
+        if self.paired_chat_device() && (!self.neo_profile.ready() || self.neo_profile.saving()
+            || !self.workspace_ready || self.connection != Connection::Connected) {
+            self.neo_profile.choice = self.server.link.current.clone().map(|host| (host, clay, shape));
+            return;
+        }
+        self.neo_profile.choice = None;
+        let mut look = self.neo_lights.look;
+        look.clay = clay;
+        if clay.is_none() { look.shape = shape; }
+        if look != self.neo_lights.look { self.edit_neo_profile(NeoProfileChange::Look(look)); }
+    }
+
+    fn flush_neo_choice(&mut self) -> bool {
+        if self.neo_profile.choice.is_none() || !self.neo_profile.ready() || self.neo_profile.saving()
+            || !self.workspace_ready || self.connection != Connection::Connected { return false; }
+        let Some((host, clay, shape)) = self.neo_profile.choice.take() else { return false };
+        if self.server.link.current.as_ref() != Some(&host) { return false; }
+        self.choose_neo_identity(clay, shape);
+        true
+    }
+
     pub(crate) fn receive_neo_profile(&mut self, session: String, avatar: NeoAvatar, request_id: u64, error: Option<String>) -> bool {
         if !self.paired_chat_device() || self.connection != Connection::Connected || session.is_empty() { return false; }
         let profile = &mut self.neo_profile;
@@ -43,10 +68,12 @@ impl App {
         }
         if let Some(error) = error { profile.failure = Some(error); }
         self.neo_lights.set_paired(Some(avatar));
+        self.flush_neo_choice();
         true
     }
 
     pub(crate) fn poll_neo_profile(&mut self, tx: &mut rune::Tx) -> bool {
+        let changed = self.flush_neo_choice();
         if let Some((_, deadline, _)) = self.neo_profile.pending {
             if let Some(wait) = deadline.checked_duration_since(Instant::now()) { tx.wake_after(wait); }
             else {
@@ -59,7 +86,7 @@ impl App {
             self.modal = Some(Modal::notice("Neo profile update", &error));
             return true;
         }
-        false
+        changed
     }
 
     pub(crate) fn edit_neo_profile(&mut self, change: NeoProfileChange) {
@@ -75,6 +102,7 @@ impl App {
             if cfg!(target_os = "ios") || self.neo_lights.follows_host() { return Err("Reconnect to the paired host first."); }
             let rename = matches!(change, NeoProfileChange::Name(_));
             let avatar = update_neo_avatar(&crate::config::dir().join("neo-avatar.json"), &expected, change)?;
+            self.neo_profile.local_edit = Some(Instant::now());
             self.neo_lights.set_local(avatar);
             if rename { self.neo_lights.rename = None; }
             return Ok(());

@@ -49,6 +49,7 @@ fn cell(app: &App, name: &str, selected: bool, preview: Option<El>) -> El {
 }
 
 fn options(app: &App, group: &str, names: &[&str], selected: usize, set: impl Fn(&mut Look, usize) + Copy + 'static) -> El {
+    let identity = matches!(group, "Shapes" | "Curios" | "People" | "Objects");
     let columns = if names.len() == 3 { 3 } else { 4 };
     let current = app.neo_profile.preview().unwrap_or(app.neo_lights.look);
     let mut grid = col().w_full().gap(1.0).py(1.0).fill(rgb(app.pal.border));
@@ -61,8 +62,13 @@ fn options(app: &App, group: &str, names: &[&str], selected: usize, set: impl Fn
             let sheet_target = if matches!(group, "Shapes" | "Curios") { target(look) } else { None };
             line = line.child(cell(app, name, selected == i, (group != "Speed").then(|| portrait(app, 42.0, look, false)))
                 .on_press(move |a: &mut App| {
-                    if a.neo_profile.saving() { return; }
-                    update(a, |v| set(v, i));
+                    if identity {
+                        a.neo_lights.colour_edit = None;
+                        a.choose_neo_identity(look.clay, look.shape);
+                    } else {
+                        if a.neo_profile.saving() { return; }
+                        update(a, |v| set(v, i));
+                    }
                     a.neo_lights.rename = None;
                     a.neo_lights.customizing = sheet_target;
                 }));
@@ -145,7 +151,7 @@ fn sheet(app: &App, look: Look, title: &'static str, short: bool) -> El {
 fn shape_finishes(app: &App, look: Look, size: f32) -> El {
     let p = app.pal;
     let mut styles = row().w_full().px(15.0).gap(10.0).h(size+42.0);
-    for (name,clay) in [("Smooth",false),("Textured",true)] {
+    for (name,clay) in [("Textured",true),("Smooth",false)] {
         let active = look.clay_style() == clay;
         let mut preview = look;
         preview.set_clay_style(clay);
@@ -194,12 +200,7 @@ pub(super) fn panel(app: &App, width: f32) -> El {
     }));
     // Display order is independent of the stable IDs and dense atlas slots.
     for group in ["Curios","People","Objects"] {
-        let choices = move || Look::CLAY_IDS.into_iter().zip(CLAY).filter(move |&(id,_)| match id {
-            1..=18 => group == "Objects",
-            20..=38 => group == "People",
-            0 | 39..=50 => group == "Curios",
-            _ => false,
-        });
+        let choices = move || Look::CLAY_IDS.into_iter().zip(CLAY).filter(move |&(id,_)| Look::clay_group(id) == Some(group));
         let names = choices().map(|(_,name)| name).collect::<Vec<_>>();
         let selected = choices().position(|(id,_)| Some(id)==look.clay).unwrap_or(usize::MAX);
         body = body.child(options(app,group,&names,selected,move |v,i| v.clay=Some(choices().nth(i).unwrap().0)));

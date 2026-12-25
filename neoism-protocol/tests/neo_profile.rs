@@ -3,26 +3,44 @@ use serde_json::{json, Value};
 use std::fs;
 
 #[test]
-fn only_missing_profiles_start_on_dough() {
+fn unconfigured_profiles_start_on_a_white_textured_circle() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("neo-avatar.json");
     let fresh = read_neo_avatar(&path).unwrap();
     assert_eq!(fresh, NeoAvatar::default());
-    assert_eq!(fresh.look.clay, Some(0));
+    assert_eq!((fresh.look.clay, fresh.look.shape), (None, 0));
+    assert_eq!(fresh.look.shape_rgb, Some([255; 3]));
+    assert_eq!(fresh.look.clay_shapes, 0xff);
     assert_eq!((fresh.look.dough_color, fresh.look.dough_plain), (0, false));
     assert!(!path.exists());
     let renamed = update_neo_avatar(&path, &fresh, Name("Sky".into())).unwrap();
     assert_eq!(read_neo_avatar(&path).unwrap().look, fresh.look);
-    let classic = NeoLook::default();
-    assert_eq!(classic.clay, None);
-    update_neo_avatar(&path, &renamed, Look(classic)).unwrap();
-    assert_eq!(read_neo_avatar(&path).unwrap().look, classic);
+    let cream = NeoLook { shape_rgb: None, ..fresh.look };
+    update_neo_avatar(&path, &renamed, Look(cream)).unwrap();
+    assert_eq!(read_neo_avatar(&path).unwrap().look, cream);
     for legacy in [json!({}), json!({"name":"Pip"}), json!({"clay":null}), json!({"clay":42})] {
         fs::write(&path, legacy.to_string()).unwrap();
         let avatar = read_neo_avatar(&path).unwrap();
-        assert_eq!(avatar.look, NeoLook { clay: legacy["clay"].as_u64().map(|id| id as usize), ..classic });
+        assert_eq!(avatar.look, NeoLook { clay: legacy["clay"].as_u64().map(|id| id as usize), ..fresh.look });
         assert_eq!(serde_json::from_value::<NeoAvatar>(legacy).unwrap(), avatar);
     }
+}
+
+#[test]
+fn legacy_palette_and_explicit_finish_masks_survive_paired_round_trips() {
+    for (color, mask) in [(0, 0), (5, 0xaa)] {
+        let avatar: NeoAvatar = serde_json::from_value(json!({
+            "name":"Pip", "shape":2, "color":color, "clay_shapes":mask
+        })).unwrap();
+        assert_eq!(avatar.look.color, color);
+        assert_eq!(avatar.look.shape_rgb, None);
+        assert_eq!(avatar.look.clay_shapes, mask);
+        let reply = AgentServerMessage::NeoAppearance(avatar);
+        assert_eq!(serde_json::from_value::<AgentServerMessage>(json!(reply)).unwrap(), reply);
+    }
+    let custom: NeoLook = serde_json::from_value(json!({"shape_rgb":[1,2,3]})).unwrap();
+    assert_eq!(custom.shape_rgb, Some([1,2,3]));
+    assert!(custom.clay_style());
 }
 
 #[test]
@@ -65,8 +83,9 @@ fn each_shape_keeps_its_style_across_reload_and_paired_edits() {
     for shape in 0..8 {
         fs::write(&path,json!({"shape":shape,"color":5,"face":7}).to_string()).unwrap();
         let mut avatar = read_neo_avatar(&path).unwrap();
-        assert!(!avatar.look.clay_style());
-        for clay in [true,false] {
+        assert!(avatar.look.clay_style());
+        assert_eq!(avatar.look.shape_rgb, None);
+        for clay in [false,true] {
             let mut look = avatar.look;
             look.set_clay_style(clay);
             let edit: NeoProfileUpdate = serde_json::from_value(json!({"session":"phone","expected":avatar,"change":Look(look)})).unwrap();
@@ -76,7 +95,7 @@ fn each_shape_keeps_its_style_across_reload_and_paired_edits() {
             assert_eq!((avatar.look.shape,avatar.look.color,avatar.look.face),(shape,5,7));
             let mut other = avatar.look;
             other.shape = (shape+1)%8;
-            assert!(!other.clay_style());
+            assert!(other.clay_style());
         }
     }
 }

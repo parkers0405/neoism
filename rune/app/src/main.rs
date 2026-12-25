@@ -95,6 +95,11 @@ pub const FONTS: &[&[u8]] = &[
 ];
 
 fn setup(app: &mut App, waker: rune::Waker) {
+    // iOS follows the paired host; headless fixtures must never create a profile.
+    if !cfg!(target_os = "ios") && std::env::var_os("NEOISM_RUNE_OFFLINE").is_none()
+        && let Ok(avatar) = neoism_protocol::agent::initialize_neo_avatar(&config::dir().join("neo-avatar.json")) {
+        app.neo_lights.set_local(avatar);
+    }
     app.waker = Some(waker.clone());
     let images = ImageCache::new(waker.clone());
     app.wordmark.load(&images, wordmark::tint_for(app.pal));
@@ -176,6 +181,7 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     app.git_review_tick(tx);
     app.git_issues_tick(tx);
     let changed = changed | glass_selection::poll(app, tx);
+    let changed = changed | app.poll_system_theme(tx);
     let changed = changed | goal_celebration::poll(app, tx);
     let changed = changed | connection_celebration::poll(app, tx);
     #[cfg(target_os = "ios")]

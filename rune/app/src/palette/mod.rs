@@ -12,7 +12,12 @@ pub use view::view;
 use crate::app::App;
 use crate::daemon::Family;
 use crate::tabs::TabKind;
-use crate::ui::theme::{PALETTES, palette};
+use crate::ui::theme::PALETTES;
+use crate::settings::system_theme::SYSTEM;
+
+pub(crate) fn theme_names() -> impl Iterator<Item = &'static str> {
+    std::iter::once(SYSTEM).chain(PALETTES.iter().map(|p| p.name))
+}
 use commands::{Action, COMMANDS, command_score, fuzzy_score};
 use rune::{TextEdit, Tx};
 use serde_json::json;
@@ -210,10 +215,10 @@ impl Picker {
             Mode::SystemSettings => return self.settings.and_then(|i| self.systems.get(i)).map(systems::settings).unwrap_or_default()
                 .into_iter().map(|setting| Row { icon: None, title: setting.title().into(), shortcut: setting.description(),
                     target: Target::Setting(setting), look: Look { description: true, ..Look::default() } }).collect(),
-            Mode::Themes => PALETTES.iter().filter_map(|p| {
-                let title = theme_display_name(p.name);
+            Mode::Themes => theme_names().filter_map(|name| {
+                let title = theme_display_name(name);
                 let score = fuzzy_score(query, &title)?;
-                Some((score, Row { icon: None, title, shortcut: "", target: Target::Theme(p.name), look: Look::default() }))
+                Some((score, Row { icon: None, title, shortcut: "", target: Target::Theme(name), look: Look::default() }))
             }).collect(),
         };
         if !query.is_empty() { scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score)); }
@@ -236,7 +241,7 @@ impl App {
             picker.editor_lines = self.buffers.get(path).filter(|b| b.loaded).map(|b| b.doc.lines.len());
         }
         if mode == Mode::Themes {
-            picker.selected = PALETTES.iter().position(|p| std::ptr::eq(p, self.pal)).unwrap_or(0);
+            picker.selected = theme_names().position(|name| name == self.theme_selection()).unwrap_or(0);
             picker.reveal();
         }
         self.picker = Some(picker);
@@ -526,13 +531,10 @@ impl App {
             self.write_setting("appearance.theme", json!(name));
             return;
         }
-        self.pal = palette(name);
-        if let Some(images) = &self.images { self.wordmark.load(images, crate::wordmark::tint_for(self.pal)); }
+        self.select_theme(name);
         let path = crate::shells::chat_first::theme_path();
-        if let Some(dir) = path.parent() {
-            if let Err(error) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, self.pal.name)) {
-                self.modal = Some(crate::ui::modal::Modal::notice("Could not save theme", &error.to_string()));
-            }
+        if let Err(error) = self.save_mobile_theme(&path) {
+            self.modal = Some(crate::ui::modal::Modal::notice("Could not save theme", &error.to_string()));
         }
     }
 }
@@ -622,8 +624,8 @@ mod tests {
     #[test]
     fn themes_keep_curated_order_then_filter() {
         let mut picker = Picker::new(Mode::Themes);
-        let names: Vec<String> = picker.rows().iter().take(5).map(|r| r.title.clone()).collect();
-        assert_eq!(names, ["Neoism Dark", "Neoism Light", "One Dark", "Tokyo Night", "Catppuccin Mocha"]);
+        let names: Vec<String> = picker.rows().iter().take(6).map(|r| r.title.clone()).collect();
+        assert_eq!(names, ["System", "Neoism Dark", "Neoism Light", "One Dark", "Tokyo Night", "Catppuccin Mocha"]);
         picker.query.replace_text("tokyo");
         assert_eq!(picker.rows()[0].title, "Tokyo Night");
     }

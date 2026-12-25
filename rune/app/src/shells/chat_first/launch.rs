@@ -62,9 +62,20 @@ pub fn run() {
             }),
             ("chat-padding", |app| { fixture(app); app.chat_chrome.chat_width_percent = Some(85); }),
             ("themes", |app| { fixture(app); open_history(app); open_settings(app); app.settings.as_mut().unwrap().category = crate::settings::Category::Themes; }),
+            ("theme-picker", |app| { fixture(app); open_history(app); app.open_picker(crate::palette::Mode::Themes); }),
             ("backgrounds", |app| { fixture(app); open_history(app); open_settings(app); app.settings.as_mut().unwrap().category = crate::settings::Category::Backgrounds; }),
             ("composer-menu", |app| { fixture(app); app.mobile_composer_menu = true; }),
             ("chat", fixture),
+            ("neo-table", |app| {
+                fixture(app);
+                app.chat_chrome = Default::default();
+                app.reload_wallpaper_from(Some(serde_json::json!({})));
+                app.load_fixture("preview-table", "Neo", r#"[{"id":"transfers","kind":"Assistant","role":"Assistant","text":"Here are the four transfers.\n\n| From | To | Amount | Date | Reference | Status |\n|---|---|---:|---|---|---|\n| Checking | Savings | $1,250.00 | Jun 12 | Monthly reserve | Complete |\n| Savings | Travel | $340.50 | Jun 14 | Summer trip | Complete |\n| Checking | Rent | $975.00 | Jun 15 | June payment | Pending |\n| Travel | Checking | $48.75 | Jun 18 | Fare refund | Complete |"}]"#);
+                app.sessions.get_mut("preview-table").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+                app.restore_composer_selection();
+                app.chat_chrome.chat_width_percent = Some(96);
+                app.ty.size = 16.0;
+            }),
             ("wide-code", |app| {
                 fixture(app);
                 app.chat_chrome.chat_width_percent = None;
@@ -288,6 +299,9 @@ pub fn run() {
                     if let Ok(id) = std::env::var("NEOISM_PREVIEW_CLAY") { avatar.look.clay = id.parse().ok(); }
                     app.neo_lights.set_paired(Some(avatar));
                     app.neo_lights.open = true;
+                    if std::env::var_os("NEOISM_PREVIEW_FINISH").is_some() {
+                        app.neo_lights.customizing = Some(crate::ui::neo::SHAPES[app.neo_lights.look.shape]);
+                    }
                 }
                 app.restore_composer_selection();
                 app.threads.retain(|t| t.session_id != "preview-neo");
@@ -357,6 +371,7 @@ pub fn run() {
                 app.sessions.get_mut("assistant-gallery").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
                 app.neo_lights.look.shape = 6;
                 app.neo_lights.look.color = 6;
+                app.neo_lights.look.shape_rgb = None;
             }),
             ("agent-messages", |app| {
                 fixture(app);
@@ -510,9 +525,7 @@ fn init() -> App {
     }
     if !app.uses_shared_desktop_settings() {
         app.load_mobile_background();
-        if let Ok(theme) = std::fs::read_to_string(theme_path()) {
-            if let Some(theme) = crate::ui::theme::PALETTES.iter().find(|p| p.name == theme.trim()) { app.pal = theme; }
-        }
+        app.load_mobile_theme(&theme_path());
         app.ty.size = std::fs::read_to_string(zoom_path()).ok()
             .and_then(|text| text.trim().parse::<f32>().ok())
             .filter(|size| (8.0..=40.0).contains(size))

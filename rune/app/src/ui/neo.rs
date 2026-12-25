@@ -8,7 +8,7 @@ mod reactions;
 use crate::app::App;
 use rune::{El, Live, el};
 
-pub(crate) const SHAPES: [&str; 8] = ["Circle", "Pebble", "Squircle", "Capsule", "Triangle", "Hexagon", "Cloud", "Droplet"];
+pub(crate) const SHAPES: [&str; Look::SHAPE_COUNT] = ["Circle", "Pebble", "Squircle", "Capsule", "Triangle", "Hexagon", "Cloud", "Droplet"];
 pub(crate) const FACES: [&str; 16] = ["Neutral", "Attentive", "Surprised", "Excited", "Happy", "Laughing", "Angry", "Sad", "Scared", "Suspicious", "Confused", "Curious", "Proud", "Shy", "Unimpressed", "Sleepy"];
 pub(crate) const COLORS: [(&str, u32); 8] = [("Cream",0xf4f1eb),("Butter",0xffdd79),("Peach",0xffa576),("Rose",0xffa6c4),("Lilac",0xbca4ff),("Sky",0x86c6ff),("Mint",0x7ee3c1),("Lime",0xbbe879)];
 pub(crate) const SPEEDS: [&str; 3] = ["Slow", "Normal", "Fast"];
@@ -150,8 +150,7 @@ pub(crate) struct Lights {
 impl Default for Lights {
     fn default() -> Self {
         let path = crate::config::dir().join("neo-avatar.json");
-        let NeoAvatar { name, look } = checked(neoism_protocol::agent::read_neo_avatar(&path)
-            .unwrap_or_else(|_| NeoAvatar { look: Look::default(), ..NeoAvatar::default() }));
+        let NeoAvatar { name, look } = checked(neoism_protocol::agent::read_neo_avatar(&path).unwrap_or_default());
         Self { look, name, local: None, rename: None, colour_edit: None, customizing: None, open: false, sent: None, queued: None,
             player: reactions::Player::default(),
             last: None, elapsed: 0.0, working: false, did_work: false, attention: false, tracking: [0.0; 2], focus: 0.0,

@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn theme_defaults_and_persisted_ids() {
         assert_eq!(theme_id(&Value::Null), "neoism_dark");
-        for name in ["pastel_dark", "neoism_dark", "neoism_light", "pastelDark", "one_light"] {
+        for name in ["system", "pastel_dark", "neoism_dark", "neoism_light", "pastelDark", "one_light"] {
             let expected = if name == "pastel_dark" { "neoism_dark" } else { name };
             assert_eq!(theme_id(&serde_json::json!({"appearance": {"theme": name}})), expected);
             assert_eq!(theme_id(&serde_json::json!({"theme": name})), expected);

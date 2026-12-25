@@ -434,9 +434,18 @@ pub(crate) fn mobile_menu(app: &App) -> El {
             .child(text("\u{f02e9}").font(app.ty.icon_sized(17.0)).color(rgb(p.dim)))
             .child(text("Photo").font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)))
             .on_press_tx(|a: &mut App, tx| { a.mobile_composer_menu = false; crate::mobile_photo::choose(a, tx); }));
+    let offset = 62.0;
+    #[cfg(target_os = "ios")]
+    let (panel, offset) = if crate::mobile_photo::camera_phone() {
+        let camera = row().key("mobile-composer-camera").label("Take Photo").w_full().h(44.0).px(12.0).gap(9.0).center_y().radius(9.0).hover(rgb(p.hover))
+            .child(text("\u{f0100}").font(app.ty.icon_sized(17.0)).color(rgb(p.dim)))
+            .child(text("Take Photo").font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)))
+            .on_press(crate::mobile_photo::take_photo);
+        (panel.child(camera), offset + 44.0)
+    } else { (panel, offset) };
     el().key("mobile-composer-menu-scrim").transition(rune::Transition::none()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .on_press(|a: &mut App| a.mobile_composer_menu = false)
-        .child(panel.absolute(x, (y - 62.0).max(0.0)))
+        .child(panel.absolute(x, (y - offset).max(0.0)))
 }
 
 /// Faint stars inside the composer card: spread over the card's own size (and clipped to its

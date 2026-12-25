@@ -266,7 +266,7 @@ pub(super) fn activity(app: &App, tasks: &[Handoff], placement: crate::shells::c
         let mut status = row().label(format!("{}: {}", task.title, task.status))
             .center_y().gap(5.0*s).h(34.0*s).max_w((width - if stack { 26.0*s } else { 146.0*s }).max(1.0));
         if live {
-            status = status.child(super::sidebar::loader(app, accent).key("neo-task-loader"));
+            status = status.child(super::sidebar::loader(app, app.pal.fg).key("neo-task-loader"));
         }
         let font = app.ty.sans(if below { 12.0 } else { 13.0 }, 600.0);
         let target = task.target.clone();

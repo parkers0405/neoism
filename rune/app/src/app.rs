@@ -336,6 +336,7 @@ pub struct App {
     pub images: Option<ImageCache>,
     pub connection: Connection,
     pub pal: &'static Palette,
+    pub system_theme: crate::settings::system_theme::SystemTheme,
     pub ty: Type,
     pub(crate) desktop_zoom: Option<f32>,
     pub workspace_name: String,
@@ -441,6 +442,7 @@ impl App {
             images: None,
             connection: Connection::Connecting,
             pal: palette(&config.theme),
+            system_theme: crate::settings::system_theme::SystemTheme::new(&config.theme),
             ty: Type { size: desktop_zoom.unwrap_or(config.font_size), weight: config.font_weight, code_family: crate::ui::fonts::code_family(&config.font_families.1) },
             desktop_zoom,
             font_families: config.font_families,
@@ -654,7 +656,9 @@ impl App {
             // here, but the agent behind the daemon may have moved on meanwhile.
             Inbound::Woke => self.agent_resync(false),
             Inbound::PairedRecovered => self.server.link.verifying_reconnect = false,
-            Inbound::LocalNeo(avatar) => self.neo_lights.set_local(avatar),
+            Inbound::LocalNeo(started, avatar) => {
+                if self.neo_profile.local_edit.is_none_or(|edit| started > edit) { self.neo_lights.set_local(avatar); }
+            }
             Inbound::Disconnected(reason) => { self.neo_profile.disconnect(); self.paired_neo_disconnected(); self.reset_paired_tree(); self.goal_celebration.cancel(); self.connection.disconnected(reason, std::time::Instant::now()); self.tunnel_lost(); self.git_disconnected(); self.database_disconnected(); self.directory_disconnected(); self.editor_save_error(None, "Connection lost; buffer kept open. Verify the file before retrying."); },
             Inbound::Agent(message) => { self.apply_agent(*message); }
             Inbound::Crdt { request_id, message } => { self.apply_crdt(request_id, *message); }

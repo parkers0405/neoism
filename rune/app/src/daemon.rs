@@ -52,7 +52,7 @@ impl Family {
 
 #[derive(Debug)]
 pub enum Inbound {
-    LocalNeo(neoism_protocol::agent::NeoAvatar),
+    LocalNeo(Instant, neoism_protocol::agent::NeoAvatar),
     Connecting,
     /// The handshake completed. `again`: this thread had a connection before, so everything
     /// the old socket was following (streams, requests in flight) has to be asked for again.
@@ -916,10 +916,11 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
             }
             if target.is_none() && !cfg!(target_os = "ios") && Instant::now() >= next_avatar {
                 next_avatar = Instant::now() + Duration::from_secs(2);
+                let started = Instant::now();
                 if let Ok(avatar) = neoism_protocol::agent::read_neo_avatar(&crate::config::dir().join("neo-avatar.json"))
                     && last_avatar.as_ref() != Some(&avatar) {
                     last_avatar = Some(avatar.clone());
-                    push(&inbox, &wake, Inbound::LocalNeo(avatar));
+                    push(&inbox, &wake, Inbound::LocalNeo(started, avatar));
                 }
             }
             // A suspended worker may resume with a pong behind buffered events.

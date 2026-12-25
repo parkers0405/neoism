@@ -572,28 +572,24 @@ pub struct NeoAvatar {
     pub look: NeoLook,
 }
 
-// Only an unconfigured profile starts on Dough. Flattened legacy profiles
-// deserialize through NeoLook's Classic defaults, even when clay is absent.
 impl Default for NeoAvatar {
     fn default() -> Self {
-        Self { name: "Neo".into(), look: NeoLook { clay: Some(0), ..NeoLook::default() } }
+        Self { name: "Neo".into(), look: NeoLook::default() }
     }
 }
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize)]
 pub struct NeoLook {
     pub shape: usize, pub face: usize, pub color: usize, pub speed: usize,
     pub follow: bool, pub blink: bool,
     /// None selects the original shapes; named characters retain the shape settings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clay: Option<usize>,
-    #[serde(deserialize_with = "NeoLook::deserialize_dough_color")]
     pub dough_color: usize,
     pub dough_rgb: Option<[u8;3]>,
     /// Kept for older clients and profile comparisons. Dough is always sculpted.
     pub dough_plain: bool,
-    /// One bit per original shape. Legacy profiles use Classic for every shape.
+    /// One bit per shape. Missing means all textured; explicit zero means all smooth.
     pub clay_shapes: u8,
     /// Optional override of the shared original-shape palette selection.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -624,7 +620,9 @@ impl NeoLook {
         Ok(color)
     }
 
-    /// Number of selectable options, not an exclusive ID bound.
+    pub const SHAPE_COUNT: usize = 8;
+
+    /// Atlas size, including hidden entries, not an exclusive ID bound.
     pub const CLAY_COUNT: usize = 48;
     // Atlas order is dense, but retired IDs 19 and 28..=30 must not be reused.
     pub const CLAY_IDS: [usize; Self::CLAY_COUNT] = [
@@ -636,12 +634,22 @@ impl NeoLook {
     pub fn valid_clay(id: usize) -> bool {
         Self::CLAY_IDS.contains(&id)
     }
+
+    /// Hidden characters remain valid in saved profiles but not in the picker or starter pool.
+    pub fn clay_group(id: usize) -> Option<&'static str> {
+        match id {
+            0 | 39..=50 => Some("Curios"),
+            1..=18 => Some("Objects"),
+            20..=27 | 31..=38 => Some("People"),
+            _ => None,
+        }
+    }
 }
 
 impl Default for NeoLook {
     fn default() -> Self {
         Self { shape: 0, face: 0, color: 0, speed: 1, follow: true, blink: true, clay: None,
-            dough_color: 0, dough_rgb: None, dough_plain: false, clay_shapes: 0, shape_rgb: None }
+            dough_color: 0, dough_rgb: None, dough_plain: false, clay_shapes: u8::MAX, shape_rgb: Some([255; 3]) }
     }
 }
 

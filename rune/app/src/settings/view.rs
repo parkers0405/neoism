@@ -535,7 +535,9 @@ fn content_with_inset(app: &App, settings: &Settings, s: f32, horizontal_inset: 
             (true, Category::Backgrounds) => "Choose a picture for your chats on this device.",
             _ => summary(settings.category),
         };
-        page = page.child(page_title(app, settings.category.label(), note, s));
+        if !(app.chat_first && settings.category == Category::Themes && app.window[0] < 640.0) {
+            page = page.child(page_title(app, settings.category.label(), note, s));
+        }
     }
     if settings.loading {
         page = page.child(text("Loading settings\u{2026}").font(app.ty.chat_sized(12.5)).color(rgb(p.dim)));
@@ -593,28 +595,30 @@ fn content_with_inset(app: &App, settings: &Settings, s: f32, horizontal_inset: 
 /// the matching themes as cards of their own colours. A click applies and saves one.
 fn themes(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) -> El {
     let p = app.pal;
-    let shown = settings.theme_hover.map(crate::ui::theme::palette).unwrap_or(p);
+    let selected = app.theme_selection();
+    let shown = settings.theme_hover.map(|name| app.theme_preview(name)).unwrap_or(p);
     let gap = 12.0 * s;
     let (columns, card_w) = if app.chat_first {
         let width = ((app.window[0] - horizontal_inset).min(MOBILE_SETTINGS_MAX_W) - 36.0).max(1.0);
         let columns = ((width + gap) / (132.0 * s)).floor().clamp(1.0, 5.0);
         (columns as usize, ((width - gap * (columns - 1.0)) / columns).floor())
     } else { gallery(app, s, gap) };
-    let tile = |t: &'static crate::ui::theme::Palette| {
-        let current = t.name == p.name;
+    let tile = |name: &'static str| {
+        let t = app.theme_preview(name);
+        let current = name == selected;
         // Three lines of "code" in the theme's syntax colours.
         let bar = |w: f32, color: u32| el().w(w * s).h(5.0 * s).radius(2.5 * s).fill(rgb(color));
         let sample = col().w_full().h(74.0 * s).px(14.0 * s).justify_center().gap(7.0 * s).fill(rgb(t.bg))
             .child(row().gap(6.0 * s).child(bar(22.0, t.syn_keyword)).child(bar(38.0, t.syn_type)).child(bar(14.0, t.fg)))
             .child(row().gap(6.0 * s).pl(12.0 * s).child(bar(30.0, t.syn_property)).child(bar(44.0, t.syn_string)))
             .child(row().gap(6.0 * s).child(bar(18.0, t.syn_func)).child(bar(26.0, t.syn_number)).child(bar(34.0, t.syn_comment)));
-        let name = t.name;
-        col().key(format!("theme-card:{}", t.name)).w(card_w).radius(12.0 * s).clip_rounded(12.0 * s)
-            .fill(rgb(p.fg).alpha(0.025))
+        col().key(format!("theme-card:{name}")).w(card_w).radius(12.0 * s).clip_rounded(12.0 * s)
+            .on_layout(move |a: &mut App, r: [f32; 4]| { a.rects.insert(format!("theme-card:{name}"), r); })
+            .fill(rgb(p.fg).alpha(if settings.theme_hover == Some(name) { 0.09 } else { 0.025 }))
             .hover(rgb(p.fg).alpha(0.06)).cursor(rune::Cursor::Pointer)
             .child(sample)
             .child(row().w_full().h(38.0 * s).px(14.0 * s).gap(8.0 * s).center_y()
-                .child(text(crate::palette::theme_display_name(t.name)).font(app.ty.sans(13.0, 500.0)).color(rgb(p.fg)).truncate().shrink().grow(1.0))
+                .child(text(crate::palette::theme_display_name(name)).font(app.ty.sans(13.0, 500.0)).color(rgb(p.fg)).truncate().shrink().grow(1.0))
                 .child_if(current, || icon(glyph::CHECK, 12.0 * s, p.blue)))
             // The ring sits over the sample so the current theme is outlined all the way round.
             .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(12.0 * s)
@@ -622,11 +626,9 @@ fn themes(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) -> El {
             .on_hover_change(move |a: &mut App, inside: bool, _: &mut Tx| if let Some(settings) = &mut a.settings {
                 if inside { settings.theme_hover = Some(name); } else if settings.theme_hover == Some(name) { settings.theme_hover = None; }
             })
-            .on_press(move |a: &mut App| a.write_setting("appearance.theme", serde_json::json!(name)))
+            .on_press(move |a: &mut App| a.apply_theme(name))
     };
-    let query = settings.theme_search.text.trim().to_lowercase();
-    let matches: Vec<_> = crate::ui::theme::PALETTES.iter().filter(|t| !app.chat_first || query.is_empty()
-        || t.name.contains(&query) || crate::palette::theme_display_name(t.name).to_lowercase().contains(&query)).collect();
+    let matches = settings.theme_matches();
     let mut grid = col().w_full().gap(gap);
     for line in matches.chunks(columns) {
         let mut cards = row().w_full().gap(gap);
@@ -642,6 +644,7 @@ fn themes(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) -> El {
                 .key("mobile-theme-search").label("Search themes").placeholder("Search themes...", rgb(p.muted))
                 .color(rgb(p.fg)).grow(1.0).shrink()
                 .on_edit(|a: &mut App| &mut a.settings.as_mut().expect("settings open").theme_search)
+                .on_input_key(|a: &mut App, event: &KeyEvent, _: &mut Tx| a.theme_key(event))
                 .on_input_change(|a: &mut App, _: &mut Tx| {
                     if let Some(settings) = &mut a.settings { settings.theme_hover = None; }
                 })))

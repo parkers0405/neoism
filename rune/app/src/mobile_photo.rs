@@ -151,12 +151,44 @@ fn notice(app: &mut App, error: &str) {
 }
 
 #[cfg(target_os = "ios")]
-pub(crate) use ios::{Pending, poll};
+pub(crate) use ios::{Pending, camera_phone, poll, take_photo};
+
+#[cfg(any(target_os = "ios", test))]
+struct Photo {
+    name: String,
+    bytes: Vec<u8>,
+}
+
+#[cfg(any(target_os = "ios", test))]
+type Answer = Result<Option<Photo>, &'static str>;
+
+#[cfg(any(target_os = "ios", test))]
+fn camera_result(status: i32, load: impl FnOnce() -> Answer) -> Answer {
+    match status {
+        0 => load(),
+        1 => Ok(None),
+        2 => Err("Allow camera access for Neoism in Settings to take a photo."),
+        3 => Err("Camera access is restricted on this device."),
+        4 => Err("The camera is unavailable. Try again or choose an existing photo."),
+        _ => Err("Could not convert the captured photo to JPEG."),
+    }
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn finish_attachment(app: &mut App, target: Target, answer: Answer) -> bool {
+    match answer {
+        Ok(None) => false,
+        Ok(Some(photo)) => target.apply(app, |app| {
+            app.attach_bytes(&photo.name, crate::agent::attach::mime_for(&photo.name), photo.bytes);
+        }),
+        Err(error) => target.apply(app, |app| notice(app, error)),
+    }
+}
 
 #[cfg(target_os = "ios")]
 mod ios {
-    use super::{App, Target, notice};
-    use crate::agent::attach::{MAX_BYTES, mime_for};
+    use super::{Answer, App, Photo, Target, notice};
+    use crate::agent::attach::MAX_BYTES;
     use block2::RcBlock;
     use objc2::rc::{Allocated, Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, NSObject};
@@ -169,12 +201,35 @@ mod ios {
     use std::cell::RefCell;
     use std::sync::mpsc;
 
-    struct Photo {
-        name: String,
-        bytes: Vec<u8>,
+    unsafe extern "C" {
+        fn neo_camera_phone() -> bool;
+        fn neo_camera_present(root: &UIViewController, reply: &block2::Block<dyn Fn(i32, *mut NSData)>);
     }
 
-    type Answer = Result<Option<Photo>, &'static str>;
+    pub(crate) fn camera_phone() -> bool {
+        unsafe { neo_camera_phone() }
+    }
+
+    pub(crate) fn take_photo(app: &mut App) {
+        app.mobile_composer_menu = false;
+        if app.mobile_photo.is_some() { return; }
+        let Some(target) = Target::capture(app) else { return };
+        let Some(root) = MainThreadMarker::new().and_then(presenter) else {
+            return notice(app, "There is no active window for the camera.");
+        };
+        let (sender, receiver) = mpsc::channel();
+        let reply = Reply { sender, wake: app.waker.clone(), paired: app.paired_chat_device() };
+        let completion = RcBlock::new(move |status: i32, data: *mut NSData| {
+            reply.send(super::camera_result(status, || {
+                let data = unsafe { data.as_ref() }.ok_or("The camera returned no photo.")?;
+                reply.prepare(data, Some("Camera.jpg"))
+            }));
+        });
+        app.mobile_photo = Some(Pending { destination: Destination::Attachment(target), receiver, _delegate: None });
+        // UIKit retains the copied block through permission and capture. Only owned
+        // bytes cross back from the JPEG worker to the originating window.
+        unsafe { neo_camera_present(&root, &completion); }
+    }
 
     pub(super) enum Destination { Attachment(Target), Background }
 
@@ -185,6 +240,16 @@ mod ios {
     }
 
     impl Reply {
+        fn prepare(&self, data: &NSData, name: Option<&str>) -> Answer {
+            let mut photo = photo(data, name)?;
+            if self.paired {
+                if let Some((name, bytes)) = super::paired_jpeg(&photo.name, &photo.bytes) {
+                    photo = Photo { name, bytes };
+                }
+            }
+            Ok(Some(photo))
+        }
+
         fn send(&self, answer: Answer) {
             if self.sender.send(answer).is_ok() {
                 if let Some(wake) = &self.wake { wake(); }
@@ -197,7 +262,7 @@ mod ios {
         receiver: mpsc::Receiver<Answer>,
         // PHPicker's delegate property is weak. Keep the delegate alive until the app receives
         // the answer (or drops this window). The delegate never stores App or Tx.
-        _delegate: Retained<PickerDelegate>,
+        _delegate: Option<Retained<PickerDelegate>>,
     }
 
     // The 0.2 bindings only declare the delegate method on macOS. On iOS the first
@@ -248,13 +313,7 @@ mod ios {
                 let completion = RcBlock::new(move |data: *mut NSData, _: *mut NSError| {
                     let answer = autoreleasepool(|_| {
                         let data = unsafe { data.as_ref() }.ok_or("Could not load this photo from Photos.")?;
-                        let mut photo = photo(data, name.as_deref())?;
-                        if reply.paired {
-                            if let Some((name, bytes)) = super::paired_jpeg(&photo.name, &photo.bytes) {
-                                photo = Photo { name, bytes };
-                            }
-                        }
-                        Ok(Some(photo))
+                        reply.prepare(data, name.as_deref())
                     });
                     reply.send(answer);
                 });
@@ -293,7 +352,7 @@ mod ios {
 
     pub(super) fn present(destination: Destination, wake: Option<rune::Waker>, paired: bool) -> Result<Pending, (Destination, &'static str)> {
         match present_picker(wake, paired) {
-            Ok((receiver, delegate)) => Ok(Pending { destination, receiver, _delegate: delegate }),
+            Ok((receiver, delegate)) => Ok(Pending { destination, receiver, _delegate: Some(delegate) }),
             Err(error) => Err((destination, error)),
         }
     }
@@ -350,10 +409,7 @@ mod ios {
         let Some(pending) = app.mobile_photo.take() else { return false };
         match (pending.destination, answer) {
             (_, Ok(None)) => false,
-            (Destination::Attachment(target), Ok(Some(photo))) => target.apply(app, |app| {
-                app.attach_bytes(&photo.name, mime_for(&photo.name), photo.bytes);
-            }),
-            (Destination::Attachment(target), Err(error)) => target.apply(app, |app| notice(app, error)),
+            (Destination::Attachment(target), answer) => super::finish_attachment(app, target, answer),
             (Destination::Background, Ok(Some(photo))) => {
                 app.import_background_photo(photo.name, photo.bytes);
                 true
@@ -393,6 +449,50 @@ mod tests {
     fn chat(app: &mut App) -> Target {
         app.open_tab(TabKind::Agent { session: None });
         Target::capture(app).unwrap()
+    }
+
+    #[test]
+    fn camera_appends_only_to_the_original_neo_or_regular_draft() {
+        for agent in ["neo", "regular"] {
+            let mut app = App::new();
+            app.load_fixture("origin", "Chat", "[]");
+            app.sessions.get_mut("origin").unwrap().selection.get_or_insert_with(Default::default).agent = agent.into();
+            assert_eq!(app.is_neo_session("origin"), agent == "neo");
+            let target = Target::capture(&app).unwrap();
+            let id = target.tab;
+            app.tabs[app.active].draft.paste("keep this ");
+            assert!(app.attach_bytes("first.png", "image/png", vec![1]));
+            let before = app.active_tab().draft.text.clone();
+            let visible = chat(&mut app).tab;
+            let answer = camera_result(0, || Ok(Some(Photo { name: "Camera.jpg".into(), bytes: vec![2] })));
+            assert!(finish_attachment(&mut app, target, answer));
+            assert_eq!(app.active_tab().id, visible);
+            assert!(app.active_tab().draft.text.is_empty());
+            let origin = app.tabs.iter().find(|t| t.id == id).unwrap();
+            assert!(matches!(&origin.kind, TabKind::Agent { session: Some(s) } if s == "origin"));
+            assert!(origin.draft.text.starts_with(&before));
+            assert!(origin.draft.text.contains("[image2]"));
+            assert_eq!(app.attach.pending[&id].len(), 2);
+            assert_eq!(app.attach.pending[&id][0].name, "first.png");
+            assert_eq!(app.attach.pending[&id][1].mime, "image/jpeg");
+        }
+    }
+
+    #[test]
+    fn camera_cancel_is_silent_and_failures_leave_draft_intact() {
+        let mut app = App::new();
+        let id = chat(&mut app).tab;
+        assert!(app.attach_bytes("first.png", "image/png", vec![1]));
+        let before = app.active_tab().draft.text.clone();
+        for (status, hint) in [(1, None), (2, Some("Settings")), (3, Some("restricted")), (4, Some("unavailable")), (5, Some("JPEG"))] {
+            let target = Target::capture(&app).unwrap();
+            let answer = camera_result(status, || panic!("no image to load"));
+            if let Some(hint) = hint { assert!(answer.as_ref().err().unwrap().contains(hint)); }
+            finish_attachment(&mut app, target, answer);
+            assert_eq!(app.modal.take().is_some(), hint.is_some());
+            assert_eq!(app.active_tab().draft.text, before);
+            assert_eq!(app.attach.pending[&id].len(), 1);
+        }
     }
 
     #[test]

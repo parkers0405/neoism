@@ -122,7 +122,7 @@ pub fn view(app: &App) -> El {
     let body = if themes {
         let card = match rows.get(picker.selected).map(|r| r.target) {
             Some(Target::Background(index)) => background_preview(app, &picker.backgrounds[index]),
-            Some(Target::Theme(name)) => preview(app, palette(name), PREVIEW_HINT),
+            Some(Target::Theme(name)) => preview(app, app.theme_preview(name), PREVIEW_HINT),
             _ if picker.mode == Mode::Themes => preview(app, palette(p.name), PREVIEW_HINT),
             _ => el(),
         };
@@ -235,6 +235,32 @@ pub(crate) fn row_height(mode: Mode) -> f32 { if mode == Mode::SystemSettings { 
 #[cfg(test)]
 mod compact_keyboard_tests {
     use super::*;
+    #[test]
+    fn system_theme_command_navigation_and_selection() {
+        let mut app = App::new_surface(String::new(), true);
+        let (daemon, requests) = crate::daemon::Daemon::capture_numbered_requests();
+        app.daemon = Some(daemon);
+        app.select_theme("neoism_dark");
+        let mut tx = Tx::default();
+        app.open_picker(Mode::Commands);
+        app.picker.as_mut().unwrap().query.replace_text("theme");
+        app.accept_picker(None, &mut tx);
+        let picker = app.picker.as_ref().unwrap();
+        assert_eq!(picker.mode, Mode::Themes);
+        assert_eq!(picker.selected, 1);
+        assert_eq!(picker.rows()[0].title, "System");
+        for key in [Key::Up, Key::Enter] {
+            keys(&mut app, &KeyEvent { key, mods: Default::default() }, &mut tx);
+        }
+        assert_eq!(app.theme_selection(), "system");
+        assert!(requests().iter().any(|(_, _, v)| v["SetSetting"]["value"] == "system"));
+        app.open_picker(Mode::Themes);
+        let picker = app.picker.as_mut().unwrap();
+        assert_eq!(picker.selected, 0);
+        picker.query.replace_text("system");
+        assert_eq!(picker.rows()[0].title, "System");
+    }
+
     #[test]
     fn compact_commands_filter_show_all_accept_and_escape() {
         let mut app = App::new();

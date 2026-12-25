@@ -11,7 +11,7 @@
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>CFBundleVersion</key><string>1</string>
     <!-- CFBundleIcons and CFBundleIcons~ipad are merged from actool before signing. -->
-    <key>NSCameraUsageDescription</key><string>Neoism uses the camera to scan the pairing QR code shown on your computer.</string>
+    <key>NSCameraUsageDescription</key><string>Neoism uses the camera to take photos you choose to attach to chats and to scan the pairing QR code shown on your computer.</string>
     <key>NSMicrophoneUsageDescription</key><string>Neoism uses the microphone to dictate text into your chat draft.</string>
     <key>NSSpeechRecognitionUsageDescription</key><string>Neoism uses Apple speech recognition to turn your dictation into draft text.</string>
     <key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array>

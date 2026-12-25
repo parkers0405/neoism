@@ -9,6 +9,47 @@ use crate::ui::theme::rgb;
 mod phone_neo;
 
 #[test]
+fn system_theme_first_and_selectable_on_desktop_and_phone() {
+    for (width, height) in [(1252.0, 900.0), (320.0, 740.0)] {
+        let mut app = App::new_surface(String::new(), true);
+        fixture(&mut app);
+        app.select_theme("tokyo_night");
+        let (daemon, requests) = crate::daemon::Daemon::capture_numbered_requests();
+        app.daemon = Some(daemon);
+        super::navigation::open_settings(&mut app);
+        app.settings.as_mut().unwrap().category = crate::settings::Category::Themes;
+        let mut rt = rune::Runtime::new(app, root, (width, height), rune::Env::default());
+        for (i, name) in ["system", "neoism_dark"].into_iter().enumerate() {
+            for _ in 0..10 { rt.frame(1.0 / 60.0); }
+            let first = rt.find("theme-card:system").unwrap();
+            let second = rt.find("theme-card:neoism_dark").unwrap();
+            assert!(first.1 < second.1 || (first.1 == second.1 && first.0 < second.0));
+            let (x, y) = rt.find(&format!("theme-card:{name}")).unwrap();
+            assert!(x < width && y < height);
+            if width < 640.0 {
+                rt.touch(1, rune::TouchPhase::Started, x, y, i as f64);
+                rt.touch(1, rune::TouchPhase::Ended, x, y, i as f64 + 0.05);
+            } else {
+                rt.pointer_move(x, y);
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+            }
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.theme_selection(), name);
+            assert!(requests().iter().any(|(_, _, v)| v["SetSetting"]["key"] == "appearance.theme" && v["SetSetting"]["value"] == name));
+        }
+        rt.update(|app, _| { app.settings.as_mut().unwrap().theme_search.replace_text("sysTem"); });
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        assert!(rt.find("theme-card:neoism_dark").is_none());
+        assert!(rt.find("theme-card:system").is_some());
+        for key in [rune::Key::Down, rune::Key::Enter] {
+            assert!(rt.state.theme_key(&rune::KeyEvent { key, mods: Default::default() }));
+        }
+        assert_eq!(rt.state.theme_selection(), "system");
+    }
+}
+
+#[test]
 fn desktop_splash_click_opens_neo_and_waits_for_empty_history() {
     use crate::daemon::{Daemon, Target};
     use neoism_protocol::agent::AgentServerMessage as M;
@@ -336,6 +377,52 @@ fn neo_sent_text_wraps_inside_the_reply_gutter_and_short_text_hugs_the_right() {
 }
 
 #[test]
+fn paired_neo_choice_during_sync_uses_host_style_and_latest_selection() {
+    use neoism_protocol::agent::{NeoAvatar, NeoProfileUpdate};
+    let mut app = App::new_surface(String::new(), true);
+    let selection = crate::servers::Selection {
+        endpoint: "wss://desk.invalid/mobile-device/session#pin".into(), auth_token: Some("token".into()), ..Default::default()
+    };
+    let (daemon, requests) = crate::daemon::Daemon::capture_numbered_requests();
+    daemon.retarget(crate::daemon::Target { url: selection.endpoint.clone(), auth_token: selection.auth_token.clone(), ..Default::default() });
+    app.server.link.current = Some(selection);
+    app.daemon = Some(daemon);
+    app.connection = crate::app::Connection::Connected;
+    app.workspace_ready = true;
+    let local = app.neo_lights.avatar();
+    // Even selecting the visible fallback Circle is an explicit choice.
+    app.choose_neo_identity(None, 0);
+    let mut host = NeoAvatar::default();
+    host.look.clay = Some(50);
+    host.look.clay_shapes = 0;
+    host.look.shape_rgb = Some([3,7,17]);
+    let receive = |app: &mut App, avatar: NeoAvatar, id| {
+        assert!(app.receive_neo_profile("socket".into(), avatar, id, None));
+    };
+    receive(&mut app, host.clone(), 0);
+    let confirm = |app: &mut App, host: &mut NeoAvatar| {
+        let edits = requests();
+        let [(id, _, message)] = edits.as_slice() else { panic!("expected one edit") };
+        let edit: NeoProfileUpdate = serde_json::from_value(message.clone()).unwrap();
+        assert_eq!(edit.expected, *host);
+        edit.change.apply(host).unwrap();
+        receive(app, host.clone(), *id);
+    };
+    app.choose_neo_identity(Some(0), 0);
+    app.choose_neo_identity(None, 6);
+    confirm(&mut app, &mut host);
+    assert_eq!((host.look.clay, host.look.shape), (None, 0));
+    confirm(&mut app, &mut host);
+    assert_eq!((host.look.shape, host.look.shape_rgb, host.look.clay_shapes), (6, Some([3,7,17]), 0));
+    app.neo_profile.disconnect();
+    receive(&mut app, host.clone(), 0);
+    assert!(requests().is_empty());
+    assert_eq!(app.neo_lights.avatar(), host);
+    app.neo_lights.set_paired(None);
+    assert_eq!(app.neo_lights.avatar(), local);
+}
+
+#[test]
 fn desktop_neo_clay_choices_survive_reload_and_preserve_classic() {
     // A separate process keeps config isolation independent of parallel tests.
     if std::env::var_os("NEO_CLAY_TEST_CHILD").is_none() {
@@ -351,7 +438,13 @@ fn desktop_neo_clay_choices_survive_reload_and_preserve_classic() {
     let mut app = App::new_surface(String::new(),true);
     fixture(&mut app);
     let mut look = app.neo_lights.look;
-    assert_eq!(look.clay,Some(0));
+    assert_eq!((look.clay,look.shape),(None,0));
+    assert!(look.clay_style());
+    assert_eq!(crate::ui::neo::shape_colour(look),0xffffff);
+    let stale = crate::daemon::Inbound::LocalNeo(std::time::Instant::now(), app.neo_lights.avatar());
+    app.choose_neo_identity(Some(50), 0);
+    app.apply_inbound(stale);
+    assert_eq!(app.neo_lights.look.clay, Some(50));
     look.dough_color=5;
     look.dough_rgb=Some([59,176,189]);
     look.dough_plain=true;
@@ -372,6 +465,7 @@ fn desktop_neo_clay_choices_survive_reload_and_preserve_classic() {
     let mut rt = rune::Runtime::new(app, root, (1060.0,840.0), rune::Env::default());
     for _ in 0..5 { rt.frame(1.0/60.0); }
     for key in ["neo-option-Dough", "neo-done", "neo-option-Cloud", "neo-style-Textured",
+                "neo-style-Smooth", "neo-style-Textured",
                 "neo-done", "neo-option-Cloud", "neo-option-Dough"] {
         let (x,y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
         rt.pointer_move(x,y);
@@ -387,6 +481,12 @@ fn desktop_neo_clay_choices_survive_reload_and_preserve_classic() {
         assert!(rt.find("neo-custom-colour").is_some());
         assert_eq!(rt.find("neo-style-Smooth").is_some(),!dough);
         assert_eq!(rt.find("neo-style-Textured").is_some(),!dough);
+        if !dough {
+            assert!(rt.find("neo-style-Textured").unwrap().0 < rt.find("neo-style-Smooth").unwrap().0);
+            if key.starts_with("neo-style-") {
+                assert_eq!(rt.state.neo_lights.look.clay_style(),key == "neo-style-Textured");
+            }
+        }
     }
     look.shape = 6;
     look.clay_shapes |= 1 << 6;
@@ -525,7 +625,7 @@ fn phone_neo_avatar_touch_opens_paired_studio_and_returns_to_draft() {
     assert!(rt.find("neo-sheet").is_none());
     tap(&mut rt, "neo-option-Cloud", 3.0);
     assert!(rt.find("neo-sheet").is_some());
-    tap(&mut rt,"neo-style-Textured",3.2);
+    tap(&mut rt,"neo-style-Smooth",3.2);
     let sent = edits();
     assert_eq!(sent[0].2["change"]["Look"]["shape"], 6);
     assert!(sent[0].2["change"]["Look"].get("clay").is_none());
@@ -560,15 +660,19 @@ fn phone_neo_avatar_touch_opens_paired_studio_and_returns_to_draft() {
     assert!(rt.find("neo-option-Circle").unwrap().1 < before);
     assert_eq!(rt.find("neo-style-Smooth").unwrap().1,fixed);
     assert!(rt.find("neo-colour-Cream").is_some());
-    assert!(rt.find("neo-style-Smooth").is_some());
-    tap(&mut rt,"neo-style-Textured",5.1);
-    let sent = edits();
-    avatar.look.set_clay_style(true);
-    assert_eq!(sent[0].2["change"]["Look"],serde_json::json!(avatar.look));
-    assert!(rt.state.apply_agent(snapshot(sent[0].0,avatar.clone())));
-    tap(&mut rt,"neo-custom-colour",5.16);
+    assert!(rt.find("neo-style-Textured").unwrap().0 < rt.find("neo-style-Smooth").unwrap().0);
+    for (key,textured,t) in [("neo-style-Smooth",false,5.1),("neo-style-Textured",true,5.17)] {
+        tap(&mut rt,key,t);
+        let sent = edits();
+        assert_eq!(sent.len(),1,"{key}");
+        avatar.look.set_clay_style(textured);
+        assert_eq!(sent[0].2["change"]["Look"],serde_json::json!(avatar.look));
+        assert!(rt.state.apply_agent(snapshot(sent[0].0,avatar.clone())));
+        for _ in 0..5 { rt.frame(1.0/60.0); }
+    }
+    tap(&mut rt,"neo-custom-colour",5.24);
     rt.state.neo_lights.colour_edit.as_mut().unwrap().replace_text("#147D92");
-    tap(&mut rt,"neo-apply-colour",5.24);
+    tap(&mut rt,"neo-apply-colour",5.31);
     let sent = edits();
     avatar.look.shape_rgb=Some([20,125,146]);
     assert_eq!(sent[0].2["change"]["Look"],serde_json::json!(avatar.look));

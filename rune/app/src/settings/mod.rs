@@ -5,6 +5,7 @@
 pub mod keybinds;
 pub mod rebind;
 pub mod view;
+pub(crate) mod system_theme;
 mod fonts;
 
 pub use view::view;
@@ -482,6 +483,10 @@ impl Settings {
         }
         options.sort_by_key(|(label, _)| label.to_lowercase());
         options.dedup_by(|a, b| a.0 == b.0);
+        if row.path == "appearance.theme" {
+            options.retain(|(_, v)| v != system_theme::SYSTEM);
+            options.insert(0, ("System".into(), json!(system_theme::SYSTEM)));
+        }
         options
     }
 
@@ -606,13 +611,13 @@ impl App {
             // The cursor renders on this machine, not the server hosting the workspace.
             if remote {
                 set_value(&mut value, "appearance.effects.liquid-glass-cursor", json!(self.cursor.liquid_glass));
-                if shared { set_value(&mut value, "appearance.theme", json!(self.pal.name)); }
+                if shared { set_value(&mut value, "appearance.theme", json!(self.theme_selection())); }
             }
             let mut changed = false;
             if shared { changed |= self.set_editor_vi(crate::config::vim_mode(&value)); }
             if shared && !remote {
                 changed |= self.update_default_model(value["agent"]["model"].as_str());
-                changed |= self.show_theme(crate::config::theme_id(&value));
+                changed |= self.select_theme(crate::config::theme_id(&value));
                 let (size, weight) = crate::config::font_metrics(&value);
                 changed |= (self.ty.size, self.ty.weight) != (size, weight);
                 (self.ty.size, self.ty.weight) = (size, weight);
@@ -659,8 +664,8 @@ impl App {
         if shared && path == "appearance.theme" {
             let Some(name) = value.as_str() else { return };
             if self.server.remote() && !self.desktop_config_available() { return; }
-            self.show_theme(name);
-            let value = json!(self.pal.name);
+            self.select_theme(name);
+            let value = json!(self.theme_selection());
             if let Some(settings) = &mut self.settings { settings.set_local(path, value.clone()); }
             self.set_setting(path, value);
             return;
@@ -767,9 +772,15 @@ impl App {
     pub fn settings_reveal(&mut self, tx: &mut rune::Tx) {
         let Some(settings) = self.settings.as_mut().filter(|s| s.reveal) else { return };
         settings.reveal = false;
-        let Some(&index) = settings.visible().get(settings.focused) else { return };
+        let target_key = if settings.category == Category::Themes && !settings.searching() {
+            let Some(name) = settings.theme_hover else { return };
+            format!("theme-card:{name}")
+        } else {
+            let Some(&index) = settings.visible().get(settings.focused) else { return };
+            format!("settings-control:{index}")
+        };
         let key = view::scroll_key(settings);
-        let (Some(control), Some(page)) = (self.rects.get(&format!("settings-control:{index}")).copied(), self.rects.get(&key).copied()) else { return };
+        let (Some(control), Some(page)) = (self.rects.get(&target_key).copied(), self.rects.get(&key).copied()) else { return };
         let (offset, max, _) = settings.scroll.get();
         let room = 60.0 * self.ty.scale();
         let top = control[1] - page[1];
@@ -783,6 +794,7 @@ impl App {
 
     pub fn settings_key(&mut self, event: &rune::KeyEvent) -> bool {
         use rune::Key;
+        if self.theme_key(event) { return true; }
         let Some(settings) = &mut self.settings else { return false };
         if let Some((index, option)) = settings.dropdown {
             let count = settings.rows.get(index).map(|r| settings.options(r).len()).unwrap_or(0).max(1);
@@ -1048,6 +1060,7 @@ mod tests {
         let row = &s.rows[0];
         assert_eq!(s.string_at(row), "Neoism Dark");
         let options = s.options(row);
+        assert_eq!(options[0], ("System".into(), json!("system")));
         assert_eq!(options.iter().filter(|(label, _)| label == "Neoism Dark").count(), 1);
         assert!(options.contains(&("Neoism Light".into(), json!("neoism_light"))));
         assert!(options.contains(&("One Light".into(), json!("one_light"))));

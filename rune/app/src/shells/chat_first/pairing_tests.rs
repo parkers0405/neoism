@@ -173,6 +173,158 @@ fn paired_neo_appearance_tracks_its_host_without_overwriting_local_choices() {
     assert_eq!((app.neo_lights.name.clone(), app.neo_lights.look), local);
 }
 
+const DEVICES: [&str;3] = ["phone", "mac", "desktop"];
+const SID: &str = "test-session";
+
+fn sender_fixture(root: &std::path::Path, device: &str) -> (App, impl Fn() -> Vec<(crate::daemon::Family, serde_json::Value)>) {
+    let home = root.join(device);
+    let phone = device == "phone";
+    let senders = crate::agent::sender::Senders::load(&home,None);
+    if phone { senders.save_phone_profile(&ChatProfile { author:"Alex".into(),gold:false }).unwrap(); }
+    let mut app = App::surface_with_senders(String::new(),true,senders,phone);
+    app.window = if phone { [390.,844.] } else { [1100.,740.] };
+    app.ty.size = 17.;
+    if !phone {
+        app.local_name = if device == "mac" { "River" } else { "Alex" }.into();
+        app.orbs = crate::ui::orb::Orbs::new((device == "mac").then(|| app.local_name.clone()));
+    }
+    let url = if phone { "wss://test.invalid/mobile-device/session#pin" } else { "wss://test.invalid/mobile-device/workspace#pin" };
+    let (daemon,sent) = crate::daemon::Daemon::capture_requests();
+    daemon.retarget(crate::daemon::Target {url:url.into(),auth_token:Some(device.into()),..Default::default()});
+    app.server.link.current = Some(crate::servers::Selection {endpoint:url.into(),auth_token:Some(device.into()),..Default::default()});
+    app.daemon = Some(daemon);
+    app.mobile_outbox.bind(url,device,&home);
+    app.connection = crate::app::Connection::Connected;
+    app.workspace_ready = true;
+    app.apply_agent(neoism_protocol::agent::AgentServerMessage::MobilePromptReady);
+    app.load_fixture(SID,"Fixture","[]");
+    app.composer.selection.model = "mock/model".into();
+    (app,sent)
+}
+
+#[test]
+fn three_sender_submissions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = std::env::var_os("NEOISM_SENDER_FIXTURE").map(std::path::PathBuf::from);
+    let home = dir.as_deref().unwrap_or(tmp.path());
+    let mut seeds = std::collections::HashSet::new();
+    for device in DEVICES {
+        let (mut app,sent) = sender_fixture(home,device);
+        app.submit_prompt(SID,format!("From {device}"));
+        app.poll_mobile_outbox(&mut rune::Tx::default(),std::time::Instant::now());
+        let (_,prompt) = sent().into_iter().find(|(_,p)| p.get("SubmitPrompt").is_some()).unwrap();
+        let row = &app.sessions[SID].messages[0];
+        let profile = row.sender.as_ref().unwrap();
+        assert!(profile.valid() && seeds.insert(profile.seed.clone()));
+        assert_eq!(profile.seed, sender_fixture(home,device).0.senders.seed);
+        assert_eq!(serde_json::to_value(profile).unwrap(),prompt["SubmitPrompt"]["sender"]);
+        if dir.is_some() {
+            std::fs::write(home.join(format!("prompt-{device}.json")),serde_json::to_vec(&prompt).unwrap()).unwrap();
+            std::fs::write(home.join(format!("first-{device}.json")),serde_json::to_vec(row).unwrap()).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "native GPU; set NEOISM_SENDER_FIXTURE for daemon/server exchange"]
+fn three_sender_replay() {
+    use neoism_protocol::agent::{AgentServerMessage as M, HistoryMessage};
+    use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};
+    let temp = tempfile::tempdir().unwrap();
+    let exchange = std::env::var_os("NEOISM_SENDER_FIXTURE");
+    let dir = exchange.as_ref().map(std::path::PathBuf::from).unwrap_or_else(|| temp.path().into());
+    let gpu = Gpu::headless();
+    let mut sheet = image::RgbaImage::new(4*270,3*126);
+    let mut patterns = Vec::new();
+    for (i,source) in DEVICES.into_iter().enumerate() {
+        let read = |key| std::fs::read(dir.join(format!("{key}-{source}.json"))).unwrap();
+        let (first,row) = if exchange.is_some() {
+            let first: HistoryMessage = serde_json::from_slice(&read("first")).unwrap();
+            let history: Vec<HistoryMessage> = serde_json::from_slice(&read("rows")).unwrap();
+            let row = history.into_iter().find(|m| m.id == first.id).unwrap();
+            (first,row)
+        } else {
+            let (mut app,_) = sender_fixture(&dir,source);
+            app.submit_prompt(SID,format!("From {source}"));
+            let first = app.sessions[SID].messages[0].clone();
+            (first.clone(),first)
+        };
+        assert_eq!(row.sender, first.sender);
+        assert_eq!(row.text, first.text);
+        let live: HistoryMessage = if exchange.is_some() { serde_json::from_slice(&read("live")).unwrap() } else { row.clone() };
+        assert_eq!(live.id, first.id);
+        assert_eq!(live.sender, first.sender);
+        let profile = row.sender.as_ref().unwrap();
+        assert_eq!(profile.name, if source == "mac" { "River" } else { "Alex" });
+        assert_eq!(profile.gold, source == "mac");
+        let mut sample = None;
+        for (j,viewer) in DEVICES.into_iter().enumerate() {
+            let setup = || {
+                let (mut app,_) = sender_fixture(&dir,viewer);
+                app.orbs.fixture_time = Some(8.0);
+                let window = (app.window[0],app.window[1]);
+                rune::Runtime::new(app,super::super::view::root,window,rune::Env::default())
+            };
+            let mut rt = setup();
+            let (w,h) = (rt.state.window[0] as u32, rt.state.window[1] as u32);
+            let mut capture = |rt: &mut rune::Runtime<App>, stage: &str| {
+                for _ in 0..36 { rt.frame(1./60.); }
+                let ([x,y,width,height],_) = rt.presented(&format!("sender:{}",row.id)).unwrap();
+                assert!(rt.accessibility_json().to_string().contains(&format!("\"{}\"",profile.name)),"{viewer} {stage}");
+                rt.pointer_move(x+width/2.,y+height/2.);
+                for _ in 0..16 { rt.frame(1./60.); }
+                let target = Offscreen::with_format(&gpu.device,w,h,OFFSCREEN_FORMAT);
+                let mut renderer = Renderer::new(&gpu.device,OFFSCREEN_FORMAT);
+                renderer.prepare(&gpu.device,&gpu.queue,&mut rt.text.atlas,&rt.instances,(w,h));
+                renderer.upload_images(&gpu.device,&gpu.queue,&mut rt.images);
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                renderer.draw(&mut enc,&target.view,[0.,0.,0.,1.]);
+                target.copy(&mut enc); renderer.submit(&gpu.queue,enc);
+                let frame = image::RgbaImage::from_raw(w,h,target.read(&gpu.device)).unwrap();
+                frame.save(dir.join(format!("{source}-on-{viewer}-{stage}.png"))).unwrap();
+                let orb = image::imageops::crop_imm(&frame,x.round() as u32,y.round() as u32,width.round() as u32,height.round() as u32).to_image();
+                assert!(orb.pixels().filter(|p| p[0].max(p[1]).max(p[2])>100).count()>40);
+                if let Some(old) = &sample { assert!(old == &orb,"{source} on {viewer} {stage}: orb mismatch"); }
+                else { sample = Some(orb); }
+                if stage == "initial" || stage == "restart" {
+                    let col = if stage == "initial" { 0 } else { j+1 };
+                    let crop = image::imageops::crop_imm(&frame,x.round() as u32-210,y.round() as u32-53,270,126);
+                    image::imageops::replace(&mut sheet,&crop.to_image(),col as i64*270,i as i64*126);
+                }
+            };
+            if viewer == source {
+                rt.update(|a,_| {a.sessions.get_mut(SID).unwrap().messages.push(first.clone());});
+                capture(&mut rt,"initial");
+                rt = setup();
+                rt.update(|a,_| {
+                    a.sessions.get_mut(SID).unwrap().pending_prompts.insert(first.id.clone(),first.clone());
+                    a.apply_agent(M::SessionEvent {session_id:SID.into(),kind:"session.queue.updated".into(),
+                        properties:serde_json::json!({"action":"enqueue","queue":{"count":1},"messageID":row.id})});
+                });
+                rt.frame(1./60.);
+                assert!(rt.state.sessions[SID].messages.is_empty());
+                rt.update(|a,_| {a.apply_agent(M::SessionEvent {session_id:SID.into(),kind:"session.queue.updated".into(),
+                    properties:serde_json::json!({"action":"dequeue","queue":{"count":0},"messageID":row.id})});});
+                capture(&mut rt,"promotion");
+            }
+            rt.update(|a,_| {a.apply_agent(M::MessageUpdated {session_id:SID.into(),message:live.clone(),parent_message_id:None});});
+            assert_eq!(rt.state.sessions[SID].messages.len(),1);
+            capture(&mut rt,"echo");
+            rt = setup();
+            rt.update(|a,_| {
+                a.local_name = "Renamed viewer".into();
+                a.apply_agent(M::HistoryChunk {session_id:SID.into(),messages:vec![row.clone()],next_cursor:None});
+            });
+            capture(&mut rt,"restart");
+        }
+        let orb = sample.unwrap();
+        assert!(!patterns.contains(&orb));
+        patterns.push(orb);
+    }
+    sheet.save(dir.join("comparison.png")).unwrap();
+    if let Some(path) = std::env::var_os("NEOISM_SENDER_SHEET") { sheet.save(path).unwrap(); }
+}
+
 #[test]
 #[ignore = "requires a native GPU for offscreen readback"]
 fn paired_sender_pixels() {
@@ -249,6 +401,8 @@ fn paired_sender_pixels() {
         rt.update(|a,tx| {
             a.submit_prompt("s","Outgoing".into());
             a.poll_mobile_outbox(tx,std::time::Instant::now());
+            // Explicitly simulate legacy rows without a shared presentation.
+            a.sessions.get_mut("s").unwrap().messages.last_mut().unwrap().sender = None;
             if !tracked { a.senders = Default::default(); }
         });
         let mut row = rt.state.sessions["s"].messages.last().unwrap().clone();
@@ -291,6 +445,7 @@ fn paired_sender_pixels() {
             rt.update(|a,_| {
                 a.apply_agent(M::CatalogActivity {session_id:"s".into(),activity:"running".into(),neo_completed:false});
                 a.submit_prompt("s","Later".into());
+                for pending in a.sessions.get_mut("s").unwrap().pending_prompts.values_mut() { pending.sender = None; }
             });
             let next = rt.state.sessions["s"].pending_prompts.values().next().unwrap().clone();
             let event = |action,count| M::SessionEvent {session_id:"s".into(),kind:"session.queue.updated".into(),

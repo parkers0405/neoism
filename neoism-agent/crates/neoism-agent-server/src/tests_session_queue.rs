@@ -1345,6 +1345,95 @@ async fn session_abort_cancels_running_bash_tool() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn sender_presentation_validation() {
+    let sender = json!({"v":1,"name":"  Jo  ","seed":"0123456789abcdef0123456789abcdef","gold":false});
+    let parse = |value| serde_json::from_value::<neoism_agent_core::SenderPresentation>(value);
+    assert_eq!(parse(sender.clone()).unwrap().name, "Jo");
+    for (key, invalid) in [
+        ("name", json!(" ")), ("name", json!("a\nb")), ("name", json!("é".repeat(33))),
+        ("name", json!(" nEo ")), ("name", json!("SYSTEM")),
+        ("name", json!(neoism_agent_core::UserMessage::NEO_TASK_AUTHOR)),
+        ("seed", json!("A".repeat(32))), ("seed", json!("a".repeat(31))),
+        ("v", json!(2)), ("gold", json!(1)),
+    ] {
+        let mut value = sender.clone();
+        value[key] = invalid;
+        assert!(parse(value).is_err(), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn sender_presentation_queued_history_reload() {
+    let fixture = std::env::var_os("NEOISM_SENDER_FIXTURE").map(std::path::PathBuf::from);
+    for (index, device) in ["phone", "mac", "desktop"].into_iter().enumerate() {
+        let mut body = if let Some(dir) = &fixture {
+            let bytes = std::fs::read(dir.join(format!("body-{device}.json"))).unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        } else {
+            json!({
+                "messageId": format!("msg_rune_{}", (index + 1).to_string().repeat(32)),
+                "author": "Independent author", "parts": [{"type":"text","text":"hello"}],
+                "sender": {"v":1,"name":device,"gold":index == 0,"seed":"0123456789abcdef0123456789abcdef"}
+            })
+        };
+        // prompt-async always queues; suppress provider execution for fixture input.
+        body["noReply"] = json!(true);
+        assert!(body["sender"].is_object());
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("agent.db");
+        let state = AppState::open_database(db.clone()).await.unwrap();
+        let router = app(state.clone());
+        let url = format!("/v2/sessions?directory={}", dir.path().display());
+        let session: SessionInfo = response_json(router.clone().oneshot(request(Method::POST, &url, None)).await.unwrap()).await;
+        let sid = session.id.as_str();
+        let guard = state.inner.session_coordinator.prompt_admission_guard(sid).await;
+        let mut events = state.subscribe();
+        let response = router.oneshot(request(Method::POST,
+            &format!("/v2/sessions/{sid}/prompt-async"), Some(body.clone()))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let queued = state.inner.store.list_queued_prompt_entries(sid).await.unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(json!(queued[0].0.sender), body["sender"]);
+        drop(guard);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut message, mut part) = (false, false);
+            while !message || !part {
+                let event = events.recv().await.unwrap();
+                let props = &event.properties;
+                if event.kind == event_type::MESSAGE_UPDATED && props["info"]["id"] == body["messageId"] {
+                    assert_eq!(props["info"]["sender"], body["sender"]);
+                    message = true;
+                }
+                if event.kind == event_type::MESSAGE_PART_UPDATED && props["part"]["messageId"] == body["messageId"] {
+                    assert_eq!(props["part"]["sender"], body["sender"]);
+                    if let Some(dir) = &fixture {
+                        std::fs::write(dir.join(format!("part-{device}.json")), serde_json::to_vec(&props["part"]).unwrap()).unwrap();
+                    }
+                    part = true;
+                }
+            }
+        }).await.expect("live user message and part");
+        state.shutdown().await.unwrap();
+        drop(state);
+
+        let restored = AppState::open_database(db).await.unwrap();
+        let page: serde_json::Value = response_json(app(restored.clone()).oneshot(request(
+            Method::GET, &format!("/v2/sessions/{sid}/messages"), None)).await.unwrap()).await;
+        // The host consumes the v2 page's items array, not its pagination cursor.
+        let history = page["items"].as_array().unwrap();
+        let info = &history[0]["info"];
+        assert_eq!(info["id"], body["messageId"]);
+        assert_eq!(info["author"], body["author"]);
+        assert_eq!(info["sender"], body["sender"]);
+        restored.shutdown().await.unwrap();
+        if let Some(dir) = &fixture {
+            std::fs::write(dir.join(format!("history-{device}.json")), serde_json::to_vec(history).unwrap()).unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn prompt_async_preserves_the_sender_author_end_to_end() {
     // A guest sends a prompt carrying its presence-name `author`. The WHOLE
@@ -1415,6 +1504,7 @@ async fn prompt_async_preserves_the_sender_author_end_to_end() {
     // not just the in-memory struct — MessageInfo is `#[serde(tag = "role")]`
     // so UserMessage fields flatten to info's top level.
     let json = serde_json::to_value(&user).unwrap();
+    assert!(json["info"].get("sender").is_none());
     assert_eq!(
         json["info"]["author"].as_str(),
         Some("piss-desktop"),
@@ -1821,6 +1911,7 @@ async fn prompt_queue_survives_server_restart() {
                 system: None,
                 tools: None,
                 author: None,
+                sender: None,
                 parts: vec![PromptPart::Text {
                     text: "queued before restart".to_string(),
                 }],
@@ -2064,6 +2155,7 @@ async fn run_conflict_mid_drain_requeues_prompt_instead_of_dropping_it() {
         system: None,
         tools: None,
         author: None,
+        sender: None,
         parts: vec![PromptPart::Text {
             text: text.to_string(),
         }],
@@ -2403,6 +2495,7 @@ async fn queued_continue_prompt_notifies_parent_when_child_goes_idle() {
                 system: None,
                 tools: None,
                 author: None,
+                sender: None,
                 parts: vec![PromptPart::Text {
                     text: "wrap up with what you have".to_string(),
                 }],
@@ -2539,6 +2632,7 @@ async fn queued_child_prompt_supersedes_older_wrapper_and_notifies_at_final_idle
                 system: None,
                 tools: None,
                 author: None,
+                sender: None,
                 parts: vec![PromptPart::Text {
                     text: "follow up before finishing".to_string(),
                 }],

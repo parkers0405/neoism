@@ -1570,6 +1570,7 @@ mod tests {
                 system: None,
                 tools: None,
                 author: None,
+                sender: None,
             }),
             parts: vec![
                 Part::Text(TextPart {
@@ -1622,6 +1623,7 @@ mod tests {
                 system: None,
                 tools: None,
                 author: None,
+                sender: None,
             }),
             parts: vec![
                 Part::Text(TextPart {
@@ -1706,6 +1708,7 @@ mod tests {
                 system: Some("legacy agent prompt that should not replay".to_string()),
                 tools: None,
                 author: None,
+                sender: None,
             }),
             parts: vec![Part::Text(TextPart {
                 id: text_part_id,
@@ -1746,6 +1749,7 @@ mod tests {
                 ),
                 tools: None,
                 author: None,
+                sender: None,
             }),
             parts: vec![Part::Text(TextPart {
                 id: text_part_id,

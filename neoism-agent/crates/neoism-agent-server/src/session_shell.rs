@@ -135,6 +135,7 @@ pub(super) async fn execute(
             system: None,
             tools: None,
             author: None,
+            sender: None,
         }),
         parts: vec![Part::Text(TextPart {
             id: Id::ascending(IdKind::Part),

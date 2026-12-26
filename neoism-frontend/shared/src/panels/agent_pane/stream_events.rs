@@ -266,6 +266,7 @@ pub enum SessionEventUpdate {
         text: String,
         message_id: Option<String>,
         author: Option<String>,
+        sender: Option<neoism_protocol::agent::SenderProfile>,
     },
     SubagentStatus {
         session_id: String,
@@ -974,6 +975,7 @@ pub fn classify_session_event(
                             .and_then(Value::as_str)
                             .filter(|value| !value.trim().is_empty())
                             .map(ToString::to_string),
+                        sender: super::api_mapping::sender_profile(request),
                         author: request
                             .get("author")
                             .and_then(Value::as_str)
@@ -2471,6 +2473,7 @@ mod tests {
                 text: "queued turn".to_string(),
                 message_id: Some("msg_queued_1".to_string()),
                 author: Some("Parker".to_string()),
+                sender: None,
             }]
         );
     }

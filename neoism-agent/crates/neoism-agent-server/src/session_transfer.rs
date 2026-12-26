@@ -376,6 +376,7 @@ mod tests {
                 system: None,
                 tools: None,
                 author: None,
+                sender: None,
             }),
             parts: vec![Part::Text(TextPart {
                 id: Id::ascending(IdKind::Part),
@@ -430,6 +431,7 @@ mod tests {
             system: None,
             tools: None,
             author: None,
+            sender: None,
             parts: vec![PromptPart::Text {
                 text: text.to_string(),
             }],

@@ -3180,6 +3180,7 @@ mod tests {
                 detail: String::new(),
                 usage: None,
                 author: None,
+                sender: None,
                 images: Vec::new(),
             },
         ]);

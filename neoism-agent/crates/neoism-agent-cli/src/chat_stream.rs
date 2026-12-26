@@ -57,6 +57,7 @@ pub(crate) async fn stream_chat_prompt(
                 system: None,
                 tools: None,
                 author: None,
+                sender: None,
                 parts: prompt_parts,
             })
             .send()

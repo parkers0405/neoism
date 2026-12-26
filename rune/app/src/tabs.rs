@@ -320,6 +320,10 @@ impl App {
         let text = self.expanded_composer_text(index).trim().to_owned();
         if self.chat_first && matches!(self.tabs[index].kind, TabKind::Agent { .. }) {
             if text.is_empty() || self.tabs[index].pending_prompt.is_some() { return; }
+            if matches!(self.tabs[index].kind, TabKind::Agent { session: None }) && self.waiting_for_remote_project() {
+                self.modal = Some(crate::ui::modal::Modal::notice("Waiting for remote folder", "Your draft is still here. Send it once the host confirms the folder."));
+                return;
+            }
             let paired = self.paired_chat_device() && matches!(self.tabs[index].kind, TabKind::Agent { session: Some(_) });
             if !paired && !self.recovering_chat() && (!matches!(self.connection, crate::app::Connection::Connected) || !self.workspace_ready) {
                 self.modal = Some(crate::ui::modal::Modal::notice("Not connected", "Your message is still in the composer. Connect to a Neoism host before sending."));

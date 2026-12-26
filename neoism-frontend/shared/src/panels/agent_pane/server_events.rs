@@ -141,6 +141,7 @@ pub fn apply_agent_event_to_pane_with_history_kind(
                 detail: String::new(),
                 usage: None,
                 author: None,
+                sender: None,
                 images: Vec::new(),
             };
             pane.ingest_live_part_message(row);
@@ -927,6 +928,7 @@ pub fn map_history(
         id: m.id,
         kind,
         author: m.author,
+        sender: m.sender.filter(|profile| profile.valid()),
         title: m.title,
         text: m.text,
         status: m.status,
@@ -1066,6 +1068,7 @@ pub fn apply_agent_event_to_cache_with_history_kind(
                 detail: String::new(),
                 usage: None,
                 author: None,
+                sender: None,
                 images: Vec::new(),
             };
             pane.cache_upsert_part_message(&session_id, row);

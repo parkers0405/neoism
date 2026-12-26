@@ -659,7 +659,8 @@ mod tests {
                         assert_eq!(pass, 0);
                         assert_eq!(send["author"], "Mac sender");
                         assert_eq!(send["session_id"], "personal");
-                        let row = json!({"id":send["message_id"],"role":"User","kind":"User","author":"Paired device","text":"wire echo"});
+                        assert_eq!(send["sender"]["name"], "Mac sender");
+                        let row = json!({"id":send["message_id"],"role":"User","kind":"User","author":"Paired device","sender":send["sender"],"text":"wire echo"});
                         ws.send(Message::text(json!({"AgentReply":{"request_id":0,"message":{"HistoryChunk":{
                             "session_id":"personal","messages":[row],"next_cursor":null
                         }}}}).to_string())).unwrap();
@@ -719,7 +720,9 @@ mod tests {
                 loop {
                     app.poll_personal_chat();
                     if let Some(row) = app.sessions["personal"].messages.iter().find(|m| m.text == "wire echo") {
-                        assert_eq!(row.author.as_deref(), Some("Mac sender"));
+                        assert_eq!(row.author.as_deref(), Some("Paired device"));
+                        assert_eq!(app.bubble_sender("personal",row).label, "Mac sender");
+                        assert_eq!(app.bubble_sender("personal",row).seed, app.senders.seed);
                         break;
                     }
                     assert!(start.elapsed() < Duration::from_secs(12));

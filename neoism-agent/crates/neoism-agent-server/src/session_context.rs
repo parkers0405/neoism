@@ -1623,6 +1623,7 @@ fn compaction_user_message(
             system: None,
             tools: None,
             author: None,
+            sender: None,
         }),
         parts: vec![Part::Compaction(CompactionPart {
             id: part_id,
@@ -2154,6 +2155,7 @@ mod tests {
                     system: None,
                     tools: None,
                     author: None,
+                    sender: None,
                 }),
                 parts: vec![Part::Text(TextPart {
                     id: Id::ascending(IdKind::Part),
@@ -3528,6 +3530,7 @@ mod tests {
                 system: None,
                 tools: None,
                 author: None,
+                sender: None,
             }),
             parts: vec![Part::Text(TextPart {
                 id: neoism_agent_core::Id::ascending(neoism_agent_core::IdKind::Part),

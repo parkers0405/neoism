@@ -21,6 +21,10 @@ fn draft(app: &mut App) -> &mut Draft {
 fn save(app: &mut App) {
     let edit = draft(app);
     let profile = ChatProfile { author: edit.name.text.trim().into(), gold: edit.gold };
+    if neoism_protocol::agent::SenderProfile::reserved_name(&profile.author) {
+        edit.error = Some("That name is reserved. Choose a different display name.");
+        return;
+    }
     if !profile.valid() || edit.name.text.chars().any(char::is_control) {
         edit.error = Some("Enter a name of 1–32 characters on one line.");
         return;
@@ -41,7 +45,7 @@ pub(super) fn view(app: &App, edit: &Draft) -> El {
         let selected = edit.gold == gold;
         row().key(key).label(label).h(48.0).w(0.0).grow(1.0).gap(8.0).center().radius(10.0)
             .fill(rgb(p.surface)).border(1.0, rgb(if selected { p.fg } else { p.border }))
-            .child(app.orbs.view_with_palette(&app.local_name, 28.0, gold))
+            .child(app.orbs.view_with_palette(&app.senders.seed, 28.0, gold))
             .child(text(label).font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)))
             .on_press(move |a: &mut App| draft(a).gold = gold)
     };
@@ -60,7 +64,7 @@ pub(super) fn view(app: &App, edit: &Draft) -> El {
         .child(row().w_full().gap(10.0)
             .child(choice("phone-sender-color", "Color", false))
             .child(choice("phone-sender-gold", "Gold", true)))
-        .child(text(edit.error.unwrap_or("Your name and orb on this iPhone. Other devices may show a different name."))
+        .child(text(edit.error.unwrap_or("Your name and orb are shared with new messages. Older clients may show a device label."))
             .font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap())
 }
 

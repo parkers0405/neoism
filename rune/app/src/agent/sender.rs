@@ -1,12 +1,13 @@
-//! Sender presentation is local. A pairing label or daemon principal is not
-//! evidence that a particular person wrote a message.
+//! New messages carry an immutable presentation snapshot. Local ownership
+//! records are only a fallback for peers predating snapshots.
 use crate::app::App;
 use crate::device_pair::ChatProfile;
-use neoism_protocol::agent::{HistoryMessage, HistoryMessageKind, Role};
+use neoism_protocol::agent::{HistoryMessage, HistoryMessageKind, Role, SenderProfile};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, io::{Read, Write}, path::{Path, PathBuf}};
 
 pub(crate) struct Senders {
+    pub(crate) seed: String,
     path: Option<PathBuf>,
     sent: HashSet<[u8; 32]>,
     pub(super) photo: Option<(rune::Pixels, [u8; 32])>,
@@ -20,10 +21,23 @@ pub(super) struct BubbleSender<'a> {
     pub gold: bool,
 }
 
+impl super::Session {
+    // A partial part update or older history response can omit the snapshot.
+    // Only carry forward a snapshot already seen for this exact user row.
+    pub(super) fn preserve_sender(&mut self, message: &mut HistoryMessage) {
+        if message.kind != HistoryMessageKind::User || message.role != Role::User
+            || message.id.is_empty() || message.sender.as_ref().is_some_and(SenderProfile::valid) { return; }
+        message.sender = self.message_position(&message.id).map(|i| &self.messages[i])
+            .or_else(|| self.pending_prompts.get(&message.id))
+            .filter(|m| m.kind == HistoryMessageKind::User && m.role == Role::User)
+            .and_then(|m| m.sender.clone());
+    }
+}
+
 impl Default for Senders {
     fn default() -> Self {
         #[cfg(test)]
-        { Self { path: None, sent: Default::default(), photo: None } }
+        { Self { seed: uuid::Uuid::new_v4().simple().to_string(), path: None, sent: Default::default(), photo: None } }
         #[cfg(not(test))]
         {
             let dir = crate::config::dir();
@@ -59,8 +73,24 @@ impl Senders {
         let bytes = std::fs::read(&path).unwrap_or_default();
         let sent = bytes.chunks_exact(32).map(|id| id.try_into().unwrap()).collect();
         let photo = photo.and_then(|file| local_photo(&dir.join(file)));
-        Self { path: Some(path), sent, photo }
+        let seed = device_seed(dir);
+        Self { path: Some(path), sent, photo, seed }
     }
+}
+
+// A public pattern selector, never derived from a machine ID, account or token.
+// Concurrent windows must agree even on the first launch.
+fn device_seed(dir: &Path) -> String {
+    let path = dir.join("sender-orb-seed");
+    let read = || std::fs::read_to_string(&path).ok().filter(|s| {
+        s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    if let Some(seed) = read() { return seed; }
+    let seed = uuid::Uuid::new_v4().simple().to_string();
+    if std::fs::create_dir_all(dir).is_ok() && let Ok(mut file) = tempfile::NamedTempFile::new_in(dir)
+        && file.write_all(seed.as_bytes()).is_ok() && file.persist_noclobber(&path).is_err()
+        && let Some(winner) = read() { return winner; }
+    seed
 }
 
 // Only the local presence setting can select a file. Remote labels, paths and
@@ -126,13 +156,18 @@ impl App {
         // for when the active credential no longer matches the recorded sender.
         if self.paired_chat_device() { return; }
         for message in messages {
-            if self.recorded_sender(sid, message) { message.author = Some(self.local_name.clone()); }
+            if message.sender.is_none() && self.recorded_sender(sid, message) { message.author = Some(self.local_name.clone()); }
         }
     }
 
     // Memoization and painting must resolve the same name and palette. Trim the
     // tooltip, not the raw author used for exact host profile matching.
     pub(super) fn bubble_sender<'a>(&'a self, sid: &str, message: &'a HistoryMessage) -> BubbleSender<'a> {
+        if message.kind == HistoryMessageKind::User && message.role == Role::User
+            && let Some(profile) = message.sender.as_ref().filter(|p| p.valid()) {
+            // Do not apply a viewer's private photo, current settings, or QR palette.
+            return BubbleSender { own: false, label: &profile.name, seed: &profile.seed, gold: profile.gold };
+        }
         let own = self.recorded_sender(sid, message);
         let author = if own { Some(self.local_name.as_str()) } else {
             message.author.as_deref().filter(|a| !a.trim().is_empty() && a.trim() != "daemon:local-agent")
@@ -181,7 +216,8 @@ mod tests {
             };
             let (mut app, requests) = fixture();
             app.submit_prompt(sid, "fixture".into());
-            let expected = BubbleSender { own: true, label: "Phone", seed: "Phone", gold: true };
+            let seed = app.senders.seed.clone();
+            let expected = BubbleSender { own: false, label: "Phone", seed: &seed, gold: true };
             let first = &app.sessions[sid].messages[0];
             assert_eq!(app.bubble_sender(sid, first), expected);
             let id = first.id.clone();
@@ -193,7 +229,7 @@ mod tests {
             assert_eq!(app.bubble_sender(sid, &app.sessions[sid].messages[0]), expected);
 
             // Same ID, different author, exactly as MobileAgent sends it back.
-            let echo: HistoryMessage = serde_json::from_value(json!({"id":id,"role":"User","kind":"User","text":"fixture","author":"Neoism Mobile"})).unwrap();
+            let echo: HistoryMessage = serde_json::from_value(json!({"id":id,"role":"User","kind":"User","text":"fixture","author":"Neoism Mobile","sender":wire["sender"]})).unwrap();
             app.apply_agent(Reply::MessageUpdated { session_id: sid.into(), parent_message_id: None, message: echo.clone() });
             assert_eq!(app.sessions[sid].messages.len(), 1);
             assert_eq!(app.sessions[sid].messages[0].author, echo.author);
@@ -206,6 +242,7 @@ mod tests {
             assert_eq!(loaded.bubble_sender(sid, &loaded.sessions[sid].messages[0]), expected);
             assert!(!loaded.recorded_sender("other", &echo));
             let mut other = echo.clone();
+            other.sender = None;
             other.id = "msg_rune_unrelated".into();
             for name in ["Neoism Mobile", "Phone"] {
                 other.author = Some(name.into());
@@ -218,9 +255,10 @@ mod tests {
             let current = loaded.server.link.current.as_mut().unwrap();
             current.auth_token = Some("grant".into());
             current.endpoint = "wss://other.invalid/mobile-device/session#pin".into();
-            let foreign = loaded.bubble_sender(sid, &echo);
+            assert_eq!(loaded.bubble_sender(sid, &echo), expected);
+            let foreign = loaded.bubble_sender(sid, &other);
             assert!(!foreign.own && !foreign.gold);
-            assert_eq!(foreign.seed, "Neoism Mobile");
+            assert_eq!(foreign.seed, "Phone");
         }
     }
 

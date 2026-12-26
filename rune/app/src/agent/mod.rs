@@ -512,7 +512,7 @@ impl App {
     /// The conversation catalog for this root: one project's chats, or every project's at
     /// the `~` / `/` dashboard (`workspace_catalog_scope`).
     pub fn refresh_threads(&self) {
-        let directory = if self.conv_all { None } else { sidebar::catalog_scope(&self.cwd) };
+        let directory = self.conversation_directory();
         // Every project at once goes through the catalog, five chats a project.
         if directory.is_none() { return self.refresh_catalog(); }
         // Another project's list starts over; the same one refreshes its head in place.
@@ -539,7 +539,7 @@ impl App {
             if self.catalog.more_projects() > 0 { self.load_more_projects(); }
         } else if !self.thread_paging.loading && let Some(cursor) = self.thread_paging.next.clone() {
             self.thread_paging.loading = true;
-            let directory = sidebar::catalog_scope(&self.cwd);
+            let directory = self.conversation_directory();
             self.send_agent(AgentClientMessage::ListThreads { directory, limit: Some(THREAD_PAGE), cursor: Some(cursor) });
         }
     }
@@ -1049,6 +1049,10 @@ impl App {
             else { Some(self.composer.selection.agent.clone()).filter(|a| !a.is_empty()) };
         let (attachments, echo) = self.take_attachments(session_id);
         let author = self.local_name.clone();
+        let sender = Some(neoism_protocol::agent::SenderProfile {
+            v: 1, name: author.trim().chars().take(32).collect(), seed: self.senders.seed.clone(),
+            gold: self.orbs.uses_gold(&author),
+        }).filter(|p| p.valid());
         let turn_at_top = self.turn_at_top;
         let paired = self.paired_chat_device() && self.server.link.current.as_ref().is_some_and(|s| s.auth_token.is_some());
         let phone = self.phone_crafting() && !self.is_neo_session(session_id);
@@ -1062,6 +1066,7 @@ impl App {
             role: Role::User,
             kind: HistoryMessageKind::User,
             author: Some(author.clone()),
+            sender: sender.clone(),
             title: String::new(),
             text: text.clone(),
             status: String::new(),
@@ -1112,6 +1117,7 @@ impl App {
             message_id,
             text,
             author: Some(author),
+            sender,
             attachments,
             mode,
             model: Some(self.composer.selection.model.clone()).filter(|m| !m.is_empty()),
@@ -1477,7 +1483,10 @@ impl App {
                 let session = self.sessions.entry(session_id).or_default();
                 session.first_history = Default::default();
                 let older = session.loading_older;
-                for message in &mut messages { settle_task_card(&self.families, message, session.streaming); }
+                for message in &mut messages {
+                    session.preserve_sender(message);
+                    settle_task_card(&self.families, message, session.streaming);
+                }
                 for message in &messages {
                     if !older && session.consume_echo(message, phone) && active_neo {
                         self.neo_lights.direct_send(&message.id);
@@ -1559,6 +1568,7 @@ impl App {
                 }
                 // Some hosts echo before dequeue. Only the first insertion owns the lift;
                 // immediate sends and subsequent acknowledgements don't.
+                session.preserve_sender(&mut message);
                 if session.consume_echo(&message, phone) && local_echo {
                     self.neo_lights.direct_send(&message.id);
                     if self.mobile_outbox.ready && !session.streaming && !session.neo_stopped {
@@ -1627,7 +1637,7 @@ impl App {
                         _ => (HistoryMessageKind::Assistant, String::new()),
                     };
                     insert_new(&mut session.messages, HistoryMessage {
-                        id: message_id, role: Role::Assistant, kind, author: None, title: String::new(), text,
+                        id: message_id, role: Role::Assistant, kind, author: None, sender: None, title: String::new(), text,
                         status: String::new(), tool, agent_kind: None, tool_batch_id: None, mcp: None,
                         composition_children: Vec::new(), output_kind: None, lang: String::new(), line_offset: None,
                         detail: String::new(), todos: Vec::new(), usage: None, attachments: Vec::new(), created_at: 0,

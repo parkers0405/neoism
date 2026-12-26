@@ -184,6 +184,8 @@ pub enum AgentClientMessage {
         /// Display name of the peer that submitted this prompt.
         #[serde(default)]
         author: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<SenderProfile>,
         #[serde(default)]
         attachments: Vec<Attachment>,
         /// Override the session's mode for this turn (e.g.
@@ -1357,6 +1359,28 @@ pub struct ThreadSummary {
     pub pinned: bool,
 }
 
+/// Untrusted, render-only snapshot. Never a principal or a device credential.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct SenderProfile {
+    pub v: u8,
+    pub name: String,
+    pub seed: String,
+    pub gold: bool,
+}
+
+impl SenderProfile {
+    pub fn reserved_name(name: &str) -> bool {
+        ["Neo", "System", "neoism:runtime:neo-task"].iter().any(|s| name.eq_ignore_ascii_case(s))
+    }
+
+    pub fn valid(&self) -> bool {
+        self.v == 1 && self.seed.len() == 32
+            && self.seed.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && self.name.trim() == self.name && !self.name.is_empty() && !Self::reserved_name(&self.name)
+            && self.name.chars().count() <= 32 && !self.name.chars().any(char::is_control)
+    }
+}
+
 /// One message from a session's persisted timeline. Shape is
 /// deliberately a small superset of the desktop's
 /// `NeoismAgentMessage` so the chrome can render either source with
@@ -1369,6 +1393,8 @@ pub struct HistoryMessage {
     /// Display name of the peer that authored a shared user message.
     #[serde(default)]
     pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<SenderProfile>,
     #[serde(default)]
     pub title: String,
     #[serde(default)]

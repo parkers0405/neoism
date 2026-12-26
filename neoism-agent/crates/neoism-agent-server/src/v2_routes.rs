@@ -900,6 +900,7 @@ pub(crate) struct V2PromptRequest {
     pub system: Option<String>,
     pub tools: Option<BTreeMap<String, bool>>,
     pub author: Option<String>,
+    pub sender: Option<neoism_agent_core::SenderPresentation>,
     pub parts: Option<Vec<PromptPart>>,
     pub variant: Option<String>,
 }
@@ -1350,6 +1351,7 @@ mod authenticated_author_tests {
             system: None,
             tools: None,
             author: Some("  piss-desktop  ".into()),
+            sender: None,
             parts: None,
             variant: None,
         };
@@ -1384,6 +1386,7 @@ mod authenticated_author_tests {
             system: None,
             tools: None,
             author: Some("forged-author".into()),
+            sender: None,
             parts: None,
             variant: None,
         };
@@ -1418,6 +1421,7 @@ mod authenticated_author_tests {
             system: None,
             tools: None,
             author: Some("  ".into()),
+            sender: None,
             parts: None,
             variant: None,
         };
@@ -1500,7 +1504,8 @@ impl V2PromptRequest {
             no_reply: self.no_reply,
             system: self.system,
             tools: self.tools,
-            author: self.author,
+            author: self.author.filter(|name| name.trim() != neoism_agent_core::UserMessage::NEO_TASK_AUTHOR),
+            sender: self.sender,
             parts,
         })
     }

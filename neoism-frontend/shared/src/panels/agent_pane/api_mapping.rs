@@ -16,7 +16,17 @@ use super::state::{
 /// means a malformed message (rendered as a bare system row), never an
 /// alternate field casing.
 pub(crate) fn message_info(message: &Value) -> Option<MessageInfo> {
-    serde_json::from_value(message.get("info")?.clone()).ok()
+    let mut info = message.get("info")?.clone();
+    // A malformed display snapshot must not invalidate an otherwise valid turn.
+    if info.get("sender").is_some() && sender_profile(&info).is_none() {
+        info.as_object_mut()?.remove("sender");
+    }
+    serde_json::from_value(info).ok()
+}
+
+pub(super) fn sender_profile(value: &Value) -> Option<neoism_protocol::agent::SenderProfile> {
+    serde_json::from_value(value.get("sender")?.clone()).ok()
+        .filter(neoism_protocol::agent::SenderProfile::valid)
 }
 
 const SUBTASK_COMPLETION_SYSTEM_MARKER: &str =
@@ -702,6 +712,7 @@ fn agent_message_new(
         detail: String::new(),
         usage: None,
         author: None,
+        sender: None,
         images: Vec::new(),
     }
 }
@@ -969,6 +980,7 @@ fn message_blocks_with_start(
             return std::iter::once(background_completion_card(&id, &text))
                 .chain(goal_notices()).collect();
         }
+        let sender = sender_profile(&message["info"]);
         let message = if is_peer_message(system, &id) {
             peer_message_notice(&text, &id, system, user.author.as_deref())
         } else if user.author.as_deref() == Some(neoism_agent_core::UserMessage::NEO_TASK_AUTHOR) {
@@ -989,6 +1001,7 @@ fn message_blocks_with_start(
         // message) → `None`, and the renderer falls back to the local
         // presence name / "You".
         if message.author.is_none() { message.author = user.author.clone(); }
+        if message.kind == NeoismAgentMessageKind::User { message.sender = sender; }
         return std::iter::once(message).chain(goal_notices()).collect();
     }
 
@@ -3147,6 +3160,7 @@ pub fn part_block(part: &Value) -> Option<NeoismAgentMessage> {
     // (older client, or the local sender's own optimistic echo) → `None` and
     // the local presence name is used as the fallback seed.
     if message.kind == NeoismAgentMessageKind::User {
+        message.sender = sender_profile(part);
         message.author = part
             .get("author")
             .and_then(Value::as_str)

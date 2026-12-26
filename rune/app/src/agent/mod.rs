@@ -193,6 +193,8 @@ pub struct Session {
     pub pending_prompts: std::collections::HashMap<String, HistoryMessage>,
     /// An idle send's bubble must reach the viewport before its activity line is revealed.
     pub activity_reveal: Option<(String, Option<std::time::Instant>)>,
+    // Phone-only visual bridge; never mark the agent busy from an optimistic send.
+    crafting_wait: Option<(String, std::time::Instant)>,
     // A dispatched Neo prompt can precede the host's running event. Never set
     // streaming from a local echo: that would change queue and cancel semantics.
     neo_waiting: Option<(String, std::time::Instant)>,
@@ -320,9 +322,10 @@ impl Session {
 
     // The user echo (including a refreshed head) can beat dequeue. Retire its
     // connector in the insertion layout, not a second layout one line later.
-    fn consume_echo(&mut self, message: &HistoryMessage) -> bool {
+    fn consume_echo(&mut self, message: &HistoryMessage, phone: bool) -> bool {
         if message.kind != HistoryMessageKind::User || self.pending_prompts.remove(&message.id).is_none()
             || self.message_position(&message.id).is_some() { return false; }
+        if phone && !self.streaming { self.crafting_wait = Some((message.id.clone(), std::time::Instant::now())); }
         if self.queued_prompts > 0 {
             self.queued_prompts -= 1;
             self.structure += 1;
@@ -330,9 +333,14 @@ impl Session {
         true
     }
 
-    fn hide_pending_prompts(&mut self) {
+    fn hide_pending_prompts(&mut self, queued: impl Fn(&str) -> bool) {
+        if self.pending_prompts.is_empty() { return; }
+        let hide = |id: &str| queued(id) && self.pending_prompts.contains_key(id);
+        self.neo_waiting.take_if(|(id, _)| hide(id));
+        self.crafting_wait.take_if(|(id, _)| hide(id));
+        self.activity_reveal.take_if(|(id, _)| hide(id));
         let before = self.messages.len();
-        self.messages.retain(|m| !self.pending_prompts.contains_key(&m.id));
+        self.messages.retain(|m| !hide(&m.id));
         if self.messages.len() != before {
             self.invalidate_message_positions();
             self.structure += 1;
@@ -951,6 +959,7 @@ impl App {
         if streaming && self.families.is_child(session_id) { self.sessions.entry(session_id.to_owned()).or_default(); }
         let Some(session) = self.sessions.get_mut(session_id) else { return };
         session.awaiting_turn_status = false;
+        session.crafting_wait = None;
         session.neo_join_prompt = None;
         if !streaming {
             session.neo_work_after = None;
@@ -1022,6 +1031,7 @@ impl App {
 
     /// The first prompt of a new conversation waits for `ThreadCreated`, then submits.
     pub fn create_thread(&mut self, index: usize, text: String) {
+        self.tabs[index].creating_since = (self.phone_crafting() && !text.starts_with('/')).then(std::time::Instant::now);
         self.tabs[index].pending_prompt = Some(text);
         self.send_or_queue_prompt(AgentClientMessage::CreateThread {
             title: None,
@@ -1041,9 +1051,10 @@ impl App {
         let author = self.local_name.clone();
         let turn_at_top = self.turn_at_top;
         let paired = self.paired_chat_device() && self.server.link.current.as_ref().is_some_and(|s| s.auth_token.is_some());
+        let phone = self.phone_crafting() && !self.is_neo_session(session_id);
         let message_id = format!("msg_rune_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
         let message_id = if paired || self.workspace_profile_device() { format!("{message_id}_{}", uuid::Uuid::new_v4().simple()) } else { message_id };
-        self.record_desktop_sender(session_id, &message_id);
+        self.record_sender(session_id, &message_id);
         let session = self.sessions.entry(session_id.into()).or_default();
         session.clear_history_redo();
         let echo = HistoryMessage {
@@ -1072,20 +1083,19 @@ impl App {
         let idle = !session.streaming && session.queued_prompts == 0;
         // A reliable receipt acknowledges admission, not consumption. Keep the
         // steer out of history until dequeue or the first matching user echo.
-        let paired_steer = paired && !idle && mode.as_deref() == Some("neo")
-            && self.mobile_outbox.ready && self.connection == crate::app::Connection::Connected
-            && self.workspace_ready && !self.agent_resync_due && !self.server.link.verifying_reconnect;
-        if idle || (paired && !paired_steer) {
+        if idle {
             session.messages.push(echo.clone());
-            if idle && mode.as_deref() == Some("neo") {
+            if mode.as_deref() == Some("neo") {
                 session.neo_work_after = None;
                 if self.chat_first { self.neo_lights.direct_send(&message_id); }
                 session.neo_stopped = false;
                 // A paired echo can wait behind another request. Only dispatch
                 // transfers the waiting indicator to the new prompt.
                 if !paired { session.neo_waiting = None; }
-            } else if idle { session.activity_reveal = Some((message_id.clone(), None)); }
-            if idle && turn_at_top { session.open_turn(&message_id); }
+            } else if phone {
+                session.crafting_wait = Some((message_id.clone(), std::time::Instant::now()));
+            } else { session.activity_reveal = Some((message_id.clone(), None)); }
+            if turn_at_top { session.open_turn(&message_id); }
             if paired { session.invalidate_message_positions(); session.structure += 1; }
         }
         // A local send resumes following, even for a steer with no immediate bubble.
@@ -1111,13 +1121,13 @@ impl App {
             delivery: PromptDelivery::Steer,
         };
         if paired {
-            self.mobile_outbox.enqueue(prompt);
-            if paired_steer {
-                if self.mobile_outbox.failure(session_id, &echo.id).is_none() {
-                    session.pending_prompts.insert(echo.id.clone(), echo);
-                } else {
-                    session.upsert_message(echo);
-                }
+            self.mobile_outbox.enqueue(prompt, !idle);
+            // Even an idle send can race the host becoming busy. A receipt
+            // retires the retry copy, not this ID's eligibility for admission.
+            if self.mobile_outbox.failure(session_id, &echo.id).is_none() {
+                session.pending_prompts.insert(echo.id.clone(), echo);
+            } else if !idle {
+                session.upsert_message(echo);
             }
         } else {
             session.pending_prompts.insert(echo.id.clone(), echo);
@@ -1142,6 +1152,7 @@ impl App {
     }
 
     pub fn stop(&mut self, session_id: &str) {
+        if let Some(s) = self.sessions.get_mut(session_id) { s.crafting_wait = None; }
         if self.is_neo_session(session_id) && let Some(s) = self.sessions.get_mut(session_id) {
             s.neo_waiting = None;
             s.neo_stopped = true;
@@ -1155,8 +1166,8 @@ impl App {
     pub(crate) fn apply_agent(&mut self, mut message: AgentServerMessage) -> bool {
         match &mut message {
             AgentServerMessage::HistoryChunk { session_id, messages, .. }
-            | AgentServerMessage::SessionHistoryEdited { session_id, messages: Some(messages), .. } => self.restore_desktop_senders(session_id, messages),
-            AgentServerMessage::MessageUpdated { session_id, message, .. } => self.restore_desktop_senders(session_id, std::slice::from_mut(message)),
+            | AgentServerMessage::SessionHistoryEdited { session_id, messages: Some(messages), .. } => self.restore_senders(session_id, messages),
+            AgentServerMessage::MessageUpdated { session_id, message, .. } => self.restore_senders(session_id, std::slice::from_mut(message)),
             _ => {}
         }
         match &message {
@@ -1176,6 +1187,7 @@ impl App {
                 let changed = self.mobile_outbox.receipt(session_id, message_id, *accepted, *retryable, error.as_deref());
                 if changed && !accepted && !retryable && let Some(s) = self.sessions.get_mut(session_id) {
                     s.neo_waiting.take_if(|(id, _)| id == message_id);
+                    s.crafting_wait.take_if(|(id, _)| id == message_id);
                     if let Some(prompt) = s.pending_prompts.remove(message_id) { s.upsert_message(prompt); }
                 }
                 return changed;
@@ -1234,11 +1246,30 @@ impl App {
                 properties["queue"]["count"].as_u64().and_then(|n| u32::try_from(n).ok()).map(|count| (session_id, count)),
             _ => None,
         };
+        let mut admitted = None;
+        let mut primary = None;
         if let AgentServerMessage::SessionEvent { session_id, kind, properties } = &message {
             if kind == "session.queue.updated" {
                 let neo = self.chat_first && self.is_neo_session(session_id);
                 let animate = self.active_session().as_deref() == Some(session_id.as_str()) && neo;
+                let phone = self.phone_crafting() && !neo;
                 let session = self.sessions.entry(session_id.clone()).or_default();
+                primary = properties["queue"]["primaryMessageID"].as_str();
+                let id = properties["messageID"].as_str()
+                    .or_else(|| properties["messageId"].as_str())
+                    .or_else(|| properties["request"]["messageID"].as_str())
+                    .or_else(|| properties["request"]["messageId"].as_str());
+                if properties["action"] == "enqueue" {
+                    admitted = id;
+                    // The host publishes this ID after its durable commit. A lost
+                    // receipt must not time out into a visible failure while queued.
+                    if let Some(prompt) = id.and_then(|id| session.pending_prompts.get(id)) {
+                        self.mobile_outbox.reconcile(session_id, std::slice::from_ref(prompt));
+                    }
+                    // A delayed enqueue cannot put an already consumed row back in the queue.
+                    if let Some(id) = id && !session.pending_prompts.contains_key(id)
+                        && session.message_position(id).is_some() { return false; }
+                }
                 if animate && let Some((_, count)) = queue {
                     if count == 0 || (count > session.queued_prompts && properties["action"] == "enqueue") {
                         self.neo_lights.queue_entry(session_id, count > 0);
@@ -1246,13 +1277,11 @@ impl App {
                 }
                 match properties["action"].as_str() {
                     Some("dequeue") => {
-                        let id = properties["messageID"].as_str()
-                            .or_else(|| properties["messageId"].as_str())
-                            .or_else(|| properties["request"]["messageID"].as_str())
-                            .or_else(|| properties["request"]["messageId"].as_str());
                         if let Some(prompt) = id.and_then(|id| session.pending_prompts.remove(id)) {
+                            self.mobile_outbox.reconcile(session_id, std::slice::from_ref(&prompt));
                             if session.message_position(&prompt.id).is_none() {
                                 if animate { self.neo_lights.direct_send(&prompt.id); }
+                                if phone && !session.streaming { session.crafting_wait = Some((prompt.id.clone(), std::time::Instant::now())); }
                                 if !session.streaming && !session.neo_stopped && self.mobile_outbox.ready && neo {
                                     session.neo_waiting = Some((prompt.id.clone(), std::time::Instant::now()));
                                 }
@@ -1262,7 +1291,10 @@ impl App {
                             session.rebase_live();
                         }
                     }
-                    Some("clear") => { session.hide_pending_prompts(); session.pending_prompts.clear(); }
+                    Some("clear") => {
+                        session.hide_pending_prompts(|id| Some(id) != primary);
+                        session.pending_prompts.retain(|id, _| Some(id.as_str()) == primary);
+                    }
                     _ => {},
                 }
             }
@@ -1270,7 +1302,15 @@ impl App {
         if let Some((session_id, count)) = queue {
             let session = self.sessions.entry(session_id.clone()).or_default();
             // The server can enqueue a send before this client has observed its busy status.
-            if count > 0 { session.hide_pending_prompts(); }
+            if count > 0 && !session.pending_prompts.is_empty() {
+                // The primary is starting, not waiting, even while another steer is queued.
+                let queued = |id: &str| Some(id) != primary && admitted.is_none_or(|target| target == id);
+                if self.neo_lights.sent.as_ref().is_some_and(|s| queued(&s.id) && session.pending_prompts.contains_key(&s.id)) {
+                    self.neo_lights.finish_send();
+                }
+                session.hide_pending_prompts(queued);
+                self.mobile_outbox.defer(session_id, queued);
+            }
             if session.queued_prompts != count {
                 session.queued_prompts = count;
                 session.structure += 1; // Remeasure the virtual activity row when its child appears/disappears.
@@ -1393,6 +1433,7 @@ impl App {
                 if let Some(index) = self.tabs.iter().position(|t| t.kind == TabKind::Agent { session: None } && t.pending_prompt.is_some()) {
                     self.tabs[index].kind = TabKind::Agent { session: Some(session_id.clone()) };
                     let prompt = self.tabs[index].pending_prompt.take().unwrap_or_default();
+                    self.tabs[index].creating_since = None;
                     let session = self.sessions.entry(session_id.clone()).or_default();
                     session.selection = self.tabs[index].selection.clone().or_else(|| Some(self.composer.selection.clone()));
                     session.loaded = true;
@@ -1432,15 +1473,14 @@ impl App {
                 identify_anonymous_rows(&mut messages);
                 let id = session_id.clone();
                 let active_neo = self.chat_first && self.active_session().as_deref() == Some(id.as_str()) && self.is_neo_session(&id);
+                let phone = self.phone_crafting() && !self.is_neo_session(&id);
                 let session = self.sessions.entry(session_id).or_default();
                 session.first_history = Default::default();
                 let older = session.loading_older;
                 for message in &mut messages { settle_task_card(&self.families, message, session.streaming); }
                 for message in &messages {
-                    if !older && session.queued_prompts > 0 && session.consume_echo(message) && active_neo {
+                    if !older && session.consume_echo(message, phone) && active_neo {
                         self.neo_lights.direct_send(&message.id);
-                    } else {
-                        session.pending_prompts.remove(&message.id);
                     }
                     session.note_snapshot(&id, message, &mut self.stream_pace);
                 }
@@ -1502,6 +1542,7 @@ impl App {
             AgentServerMessage::MessageUpdated { session_id, mut message, parent_message_id } => {
                 let paired_reply = message.kind == HistoryMessageKind::Assistant && self.paired_neo_stream(&session_id);
                 let local_echo = message.kind == HistoryMessageKind::User && self.chat_first && self.active_session().as_deref() == Some(session_id.as_str()) && self.is_neo_session(&session_id);
+                let phone = message.kind == HistoryMessageKind::User && self.phone_crafting() && !self.is_neo_session(&session_id);
                 if message.tool == "neo_task" && self.is_neo_session(&session_id) { self.refresh_neo_tasks(); }
                 let live = self.session_live(&session_id);
                 let session = self.sessions.entry(session_id.clone()).or_default();
@@ -1518,7 +1559,7 @@ impl App {
                 }
                 // Some hosts echo before dequeue. Only the first insertion owns the lift;
                 // immediate sends and subsequent acknowledgements don't.
-                if session.consume_echo(&message) && local_echo {
+                if session.consume_echo(&message, phone) && local_echo {
                     self.neo_lights.direct_send(&message.id);
                     if self.mobile_outbox.ready && !session.streaming && !session.neo_stopped {
                         session.neo_waiting = Some((message.id.clone(), std::time::Instant::now()));
@@ -1694,6 +1735,10 @@ impl App {
             AgentServerMessage::ProviderState { session_id, context_limit, .. } => {
                 if let Some(limit) = context_limit.filter(|l| *l > 0) { self.sessions.entry(session_id).or_default().context_limit = Some(limit); }
             }
+            AgentServerMessage::SessionEvent { session_id, kind, .. } if kind == "session.error" && self.phone_crafting()
+                && !self.is_neo_session(&session_id) && !self.sidebar_neo(&session_id) => {
+                self.set_streaming(&session_id, false);
+            }
             AgentServerMessage::SessionEvent { session_id, kind, .. } if kind == "session.error" && (self.is_neo_session(&session_id) || self.sidebar_neo(&session_id)) => {
                 if self.sidebar_neo(&session_id) {
                     self.neo.attention = Some(session_id.clone());
@@ -1716,6 +1761,7 @@ impl App {
                 }
                 session.activity_reveal = session.activity_reveal.take().filter(|(message, _)| message != id);
                 session.neo_waiting.take_if(|(message, _)| message == id);
+                session.crafting_wait.take_if(|(message, _)| message == id);
                 let reason = properties["message"].as_str().unwrap_or("The agent server rejected the prompt.");
                 self.modal = Some(crate::ui::modal::Modal::notice("Message not sent", reason));
             }
@@ -2092,7 +2138,7 @@ mod message_lookup_tests {
         let echo = app.sessions["indexed"].pending_prompts.values().next().unwrap().clone();
         delta(&mut app, "answer", "1");
         // Admission hides the optimistic bubble; later consumption reinserts it.
-        app.sessions.get_mut("indexed").unwrap().hide_pending_prompts();
+        app.sessions.get_mut("indexed").unwrap().hide_pending_prompts(|_| true);
         delta(&mut app, "answer", "2");
         app.apply_agent(AgentServerMessage::SessionEvent {
             session_id: "indexed".into(), kind: "session.queue.updated".into(),

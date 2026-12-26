@@ -3,6 +3,7 @@
 //! the sender's presence orb in a lane beside the tail.
 
 use crate::app::App;
+use super::sender::BubbleSender;
 use rune::{Color, El, Shape, canvas, col, row, text};
 
 const ORB: f32 = 28.0;
@@ -66,10 +67,14 @@ fn tail_patch(s: f32, color: Color, left: bool) -> El {
 
 /// The full-width row for one user message in a `width` point column.
 pub fn view(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32) -> El {
-    bubble(app, entry, width, None)
+    sent(app, entry, width, app.bubble_sender(&app.active_session().unwrap_or_default(), entry))
 }
 
-pub(super) fn failed(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32, sid: &str, failure: super::delivery::Failure) -> El {
+pub(super) fn sent(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32, sender: BubbleSender<'_>) -> El {
+    bubble(app, entry, width, sender, None)
+}
+
+pub(super) fn failed(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32, sid: &str, failure: super::delivery::Failure, sender: BubbleSender<'_>) -> El {
     let s = app.ty.scale();
     let lane = if app.is_neo() { crate::ui::neo::REPLY_LANE * s } else { avatar_lane(width, s) };
     let red = crate::ui::theme::rgb(if crate::ui::theme::is_dark(app.pal.bg) { 0xff625b } else { 0xc51f1a });
@@ -79,13 +84,13 @@ pub(super) fn failed(app: &App, entry: &neoism_protocol::agent::HistoryMessage, 
         .child(row().w(21.0).h(21.0).radius(10.5).border(2.0, red).center()
             .child(text("!").font(app.ty.sans(15.0 / s, 700.0)).color(red)))
         .on_press(move |a: &mut App| a.delivery_options(&sid, &id));
-    col().w_full().items_end().child(bubble(app, entry, width, Some(alert)))
+    col().w_full().items_end().child(bubble(app, entry, width, sender, Some(alert)))
         .child(row().pr(lane).child(text(failure.label()).font(app.ty.sans(12.0, 600.0)).color(red)))
 }
 
-fn bubble(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32, alert: Option<El>) -> El {
+fn bubble(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32, sender: BubbleSender<'_>, alert: Option<El>) -> El {
     let neo = super::neo_message(entry);
-    let (id, message, attachments, author) = (entry.id.as_str(), entry.text.as_str(), entry.attachments.as_slice(), entry.author.as_deref());
+    let (id, message, attachments) = (entry.id.as_str(), entry.text.as_str(), entry.attachments.as_slice());
     let s = app.ty.scale();
     let blue = crate::ui::theme::rgb(BLUE);
     let personal = app.is_neo();
@@ -140,16 +145,14 @@ fn bubble(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32,
     }
     let (name, portrait) = if neo {
         (app.neo_lights.name.as_str(), crate::ui::neo::portrait(app, orb, app.neo_lights.look, false))
-    } else if app.active_session().is_some_and(|sid| app.desktop_sender(&sid, entry)) {
-        let portrait = match &app.senders.photo {
-            Some(photo) => rune::el().w(orb).h(orb).radius(orb / 2.0).clip_rounded(orb / 2.0)
-                .child(rune::el().w(orb).h(orb).pixels(photo)),
-            None => app.profile_orb(Some(&app.local_name), orb),
-        };
-        (app.local_name.as_str(), portrait)
     } else {
-        let label = author.map(str::trim).filter(|name| !name.is_empty() && *name != "daemon:local-agent");
-        (label.unwrap_or("Unknown user"), app.profile_orb(label, orb))
+        let BubbleSender { own, label, seed, gold } = sender;
+        let portrait = match app.senders.photo.as_ref().filter(|_| own) {
+            Some((photo, _)) => rune::el().w(orb).h(orb).radius(orb / 2.0).clip_rounded(orb / 2.0)
+                .child(rune::el().w(orb).h(orb).pixels(photo)),
+            None => app.orbs.view_with_palette(seed, orb, gold),
+        };
+        (label, portrait)
     };
     let tip = row().px(8.0 * s).h(22.0 * s).center_y().radius(6.0 * s)
         .fill(app.surface(app.pal.bg)).border(1.0, crate::ui::theme::rgb(app.pal.border))

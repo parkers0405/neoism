@@ -61,6 +61,13 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     let Some(session_id) = session else {
         if app.chat_first {
             let tight = available < 640.0 && app.window[1] < 450.0;
+            if let Some(activity) = app.activity.as_ref().filter(|a| a.session.is_empty())
+                && app.phone_crafting() && app.active_tab().pending_prompt.is_some() {
+                return col().key("agent-pane").w_full().h_full().px(composer_pad).pb(10.0).instant_changes()
+                    .child(activity.view(app).instant_changes())
+                    .child(el().grow(1.0))
+                    .child(composer(app, composer_max).key("agent-composer-shell"));
+            }
             return col().key("agent-pane").w_full().h_full().justify_center().items_center().px(composer_pad).pb(if tight { 0.0 } else { 10.0 }).gap(if tight { 0.0 } else { 22.0 })
                 .on_layout(move |a: &mut App, r| { a.rects.insert(format!("agent-area:{tab_id}"), r); })
                 .child_if(!tight, || crate::shells::chat_first::welcome(app).w_full())
@@ -194,7 +201,10 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     let final_layout = session.is_some_and(|s| s.neo_final_layout.take());
     let appending = app.stream_pace.live_append.as_ref().is_some_and(|(id,part,_)|
         id == session_id && messages.last().is_some_and(|m| &m.id == part));
-    let rows = if (compact && (app.neo_lights.reduced || crate::glass_cursor::reduce_motion()))
+    // The growing stack clips even fully opaque status glyphs until the
+    // preceding prompt has opened. Place the pending phone turn immediately.
+    let rows = if (activity && session.is_some_and(|s| s.crafting_wait.is_some()))
+        || (compact && (app.neo_lights.reduced || crate::glass_cursor::reduce_motion()))
         || session.is_none_or(|s| s.arriving() || ((appending || final_layout) && app.is_neo())) {
         rows.instant_changes()
     } else { rows };
@@ -230,6 +240,10 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         .child(rows);
     let mut pane = col().key("agent-pane").w_full().min_w(0.0).h_full().fill(app.surface(p.bg)).items_center()
         .on_layout(move |a: &mut App, r: [f32; 4]| { a.rects.insert(format!("agent-area:{tab_id}"), r); });
+    if activity && app.phone_crafting() && app.activity.as_ref().is_some_and(|a| a.state == super::activity::State::Generating)
+        && !app.is_neo() && session.is_some_and(|s| s.arriving()) {
+        pane = pane.instant_changes();
+    }
     let header = super::header::view(app, session_id);
     let fade_top = if header.is_some() { 28.0 * app.ty.scale() } else { 0.0 };
     if let Some(header) = header {
@@ -491,11 +505,14 @@ fn tracked(row: El, session_id: &str, key: &str, tab_id: u64) -> El {
 /// all it is built from (its orb flows on live colours).
 fn user_row(app: &App, session_id: &str, session: &super::Session, message: &HistoryMessage, tab_id: u64) -> El {
     let delivery = app.mobile_outbox.failure(session_id, &message.id);
+    let sender = app.bubble_sender(session_id, message);
     let build = || {
         let (sid, mid) = (session_id.to_owned(), message.id.clone());
         let bubble = if let Some(failure) = delivery {
-            super::user::failed(app, message, timeline_width(app), &sid, failure).pt(26.0).arrives_whole()
-        } else { message_row(app, message, false) };
+            super::user::failed(app, message, timeline_width(app), &sid, failure, sender).pt(26.0).arrives_whole()
+        } else {
+            super::user::sent(app, message, timeline_width(app), sender).key(format!("msg:{mid}")).pt(26.0).arrives_whole()
+        };
         let bubble = if let Some(sent) = app.neo_lights.sent.as_ref().filter(|s| s.id == mid) {
             bubble.live_offset(&sent.offset).live_opacity(&sent.opacity)
         } else { bubble };
@@ -526,8 +543,8 @@ fn user_row(app: &App, session_id: &str, session: &super::Session, message: &His
     // A picture's thumbnail arrives after its row: those rows build every time.
     if !message.attachments.is_empty() { return build(); }
     let revision = session.message_versions.get(&message.id).copied().unwrap_or(0);
-    let sender = (app.desktop_sender(session_id, message), app.chat_orb_identity(message.author.as_deref()));
-    let version = (revision, delivery, sender, app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits());
+    let photo = app.senders.photo.as_ref().filter(|_| sender.own).map(|(_, key)| key);
+    let version = (revision, delivery, session_id, app.is_neo(), sender, photo, app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits());
     // Keyed as the row is, so the question rail still finds it by `msg:<id>`.
     rune::memo(format!("msg:{}", message.id), version, build)
 }

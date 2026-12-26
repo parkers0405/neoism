@@ -76,8 +76,6 @@
             name = if k == "neoism" || k == "default" then "neoism-services${if k == "default" then "-default" else ""}" else "neoism-services-${k}";
             value = pkgs.callPackage ./pkgNeoism.nix {
               rust-toolchain = v;
-              blaze-toolchain = blazeToolchain;
-              blaze-compiler = blazeCompiler;
             };
           }) toolchains // lib.optionalAttrs pkgs.stdenv.isLinux {
             default = self'.packages.neoism-runtime;

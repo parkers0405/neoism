@@ -76,9 +76,16 @@ impl App {
         }
     }
 
+    pub(super) fn conversation_directory(&self) -> Option<String> {
+        if self.conv_all { return None; }
+        // A specific remote folder can have the very same spelling as this Mac's home.
+        if self.remote_project_workspace() { return Some(self.cwd.clone()); }
+        catalog_scope(&self.cwd)
+    }
+
     /// The dashboard (`~`, `/`, or the filter on "All projects"): every project's conversations,
     /// grouped by folder.
-    pub fn conversations_dashboard(&self) -> bool { self.conv_all || catalog_scope(&self.cwd).is_none() }
+    pub fn conversations_dashboard(&self) -> bool { self.conversation_directory().is_none() }
 
     /// The panel's rows in order. In a project: pinned, then recent. On the dashboard: pinned
     /// from every project, then a folder per project (`~` first, then most recent activity), each

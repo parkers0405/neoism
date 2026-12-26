@@ -800,6 +800,7 @@ pub(crate) fn history_from_agent_message(
             PaneOutput::Todos => HistoryOutputKind::Todos,
         }),
         author: message.author,
+        sender: message.sender.filter(|profile| profile.valid()),
         title: message.title,
         text: message.text,
         status: message.status,
@@ -866,6 +867,7 @@ pub(super) fn prompt_body(
     message_id: &str,
     text: String,
     author: Option<String>,
+    sender: Option<neoism_protocol::agent::SenderProfile>,
     attachments: Vec<neoism_protocol::agent::Attachment>,
     mode: Option<String>,
     model: Option<String>,
@@ -893,6 +895,10 @@ pub(super) fn prompt_body(
     body.insert("messageId".to_string(), Value::String(message_id.to_owned()));
     if let Some(author) = author.filter(|author| !author.trim().is_empty()) {
         body.insert("author".to_string(), Value::String(author));
+    }
+    // Display only. Never replace the paired device's label with this name.
+    if let Some(sender) = sender.filter(|profile| profile.valid()) {
+        body.insert("sender".into(), json!(sender));
     }
     body.insert(
         "delivery".to_string(),
@@ -929,6 +935,7 @@ pub(crate) async fn handle_submit_prompt(
     message_id: String,
     text: String,
     author: Option<String>,
+    sender: Option<neoism_protocol::agent::SenderProfile>,
     attachments: Vec<neoism_protocol::agent::Attachment>,
     mode: Option<String>,
     model: Option<String>,
@@ -937,7 +944,7 @@ pub(crate) async fn handle_submit_prompt(
     delivery: neoism_protocol::agent::PromptDelivery,
 ) {
     let goal_arguments = super::goals::command_arguments(&text).map(str::to_string);
-    let body = prompt_body(&message_id, text, author, attachments, mode, model, connection_id, thinking, delivery);
+    let body = prompt_body(&message_id, text, author, sender, attachments, mode, model, connection_id, thinking, delivery);
     if let Some(arguments) = goal_arguments {
         emit_command_result(
             &inner,

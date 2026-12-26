@@ -161,6 +161,7 @@ fn compacted_summary_is_added_to_provider_context() {
             system: None,
             tools: None,
             author: None,
+            sender: None,
         }),
         parts: vec![Part::Text(TextPart {
             id: Id::ascending(IdKind::Part),
@@ -232,6 +233,7 @@ fn provider_context_includes_active_run_system_once() {
             system: Some("legacy duplicated prompt".to_string()),
             tools: None,
             author: None,
+            sender: None,
         }),
         parts: vec![Part::Text(TextPart {
             id: Id::ascending(IdKind::Part),
@@ -307,6 +309,7 @@ fn compacted_summary_trims_messages_already_covered_by_summary() {
             system: None,
             tools: None,
             author: None,
+            sender: None,
         }),
         parts: vec![Part::Text(TextPart {
             id: Id::ascending(IdKind::Part),
@@ -332,6 +335,7 @@ fn compacted_summary_trims_messages_already_covered_by_summary() {
             system: None,
             tools: None,
             author: None,
+            sender: None,
         }),
         parts: vec![Part::Text(TextPart {
             id: Id::ascending(IdKind::Part),
@@ -390,6 +394,7 @@ fn test_compaction_pair(
                 system: None,
                 tools: None,
                 author: None,
+                sender: None,
             }),
             parts: vec![Part::Compaction(CompactionPart {
                 id: Id::ascending(IdKind::Part),
@@ -499,6 +504,7 @@ async fn store_persists_sessions_and_messages() {
                     system: None,
                     tools: None,
                     author: None,
+                    sender: None,
                 }),
                 parts: vec![Part::Text(TextPart {
                     id: Id::ascending(IdKind::Part),
@@ -573,6 +579,7 @@ fn store_test_message(
             system: None,
             tools: None,
             author: None,
+            sender: None,
         }),
         parts: vec![Part::Text(TextPart {
             id: Id::ascending(IdKind::Part),
@@ -2514,6 +2521,7 @@ async fn list_messages_page_pages_by_cursor_in_sql() {
                         system: None,
                         tools: None,
                         author: None,
+                        sender: None,
                     }),
                     parts: vec![Part::Text(TextPart {
                         id: part_id.clone(),
@@ -2695,6 +2703,7 @@ async fn assert_compaction_status_lifecycle(scenario: &str) {
                     system: None,
                     tools: None,
                     author: None,
+                    sender: None,
                 }),
                 parts: vec![Part::Text(TextPart {
                     id: Id::ascending(IdKind::Part),
@@ -5060,6 +5069,7 @@ async fn disabled_execution_contributions_have_no_side_effects() {
         system: None,
         tools: None,
         author: None,
+        sender: None,
         parts: vec![PromptPart::Subtask {
             prompt: "disabled".to_string(),
             description: "disabled".to_string(),
@@ -5483,6 +5493,7 @@ async fn sessions_import_route_round_trips_a_transferred_session() {
                     system: None,
                     tools: None,
                     author: None,
+                    sender: None,
                 }),
                 parts: vec![Part::Text(TextPart {
                     id: Id::ascending(IdKind::Part),
@@ -5543,6 +5554,7 @@ async fn sessions_import_route_round_trips_a_transferred_session() {
                 system: None,
                 tools: None,
                 author: None,
+                sender: None,
                 parts: vec![PromptPart::Text {
                     text: "continue please".to_string(),
                 }],
@@ -5817,6 +5829,7 @@ async fn append_snapshot_test_messages(
                     system: None,
                     tools: None,
                     author: None,
+                    sender: None,
                 }),
                 parts: vec![Part::Text(TextPart {
                     id: Id::ascending(IdKind::Part),

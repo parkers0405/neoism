@@ -127,13 +127,14 @@ impl App {
     /// The project rows (`openProjectPicker`): `~`, then the current root, the window's other
     /// roots and the projects chats live in (newest first), then "Add workspace…" on `~`.
     pub fn project_rows(&self) -> Vec<ProjectRow> {
-        let home = normalize_root(&crate::startup::home());
+        let remote = self.remote_project_workspace();
+        let home = if remote { "~".into() } else { normalize_root(&crate::startup::home()) };
         let current = normalize_root(&self.cwd);
         let mut rows = vec![ProjectRow {
             value: ALL_PROJECTS.into(), title: "All projects".into(),
             description: String::new(),
             footer: if home.is_empty() { "Unavailable".into() } else { String::new() },
-            current: self.conv_all || (!home.is_empty() && project_key(&current) == project_key(&home)), disabled: false,
+            current: if remote { self.conv_all && self.workspace_ready } else { self.conv_all || (!home.is_empty() && project_key(&current) == project_key(&home)) }, disabled: false,
         }];
         if cfg!(target_os = "ios") && self.paired_chat_device() && self.sidebar.is_none() {
             rows[0] = ProjectRow { value: "project:~".into(), title: "Home".into(), description: "Host's default folder".into(),
@@ -190,7 +191,7 @@ impl App {
         self.conv_selected = 0;
         self.conv_header = None;
         if value == ALL_PROJECTS {
-            if self.chat_first && !cfg!(target_os = "ios") && !self.server.remote() && !self.paired_chat_device() {
+            if self.chat_first && !cfg!(target_os = "ios") && !self.paired_chat_device() {
                 self.reset_project_directory();
                 return;
             }

@@ -124,7 +124,7 @@ impl App {
         // Keep selected session defaults, just as SlashCommand did. No optimistic echo.
         self.agent_send(Client::SubmitPrompt {
             session_id: session.into(), message_id, text: command.into(),
-            author: None, attachments: Vec::new(), mode: None, model: None,
+            author: None, sender: None, attachments: Vec::new(), mode: None, model: None,
             connection_id: None, thinking: None,
             delivery: neoism_protocol::agent::PromptDelivery::Queue,
         });

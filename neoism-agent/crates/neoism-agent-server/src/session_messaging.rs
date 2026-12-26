@@ -368,7 +368,7 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
     }
     // Attribute the actual sender, never its root, title or the supplied message.
     let author = source.is_neo().then(|| "Neo".to_owned());
-    let request = PromptRequest { message_id: Some(id.clone()), model: None, agent: None, no_reply: !wake, system: Some(SYSTEM.into()), tools: None, author, parts };
+    let request = PromptRequest { message_id: Some(id.clone()), model: None, agent: None, no_reply: !wake, system: Some(SYSTEM.into()), tools: None, author, sender: None, parts };
     if let Err(error) = crate::session_queue::enqueue_prompt_request_with_delivery(state, target_id, request.clone(), "steer").await {
         if upward { let _ = state.inner.store.release_session_message_reply(session_id, id.as_str()).await; }
         return Err(error.to_string());

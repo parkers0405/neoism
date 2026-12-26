@@ -135,7 +135,13 @@ impl App {
         if let (Some(daemon), Ok(value)) = (&self.daemon, serde_json::to_value(&message)) { daemon.send(Family::Pty, value); }
     }
 
+    pub(crate) fn start_waiting_terminals(&mut self) {
+        let waiting: Vec<_> = self.terminals.iter().filter(|(_, term)| term.shell.session.is_none()).map(|(&id, _)| id).collect();
+        for id in waiting { self.create_pty(id); }
+    }
+
     fn create_pty(&mut self, tab_id: u64) {
+        if self.waiting_for_remote_project() { return; }
         if self.daemon.is_none() || self.connection != Connection::Connected || !self.workspace_ready || self.pending_pty.contains(&tab_id) { return; }
         let Some(term) = self.terminals.get_mut(&tab_id) else { return };
         let (cols, rows) = term.shell.size();

@@ -755,6 +755,7 @@ fn background_task_completion_request(job: &BackgroundJob) -> PromptRequest {
         system: Some(background_task_completion_system()),
         tools: None,
         author: None,
+        sender: None,
         parts: vec![PromptPart::Text {
             text: background_task_completion_prompt(job),
         }],

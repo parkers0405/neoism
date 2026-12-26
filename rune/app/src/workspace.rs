@@ -86,7 +86,7 @@ impl App {
         // a way the daemon cannot open. The workspace only moves to a folder the daemon
         // confirms it has (`root_probe_reply`); until then, and if it refuses, it stays.
         let Some(daemon) = &self.daemon else {
-            self.view_workspace_root(&cwd);
+            self.follow_shell_root(&cwd);
             return true;
         };
         if self.root_probe.as_ref().is_none_or(|(_, asked)| asked != &cwd) {
@@ -106,11 +106,16 @@ impl App {
             let active = self.active_tab().id;
             let still = self.main_terminal_tab() == Some(active)
                 && self.terminals.get(&active).is_some_and(|t| same_directory(&shell_directory(&t.shell.cwd, &self.cwd), &root) || shell_directory(&t.shell.cwd, &self.cwd) == root);
-            if still && self.pending_cd.is_none() { self.view_workspace_root(&root); }
+            if still && self.pending_cd.is_none() { self.follow_shell_root(&root); }
         } else {
             self.root_refused = Some(root);
         }
         true
+    }
+
+    fn follow_shell_root(&mut self, root: &str) {
+        if self.remote_project_workspace() { self.conv_all = false; }
+        self.view_workspace_root(root);
     }
 
     /// `cd` the workspace to `path` (absolute).
@@ -123,17 +128,31 @@ impl App {
     }
 
     pub(crate) fn reset_project_directory(&mut self) {
-        self.change_directory_inner(&crate::startup::home(), Some(true));
+        if self.remote_project_workspace() {
+            self.change_directory_inner("~", Some(true));
+        } else {
+            self.change_directory_inner(&crate::startup::home(), Some(true));
+        }
+    }
+
+    pub(crate) fn remote_project_workspace(&self) -> bool {
+        self.chat_first && !cfg!(target_os = "ios") && self.server.remote() && !self.paired_chat_device()
+    }
+
+    pub(crate) fn waiting_for_remote_project(&self) -> bool {
+        (!self.workspace_ready || matches!(self.pending_cd, Some(DirectoryChange::Workspace { .. })))
+            && self.remote_project_workspace()
     }
 
     fn change_directory_inner(&mut self, path: &str, project_filter: Option<bool>) {
-        if !crate::startup::absolute(path) || path.chars().any(char::is_control) {
+        let host_home = project_filter == Some(true) && path == "~" && self.remote_project_workspace();
+        if (!host_home && !crate::startup::absolute(path)) || path.chars().any(char::is_control) {
             return self.directory_error("Choose an absolute directory without control characters.");
         }
         if self.pending_cd.is_some() {
             return self.directory_error("Still waiting for the previous directory change.");
         }
-        if self.daemon.is_some() && !self.workspace_ready {
+        if (self.daemon.is_some() && !self.workspace_ready) || (self.daemon.is_none() && self.remote_project_workspace()) {
             // A fast pick on the splash can arrive before the host has registered this workspace.
             self.pending_cd = Some(DirectoryChange::Starting { path: path.to_owned(), project_filter });
             return;
@@ -202,6 +221,9 @@ impl App {
     }
 
     pub(crate) fn directory_disconnected(&mut self) {
+        self.root_probe = None;
+        self.root_refused = None;
+        if self.remote_project_workspace() { self.workspace_ready = false; }
         if self.pending_cd.take().is_some() {
             self.directory_error("The connection closed before confirming the directory change. Try again after reconnecting.");
         }
@@ -221,6 +243,7 @@ impl App {
     }
 
     fn apply_explicit_root(&mut self, root: &str, project_filter: Option<bool>) {
+        let remote = self.remote_project_workspace();
         self.root_probe = None;
         self.root_refused = None;
         for (id, term) in &mut self.terminals {
@@ -231,7 +254,7 @@ impl App {
                 // A terminal already at its prompt (or still starting) must report a new
                 // directory before it can pull the workspace away from the explicit choice.
                 term.cwd_before_workspace_change = Some(shell_directory(&term.shell.cwd, root));
-                if project_filter.is_some() && !term.shell.busy() && !term.raw()
+                if !remote && project_filter.is_some() && !term.shell.busy() && !term.raw()
                     && !same_directory(&term.shell.cwd, root)
                     && let (Some(session), Some(daemon)) = (&term.shell.session, &self.daemon)
                 {
@@ -260,8 +283,7 @@ impl App {
     fn view_workspace_root(&mut self, root: &str) {
         // `/` is a folder too: trimmed to nothing it left the workspace with no root at all.
         let root = normalize_root(root);
-        let home = crate::startup::home();
-        self.workspace_name = if root == home {
+        self.workspace_name = if !self.server.remote() && root == crate::startup::home() {
             "~".into()
         } else {
             std::path::Path::new(&root)
@@ -407,6 +429,8 @@ pub struct State {
     workspace_closing: Option<u64>,
     activity: Option<crate::agent::Activity>,
     pending_cd: Option<DirectoryChange>,
+    root_probe: Option<(u64, String)>,
+    root_refused: Option<String>,
     main_terminal: Option<u64>,
     notes: crate::tree::Tree,
     tree: crate::tree::Tree,
@@ -481,6 +505,8 @@ impl State {
             workspace_closing: app.workspace_closing,
             activity: app.activity,
             pending_cd: app.pending_cd,
+            root_probe: app.root_probe,
+            root_refused: app.root_refused,
             main_terminal: app.main_terminal,
             notes: app.notes,
             tree: app.tree,
@@ -535,6 +561,8 @@ impl State {
         std::mem::swap(&mut self.workspace_closing, &mut app.workspace_closing);
         std::mem::swap(&mut self.activity, &mut app.activity);
         std::mem::swap(&mut self.pending_cd, &mut app.pending_cd);
+        std::mem::swap(&mut self.root_probe, &mut app.root_probe);
+        std::mem::swap(&mut self.root_refused, &mut app.root_refused);
         std::mem::swap(&mut self.main_terminal, &mut app.main_terminal);
         std::mem::swap(&mut self.notes, &mut app.notes);
         std::mem::swap(&mut self.tree, &mut app.tree);
@@ -658,6 +686,7 @@ impl App {
         self.presence_leave();
         self.editor_hidden();
         self.conversations_hidden();
+        self.close_project_menu();
         self.swap_workspace(index);
         self.retain_window_rects();
         self.tab_hover = None;
@@ -756,6 +785,16 @@ impl App {
         }
     }
 
+    fn finish_workspace_registration(&mut self) {
+        self.workspace_ready = true;
+        self.workspace_chat_ready();
+        if !cfg!(target_os = "ios") && !self.paired_chat_device() {
+            self.terminals_connected();
+            self.watch_git();
+            self.lsp_reconnect();
+        }
+    }
+
     pub(crate) fn workspace_reply(
         &mut self,
         request_id: u64,
@@ -765,11 +804,23 @@ impl App {
             DirectoryChange::Workspace { request_id: id, .. } if *id == request_id)) {
             let workspace = &message["HostWorkspaceUpserted"]["workspace"];
             if workspace["id"].as_str() == Some(&self.workspace_id)
-                && let Some(root) = workspace["root_dir"].as_str().filter(|root| crate::startup::absolute(root))
+                && let Some(root) = workspace["root_dir"].as_str().filter(|root| crate::startup::absolute(root) && !root.chars().any(char::is_control))
             {
                 self.apply_explicit_root(root, project_filter);
             } else {
-                self.directory_error(message["Error"]["message"].as_str().unwrap_or("The host did not confirm the selected directory."));
+                let reason = message["Error"]["message"].as_str().unwrap_or("The host did not confirm the selected directory.");
+                self.directory_error(reason);
+                if self.remote_project_workspace() {
+                    if !self.workspace_ready { self.conv_all = false; }
+                    self.modal = Some(crate::ui::modal::Modal::notice("Remote folder unavailable", reason));
+                }
+            }
+            if self.remote_project_workspace() {
+                if !self.workspace_ready {
+                    if crate::startup::absolute(&self.cwd) { self.finish_workspace_registration(); }
+                } else {
+                    self.start_waiting_terminals();
+                }
             }
         }
         if let Some(resolved) = message.get("InitialWorkspaceResolved") { self.adopt_workspace(&resolved["workspace"]); }
@@ -785,18 +836,26 @@ impl App {
             && let Some(root) = workspace["root_dir"].as_str() { let root = root.to_owned(); self.resolve_root(&root); }
         if message["HostWorkspaceChanged"]["workspace_id"].as_str()
             == Some(&self.workspace_id)
-            && !self.workspace_ready
+            && !self.workspace_ready && !matches!(self.pending_cd, Some(DirectoryChange::Workspace { .. }))
         {
-            self.workspace_ready = true;
+            // A QR grant/adopted root is a starting folder, not evidence of home. Resolve
+            // this tab's dashboard on each connection before starting shells or chats.
+            if self.remote_project_workspace() && self.daemon.is_some() {
+                self.pending_pty.clear();
+                if let Some(DirectoryChange::Starting { path, project_filter: Some(all) }) = &self.pending_cd {
+                    self.request_workspace_root(&path.clone(), Some(*all));
+                    return;
+                }
+                if self.conv_all && self.pending_cd.is_none() {
+                    self.request_workspace_root("~", Some(true));
+                    return;
+                }
+            }
             if let Some(DirectoryChange::Starting { path, project_filter }) = self.pending_cd.take_if(|pending| matches!(pending, DirectoryChange::Starting { .. })) {
+                self.workspace_ready = true;
                 self.change_directory_inner(&path, project_filter);
             }
-            self.workspace_chat_ready();
-            if !cfg!(target_os = "ios") && !self.paired_chat_device() {
-                self.terminals_connected();
-                self.watch_git();
-                self.lsp_reconnect();
-            }
+            self.finish_workspace_registration();
         }
         if self.workspace_closing == Some(request_id) {
             self.workspace_closing = None;
@@ -1347,6 +1406,112 @@ mod tests {
         assert_eq!(matches.len(), 1);
         restored.activate_project(&matches[0].value);
         assert!(same_directory(&restored.cwd, path));
+    }
+
+    fn remote_tab(app: &mut App, id: &str) -> impl Fn() -> Vec<(Family, serde_json::Value)> + use<> {
+        let root = "/host/projects/neo";
+        let mut link = crate::servers::flow::Link::default();
+        link.current = Some(crate::servers::Selection {
+            id: "desktop".into(), name: "Parker-Desktop".into(), paired_workspace: Some(root.into()),
+            endpoint: "wss://desktop.invalid/mobile-device/workspace".into(), ..Default::default()
+        });
+        app.open_workspace(Opening { id: id.into(), title: "Parker-Desktop".into(), cwd: root.into(), target: None, link });
+        let (daemon, requests) = Daemon::capture_requests();
+        app.daemon = Some(daemon);
+        app.connection = crate::app::Connection::Connected;
+        requests
+    }
+
+    fn confirm_folder(app: &mut App, root: &str) {
+        let Some(DirectoryChange::Workspace { request_id, .. }) = app.pending_cd else { panic!("expected root request") };
+        app.workspace_reply(request_id, &json!({"HostWorkspaceUpserted":{"workspace":{"id":app.workspace_id,"root_dir":root}}}));
+    }
+
+    #[test]
+    fn remote_projects_same_host_tabs_restore_independently() {
+        let mut app = App::new_surface("/local".into(), true);
+        let a = remote_tab(&mut app, "a");
+        let ready = json!({"HostWorkspaceChanged":{"workspace_id":"a"}});
+        app.workspace_reply(0, &ready);
+        app.open_tab(TabKind::Terminal);
+        let sent = a();
+        assert!(sent.iter().any(|(_, m)| m["SetWorkspaceRoot"] == json!({"workspace_id":"a","root_dir":"~"})));
+        assert!(!sent.iter().any(|(_, m)| m.get("CreatePty").is_some()));
+        confirm_folder(&mut app, "/users/remote");
+        assert!(a().iter().any(|(_, m)| m["CreatePty"]["cwd"] == "/users/remote"));
+        app.root_probe = Some((9, "/other".into()));
+        let b = remote_tab(&mut app, "b");
+        assert!(app.root_probe.is_none());
+        app.conv_all = false;
+        let specific = json!({"HostWorkspaceChanged":{"workspace_id":"b"}});
+        app.workspace_reply(0, &specific);
+        app.update_git_summary(Some("neo"), &[]);
+        app.apply_dir_listing("", &json!([{"name":"neo.rs","is_dir":false}]));
+        app.select_workspace(1);
+        assert!(app.project_rows()[0].current);
+        assert_eq!(app.cwd, "/users/remote");
+        assert!(app.root_probe.is_some());
+        app.directory_disconnected();
+        app.workspace_reply(0, &ready);
+        let Some(DirectoryChange::Workspace { request_id, .. }) = app.pending_cd else { panic!() };
+        app.directory_disconnected();
+        app.workspace_reply(0, &ready);
+        app.workspace_reply(request_id, &json!({"HostWorkspaceUpserted":{"workspace":{"id":"a","root_dir":"/stale"}}}));
+        assert!(!app.workspace_ready);
+        confirm_folder(&mut app, "/new/home");
+        assert!(app.root_probe.is_none());
+        app.select_workspace(2);
+        assert!(!app.conv_all && app.git.is_some() && app.tree.loaded());
+        app.directory_disconnected();
+        app.workspace_reply(0, &specific);
+        app.open_tab(TabKind::Terminal);
+        let sent = b();
+        assert!(!sent.iter().any(|(_, m)| m.get("SetWorkspaceRoot").is_some()));
+        assert!(sent.iter().any(|(_, m)| m["CreatePty"]["cwd"] == "/host/projects/neo"));
+        app.activate_project("project:/other");
+        confirm_folder(&mut app, "/other");
+        let same_as_mac = crate::startup::home();
+        app.activate_project(&format!("project:{same_as_mac}"));
+        confirm_folder(&mut app, &same_as_mac);
+        assert!(!app.project_rows()[0].current && !app.conversations_dashboard());
+        app.select_workspace(1);
+        assert!(app.conv_all && app.git.is_none());
+        assert_eq!(app.new_chat_directory().as_deref(), Some("/new/home"));
+    }
+
+    #[test]
+    fn remote_projects_explicit_home_waits_for_confirmation_and_keeps_live_shell() {
+        let mut app = App::new_surface("/local".into(), true);
+        let requests = remote_tab(&mut app, "a");
+        app.conv_all = false;
+        app.workspace_ready = true;
+        let terminal = app.open_tab(TabKind::Terminal);
+        let id = app.tabs[terminal].id;
+        app.pending_pty.clear();
+        app.terminals.get_mut(&id).unwrap().shell.session = Some("running".into());
+        app.update_git_summary(Some("neo"), &[]);
+        app.apply_dir_listing("", &json!([{"name":"neo.rs","is_dir":false}]));
+        app.activate_project("all-projects");
+        let Some(DirectoryChange::Workspace { request_id, .. }) = app.pending_cd else { panic!() };
+        app.workspace_reply(request_id, &json!({"Error":{"message":"not authorized"}}));
+        assert!(!app.conv_all && app.modal.is_some());
+        assert_eq!(app.cwd, "/host/projects/neo");
+        app.modal = None;
+        app.activate_project("all-projects");
+        app.active = 0;
+        app.tabs[0].draft.text = "keep this draft".into();
+        app.submit();
+        assert_eq!(app.tabs[0].draft.text, "keep this draft");
+        app.active = terminal;
+        confirm_folder(&mut app, "/users/remote");
+        assert!(app.conv_all && app.git.is_none() && !app.tree.loaded());
+        assert_eq!(app.terminals[&id].shell.cwd, "/host/projects/neo");
+        assert!(!app.follow_main_terminal());
+        assert_eq!(app.new_chat_folder_label(), "remote");
+        app.create_thread(0, "hello".into());
+        let sent = requests();
+        assert!(!sent.iter().any(|(_, m)| m.get("ChangeTerminalDirectory").is_some()));
+        assert!(sent.iter().any(|(_, m)| m["CreateThread"]["directory"] == "/users/remote"));
     }
 
     #[test]

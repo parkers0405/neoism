@@ -161,7 +161,7 @@ fn bubble(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32,
         .pin(None, Some(orb + 5.0 * s), Some(0.0), None).raise().inert().group_opacity(0.0, 1.0);
     row().w_full().justify_end().items_end().pb(TAIL_H * s)
         .child(content)
-        .child(row().w(lane).justify_end().child(portrait.label(name.to_owned()).hover_group().child(tip)))
+        .child(row().w(lane).justify_end().child(portrait.key(format!("sender:{id}")).label(name.to_owned()).hover_group().child(tip)))
 }
 
 /// A sent reply's quote and its own text: the leading `> ` lines, then the rest.

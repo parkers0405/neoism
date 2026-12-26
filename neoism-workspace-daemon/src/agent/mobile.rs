@@ -136,7 +136,7 @@ impl MobileAgent {
     // Keep correlated completions separate from unsolicited agent events (request_id 0).
     pub(crate) fn mobile_prompt(&mut self, request_id: u64, message: Request) -> Option<Reply> {
         use PromptFailure::{Retry, Terminal};
-        let Request::SubmitPrompt { session_id, message_id, text, attachments, delivery, model, connection_id, thinking, .. } = message else {
+        let Request::SubmitPrompt { session_id, message_id, text, sender, attachments, delivery, model, connection_id, thinking, .. } = message else {
             return Some(Reply::Error { message: DENIED.into() });
         };
         let inner = self.agent.inner.clone();
@@ -151,7 +151,7 @@ impl MobileAgent {
         self.prompts.spawn(async move {
             let result = tokio::time::timeout(Duration::from_secs(30), async {
                 let choice = validate_selection(&inner, model, connection_id, thinking, Some(&session_id)).await?;
-                let body = prompt_body(&message_id, text, Some(author), attachments, None, choice.model, choice.connection_id, choice.thinking, delivery);
+                let body = prompt_body(&message_id, text, Some(author), sender, attachments, None, choice.model, choice.connection_id, choice.thinking, delivery);
                 post_mobile_prompt(&inner, &session_id, &message_id, body).await
             }).await.unwrap_or(Err(Retry("Mobile prompt timed out")));
             (request_id, receipt(session_id, message_id, result))
@@ -294,9 +294,9 @@ impl MobileAgent {
                             let _ = inner.tx.send(Reply::Error { message: "Could not stop the response".into() });
                         }
                     }
-                    Request::SubmitPrompt { session_id, message_id, text, attachments, delivery, model, connection_id, thinking, .. } => {
+                    Request::SubmitPrompt { session_id, message_id, text, sender, attachments, delivery, model, connection_id, thinking, .. } => {
                         if let Some(choice) = validated_selection(&inner, model, connection_id, thinking, Some(&session_id)).await {
-                            handle_submit_prompt(inner, session_id, message_id, text, Some(author), attachments, None, choice.model, choice.connection_id, choice.thinking, delivery).await;
+                            handle_submit_prompt(inner, session_id, message_id, text, Some(author), sender, attachments, None, choice.model, choice.connection_id, choice.thinking, delivery).await;
                         }
                     }
                     Request::CreateThread { title, directory, model, connection_id, thinking, .. } => {
@@ -422,6 +422,8 @@ mod tests {
     use super::*;
     use axum::{routing::{get, post}, Json, Router};
     use tokio::{net::TcpListener, sync::mpsc, time::timeout};
+
+    mod sender_tests;
 
     #[tokio::test]
     async fn neo_task_hydrates_exact_build_outside_loaded_pages() {

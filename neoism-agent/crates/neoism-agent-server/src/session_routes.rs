@@ -1306,7 +1306,7 @@ mod fork_tests {
             info: MessageInfo::User(UserMessage {
                 id: message_id.clone(), session_id: session_id.clone(), time: CreatedTime { created: 1 }, agent: "build".to_string(),
                 model: UserModel { provider_id: "neoism".to_string(), model_id: "stub".to_string(), connection_id: None, variant: None },
-                system: None, tools: None, author: None,
+                system: None, tools: None, author: None, sender: None,
             }),
             parts: vec![Part::Text(TextPart { id: Id::ascending(IdKind::Part), session_id: session_id.clone(), message_id, text: text.to_string(), synthetic: None, time: None })],
         }
@@ -1420,6 +1420,12 @@ mod directory_tests {
                 system: None,
                 tools: None,
                 author: Some("Guest".into()),
+                sender: Some(neoism_agent_core::SenderPresentation {
+                    name: "Guest presentation".into(),
+                    seed: "ab".repeat(16),
+                    gold: true,
+                    v: 1,
+                }),
                 parts: vec![neoism_agent_core::PromptPart::Text {
                     text: "hello".into(),
                 }],
@@ -1433,6 +1439,7 @@ mod directory_tests {
             };
             assert_eq!(user.model.model_id, provider);
             assert_eq!(user.author.as_deref(), Some("Guest"));
+            assert_eq!(user.sender, request.sender);
             assert_eq!(
                 state
                     .inner

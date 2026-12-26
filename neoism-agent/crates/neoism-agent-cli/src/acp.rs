@@ -635,6 +635,7 @@ impl AcpBridge {
                 system: None,
                 tools: None,
                 author: None,
+                sender: None,
                 parts,
             })
             .send()

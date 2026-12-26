@@ -70,7 +70,7 @@ pub(super) async fn execute_with_prompt(
             // than SlashCommand. Preserve its idempotency key and current UI
             // selections, but never send the slash text to the model or make
             // a second admission through the ordinary SubmitPrompt path.
-            for key in ["messageId", "agent", "model", "author", "parts"] {
+            for key in ["messageId", "agent", "model", "author", "sender", "parts"] {
                 if let Some(value) = supplied.get(key) {
                     prompt[key] = value.clone();
                 }
@@ -226,6 +226,7 @@ mod tests {
         dispatcher::dispatch(&session, AgentClientMessage::SubmitPrompt {
             session_id: "root".into(), message_id: "msg_new_goal".into(),
             text: "/goal set ship new".into(), author: Some("peer".into()), attachments: Vec::new(),
+            sender: None,
             mode: Some("draft-agent".into()), model: Some("draft-provider/draft-model".into()),
             connection_id: Some("draft-connection".into()), thinking: Some("low".into()),
             delivery: neoism_protocol::agent::PromptDelivery::Steer,

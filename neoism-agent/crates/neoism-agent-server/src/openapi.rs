@@ -3492,12 +3492,17 @@ fn canonical_schemas() -> Value {
             { "type": "object", "additionalProperties": false, "required": ["type", "url", "filename", "mime"], "properties": { "type": { "const": "file" }, "url": { "type": "string" }, "filename": { "type": "string" }, "mime": { "type": "string" } } },
             { "type": "object", "additionalProperties": false, "required": ["type", "prompt", "description", "agent"], "properties": { "type": { "const": "subtask" }, "prompt": { "type": "string" }, "description": { "type": "string" }, "agent": { "type": "string" }, "model": { "$ref": "#/components/schemas/UserModel" }, "command": { "type": "string" } } }
         ]},
+        "SenderPresentation": { "type": "object", "additionalProperties": false, "required": ["name", "seed", "gold", "v"], "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 32 }, "seed": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+            "gold": { "type": "boolean" }, "v": { "type": "integer", "const": 1 }
+        }},
         "PromptRequest": { "type": "object", "additionalProperties": false, "anyOf": [
             { "type": "object", "required": ["prompt"], "properties": { "prompt": { "type": "string" } } },
             { "type": "object", "required": ["parts"], "properties": { "parts": { "type": "array", "minItems": 1, "items": { "$ref": "#/components/schemas/PromptPart" } } } }
         ], "properties": {
             "prompt": { "type": "string" }, "parts": { "type": "array", "minItems": 1, "items": { "$ref": "#/components/schemas/PromptPart" } }, "delivery": { "type": "string", "enum": ["steer", "queue"], "default": "steer" },
             "messageId": { "type": "string" }, "model": { "$ref": "#/components/schemas/UserModel" }, "agent": { "type": "string" }, "noReply": { "type": "boolean", "default": false },
+            "sender": { "$ref": "#/components/schemas/SenderPresentation" },
             "system": { "type": "string" }, "tools": { "type": "object", "additionalProperties": { "type": "boolean" } }, "author": { "type": "string" }, "variant": { "type": "string" }
         }},
         "SubagentTask": { "type": "object", "additionalProperties": false, "required": ["id", "sessionId", "childSessionId", "agent", "status", "description", "nested"], "properties": { "id": { "type": "string" }, "sessionId": { "type": "string" }, "childSessionId": { "type": "string" }, "agent": { "type": "string" }, "status": { "type": "string" }, "description": { "type": "string" }, "result": { "type": "string" }, "nested": { "type": "boolean" } } },
@@ -4108,6 +4113,7 @@ fn authoritative_schemas() -> Value {
         "AgentList": { "type": "array", "items": r("Agent") },
 
         "MessageInfo": { "type": "object", "additionalProperties": true, "required": ["role", "id", "sessionId", "time"], "properties": {
+            "sender": r("SenderPresentation"),
             "role": { "type": "string", "enum": ["user", "assistant"] }, "id": { "type": "string" }, "sessionId": { "type": "string" }, "time": { "type": "object", "additionalProperties": true }
         }},
         "Message": { "type": "object", "additionalProperties": false, "required": ["info", "parts"], "properties": {
@@ -4123,6 +4129,7 @@ fn authoritative_schemas() -> Value {
         }},
         "QueuedPromptBundleItem": { "type": "object", "additionalProperties": false, "required": ["request", "delivery"], "properties": { "request": r("QueuedPrompt"), "delivery": { "type": "string" } } },
         "QueuedPrompt": { "type": "object", "additionalProperties": false, "required": ["parts", "noReply"], "properties": {
+            "sender": r("SenderPresentation"),
             "messageId": { "type": "string" }, "model": r("UserModel"), "agent": { "type": "string" }, "noReply": { "type": "boolean" }, "system": { "type": "string" },
             "tools": { "type": "object", "additionalProperties": { "type": "boolean" } }, "author": { "type": "string" }, "parts": { "type": "array", "items": r("PromptPart") }
         }},

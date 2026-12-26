@@ -1,6 +1,6 @@
 //! Presence orbs (`shared/src/editor/crdt/presence_avatar.rs`): a person's profile picture is a
-//! round pixel-plasma grid seeded from their display name, so the same person wears the same orb
-//! everywhere, with an optional palette override. Colours flow across a fixed grid. An orb is one picture
+//! round pixel-plasma grid seeded by the sender snapshot for chat or a display name for legacy
+//! presence, with an optional palette override. Colours flow across a fixed grid. An orb is one picture
 //! (`rune::Pixels`) that `tick` repaints in place, so no view re-runs and it is a single
 //! element: a hundred-odd live-coloured cells per orb made user rows most of a transcript's
 //! elements, built and diffed again on every commit.
@@ -155,6 +155,8 @@ impl Orb {
 
 /// Every orb shown so far, by seed, size and palette, and the clock they flow on.
 pub struct Orbs {
+    #[cfg(test)]
+    pub(crate) fixture_time: Option<f32>,
     gold_seed: Option<String>,
     orbs: RefCell<HashMap<(String, u32, bool), Rc<Orb>>>,
     /// When the colours last flowed: the plasma drifts at most ~2 rad/s, so it steps at
@@ -171,10 +173,12 @@ impl Default for Orbs {
 
 impl Orbs {
     pub fn new(gold_seed: Option<String>) -> Orbs {
-        Orbs { gold_seed, orbs: Default::default(), last: Default::default() }
+        Orbs { gold_seed, orbs: Default::default(), last: Default::default(), #[cfg(test)] fixture_time: None }
     }
 
     fn seconds(&self) -> f32 {
+        #[cfg(test)]
+        if let Some(t) = self.fixture_time { return t; }
         let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
         (now.as_secs_f64() % f64::from(LOOP_SECONDS)) as f32
     }

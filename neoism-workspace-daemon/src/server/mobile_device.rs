@@ -904,6 +904,9 @@ mod open_sync;
 mod idle_profile;
 
 #[cfg(test)]
+mod image_transport;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use futures::{SinkExt, StreamExt};

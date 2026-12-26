@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use neoism_agent_core::{event_type, EventPayload, Id, IdKind, MessageInfo, Part, PermissionAction, PermissionRule, PromptPart, PromptRequest, SessionInfo};
 use serde_json::{json, Value};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
 
 use crate::{state::AppState, tool::ToolExecutionResult, tool_runtime::ensure_tool_permission};
@@ -18,15 +19,20 @@ pub(crate) struct DirectPrompt {
 }
 
 pub(crate) fn record_direct(slot: &mut Option<DirectPrompt>, source: Id, request: &PromptRequest) {
-    let [PromptPart::Text { text }] = &request.parts[..] else { *slot = None; return };
-    if request.no_reply || request.system.is_some() || text.trim().is_empty() {
+    let mut texts = 0;
+    let valid = request.parts.iter().all(|part| match part {
+        PromptPart::Text { text } => { texts += 1; !text.trim().is_empty() },
+        PromptPart::File { mime, .. } => mime.starts_with("image/"),
+        _ => false,
+    });
+    if request.no_reply || request.system.is_some() || !valid || texts != 1 {
         *slot = None;
         return;
     }
     let Some(prompt) = request.message_id.clone() else { return };
     if slot.as_ref().is_some_and(|d| d.prompt == prompt) { return; }
     *slot = Some(DirectPrompt {
-        source, prompt, digest: Sha256::digest(text).into(), run: None,
+        source, prompt, digest: Sha256::digest(serde_json::to_vec(&request.parts).expect("prompt parts")).into(), run: None,
     });
 }
 
@@ -55,11 +61,16 @@ async fn authorization(state: &AppState, source: &SessionInfo, target: &SessionI
     let latest = state.inner.store.list_messages_page(sid, None, Some(1), true).await.map_err(|e| e.to_string())?;
     let step = latest.first().ok_or(invalid)?;
     let prompt = state.inner.store.latest_user_message(sid).await.map_err(|e| e.to_string())?.ok_or(invalid)?;
-    let (MessageInfo::Assistant(a), MessageInfo::User(u), [Part::Text(part)]) =
-        (&step.info, &prompt.info, &prompt.parts[..]) else { return Err(invalid.into()) };
+    let (MessageInfo::Assistant(a), MessageInfo::User(u)) =
+        (&step.info, &prompt.info) else { return Err(invalid.into()) };
+    let parts = prompt.parts.into_iter().map(|part| match part {
+        Part::Text(t) if t.synthetic != Some(true) => Ok(PromptPart::Text { text: t.text }),
+        Part::File(f) => Ok(PromptPart::File { filename: f.filename.ok_or(invalid)?, mime: f.mime, url: f.url }),
+        _ => Err(invalid),
+    }).collect::<Result<Vec<_>, _>>()?;
     if assistant != Some(&a.id) || a.parent_id != u.id || a.agent != "neo"
-        || u.id != direct.prompt || u.system.is_some() || part.synthetic == Some(true)
-        || direct.digest != <[u8; 32]>::from(Sha256::digest(&part.text))
+        || u.id != direct.prompt || u.system.is_some()
+        || direct.digest != <[u8; 32]>::from(Sha256::digest(serde_json::to_vec(&parts).map_err(|_| invalid)?))
         || state.inner.store.list_queued_prompt_entries(sid).await.map_err(|e| e.to_string())?
             .iter().any(|(r, _)| r.message_id.as_ref() != Some(&u.id))
         || run.cancel.load(std::sync::atomic::Ordering::SeqCst)
@@ -88,23 +99,37 @@ pub(crate) async fn child_parts(
     text: String,
     indices: Vec<usize>,
 ) -> Result<Vec<PromptPart>, String> {
+    selected_parts(state, session_id, text, indices, Vec::new()).await
+}
+
+async fn selected_parts(state: &AppState, session_id: &str, text: String, indices: Vec<usize>, references: Vec<String>) -> Result<Vec<PromptPart>, String> {
     let mut parts = vec![PromptPart::Text { text }];
-    if indices.is_empty() {
-        return Ok(parts);
-    }
-    let message = state.inner.store.latest_image_message(session_id).await
+    let mut images = if indices.is_empty() { Vec::new() } else {
+        let message = state.inner.store.latest_image_message(session_id).await
         .map_err(|e| e.to_string())?.ok_or("No user images to forward in this chat")?;
-    let mut images: Vec<_> = message.parts.into_iter().filter_map(|part| match part {
+        message.parts.into_iter().filter_map(|part| match part {
         Part::File(file) if file.mime.starts_with("image/") => Some(Some(file)),
         _ => None,
-    }).collect();
-    for index in indices {
-        let file = images.get_mut(index - 1).and_then(Option::take)
-            .ok_or_else(|| format!("Image {index} is not in the latest image message"))?;
+        }).collect()
+    };
+    let mut total = 0;
+    for (index, key) in indices.into_iter().map(|i| (i, None)).chain(references.into_iter().enumerate().map(|(i, key)| (i + 1, Some(key)))) {
+        let file = if let Some(key) = key {
+            if key.starts_with("msg_peer_") { return Err("Cannot delegate peer attachments".into()); }
+            crate::attachments::lookup(state, session_id, &key).await.map_err(|e| e.to_string())?
+        } else {
+            images.get_mut(index - 1).and_then(Option::take)
+                .ok_or_else(|| format!("Image {index} is not in the latest image message"))?
+        };
+        // Copy only the selected original, never a sender-local URL or storage grant.
+        let bytes = crate::attachments::received(state, session_id, &file).await.map_err(|e| e.to_string())?;
+        total += bytes.len();
+        if total > crate::artifact_routes::MAX_ARTIFACT_BYTES { return Err("Selected images too large".into()); }
+        let url = format!("data:{};base64,{}", file.mime, STANDARD.encode(bytes));
         parts.push(PromptPart::File {
             filename: file.filename.unwrap_or_else(|| format!("image-{index}")),
             mime: file.mime,
-            url: file.url,
+            url,
         });
     }
     Ok(parts)
@@ -304,10 +329,20 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
     }
     if request_reply && !peers && !downward { return Err("Reply requests require a separate conversation".into()); }
     let indices = image_indices(input)?;
-    if !indices.is_empty() && (target.parent_id.as_ref() != Some(&source.id) || target.extra.contains_key("externalAgent")) {
-        return Err("Images can only be sent to a direct built-in child".into());
+    let references: Vec<String> = match input.get("image_references") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => serde_json::from_value(value.clone()).map_err(|_| "Expected image_references array")?,
+    };
+    if !references.is_empty() && (!delegate || !indices.is_empty() || references.iter().collect::<HashSet<_>>().len() != references.len()) {
+        return Err("Use distinct image_references instead of image_indices only with delegate:true".into());
     }
-    let parts = child_parts(state, session_id, body, indices).await?;
+    if !indices.is_empty() || !references.is_empty() {
+        let child = target.parent_id.as_ref() == Some(&source.id) && !target.extra.contains_key("externalAgent");
+        if !child && !(delegate && target.agent.as_deref() == Some("build")) {
+            return Err("Images require a direct built-in child or authorized personal Neo delegation to Build".into());
+        }
+    }
+    let parts = selected_parts(state, session_id, body, indices, references).await?;
     let queued = state.inner.store.list_queued_prompt_entries(target_id).await.map_err(|e| e.to_string())?;
     if let Some((prior, _)) = queued.iter().find(|(r, _)| r.message_id.as_ref() == Some(&id)) {
         if prior.no_reply != !wake || prior.parts != parts { return Err("idempotency_key already used with different content".into()); }
@@ -364,8 +399,8 @@ mod tests {
         let source = parent.id.as_str();
         let target = child.id.as_str();
         let upload = serde_json::from_value(json!({"noReply":true,"parts":[
-            {"type":"file","filename":"a.png","mime":"image/png","url":"data:image/png;base64,AAAA"},
-            {"type":"file","filename":"b.png","mime":"image/png","url":"data:image/png;base64,BBBB"}
+            {"type":"file","filename":"a.png","mime":"image/png","url":"data:image/png;base64,iVBORw0KGgoA"},
+            {"type":"file","filename":"b.png","mime":"image/png","url":"data:image/png;base64,iVBORw0KGgoB"}
         ]})).unwrap();
         crate::session_prompt::append_prompt(&state, source, upload, false).await.unwrap();
         running(&state, &child).await;
@@ -374,7 +409,7 @@ mod tests {
         assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(&state, target).await, 1);
         let messages = state.inner.store.list_messages(target).await.unwrap();
         assert!(matches!(messages[0].parts.as_slice(), [Part::Text(_), Part::File(f)]
-            if f.url == "data:image/png;base64,BBBB" && f.filename.as_deref() == Some("b.png") && f.session_id == child.id));
+            if f.url == "data:image/png;base64,iVBORw0KGgoB" && f.filename.as_deref() == Some("b.png") && f.session_id == child.id));
         execute(&state, source, &input, &grants()).await.unwrap();
         input["image_indices"] = json!([1]);
         assert!(execute(&state, source, &input, &grants()).await.is_err());

@@ -1170,7 +1170,10 @@ fn summarize_parts(parts: &[Part]) -> String {
                     Some(format!("[tool:{} interrupted]", part.tool))
                 }
             },
-            Part::File(part) => Some(format!("[file:{} {}]", part.mime, part.url)),
+            Part::File(part) if part.mime.starts_with("image/") => Some(format!(
+                "[image:{} attachment:{}]", part.mime, crate::attachments::reference(part)
+            )),
+            Part::File(part) => Some(format!("[file:{}]", part.mime)),
             Part::StepStart(_) | Part::StepFinish(_) => None,
         })
         .collect::<Vec<_>>()

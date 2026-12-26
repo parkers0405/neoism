@@ -139,6 +139,26 @@ pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
         ),
         tool(
             ToolOwner::Workspace, owner,
+            "attachment",
+            "List this session's user attachments and references (offset defaults to 0), or save an original byte-for-byte to a new file in the workspace root. For save supply reference from list and filePath (basename only, no overwrite). Returns path, MIME type, byte count and SHA-256.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "save"] },
+                    "offset": { "type": "integer", "minimum": 0 },
+                    "reference": { "type": "string", "minLength": 1 },
+                    "filePath": { "type": "string", "minLength": 1 }
+                },
+                "required": ["action"],
+                "additionalProperties": false,
+                "if": { "properties": { "action": { "const": "save" } } },
+                "then": { "required": ["reference", "filePath"], "not": { "required": ["offset"] } },
+                "else": { "not": { "anyOf": [{"required": ["reference"]}, {"required": ["filePath"]}] } }
+            }),
+            super::attachment::handler,
+        ),
+        tool(
+            ToolOwner::Workspace, owner,
             "read",
             "Read one file or directory. Use this tool instead of shell cat, head, tail, sed, ls, or Get-Content for reading files and listing directories. filePath is required; offset is 1-indexed, the default limit is 2000 lines, and content is bounded to 50 KB per page. Use grep to locate specific content in large files, then read a coherent function or section. Prefer one sufficiently sized read over many small slices. Continue only when more content is needed for the task. Use the returned cursor to continue file reads, including within long lines; keep filePath unchanged; a non-empty cursor takes precedence over offset. Omit cursor or pass an empty string for ordinary offset-based reads. Directory reads continue with offset. Call multiple read tools in parallel for independent files.",
             json!({
@@ -471,10 +491,17 @@ pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
                     "wake": { "type": "boolean", "description": "Defaults to false." },
                     "request_reply": { "type": "boolean", "description": "Ask another conversation for a reply. Does not wake it. Omit for your children." },
                     "enabled": { "type": "boolean" },
-                    "image_indices": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "uniqueItems": true, "description": "On send to a built-in child, attach selected images from your latest image-bearing user message, numbered from 1. Use [1] for a single screenshot. Requires a vision-capable child." },
+                    "image_indices": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "uniqueItems": true, "description": "On send to a vision-capable built-in child or authorized personal Neo delegation to local Build (delegate:true, wake:true), attach images from your latest image-bearing user message, numbered from 1. Use [1] for one screenshot. Do not combine with image_references." },
+                    "image_references": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1, "uniqueItems": true, "description": "Only for authorized personal Neo delegation to local Build (send, delegate:true, wake:true). Attach image references from attachment list instead of image_indices." },
                     "idempotency_key": { "type": "string", "maxLength": 128 },
                     "after": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                },
+                "if": { "required": ["image_references"] },
+                "then": {
+                    "required": ["delegate", "wake"],
+                    "properties": { "action": { "const": "send" }, "delegate": { "const": true }, "wake": { "const": true } },
+                    "not": { "required": ["image_indices"] }
                 },
                 "required": ["action"]
             }),

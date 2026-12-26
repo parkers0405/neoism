@@ -149,7 +149,12 @@ fn provider_messages_with_options(
                     .filter(|system| !system.trim().is_empty())
                 {
                     if is_runtime_system_notification(system) {
-                        let text = visible_part_text(&message.parts);
+                        // File placeholders are not part of the runtime JSON envelope.
+                        let peer = system == crate::session_messaging::SYSTEM;
+                        let text = if peer && matches!(message.parts.first(), Some(Part::Text(_)))
+                            && message.parts[1..].iter().all(|p| matches!(p, Part::File(_))) {
+                            visible_part_text(&message.parts[..1])
+                        } else { visible_part_text(&message.parts) };
                         // Retain the ordinary peer marker in storage and the inbox.
                         // Only the addressed turn can act on this one-time request.
                         let system = if system == crate::session_messaging::SYSTEM
@@ -177,7 +182,11 @@ fn provider_messages_with_options(
                         // this out of user bubbles in the UI; provider-side it
                         // is a trusted runtime-state turn, immediately before
                         // the reply it triggers.
-                        values.push(ProviderMessage::text(ProviderRole::User, content));
+                        let mut notification = ProviderMessage::text(ProviderRole::User, content);
+                        if peer && options.include_attachments {
+                            notification.attachments = user_provider_message(&message.parts, true).attachments;
+                        }
+                        values.push(notification);
                         return values;
                     }
                 }

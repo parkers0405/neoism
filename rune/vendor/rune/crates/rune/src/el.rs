@@ -1333,6 +1333,29 @@ impl El {
         self.extend_children(children);
         self
     }
+
+    /// Restrict compound controls to their keyed button, leaving sibling text selectable.
+    /// Opt in on a freshly built tree, before memoization.
+    pub fn press_on_child(mut self, key: &str) -> Self {
+        fn visit(node: &mut El, key: &str) {
+            if node.handlers.on_press.is_some()
+                && let Some(i) = node.children.iter().position(|c| c.key.as_deref() == Some(key))
+                && node.children[i].handlers.on_press.is_none()
+            {
+                let focus = std::mem::take(&mut node.cold_mut().focus);
+                let a11y = std::mem::take(&mut node.cold_mut().a11y);
+                let child = &mut node.children[i];
+                child.handlers.on_press = node.handlers.on_press.take();
+                child.handlers.cursor = node.handlers.cursor.take();
+                child.role = std::mem::replace(&mut node.role, RoleTag::GROUP);
+                child.cold_mut().focus = focus;
+                child.cold_mut().a11y = a11y;
+            }
+            for child in &mut node.children { visit(child, key); }
+        }
+        visit(&mut self, key);
+        self
+    }
     /// [`El::children`] in place.
     #[inline]
     pub fn extend_children(&mut self, children: impl IntoIterator<Item = El>) -> &mut Self {

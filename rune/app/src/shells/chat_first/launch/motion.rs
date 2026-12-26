@@ -62,14 +62,15 @@ fn desktop_neo_frames_continue_through_queue_and_tools() {
         rt.text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT,crate::ui::fonts::MONO));
         rt.poll = Some(|a,t,tx| {
             let scroll = a.conversations_keep_scroll(tx);
-            let (wait,changed) = a.poll_chat_animation(t);
+            // Cross the avatar clock wrap mid-turn, with deltas and tool updates.
+            let (wait,changed) = a.poll_chat_animation(t + 118.0);
             if let Some(delay) = wait { tx.wake_after(delay); }
-            if a.neo_typing() { assert!(wait.is_some()); }
+            if a.neo_typing() { assert_eq!(wait, Some(std::time::Duration::ZERO)); }
             scroll || changed
         });
         for _ in 0..30 { rt.frame(1.0/60.0); }
         let mut anchor = None;
-        let mut wave = vec![];
+        let mut previous: Option<[f32; 3]> = None;
         let mut key = String::new();
         for step in 0..=12 {
             rt.update(|a,_| event(a,step));
@@ -85,11 +86,20 @@ fn desktop_neo_frames_continue_through_queue_and_tools() {
                 rt.frame(1.0/60.0);
                 if step == 12 { assert!(rt.find("neo-typing").is_none()); continue; }
                 let (r,opacity) = rt.presented("neo-typing").unwrap_or_else(|| panic!("missing dots {step}:{frame}"));
-                let gap = rt.state.rects[&format!("composer-card:{}", rt.state.active_tab().id)][1] - r[1];
+                let queue_height = if (6..9).contains(&step) { r[3] } else { 0.0 };
+                let gap = rt.state.rects[&format!("composer-card:{}", rt.state.active_tab().id)][1] - r[1] - queue_height;
                 assert!((gap - *anchor.get_or_insert(gap)).abs() < 1.0 && opacity > 0.99, "{step}:{frame} gap={gap} expected={anchor:?}, alpha={opacity}");
-                let (dot,ink) = rt.presented("neo-dot-1").unwrap();
-                assert!(ink > 0.99, "{step}:{frame} dot alpha={ink}");
-                wave.push(dot[1] - r[1]);
+                let wave = ["neo-dot-1", "neo-dot-2", "neo-dot-3"].map(|key| {
+                    let (dot, ink) = rt.presented(key).unwrap();
+                    assert!(ink > 0.99, "{step}:{frame} dot alpha={ink}");
+                    dot[1] - r[1]
+                });
+                if let Some(last) = previous.replace(wave) {
+                    let delta = wave.iter().zip(last).map(|(y, old)| (y - old).abs()).fold(0.0, f32::max);
+                    // Queue insertion can round the row-relative origin by one layout unit.
+                    assert!(if reduced { delta <= 1.0 / 64.0 } else { (0.05..0.23).contains(&delta) },
+                        "{step}:{frame} stalled or jumped: {last:?} -> {wave:?}");
+                }
                 if (6..9).contains(&step) { assert!(rt.find(&key).is_none()); }
                 if step == 6 || step >= 9 {
                     alpha.push(rt.presented(if step == 6 {"activity-queued"} else {&key}).unwrap().1);
@@ -102,6 +112,5 @@ fn desktop_neo_frames_continue_through_queue_and_tools() {
                 assert_eq!(alpha[12], 1.0);
             }
         }
-        assert_eq!(wave.windows(2).any(|w| (w[0]-w[1]).abs()>0.05), !reduced);
     }
 }

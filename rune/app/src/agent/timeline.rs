@@ -3,6 +3,7 @@
 
 use super::composer::composer;
 use super::prose;
+use super::task_state;
 use super::tools;
 use crate::app::App;
 use crate::ui::ChildIf;
@@ -136,19 +137,32 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     let foot = transcript_foot(app, tab_id);
     // Keep the last bubble and its moving portrait above the composer's fade.
     let rest_gap = if app.is_neo() { 28.0 * app.ty.scale() } else if app.chat_first { 12.0 } else { REST_GAP };
+    // Card bounds arrive one layout late. On submit the draft has already cleared,
+    // so the extra lines must not push the first measured bubble above its target.
+    let compact = app.chat_first && !child && !items.is_empty();
+    let extra = if compact { app.rects.get(&format!("composer-card:{tab_id}")).map_or(0.0, |card|
+        (card[3] - super::composer::empty_card_height(app, tab_id)).max(0.0)) } else { 0.0 };
+    let gap = if activity { 0.0 } else { rest_gap }
+        + if app.active_tab().draft.text.is_empty() { 0.0 } else { extra };
+    // Sends grow from zero. Shrink the space they replace on that same
+    // spring, not by dropping the padding in full before either row has opened.
     let rows = col().key(format!("timeline:{session_id}")).w_full().pl(left_pad).pr(rows_pad).pt(if app.chat_first { 12.0 } else { 16.0 })
-        .pb(if activity { foot } else { foot + rest_gap }).gap(0.0);
+        .pb(foot - extra + if compact { 0.0 } else { gap }).gap(0.0);
     // A just-sent message rests at the top of the view: room for that, whatever the reply
     // under it has come to so far (`turn.rs`). No floor at all otherwise.
     let rows = match session.and_then(|s| s.turn_floor()) { Some(floor) => rows.min_h(floor), None => rows };
     let mut growth = rune::GrowthSpec::default();
     // The stream mask otherwise fades the whole bottom edge, including Neo's face.
-    if app.is_neo() { growth.edge = rune::edge::NO_MASK; }
+    if app.is_neo() {
+        growth.edge = rune::edge::NO_MASK;
+        growth.edge.clip = true;
+    }
     let rows = rows
         .growth(growth)
-        .virtual_rows(items.len(), 120.0,
-            move |a: &App, i| row_key(a, &key_id, key_items[i]).into(),
-            move |a: &App, i| build_row(a, &build_id, build_items[i], tab_id, composer_pin || activity_pin.is_some()))
+        .virtual_rows(items.len() + usize::from(compact), 120.0,
+            move |a: &App, i| if i == key_items.len() { "composer-gap".into() } else { row_key(a, &key_id, key_items[i]).into() },
+            move |a: &App, i| if i == build_items.len() { el().key("composer-gap").h(gap).w_full() }
+                else { build_row(a, &build_id, build_items[i], tab_id, composer_pin || activity_pin.is_some()) })
         // The keys only change with the row list: a commit that leaves it alone (a reply's
         // text growing, the caret moving) doesn't ask every row for its key again.
         .virtual_rows_version(rows_key)
@@ -173,13 +187,15 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     // spring at a limited speed, which is how a reply streams in: everything that arrived
     // while it was away would play back, the view scrolling down after it for seconds. Do this
     // locally: a window-wide settle would repin already visible transcripts to their ends.
-    // The bubble reflows immediately. Easing its virtual row separately drops the
-    // bottom edge by a line on each wrap before the follow offset catches up.
-    // Idle and the last wrap can land in the same commit. Include that layout, not
-    // later interactions such as expanding Worked or opening a tool card.
+    // Don't snap the whole stack during a turn: sends, tools and the activity
+    // band all share the spring that drives the pinned viewport.
+    // Text already has paint-only easing for wraps. Its measured height and the
+    // follow offset must land together, including the final idle reconciliation.
     let final_layout = session.is_some_and(|s| s.neo_final_layout.take());
-    let sending = app.neo_lights.sent.as_ref().is_some_and(|sent| messages.last().is_some_and(|m| m.id == sent.id));
-    let rows = if session.is_none_or(|s| s.arriving() || ((s.streaming || final_layout || sending) && app.is_neo())) {
+    let appending = app.stream_pace.live_append.as_ref().is_some_and(|(id,part,_)|
+        id == session_id && messages.last().is_some_and(|m| &m.id == part));
+    let rows = if (compact && (app.neo_lights.reduced || crate::glass_cursor::reduce_motion()))
+        || session.is_none_or(|s| s.arriving() || ((appending || final_layout) && app.is_neo())) {
         rows.instant_changes()
     } else { rows };
     let scroll_key = format!("conversation:{session_id}");
@@ -510,7 +526,8 @@ fn user_row(app: &App, session_id: &str, session: &super::Session, message: &His
     // A picture's thumbnail arrives after its row: those rows build every time.
     if !message.attachments.is_empty() { return build(); }
     let revision = session.message_versions.get(&message.id).copied().unwrap_or(0);
-    let version = (revision, delivery, app.chat_orb_identity(message.author.as_deref()), app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits());
+    let sender = (app.desktop_sender(session_id, message), app.chat_orb_identity(message.author.as_deref()));
+    let version = (revision, delivery, sender, app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits());
     // Keyed as the row is, so the question rail still finds it by `msg:<id>`.
     rune::memo(format!("msg:{}", message.id), version, build)
 }
@@ -664,6 +681,53 @@ fn timeline_width(app: &App) -> f32 {
         let custom = if cfg!(target_os = "ios") { None } else { app.chat_chrome.chat_width_percent };
         (width - 2.0 * chat_side_padding(custom, width)).max(1.0)
     } else { 830.0 }
+}
+
+// Rune reports marker offsets in its input. Keep those separate from the stable
+// reply offsets: expanding [] adds a byte, and each memo renders a subslice.
+fn reply_tasks<'a>(source: &'a str, base: usize, overrides: Option<&std::collections::BTreeMap<usize, bool>>)
+    -> (std::borrow::Cow<'a, str>, Vec<(usize, usize)>) {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let mut offsets = Vec::new();
+    if !source.contains('[') { return (source.into(), offsets); }
+    let mut rendered = String::new();
+    let mut cursor = 0;
+    let options = Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        let (at, len, checked) = match event {
+            Event::TaskListMarker(checked) => (range.start, 3, checked),
+            Event::Start(Tag::Item) => {
+                let item = &source[range.clone()];
+                let Some(prefix) = item.find([' ', '\t']) else { continue };
+                let rest = item[prefix..].trim_start_matches([' ', '\t']);
+                let Some(label) = rest.strip_prefix("[]") else { continue };
+                if !label.is_empty() && !label.as_bytes()[0].is_ascii_whitespace() { continue; }
+                (range.end - rest.len(), 2, false)
+            }
+            _ => continue,
+        };
+        rendered.push_str(&source[cursor..at]);
+        offsets.push((rendered.len(), base + at));
+        let checked = overrides.and_then(|m| m.get(&(base + at))).copied().unwrap_or(checked);
+        rendered.push_str(if checked { "[x]" } else { "[ ]" });
+        cursor = at + len;
+    }
+    if offsets.is_empty() { return (source.into(), offsets); }
+    rendered.push_str(&source[cursor..]);
+    (rendered.into(), offsets)
+}
+
+#[test]
+fn reply_tasks_offsets_survive_streaming() {
+    let source = "- [] same\n- [ ] same\n  - [X] [link](url)\n- [x] `code`\n";
+    let extra = "\n```md\n- [] fenced\n- [ ] literal\n```\n\n    - [] example\n\n- [](url)\n- `[]`\n- []invalid";
+    let (_, markers) = reply_tasks(source, 50, None);
+    assert_eq!(markers.len(), 4);
+    let overrides = [(52, true), (markers[2].1, false)].into();
+    let full = format!("{source}{extra}");
+    let (display, after) = reply_tasks(&full, 50, Some(&overrides));
+    assert_eq!(after, markers);
+    assert_eq!(display, format!("- [x] same\n- [ ] same\n  - [ ] [link](url)\n- [x] `code`\n{extra}"));
 }
 
 pub(crate) fn markdown_style(app: &App) -> MarkdownStyle {
@@ -1009,7 +1073,10 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                 && app.stream_pace.live_append.as_ref().is_some_and(|(s, m, v)| s == &session_id && m == &message.id && *v == revision.1)
                 && !crate::glass_cursor::reduce_motion();
             let placement = (!tasks.is_empty()).then_some(app.chat_chrome.neo_placement);
-            rune::memo(memo_key.clone(), (version, portrait, arriving, fade, placement, &tasks), || tracked({
+            let host = task_state::host(app);
+            let checks = app.reply_tasks.get(&host, &session_id, &message.id);
+            let scope = (&host, &session_id, checks);
+            rune::memo(memo_key.clone(), (version, portrait, arriving, fade, placement, &tasks, scope), || tracked({
             // Pipe tables render as the original's data grid; everything else as markdown.
             let neo = portrait.is_some();
             let incoming = incoming(app.pal);
@@ -1021,6 +1088,8 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
             } else { markdown_style(app) };
             // Padding, not margin: a virtual row's top margin is dropped from its measured height.
             let scale = app.ty.scale();
+            let task_style = style.clone().list(19.0 * scale, 6.0).task_checkbox(12.0 * scale, 2.0 * scale, scale, None,
+                rgb(p.green), rgb(p.bg), Color::TRANSPARENT, rgb(p.dim));
             let pad = 12.0 * scale;
             let available = timeline_width(app);
             let width = if neo { (super::user::neo_column(available, scale) - 2.0 * pad).max(1.0) } else { available };
@@ -1031,6 +1100,7 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
             if neo && strip.is_some() {
                 text = super::attach::display_attachment_text(&text, message.attachments.iter().any(|a| a.mime.starts_with("image/")), message.attachments.iter().any(super::pdf::is_pdf)).into();
             }
+            let text = text.as_ref();
             let plain = text.trim();
             // A live append can stay marked for fading through idle. Size plain replies
             // from their content just as we do when loading them from history.
@@ -1078,7 +1148,8 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                                 code_slabs(app, &format!("code:{tab_id}:{}:{n}:{k}", message.id), piece, arriving, revision.0)
                             } else {
                               let diagram_version = if crate::ui::mermaid::contains_fence(piece) { diagrams } else { (0, 0) };
-                              rune::memo(format!("md:{n}:{k}"), (piece, look, arriving, revision.0, diagram_version), || {
+                              let base = piece.as_ptr() as usize - text.as_ptr() as usize;
+                              rune::memo(format!("md:{n}:{k}"), (piece, look, arriving, revision.0, diagram_version, scope, base), || {
                                  let images = app.message_images(&message.id, piece);
                                  let mut content = col().w_full();
                                  for part in super::gallery::parts(piece) {
@@ -1090,10 +1161,23 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                                      }
                                      super::gallery::Part::Text(text) => text,
                                  };
-                                 let (rendered, diagrams) = crate::ui::mermaid::prepare(app, piece, &format!("message:{}:{n}:{k}", message.id), width);
+                                 let offset = piece.as_ptr() as usize - text.as_ptr() as usize;
+                                 let (display, markers) = reply_tasks(piece, offset, checks);
+                                 let (rendered, diagrams) = crate::ui::mermaid::prepare(app, &display, &format!("message:{}:{n}:{k}", message.id), width);
                                  let images = images.clone();
                                  let message_id = message.id.clone();
-                                 content = content.child(Markdown::new(rendered.into_owned())
+                                 let mut md = Markdown::new(rendered.into_owned());
+                                 let interactive = !markers.is_empty() && !session_id.is_empty();
+                                 if interactive {
+                                     let (host, session, id) = (host.clone(), session_id.clone(), message_id.clone());
+                                     md = md.on_task(move |app: &mut App, _, at, checked| {
+                                         if let Ok(i) = markers.binary_search_by_key(&at, |m| m.0)
+                                             && task_state::host(app) == host {
+                                             app.reply_tasks.set(&host, &session, &id, markers[i].1, checked);
+                                         }
+                                     });
+                                 }
+                                 let block = md
                                  .images(move |src| images.get(src).cloned())
                                  .image_frame(move |image, frame| {
                                      let message_id = message_id.clone();
@@ -1103,7 +1187,7 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                                       // Constrain the column before measuring the image's aspect ratio.
                                       if let Some([w, _]) = frame.image.size() { col().w_full().max_w(w as f32).child(image) } else { image }
                                  })
-                                 .highlights(if app.chat_first { Vec::new() } else { prose::highlights(piece, p) })
+                                 .highlights(if app.chat_first { Vec::new() } else { prose::highlights(&display, p) })
                                 .streaming(arriving)
                                 .reveal(0.0)
                                  .code_frame(diagram_frame(app, diagrams, format!("{tab_id}:{}:{n}:{k}", message.id)))
@@ -1111,9 +1195,10 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                                 // Links show a hand and open on click: web links in the browser, file
                                 // links (`path`, `path:12`, `path#L12`, `file://…`) in the editor.
                                 .on_link_tx(|a: &mut App, url: &str, _: &mut Tx| a.open_link(url))
-                                .render(&style)
+                                .render(if interactive { &task_style } else { &style })
                                 // One selection spans the whole transcript, not just this block.
-                                 .selection_group(false));
+                                 .selection_group(false);
+                                 content = content.child(if interactive { block.press_on_child("control") } else { block });
                                  }
                                  content
                               })
@@ -1160,7 +1245,7 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                         else { col().w_full().child(reply).child(line) };
                 }
                 let reply = reply.key(key).pt(10.0 * scale);
-                let reply = if ease { reply.ease_appends(0.12) } else { reply };
+                let reply = if ease { reply.ease_appends(0.18) } else { reply };
                 if placement.is_some() { reply.instant_changes().transition(rune::Transition::none()) }
                 else if streaming { reply.instant_changes() } else { reply }
             } else {

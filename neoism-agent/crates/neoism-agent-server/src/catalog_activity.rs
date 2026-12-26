@@ -15,7 +15,7 @@ pub(crate) struct CatalogSessionInfo {
 }
 
 async fn neo_completed(state: &AppState, root: &SessionInfo, activity: &CatalogActivity) -> bool {
-    matches!(activity, CatalogActivity::Idle) && root.parent_id.is_none() && root.task_parent_id().is_some()
+    matches!(activity, CatalogActivity::Idle) && root.parent_id.is_none() && !root.is_neo()
         && state.inner.store.latest_neo_completion(root.id.as_str()).await.unwrap_or(false)
 }
 

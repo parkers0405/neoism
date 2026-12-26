@@ -28,10 +28,12 @@ pub(crate) mod neo;
 pub(crate) mod sidebar;
 pub(crate) use sidebar::loader;
 pub(crate) mod table;
+pub(crate) mod task_state;
 mod ticks;
 mod typography;
 pub mod slash;
 mod user;
+pub(crate) mod sender;
 pub mod timeline;
 mod turn;
 mod focus;
@@ -316,6 +318,18 @@ impl Session {
         }
     }
 
+    // The user echo (including a refreshed head) can beat dequeue. Retire its
+    // connector in the insertion layout, not a second layout one line later.
+    fn consume_echo(&mut self, message: &HistoryMessage) -> bool {
+        if message.kind != HistoryMessageKind::User || self.pending_prompts.remove(&message.id).is_none()
+            || self.message_position(&message.id).is_some() { return false; }
+        if self.queued_prompts > 0 {
+            self.queued_prompts -= 1;
+            self.structure += 1;
+        }
+        true
+    }
+
     fn hide_pending_prompts(&mut self) {
         let before = self.messages.len();
         self.messages.retain(|m| !self.pending_prompts.contains_key(&m.id));
@@ -484,7 +498,7 @@ impl App {
         }
         #[cfg(test)]
         self.agent_sent.borrow_mut().push(serde_json::to_string(&message).unwrap_or_default());
-        if let Some(daemon) = &self.daemon { daemon.agent(&message); }
+        if !self.route_personal(&message) && let Some(daemon) = &self.daemon { daemon.agent(&message); }
     }
 
     /// The conversation catalog for this root: one project's chats, or every project's at
@@ -535,7 +549,10 @@ impl App {
         let auto_read = activity == "idle" && neo_completed && !own;
         if auto_read { self.neo_completed.insert(session_id.to_owned()); }
         else { self.neo_completed.remove(session_id); }
-        let was_working = matches!(self.thread_activity.get(session_id).map(String::as_str), Some("running" | "background"));
+        let was_working = self.awaiting_finish.remove(session_id);
+        if matches!(activity, "running" | "background") {
+            self.awaiting_finish.insert(session_id.to_owned());
+        }
         let viewed = if own { self.neo_seen(session_id) } else {
             matches!(&self.active_tab().kind, TabKind::Agent { session: Some(s) } if s == session_id)
         };
@@ -990,13 +1007,13 @@ impl App {
     fn dispatch_prompt(&mut self, message: AgentClientMessage) {
         if let AgentClientMessage::SubmitPrompt { session_id, .. } = &message
             && let Some(target) = self.workspace_neo_target(session_id).cloned() {
-            if self.daemon.as_ref().and_then(|d| d.http_target()).as_ref() != Some(&target) {
+            let Some((daemon, destination)) = self.personal_client().cloned().zip(crate::daemon::workspace_chat(&target)) else {
                 self.modal = Some(crate::ui::modal::Modal::notice("Neo message not sent", "Reconnect to the original paired system and retry."));
                 return;
-            }
+            };
             self.neo_dispatched(&message);
             // The socket thread checks the destination again before writing.
-            if let Some(daemon) = &self.daemon { daemon.paired_prompt(crate::daemon::Family::Agent, target, message); }
+            daemon.paired_prompt(crate::daemon::Family::Agent, destination, message);
             return;
         }
         self.neo_dispatched(&message);
@@ -1025,7 +1042,8 @@ impl App {
         let turn_at_top = self.turn_at_top;
         let paired = self.paired_chat_device() && self.server.link.current.as_ref().is_some_and(|s| s.auth_token.is_some());
         let message_id = format!("msg_rune_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-        let message_id = if paired { format!("{message_id}_{}", uuid::Uuid::new_v4().simple()) } else { message_id };
+        let message_id = if paired || self.workspace_profile_device() { format!("{message_id}_{}", uuid::Uuid::new_v4().simple()) } else { message_id };
+        self.record_desktop_sender(session_id, &message_id);
         let session = self.sessions.entry(session_id.into()).or_default();
         session.clear_history_redo();
         let echo = HistoryMessage {
@@ -1135,6 +1153,12 @@ impl App {
     /// Conservatively request views, except for events explicitly ignored by this dispatch.
     /// Content deltas are paced separately by the inbox drain.
     pub(crate) fn apply_agent(&mut self, mut message: AgentServerMessage) -> bool {
+        match &mut message {
+            AgentServerMessage::HistoryChunk { session_id, messages, .. }
+            | AgentServerMessage::SessionHistoryEdited { session_id, messages: Some(messages), .. } => self.restore_desktop_senders(session_id, messages),
+            AgentServerMessage::MessageUpdated { session_id, message, .. } => self.restore_desktop_senders(session_id, std::slice::from_mut(message)),
+            _ => {}
+        }
         match &message {
             AgentServerMessage::Error { .. } => {
                 if !self.paired_chat_device() && let Some(id) = self.active_session() && let Some(s) = self.sessions.get_mut(&id) {
@@ -1269,7 +1293,7 @@ impl App {
         // Live events can invalidate the host's attach-time QueueUpdate. Personal
         // Neo has no catalog row to supply the missed running edge either.
         if let AgentServerMessage::RuntimeSnapshot { session_id, snapshot } = &message
-            && self.paired_chat_device() && self.is_neo_session(session_id)
+            && self.paired_neo_stream(session_id)
             && let Some(s) = self.sessions.get_mut(session_id).filter(|s| !s.streaming)
         {
             s.neo_join_prompt = snapshot.execution.as_ref().filter(|run| {
@@ -1407,12 +1431,17 @@ impl App {
                 let mut messages = messages;
                 identify_anonymous_rows(&mut messages);
                 let id = session_id.clone();
+                let active_neo = self.chat_first && self.active_session().as_deref() == Some(id.as_str()) && self.is_neo_session(&id);
                 let session = self.sessions.entry(session_id).or_default();
                 session.first_history = Default::default();
                 let older = session.loading_older;
                 for message in &mut messages { settle_task_card(&self.families, message, session.streaming); }
                 for message in &messages {
-                    session.pending_prompts.remove(&message.id);
+                    if !older && session.queued_prompts > 0 && session.consume_echo(message) && active_neo {
+                        self.neo_lights.direct_send(&message.id);
+                    } else {
+                        session.pending_prompts.remove(&message.id);
+                    }
                     session.note_snapshot(&id, message, &mut self.stream_pace);
                 }
                 if session.loading_older {
@@ -1471,7 +1500,7 @@ impl App {
                 self.agent_history_edited(&session_id, error, messages, next_cursor);
             }
             AgentServerMessage::MessageUpdated { session_id, mut message, parent_message_id } => {
-                let paired_reply = message.kind == HistoryMessageKind::Assistant && self.paired_chat_device() && self.is_neo_session(&session_id);
+                let paired_reply = message.kind == HistoryMessageKind::Assistant && self.paired_neo_stream(&session_id);
                 let local_echo = message.kind == HistoryMessageKind::User && self.chat_first && self.active_session().as_deref() == Some(session_id.as_str()) && self.is_neo_session(&session_id);
                 if message.tool == "neo_task" && self.is_neo_session(&session_id) { self.refresh_neo_tasks(); }
                 let live = self.session_live(&session_id);
@@ -1488,9 +1517,8 @@ impl App {
                     return false;
                 }
                 // Some hosts echo before dequeue. Only the first insertion owns the lift;
-                // immediate sends, history hydration and subsequent acknowledgements don't.
-                if message.kind == HistoryMessageKind::User && session.pending_prompts.remove(&message.id).is_some()
-                    && local_echo && session.message_position(&message.id).is_none() {
+                // immediate sends and subsequent acknowledgements don't.
+                if session.consume_echo(&message) && local_echo {
                     self.neo_lights.direct_send(&message.id);
                     if self.mobile_outbox.ready && !session.streaming && !session.neo_stopped {
                         session.neo_waiting = Some((message.id.clone(), std::time::Instant::now()));
@@ -1536,7 +1564,7 @@ impl App {
                 let neo = if matches!(kind, ContentKind::Text) && self.is_neo_session(&session_id) {
                     self.active_session().filter(|id| id == &session_id)
                 } else { None };
-                let paired = neo.is_some() && self.paired_chat_device();
+                let paired = neo.is_some() && self.paired_neo_stream(&session_id);
                 let session = self.sessions.entry(session_id).or_default();
                 if paired && !session.loaded { session.first_history.live_fragment = true; }
                 let part = message_id.clone();
@@ -1587,7 +1615,7 @@ impl App {
             }
             AgentServerMessage::StreamingState { session_id, state, label } => {
                 if matches!(state, StreamingState::Thinking | StreamingState::Working)
-                    && self.paired_chat_device() && self.is_neo_session(&session_id)
+                    && self.paired_neo_stream(&session_id)
                     && let Some(s) = self.sessions.get_mut(&session_id) {
                     s.paired_work_resumed();
                 }

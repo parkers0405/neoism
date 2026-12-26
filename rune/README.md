@@ -178,7 +178,7 @@ video so agents can read the motion without playing it. Extract any frame with
   (`sidebar::status_mark`). Still on a yellow diamond when waiting on you; moving while at work, each kind its own pattern on the shared
   `tools::Spinner` live squares: ink orbit for a running reply, red chase round the diamond for background work,
   green draw-in and out while compacting. A conversation that goes from working to idle while it is not on
-  screen shows a still white diamond (finished, unread) until it is opened or works again; only changes seen
+  screen shows a still white diamond (finished, unread) until it is opened or works again. An idle Neo wake or successful Neo task clears only that completion mark. The latest turn decides, including after reconnect: a later human turn in the same chat gets normal unread treatment. Only changes seen
   while the app runs count, and the set is not saved (`App::finished`, `note_activity`). `poll` ticks the spinner while the open panel has a conversation at
   work (`sidebar_working`). `NEOISM_RUNE_STATUS_MARKS=1 --scene projects-menu` shows them all.
 - **Add project** (`agent/project_add.rs`): the folder button between the filter and New chat opens a centred
@@ -423,6 +423,8 @@ with, row for row, against the same conversation opened fresh.
 ## Running
 
 Set `presence.avatar-palette` to `"obsidian-gold"` in `config.json` and relaunch Rune to give your own animated presence orb a black, bronze, gold and champagne palette. Omit the setting to use the name-generated colours. The override is local to this app and does not change collaborators' avatars.
+
+For your outgoing messages in paired desktop tabs, `presence.avatar-path` optionally names a local photo (absolute or relative to the configuration directory). Rune displays it only for messages recorded as yours on this computer. It never sends the file or path. Without a readable photo, the configured presence orb is used. The local `paired-sender-ids` file stores only hashes of paired endpoint, session and outgoing message ID; it cannot identify older messages sent before tracking began.
 
 Window recovery is independent from live daemon state. `neoism --new-window` opens fresh tabs; a normal launch restores the most recently saved closed local window, never one still open in another process. Explicit directory/file launches also start independently so recovery cannot override the requested project. Each window holds an OS lock on its own recovery snapshot in `$XDG_STATE_HOME/neoism/rune/session.windows/` (the old `session.json` remains readable). Closing a window saves its tabs, splits, drafts and unsaved text, then releases its daemon resources; reopening starts fresh shells and reloads conversation history. Explicitly closing the last workspace forgets only that window's recovery. Startup keeps at most 20 clean closed-window snapshots, plus active windows and any snapshots containing unsaved edits or drafts; protected recovery is never automatically evicted. These disk snapshots do not keep hidden tabs or shells running. Linked-window synchronization is separate and is not implied by sharing a daemon or directory.
 

@@ -368,6 +368,12 @@ fn first_frame_through_work_and_promotion() {
             assert!(rt.find("neo-welcome").is_none());
             let card=rt.presented("agent-composer-overlay").unwrap().0[1];
             card_y.push(card);
+            assert_eq!(rt.find("activity-queued").is_some(), (155..209).contains(&frame), "{w} frame {frame}");
+            if frame == 180 {
+                let dots = rt.presented("neo-typing").unwrap().0;
+                let queue = rt.presented("activity-queued").unwrap().0;
+                assert!((queue[1] - dots[1] - dots[3]).abs() < 1.0 && queue[1] + queue[3] <= card);
+            }
             if (127..137).contains(&frame) || frame>=228 {
                 assert!(rt.find("neo-typing").is_none(), "duplicate dots at {frame}");
             } else if (20..228).contains(&frame) {

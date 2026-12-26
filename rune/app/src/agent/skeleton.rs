@@ -14,6 +14,8 @@ pub(super) struct FirstHistory {
 }
 
 impl FirstHistory {
+    pub(super) fn fail(&mut self) { self.timed_out = true; }
+
     pub(super) fn request(&self) {
         if self.requested.get().is_none() { self.requested.set(Some(Instant::now())); }
     }
@@ -83,6 +85,15 @@ impl App {
         (Some(wait.unwrap_or(remaining).min(remaining)), false)
     }
 
+    pub(super) fn retry_first_history(&mut self) -> bool {
+        let Some(id) = self.active_session() else { return false };
+        let Some(s) = self.sessions.get_mut(&id) else { return false };
+        if !s.first_history.timed_out || !pending(s) { return false; }
+        s.first_history = Default::default();
+        self.refresh_transcript(&id);
+        true
+    }
+
     pub(crate) fn resolving_neo_view(&self, width: f32) -> Option<El> {
         let load = self.resolving_neo()?;
         let custom = if cfg!(target_os = "ios") { None } else { self.chat_chrome.chat_width_percent };
@@ -102,14 +113,7 @@ pub(super) fn view(app: &App, session: &Session, width: f32) -> Option<El> {
     if session.first_history.timed_out {
         return Some(col().center().key("history-timeout").child(rune::text("Chat took too long to load. Retry")
             .font(app.ty.sized(15.0)).color(rgb(app.pal.fg)).py(16.0)
-            .on_press(|a: &mut App| {
-                let Some(id) = a.active_session() else { return };
-                let Some(s) = a.sessions.get_mut(&id) else { return };
-                if s.first_history.timed_out && pending(s) {
-                    s.first_history = Default::default();
-                    a.refresh_transcript(&id);
-                }
-            })));
+            .on_press(|a: &mut App| { a.retry_first_history(); })));
     }
     Some(placeholder(app, &session.first_history, width, app.is_neo()))
 }
@@ -129,16 +133,29 @@ fn placeholder(app: &App, load: &FirstHistory, width: f32, personal: bool) -> El
         stack
     };
     let lane = neo::REPLY_LANE * s;
+    // The pinned pane already excludes chrome and the composer. Rune settles this
+    // read in the same layout commit, including the first frame and resizes.
+    let [width, height] = if personal {
+        rune::memo::layout_size("history-skeleton").unwrap_or_default()
+    } else { [width, f32::INFINITY] };
     let column = super::user::neo_column(width, s);
+    let inset = 12.0;
     let mut stack = col().key("history-skeleton").clip_rounded(0.0).inert().instant_changes()
-        .transition(rune::Transition::none()).pt(12.0);
+        .transition(rune::Transition::none()).pt(inset);
+    if personal && column < 24.0*s + 1.0 { return stack; }
+    let mut remaining = height - inset;
+    let (prompt_top, prompt_bottom, prompt_pad, prompt_step) = (26.0, 8.0*s, 11.0*s, 19.0);
+    let (reply_top, reply_pad, reply_step) = (10.0*s, 9.0*s, 20.5);
     for (i, fraction) in [0.66, 0.40, 0.80].into_iter().enumerate() {
+        let prompt_lines: &[f32] = if i == 2 { &[0.98, 0.58] } else { &[0.94] };
+        remaining -= prompt_top + prompt_bottom + 2.0*prompt_pad + prompt_lines.len() as f32 * prompt_step*s;
+        if remaining < 0.0 { break; }
         let max = if personal { column } else { super::user::max_width(width, s) };
         let w = (width * fraction).min(max).min(400.0 * s);
-        let prompt = col().w(w).px(12.0*s).py(11.0*s).radius(22.0*s).fill(surface)
+        let prompt = col().w(w).px(12.0*s).py(prompt_pad).radius(22.0*s).fill(surface)
             .child(super::user::tail(s, surface).pin(None, None, Some(-3.0*s), Some(-5.0*s)))
-            .child(lines((w - 24.0*s).max(1.0), if i == 2 { &[0.98, 0.58] } else { &[0.94] }, 19.0));
-        stack = stack.child(row().w_full().pt(26.0).pb(8.0*s).items_end().justify_end()
+            .child(lines((w - 24.0*s).max(1.0), prompt_lines, prompt_step));
+        stack = stack.child(row().key(format!("history-prompt:{i}")).w_full().pt(prompt_top).pb(prompt_bottom).items_end().justify_end()
             .live_opacity(&bands[2*i]).child(prompt)
             .child(row().w(if personal { lane } else { 44.0*s }).justify_end().child(avatar(neo::REPLY_AVATAR*s))));
         let reply = if personal {
@@ -147,12 +164,15 @@ fn placeholder(app: &App, load: &FirstHistory, width: f32, personal: bool) -> El
                 1 => &[0.91, 0.99, 0.83, 0.45],
                 _ => &[0.94],
             };
+            remaining -= reply_top + 2.0*reply_pad + lengths.len() as f32 * reply_step*s;
+            // The reply tail paints below its row, inside the next prompt's gap.
+            if remaining < 5.0*s { break; }
             let w = (column * if i == 2 { 0.82 } else { 1.0 }).min(560.0*s);
-            row().w_full().items_end().gap(neo::REPLY_GAP*s).pt(10.0*s)
+            row().w_full().items_end().gap(neo::REPLY_GAP*s).pt(reply_top)
                 .child(avatar(neo::REPLY_AVATAR*s))
-                .child(col().w(w).px(12.0*s).py(9.0*s).radius(20.0*s).fill(surface)
+                .child(col().w(w).px(12.0*s).py(reply_pad).radius(20.0*s).fill(surface)
                     .child(super::user::reply_tail(s, surface).key(format!("history-reply-tail:{i}")))
-                    .child(lines((w - 24.0*s).max(1.0), lengths, 20.5)))
+                    .child(lines((w - 24.0*s).max(1.0), lengths, reply_step)))
         } else {
             let lengths: &[f32] = match i {
                 0 => &[0.92, 0.78],
@@ -222,6 +242,28 @@ mod tests {
         app.connection = Connection::Connected;
         empty(&mut app);
         assert!(view(&app, &app.sessions["chat"], 350.0).is_none());
+    }
+
+    #[test]
+    fn personal_rows_fit_the_pinned_pane_on_each_resize() {
+        let mut app = connected();
+        app.open_conversation("chat");
+        let mut rt = rune::Runtime::new(app, |a: &App, _: &mut rune::Cx<App>| {
+            el().w_full().h_full().child(placeholder(a, &a.sessions["chat"].first_history, 390.0, true)
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(a.window[1])))
+        }, (390.0, 844.0), rune::Env::new(true, 2.0));
+        let keys = ["history-prompt:0", "history-reply-tail:0", "history-prompt:1",
+            "history-reply-tail:1", "history-prompt:2", "history-reply-tail:2"];
+        for (size, height, count) in [(14., 455., 4), (14., 456., 5), (14., 508., 5),
+            (14., 509., 6), (21., 509., 3), (21., 80., 0), (17., 640., 6)] {
+            rt.update(|a, tx| { a.window[1] = 844.0 - height; a.ty.size = size; tx.instant(); });
+            rt.frame(0.016);
+            for (i, key) in keys.iter().enumerate() {
+                let rect = rt.presented(key).map(|p| p.0);
+                assert_eq!(rect.is_some(), i < count, "{size}pt {height}: {key} {rect:?}");
+                if let Some([_, y, _, h]) = rect { assert!(y + h <= height, "{key} {rect:?}"); }
+            }
+        }
     }
 
     #[test]

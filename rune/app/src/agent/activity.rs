@@ -96,8 +96,40 @@ pub struct Activity {
     /// The step the turn is on, named after the timer (the focused view; `focus::current_step`).
     pub step: std::cell::RefCell<Option<String>>,
     opacity: Live<f32>,
+    work_reveal: WorkReveal,
     changed: Instant,
     turn: Instant,
+}
+
+/// The live Working label can arrive long after Crafting. It owns neither the
+/// activity band's send reveal nor the static Worked summary.
+#[derive(Default)]
+struct WorkReveal {
+    anchor: Option<String>,
+    started: Option<Instant>,
+}
+
+impl WorkReveal {
+    fn opacity(&mut self, session: &super::Session, now: Instant) -> f32 {
+        // Snapshots can correct the turn clock; tool updates don't change the prompt.
+        let from = session.live_from.unwrap_or(0).min(session.messages.len());
+        let live = &session.messages[from..];
+        let Some(first) = live.first() else { return 1.0 };
+        if self.anchor.as_ref() != Some(&first.id) {
+            let answered = live.iter().any(|m| m.kind == HistoryMessageKind::Assistant
+                && (!m.text.trim().is_empty() || !m.attachments.is_empty()));
+            if !answered && !live.iter().enumerate().any(|(i, m)| super::focus::step(m, from + i)
+                || (m.kind == HistoryMessageKind::Reasoning && super::tools::visible(m, from + i, 0))) {
+                return 1.0;
+            }
+            self.anchor = Some(first.id.clone());
+            self.started = (!answered).then_some(now);
+        }
+        let Some(start) = self.started else { return 1.0 };
+        let t = (now.duration_since(start).as_secs_f32() / 0.12).min(1.0);
+        if t >= 1.0 { self.started = None; }
+        t * t * (3.0 - 2.0 * t)
+    }
 }
 
 fn mix(a: Color, b: Color, t: f32) -> Color {
@@ -183,7 +215,7 @@ impl Activity {
             flames: Pixels::new(), fire_frame: Cell::new(None),
         }).collect();
         let dots = (0..3).map(|_| Dot { offset: Live::new([0.0, 0.0]), color: Live::new(Color::WHITE) }).collect();
-        Activity { session: session.to_owned(), state, background: 0, reserve_job_line: false, queued: 0, retry_warning: None, glyphs, dots, time: LiveText::new(""), step: Default::default(), opacity: Live::new(1.0), changed: Instant::now(), turn }
+        Activity { session: session.to_owned(), state, background: 0, reserve_job_line: false, queued: 0, retry_warning: None, glyphs, dots, time: LiveText::new(""), step: Default::default(), opacity: Live::new(1.0), work_reveal: WorkReveal::default(), changed: Instant::now(), turn }
     }
 
     /// Advance every glyph, dot and the timer to `now` (seconds on the frame clock).
@@ -306,13 +338,13 @@ impl Activity {
             text(warning.to_owned()).key("activity-retry-warning").font(app.ty.sans(13.0, 400.0)).color(rgb(p.red))
                 .w_full().h(LINE_H * s).pl(3.3 * s).truncate()
         });
-        let inline = !self.state.composer_status() && app.chat_first && app.is_neo_session(&self.session);
-        let mut queued = (self.queued > 0).then(|| {
+        let neo_typing = !self.state.composer_status() && app.chat_first && app.is_neo_session(&self.session);
+        let queued = (self.queued > 0).then(|| {
             let label = if self.queued == 1 { "Queued".into() } else { format!("Queued x{}", self.queued) };
             let branch = if self.has_background_line() { "\u{251c}\u{2500}" } else { "\u{2570}\u{2500}" };
-            let label = text(if inline { label } else { format!("{branch} {label}") }).key("activity-queued").font(app.ty.sized(13.0).italic()).color(rgb(p.accent))
+            let label = text(format!("{branch} {label}")).key("activity-queued").font(app.ty.sized(13.0).italic()).color(rgb(p.accent))
                 .h(LINE_H * s).pl(3.3 * s);
-            if let Some(entry) = app.neo_lights.queued.as_ref().filter(|q| q.id == self.session && inline) {
+            if let Some(entry) = app.neo_lights.queued.as_ref().filter(|q| q.id == self.session && neo_typing) {
                 label.live_offset(&entry.offset).live_opacity(&entry.opacity)
             } else { label }
         });
@@ -326,9 +358,8 @@ impl Activity {
                 .h(LINE_H * s).pl(3.3 * s).truncate()
         });
         let rows = rune::col().key("activity").w_full().pt(app.activity_top_padding(&self.session)).live_opacity(&self.opacity);
-        if inline {
-            // Keep the same parent, baseline and height when the queue changes.
-            return rows.children(warning).child(rune::row().center_y().gap(6.0*s).child(line).children(queued.take()))
+        if neo_typing {
+            return rows.children(warning).child(line).children(queued)
                 .instant_changes().transition(rune::Transition::none());
         }
         let rows = rows.child(line).children(warning).children(queued).children(background);
@@ -490,7 +521,7 @@ impl App {
     fn activity_top_padding(&self, session_id: &str) -> f32 {
         // An optimistic send must reserve the flame clearance before streaming is acknowledged.
         // Otherwise replacing the empty status band with Crafting moves the preceding bubble.
-        let foreground = self.sessions.get(session_id).is_some_and(|s| s.streaming || s.activity_reveal.is_some());
+        let foreground = self.sessions.get(session_id).is_some_and(|s| s.streaming || s.activity_reveal.is_some() || s.neo_waiting.is_some());
         let flames = self.wordmark.fire_enabled && std::env::var("NEOISM_REDUCED_MOTION").as_deref() != Ok("1");
         18.0 + if foreground && flames { 4.0 * self.ty.scale() } else { 0.0 }
     }
@@ -498,8 +529,7 @@ impl App {
     /// The row the activity line takes (its top margin and line), including an optimistic send's reservation.
     pub fn activity_row_height(&self) -> f32 {
         let lines = self.activity.as_ref().map_or(1, |a| {
-            let separate_queue = a.queued > 0 && (a.state.composer_status() || !self.chat_first || !self.is_neo_session(&a.session));
-            1 + usize::from(a.retry_warning.is_some()) + usize::from(separate_queue) + usize::from(a.has_background_line())
+            1 + usize::from(a.retry_warning.is_some()) + usize::from(a.queued > 0) + usize::from(a.has_background_line())
         });
         let session = self.activity.as_ref().map(|a| a.session.as_str()).or_else(|| match &self.active_tab().kind {
             crate::tabs::TabKind::Agent { session } => session.as_deref(),
@@ -523,9 +553,10 @@ impl App {
             }
         }
         let lights = self.chat_first && self.is_neo() && self.tick_neo_lights(clock, self.neo_typing());
+        let (greeting, redraw) = self.neo.greeting.tick(clock, self.neo_lights.look, self.neo_lights.reduced);
         let wait = if busy { Some(std::time::Duration::ZERO) }
-            else if lights { Some(std::time::Duration::from_millis(16)) } else { None };
-        (wait, changed)
+            else if lights || greeting { Some(std::time::Duration::from_millis(16)) } else { None };
+        (wait, changed || redraw)
     }
 
     /// Move glyphs every frame; the flame textures have their own 16 Hz cache.
@@ -569,6 +600,9 @@ impl App {
             }
             (Some(state), current) => {
                 let mut activity = Activity::new(id, state, turn);
+                if let Some(previous) = current.as_mut().filter(|a| a.session == id) {
+                    activity.work_reveal = std::mem::take(&mut previous.work_reveal);
+                }
                 // Changes to the job list must not resize the slot mid-compaction.
                 activity.reserve_job_line = state == State::Compacting && current.as_ref()
                     .is_some_and(|a| a.session == id && a.has_background_line());
@@ -589,7 +623,8 @@ impl App {
             if opacity >= 1.0 && self.activity.is_some() { session.activity_reveal = None; }
         }
         let mut step_changed = false;
-        if let Some(activity) = &self.activity {
+        let ease_work = self.focused_view && !self.neo_lights.reduced && !self.is_neo_session(id) && !crate::glass_cursor::reduce_motion();
+        if let Some(activity) = &mut self.activity {
             // The focused view has no row per call: the line says which one the turn is on.
             let step = self.sessions.get(id).filter(|_| self.focused_view && matches!(activity.state, State::Working | State::Generating))
                 .and_then(|s| super::focus::current_step(&s.messages[s.live_from.unwrap_or(0).min(s.messages.len())..]));
@@ -598,7 +633,11 @@ impl App {
             // The work row above the turn breathes with it: a slow shimmer and counting dots.
             let t = activity.turn.elapsed().as_secs_f32();
             self.work_dots.set(".".repeat((t * 2.2) as usize % 4));
-            self.work_ink.set(mix(rgb(self.pal.muted), rgb(self.pal.fg), (t * 2.4).sin() * 0.5 + 0.5));
+            let mut ink = mix(rgb(self.pal.muted), rgb(self.pal.fg), (t * 2.4).sin() * 0.5 + 0.5);
+            if ease_work && let Some(session) = self.sessions.get(id).filter(|s| s.streaming) {
+                ink.a *= activity.work_reveal.opacity(session, Instant::now());
+            }
+            self.work_ink.set(ink);
             activity.tick(self.pal, self.ty.scale(), self.wordmark.fire_enabled && std::env::var("NEOISM_REDUCED_MOTION").as_deref() != Ok("1"));
         }
         // Following the end of an overflowing transcript, the line pins above the composer.
@@ -1040,6 +1079,69 @@ mod tests {
         assert_eq!(elapsed(&app), 90);
         app.apply_agent(M::SessionIdle { session_id: "a".into() });
         assert!(app.sessions["a"].turn_started.is_none());
+    }
+
+    fn working_turn(reply: &str, reduced: bool, neo: bool) -> App {
+        let mut app = App::new();
+        app.chat_first = true;
+        app.focused_view = true;
+        app.neo_lights.reduced = reduced;
+        app.load_fixture("work", "Work", "[]");
+        if neo {
+            app.sessions.get_mut("work").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+        }
+        app.set_streaming("work", true);
+        app.sessions.get_mut("work").unwrap().messages = serde_json::from_value(serde_json::json!([
+            {"id":"prompt", "role":"User", "kind":"User", "text":"Check this"},
+            {"id":"reply", "role":"Assistant", "kind":"Assistant", "text":reply},
+            {"id":"read", "role":"Assistant", "kind":"Tool", "tool":"read", "title":"Reading", "text":"", "status":"running"}
+        ])).unwrap();
+        app.tick_activity();
+        app
+    }
+
+    #[test]
+    fn working_eases_without_a_visible_reply_but_activity_is_immediate() {
+        use std::time::Duration;
+        let mut app = working_turn("  ", false, false);
+        assert_eq!(app.work_ink.get().a, 0.0);
+        let activity = app.activity.as_mut().unwrap();
+        assert_eq!(activity.opacity.get(), 1.0);
+        let reveal = &mut activity.work_reveal;
+        let start = reveal.started.unwrap();
+        let session = &app.sessions["work"];
+        assert!((reveal.opacity(session, start + Duration::from_millis(30)) - 0.15625).abs() < 0.001);
+        assert_eq!(reveal.opacity(session, start + Duration::from_millis(120)), 1.0);
+        assert!(!app.tick_activity().1, "the fade only changes live ink");
+        assert_eq!(app.work_ink.get().a, 1.0);
+    }
+
+    #[test]
+    fn working_does_not_restart_on_tool_updates() {
+        let mut app = working_turn("", false, false);
+        let session = app.sessions.get_mut("work").unwrap();
+        session.messages[2].status = "completed".into();
+        session.turn_started = Some(Instant::now() - std::time::Duration::from_secs(5));
+        let mut next = session.messages[2].clone();
+        next.id = "next".into();
+        next.status = "running".into();
+        session.messages.push(next);
+        app.activity.as_mut().unwrap().work_reveal.started = Some(Instant::now() - std::time::Duration::from_secs(1));
+        app.tick_activity();
+        assert_eq!(app.work_ink.get().a, 1.0);
+        app.sessions.get_mut("work").unwrap().messages[3].status = "completed".into();
+        app.tick_activity();
+        assert_eq!(app.work_ink.get().a, 1.0);
+    }
+
+    #[test]
+    fn visible_reply_reduced_motion_and_neo_skip_working_reveal() {
+        for (reply, reduced, neo) in [("Checking", false, false), ("", true, false), ("", false, true)] {
+            let app = working_turn(reply, reduced, neo);
+            assert_eq!(app.work_ink.get().a, 1.0);
+            assert_eq!(app.activity.as_ref().unwrap().opacity.get(), 1.0);
+            if neo { assert!(app.neo_typing()); }
+        }
     }
 
     #[test]

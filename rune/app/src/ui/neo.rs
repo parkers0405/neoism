@@ -5,8 +5,10 @@ mod presets;
 mod profile;
 pub(crate) use profile::Profile;
 mod reactions;
+pub(crate) use reactions::Greeting;
 use crate::app::App;
 use rune::{El, Live, el};
+use std::{cell::{Cell, RefCell}, collections::HashMap, rc::{Rc, Weak}};
 
 pub(crate) const SHAPES: [&str; Look::SHAPE_COUNT] = ["Circle", "Pebble", "Squircle", "Capsule", "Triangle", "Hexagon", "Cloud", "Droplet"];
 pub(crate) const FACES: [&str; 16] = ["Neutral", "Attentive", "Surprised", "Excited", "Happy", "Laughing", "Angry", "Sad", "Scared", "Suspicious", "Confused", "Curious", "Proud", "Shy", "Unimpressed", "Sleepy"];
@@ -56,6 +58,8 @@ impl Lights {
 }
 
 struct Pose {
+    rect: Cell<[f32; 4]>,
+    tracking: Cell<[f32; 2]>,
     jaw: Live<[f32; 2]>,
     pupils: [Live<[f32; 2]>; 2],
     body: Live<[f32; 2]>,
@@ -65,7 +69,7 @@ struct Pose {
 
 impl Default for Pose {
     fn default() -> Self {
-        Self { jaw: Live::new([0.0; 2]), pupils: std::array::from_fn(|_| Live::new([0.0; 2])), body: Live::new([0.0; 2]), scale: Live::new(1.0), eyes: Live::new([0.0; 2]) }
+        Self { rect: Cell::default(), tracking: Cell::default(), jaw: Live::new([0.0; 2]), pupils: std::array::from_fn(|_| Live::new([0.0; 2])), body: Live::new([0.0; 2]), scale: Live::new(1.0), eyes: Live::new([0.0; 2]) }
     }
 }
 
@@ -135,16 +139,14 @@ pub(crate) struct Lights {
     working: bool,
     did_work: bool,
     attention: bool,
-    tracking: [f32; 2],
+    poses: RefCell<HashMap<String, Weak<Pose>>>,
     focus: f32,
     pub reduced: bool,
-    small: Pose,
     lids: [[Live<f32>; 8]; 2],
-    large: Pose,
     dots: [Live<[f32; 2]>; 3],
     morph: Morph,
     pub(crate) arriving: Option<String>,
-    gaze: [f32; 2],
+    pointer: Option<[f32; 2]>,
 }
 
 impl Default for Lights {
@@ -153,12 +155,11 @@ impl Default for Lights {
         let NeoAvatar { name, look } = checked(neoism_protocol::agent::read_neo_avatar(&path).unwrap_or_default());
         Self { look, name, local: None, rename: None, colour_edit: None, customizing: None, open: false, sent: None, queued: None,
             player: reactions::Player::default(),
-            last: None, elapsed: 0.0, working: false, did_work: false, attention: false, tracking: [0.0; 2], focus: 0.0,
-            small: Pose::default(), large: Pose::default(),
+            last: None, elapsed: 0.0, working: false, did_work: false, attention: false, poses: RefCell::default(), focus: 0.0,
             lids: std::array::from_fn(|_| std::array::from_fn(|i| Live::new(if i==6 {1.0} else {0.0}))),
             reduced: std::env::var("NEOISM_REDUCED_MOTION").as_deref() == Ok("1") || crate::glass_cursor::reduce_motion(),
             morph: Morph::new(), arriving: None,
-            dots: std::array::from_fn(|_| Live::new([0.0; 2])), gaze: [0.0; 2] }
+            dots: std::array::from_fn(|_| Live::new([0.0; 2])), pointer: None }
     }
 }
 
@@ -191,6 +192,7 @@ impl App {
             l.morph.set(1.0);
             l.arriving = None;
         } else if l.working && !busy {
+            if l.did_work && reply.is_some() { self.neo.greeting.finished_reply(clock); }
             l.arriving = reply;
         }
         l.working = busy;
@@ -206,11 +208,12 @@ impl App {
         let target = if busy && !attention { 1.0 } else { 0.0 };
         l.focus += (target - l.focus)*ease;
         let f = l.focus;
-        let gaze = if l.look.follow { l.gaze } else { [0.0; 2] };
-        for (pos, dest) in l.tracking.iter_mut().zip(gaze) { *pos += (dest-*pos)*ease; }
-        for (i,dot) in l.dots.iter().enumerate() {
-            let wave = ((t*5.7 - i as f32*0.85).sin().max(0.0)).powi(2);
-            dot.set([0.0,-3.0*wave]);
+        // Keep the wave continuous across the avatar clock's 120s wrap and tool changes.
+        // A clipped half-wave left all three dots stationary between crests.
+        let phase = clock * f64::from(speed) * 5.7;
+        for (i, dot) in l.dots.iter().enumerate() {
+            let wave = (phase - i as f64 * 0.85).sin() as f32;
+            dot.set([0.0, -1.5 * (1.0 + wave)]);
         }
         // An asymmetric eyelid beat, with an occasional double blink.
         let phase = t.rem_euclid(11.0);
@@ -249,10 +252,23 @@ impl App {
         let hop = if l.did_work || attention {(-5.5*age).exp()*(age*12.0).sin()} else {0.0};
         let breath = (t*1.75).sin();
         let scan = ((t*1.85).sin()*1.55).tanh();
-        let dx = l.tracking[0]*(1.0-f) + f*(2.1*scan-0.8);
-        let dy = l.tracking[1]*(1.0-f) - f*(0.65+0.45*(t*2.2).sin());
         let orbit = if background {1.0} else {0.0};
-        for (pose,k) in [(&l.small,1.0), (&l.large,3.45)] {
+        l.poses.get_mut().retain(|_, weak| {
+            let Some(pose) = weak.upgrade() else { return false; };
+            let [left,top,w,h] = pose.rect.get();
+            let mut tracking = pose.tracking.get();
+            let target = if let Some([x,y]) = l.pointer.filter(|_| l.look.follow && w > 0.) {
+                let x = x-left-w*0.5;
+                let y = y-top-h*0.5;
+                // Keep the horizontal neutral correction. Vertical travel is independent:
+                // a distant pointer at the side must not flatten an up/down sweep.
+                [4.0*x/x.hypot(y).max(100.)-2.2, (y*0.04).clamp(-2.2,3.0)]
+            } else { [0.;2] };
+            for (pos, dest) in tracking.iter_mut().zip(target) { *pos += (dest-*pos)*ease; }
+            pose.tracking.set(tracking);
+            let dx = tracking[0]*(1.0-f) + f*(2.1*scan-0.8);
+            let dy = tracking[1]*(1.0-f) - f*(0.65+0.45*(t*2.2).sin());
+            let k = if w > 80. {3.45} else {1.0};
             pose.body.set([k*(dx*0.26 + orbit*(t*3.0).cos()),k*(breath*0.88 - 5.2*hop + f*(t*3.5).sin()*0.64)]);
             pose.scale.set(1.0 - 0.016*breath + 0.11*hop + if attention {0.036*(t*4.0).sin()} else {0.0});
             let gaze = [dx.clamp(-3.8,2.4), (dy-1.6*hop).clamp(-2.2,3.0)];
@@ -260,22 +276,18 @@ impl App {
                 if i == clay::DENTURES {
                     pose.jaw.set([0., k*(0.52+1.62*(t*21.).sin())]);
                 }
-                clay::track(pose,i,l.look.face,k,gaze);
+                clay::track(&pose,i,l.look.face,k,gaze);
             } else {
                 let reach = if matches!(l.look.shape, 3|4|7) {0.58} else {1.0};
                 pose.eyes.set(gaze.map(|x| k*reach*x));
             }
-        }
+            true
+        });
         true
     }
 
     pub(crate) fn neo_pointer(&mut self, x: f32, y: f32) {
-        let key = if self.neo_lights.open { "neo-preview" } else { "neo-avatar" };
-        let [left, top, w, h] = self.rects.get(key).copied().unwrap_or([self.window[0] / 2.0, 50.0, 0.0, 0.0]);
-        let dx = x - left - w * 0.5;
-        let dy = y - top - h * 0.5;
-        let reach = 4.0 / dx.hypot(dy).max(100.0);
-        self.neo_lights.gaze = [dx * reach - 2.2, dy * reach + 2.2];
+        self.neo_lights.pointer = Some([x,y]);
         self.neo_lights.player.wake();
     }
 }
@@ -306,7 +318,7 @@ impl Morph {
 
 pub(crate) fn typing(app: &App, height: f32) -> El {
     rune::row().key("neo-typing").h(height).center_y().label(format!("{} working",app.neo_lights.name))
-        .child(message_avatar(app, true, true, false))
+        .child(message_avatar(app, "neo-typing", true, true, false))
 }
 
 pub(crate) const REPLY_AVATAR: f32 = 28.0;
@@ -314,13 +326,14 @@ pub(crate) const REPLY_GAP: f32 = 8.0;
 pub(crate) const REPLY_LANE: f32 = REPLY_AVATAR + REPLY_GAP;
 
 pub(crate) fn reply_avatar(app: &App, id: &str, transition: bool, streaming: bool) -> El {
-    let face = message_avatar(app, transition, false, streaming);
+    let key = format!("neo-portrait:{id}");
+    let face = message_avatar(app, &key, transition, false, streaming);
     if app.neo_lights.reduced { return face; }
     let s = app.ty.scale();
     let hop = Live::new([0.0, 0.0]);
     let pop = Live::new(1.0);
     let spring = rune::Spring::new(0.23, 0.23);
-    el().key(format!("neo-portrait:{id}")).w(REPLY_AVATAR*s).h(REPLY_AVATAR*s)
+    el().key(key).w(REPLY_AVATAR*s).h(REPLY_AVATAR*s)
         .cursor(rune::Cursor::Pointer).label(format!("Bounce {}", app.neo_lights.name))
         .child(el().w(REPLY_AVATAR*s).h(REPLY_AVATAR*s).live_offset(hop.smooth(spring)).live_scale(pop.smooth(spring)).child(face))
         .on_press_tx(move |_: &mut App, tx: &mut rune::Tx| {
@@ -330,11 +343,11 @@ pub(crate) fn reply_avatar(app: &App, id: &str, transition: bool, streaming: boo
         })
 }
 
-fn message_avatar(app: &App, transition: bool, working: bool, streaming: bool) -> El {
+fn message_avatar(app: &App, key: &str, transition: bool, working: bool, streaming: bool) -> El {
     let lights = &app.neo_lights;
     let s = app.ty.scale();
     let size = REPLY_AVATAR * s;
-    let face = if streaming { avatar(app, size, true) } else { portrait(app, size, lights.look, true) };
+    let face = if streaming { avatar(app, size, true, key) } else { placed(app, size, lights.look, Some(key)) };
     if !transition || (lights.reduced && !working) { return face; }
     let mut dots = rune::row().w(size).h(size).center().gap(4.0 * s);
     let light = !super::theme::is_dark(app.pal.bg);
@@ -342,7 +355,7 @@ fn message_avatar(app: &App, transition: bool, working: bool, streaming: bool) -
         let dot = el().w(6.0*s).h(6.0*s).radius(3.0*s).fill(super::theme::rgb(shape_colour(lights.look)));
         let dot = if working { dot.key(["neo-dot-1", "neo-dot-2", "neo-dot-3"][index]) } else { dot };
         let dot = if light { dot.border(0.75 * s, rune::Color::BLACK) } else { dot };
-        dots = dots.child(if lights.reduced { dot } else { dot.live_offset(offset) });
+        dots = dots.child(if lights.reduced { dot } else { dot.pixel_snap(false).live_offset(offset) });
     }
     if lights.reduced { return dots; }
     let m = &lights.morph;
@@ -382,8 +395,33 @@ fn eye(look: Look, side: usize, step: usize) -> String {
 }
 
 pub(crate) fn portrait(app: &App, size: f32, look: Look, animate: bool) -> El {
+    placed(app, size, look, animate.then_some("neo-welcome-avatar"))
+}
+
+fn placed(app: &App, size: f32, look: Look, key: Option<&str>) -> El {
+    placed_with_wink(app,size,look,key,false)
+}
+
+fn placed_with_wink(app: &App, size: f32, look: Look, key: Option<&str>, wink: bool) -> El {
+    let lights = &app.neo_lights;
+    let Some(key) = key.filter(|_| !lights.reduced) else { return layers(app,size,look,None,wink); };
+    // A mounted (possibly memoized) portrait owns its pose. Reuse it on rebuilds,
+    // but don't keep old transcript rows alive just to animate them.
+    let mut poses = lights.poses.borrow_mut();
+    let pose = poses.get(key).and_then(Weak::upgrade).unwrap_or_else(|| {
+        let pose = Rc::new(Pose::default());
+        poses.insert(key.to_owned(), Rc::downgrade(&pose));
+        pose
+    });
+    layers(app,size,look,Some(&pose),wink).on_layout_tx(move |_: &mut App, rect, tx| {
+        pose.rect.set(rect);
+        tx.live_only();
+    })
+}
+
+fn layers(app: &App, size: f32, look: Look, pose: Option<&Pose>, wink: bool) -> El {
     if let Some(index) = look.clay {
-        return clay::portrait(&app.neo_lights, index, look, size, animate);
+        return clay::portrait(&app.neo_lights, index, look, size, pose);
     }
     let Some(images) = &app.images else { return el().w(size).h(size); };
     let layer = |content: String| {
@@ -392,14 +430,22 @@ pub(crate) fn portrait(app: &App, size: f32, look: Look, animate: bool) -> El {
     };
     let lights = &app.neo_lights;
     let body = if look.clay_style() { clay::shape(look,size) } else { layer(silhouette(look)) };
-    if !animate || lights.reduced {
-        return body.child(layer(eye(look,0,6) + &eye(look,1,6)).absolute(0.,0.));
-    }
-    let pose = if size > 80.0 { &lights.large } else { &lights.small };
+    let lid = |side,step| {
+        if look.clay_style() { clay::shape_eye(look,size,side,step) } else { layer(eye(look,side,step)) }
+    };
+    let Some(pose) = pose else {
+        let left = if wink { 0 } else { 6 };
+        if !look.clay_style() { return body.child(layer(eye(look,0,left) + &eye(look,1,6)).absolute(0.,0.)); }
+        return body.child(lid(0,left).absolute(0.,0.)).child(lid(1,6).absolute(0.,0.));
+    };
     let mut eyes = el().w(size).h(size).absolute(0.0,0.0).live_offset(&pose.eyes);
     for (side, levels) in lights.lids.iter().enumerate() {
+        if wink && side == 0 {
+            eyes = eyes.child(lid(side,0).absolute(0.,0.));
+            continue;
+        }
         for (step, opacity) in levels.iter().enumerate() {
-            eyes = eyes.child(layer(eye(look,side,step)).absolute(0.0,0.0).live_opacity(opacity));
+            eyes = eyes.child(lid(side,step).absolute(0.0,0.0).live_opacity(opacity));
         }
     }
     body.live_scale(&pose.scale).live_offset(&pose.body).child(eyes)
@@ -411,17 +457,33 @@ pub(crate) fn picker_look(mut look: Look) -> Look {
     look
 }
 
-pub(crate) fn navigation_avatar(app: &App, size: f32, working: bool) -> El {
+pub(crate) fn navigation_avatar(app: &App, size: f32, working: bool, key: &str) -> El {
+    if key == "neo-avatar" && !app.neo_lights.reduced {
+        if let Some(face) = app.neo.greeting.view(app,size,true) { return face; }
+    }
     let look = picker_look(app.neo_lights.look);
     if look != app.neo_lights.look { return portrait(app,size,look,false); }
-    avatar(app,size,working)
+    avatar(app,size,working,key)
 }
 
-pub(crate) fn avatar(app: &App, size: f32, working: bool) -> El {
+pub(crate) fn sidebar_avatar(app: &App, size: f32) -> El {
+    let portrait = app.neo.greeting.view(app,size,false).unwrap_or_else(|| {
+        if crate::shells::chat_first::desktop_chat(app) {
+            portrait(app,size,picker_look(app.neo_lights.look),false)
+        } else {
+            navigation_avatar(app,size,app.is_neo() && app.neo_typing(),"neo-sidebar-avatar")
+        }
+    });
+    // Keep the hit box still while its child hops. Rune activates only the innermost press.
+    el().key("neo-sidebar-avatar").w(size).h(size).instant_changes().child(portrait)
+        .on_press_tx(|a: &mut App, tx| a.press_neo(tx.clock(),true))
+}
+
+fn avatar(app: &App, size: f32, working: bool, key: &str) -> El {
     let active = app.is_neo();
     let attention = active && (app.has_prompt() || app.activity.as_ref().is_some_and(|a| a.retry_warning.is_some()));
     let look = app.neo_lights.look;
-    let mut face = portrait(app,size,look,active);
+    let mut face = placed(app,size,look,active.then_some(key));
     if attention {
         face = face.child(el().absolute(size*0.75,size*0.07).w(size*0.19).h(size*0.19)
             .radius(size*0.1).fill(super::theme::rgb(0x249cff)));
@@ -431,4 +493,47 @@ pub(crate) fn avatar(app: &App, size: f32, working: bool) -> El {
         face = app.neo_lights.player.view(face, size);
     }
     face.label(format!("{} {state}",app.neo_lights.name))
+}
+
+#[test]
+fn neo_pointer_follows_each_layout_and_respects_motion_settings() {
+    let mut app = App::new_surface(String::new(), true);
+    app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.neo_lights.look = Look::default();
+    app.neo_lights.reduced = false;
+    let mut rt = rune::Runtime::new(app, |a, _| {
+        el().w_full().h_full()
+            .child(placed(a, 96., a.neo_lights.look, Some("left")).absolute(32., 32.))
+            .child(placed(a, 96., a.neo_lights.look, Some("right")).absolute(632., 332.))
+            .on_pointer_move_local(|a: &mut App, p, tx| {
+                a.neo_pointer(p.window_x,p.window_y);
+                tx.live_only();
+            })
+    }, (800.,500.), rune::Env::default());
+    rt.frame(0.);
+    let pose = |key: &str| rt.state.neo_lights.poses.borrow()[key].upgrade().unwrap();
+    let (left,right) = (pose("left"),pose("right"));
+    let mut clock = 0.;
+    let mut settle = |rt: &mut rune::Runtime<App>, x,y| {
+        rt.pointer_move(x,y);
+        rt.frame(1./60.);
+        assert_eq!(rt.state.neo_lights.pointer,Some([x,y]));
+        for _ in 0..10 {
+            clock += 0.05;
+            rt.state.tick_neo_lights(clock,false);
+        }
+    };
+    settle(&mut rt,380.,225.);
+    assert!(left.eyes.get()[0] > 2. && left.eyes.get()[1] > 8., "{:?} {:?}", left.rect.get(), left.eyes.get());
+    assert!(right.eyes.get()[0] < -8. && right.eyes.get()[1] < -6.);
+    settle(&mut rt,380.,5.);
+    assert!(left.eyes.get()[1] < -6.);
+    rt.state.neo_lights.look.follow = false;
+    settle(&mut rt,100.,300.);
+    assert!(left.eyes.get().iter().all(|v| v.abs()<0.1));
+    rt.state.tick_neo_lights(1.54,false);
+    assert_eq!(rt.state.neo_lights.lids[0][0].get(),1.);
+    rt.state.neo_lights.reduced = true;
+    assert!(!rt.state.tick_neo_lights(2.,false));
+    assert_eq!(rt.state.neo_lights.lids[0][0].get(),1.);
 }

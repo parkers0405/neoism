@@ -489,6 +489,7 @@ pub(super) struct AppendMotion {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Stack {
     pub append: Option<AppendMotion>,
+    pub previous_extent: Option<(f32, f64)>,
     /// Row ids in presented order, including rows still closing after removal.
     pub(super) order: Vec<NodeId>,
     /// Removed rows: when their space starts closing.

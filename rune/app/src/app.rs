@@ -228,6 +228,8 @@ pub struct App {
     pub thread_paging: crate::agent::ThreadPaging,
     /// Conversations that finished while off screen and have not been opened since.
     pub finished: std::collections::HashSet<String>,
+    /// Outstanding work survives catalog resets without showing stale spinners.
+    pub awaiting_finish: std::collections::HashSet<String>,
     pub neo_completed: std::collections::HashSet<String>,
     /// The reply being answered in particular: its conversation, and its opening words.
     pub reply_to: Option<(String, String)>,
@@ -255,6 +257,7 @@ pub struct App {
     pub finder: Option<crate::finder::Finder>,
     /// This person's presence name (their orb seed and message author).
     pub local_name: String,
+    pub(crate) senders: crate::agent::sender::Senders,
     /// The active workspace's presence and shared-document plane (`collab`).
     pub collab: crate::collab::Collab,
     /// The rail orb under the pointer, whose name shows beside it.
@@ -311,6 +314,7 @@ pub struct App {
     pub(crate) neo_lights: crate::ui::neo::Lights,
     pub(crate) neo_profile: crate::ui::neo::Profile,
     pub(crate) mobile_outbox: crate::agent::delivery::Outbox,
+    pub reply_tasks: crate::agent::task_state::Store,
     pub automation_cache: Option<crate::workflows::Panel>,
     pub(crate) page_forward: crate::shells::chat_first::PageForward,
     pub(crate) build_link: Option<crate::shells::chat_first::BuildLink>,
@@ -487,6 +491,7 @@ impl App {
             neo_lights: Default::default(),
             neo_profile: Default::default(),
             mobile_outbox: Default::default(),
+            reply_tasks: Default::default(),
             automation_cache: None,
             page_forward: Default::default(),
             build_link: None,
@@ -525,6 +530,7 @@ impl App {
             catalog: Default::default(),
             thread_paging: Default::default(),
             finished: Default::default(),
+            awaiting_finish: Default::default(),
             neo_completed: Default::default(),
             reply_to: None,
             fork_confirmation: None,
@@ -543,6 +549,7 @@ impl App {
             peer_hover: None,
             peer_blink: rune::Live::new(1.0),
             orbs: crate::ui::orb::Orbs::new(config.gold_avatar.then(|| local_name.clone())),
+            senders: Default::default(),
             local_name,
             status_tick: None,
             waker: None,
@@ -628,7 +635,7 @@ impl App {
             Inbound::Connecting => if matches!(self.connection, Connection::Connecting | Connection::Connected) { self.connection = Connection::Connecting },
             Inbound::Connected { again } => {
                 self.mobile_outbox.connected();
-                self.neo_profile.disconnect();
+                if !self.workspace_profile_device() { self.neo_profile.disconnect(); }
                 self.connection = Connection::Connected;
                 self.retry_chat_images();
                 self.workspace_ready = false;
@@ -659,7 +666,7 @@ impl App {
             Inbound::LocalNeo(started, avatar) => {
                 if self.neo_profile.local_edit.is_none_or(|edit| started > edit) { self.neo_lights.set_local(avatar); }
             }
-            Inbound::Disconnected(reason) => { self.neo_profile.disconnect(); self.paired_neo_disconnected(); self.reset_paired_tree(); self.goal_celebration.cancel(); self.connection.disconnected(reason, std::time::Instant::now()); self.tunnel_lost(); self.git_disconnected(); self.database_disconnected(); self.directory_disconnected(); self.editor_save_error(None, "Connection lost; buffer kept open. Verify the file before retrying."); },
+            Inbound::Disconnected(reason) => { if !self.workspace_profile_device() { self.neo_profile.disconnect(); } self.paired_neo_disconnected(); self.reset_paired_tree(); self.goal_celebration.cancel(); self.connection.disconnected(reason, std::time::Instant::now()); self.tunnel_lost(); self.git_disconnected(); self.database_disconnected(); self.directory_disconnected(); self.editor_save_error(None, "Connection lost; buffer kept open. Verify the file before retrying."); },
             Inbound::Agent(message) => { self.apply_agent(*message); }
             Inbound::Crdt { request_id, message } => { self.apply_crdt(request_id, *message); }
             Inbound::Editor(message) => self.apply_editor_message(*message),

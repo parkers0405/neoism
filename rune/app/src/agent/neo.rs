@@ -1,7 +1,7 @@
 //! Root Neo identity and transport only; its presentation belongs to the shell.
 use crate::{app::{App, Connection}, daemon::Target};
-#[cfg(test)]
 use crate::daemon;
+use neoism_protocol::agent::{AgentClientMessage as Request, AgentServerMessage as Reply};
 use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -14,12 +14,14 @@ fn paired_workspace(target: &Target) -> bool {
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) greeting: crate::ui::neo::Greeting,
     target: Option<Target>,
     id: Option<String>,
     catalog_id: Option<String>,
     pub(super) attention: Option<String>,
     pending: Option<oneshot::Receiver<Result<Value, String>>>,
     paired_pending: Option<PairedOpen>,
+    chat: Option<PersonalChat>,
     watches: std::cell::RefCell<std::collections::HashMap<String, (std::rc::Weak<()>, Option<Instant>)>>,
     workspace: String,
 }
@@ -28,8 +30,20 @@ struct PairedOpen {
     loading: super::skeleton::FirstHistory,
     tab: u64,
     request: Option<u64>, // None while waiting for the paired socket.
-    chat: Option<oneshot::Receiver<Option<String>>>,
     deadline: Instant,
+}
+
+struct PersonalChat {
+    client: daemon::Daemon,
+    inbox: daemon::Inbox,
+    connected: bool,
+}
+
+impl PersonalChat {
+    fn start(target: Target, wake: Option<rune::Waker>) -> Self {
+        let (client, inbox) = daemon::Daemon::start_to(Some(target), move || if let Some(w) = &wake { w(); });
+        Self { client, inbox, connected: false }
+    }
 }
 
 pub(crate) fn session_is_neo(session: &Value) -> bool {
@@ -98,6 +112,21 @@ impl App {
             || self.neo.id.as_deref() == Some(id)
     }
 
+    pub(crate) fn press_neo(&mut self, clock: f64, poke: bool) {
+        self.conv_query.focused = false;
+        let drawer = crate::shells::chat_first::drawer_covers_chat(self);
+        let selected = self.is_neo() && self.active_session().is_some_and(|id| self.sidebar_neo(&id));
+        // A poke on the selected root is not another open, history load or tab switch.
+        if selected && self.resolving_neo().is_none() && self.neo.pending.is_none() {
+            crate::shells::chat_first::select_chat_from_history(self);
+        } else if !self.paired_open_current() {
+            self.open_neo();
+        }
+        if self.chat_first && !self.neo_lights.reduced {
+            self.neo.greeting.press(clock, poke && !drawer, drawer);
+        }
+    }
+
     /// Open/resume the server's persistent root assistant; repeated clicks are single-flight.
     pub fn open_neo(&mut self) {
         let Some(daemon) = &self.daemon else { return self.neo_error("Reconnect to this system before opening Neo.".into()); };
@@ -119,7 +148,7 @@ impl App {
                 self.neo.workspace = self.workspace_id.clone();
                 self.neo.paired_pending = Some(PairedOpen {
                     loading,
-                    tab: self.active_tab().id, request: None, chat: None, deadline: Instant::now() + Duration::from_secs(35),
+                    tab: self.active_tab().id, request: None, deadline: Instant::now() + Duration::from_secs(35),
                 });
             }
             self.advance_paired_neo();
@@ -163,6 +192,7 @@ impl App {
 
     pub(crate) fn cancel_paired_neo(&mut self) {
         self.neo.paired_pending = None;
+        // The profile subscription outlives an open request, including cancellation.
     }
 
     pub(super) fn resolving_neo(&self) -> Option<&super::skeleton::FirstHistory> {
@@ -175,7 +205,6 @@ impl App {
         // A whole disconnect/reconnect can drain before the next poll.
         if self.workspace_id == self.neo.workspace && let Some(open) = &mut self.neo.paired_pending {
             open.request = None;
-            open.chat = None;
         }
     }
 
@@ -191,7 +220,7 @@ impl App {
         }
         let open = self.neo.paired_pending.as_mut().unwrap();
         if Instant::now() >= open.deadline {
-            let message = if open.chat.is_some() { CHAT_ACCESS }
+            let message = if self.neo.chat.is_some() { CHAT_ACCESS }
                 else if open.request.is_none() { "Could not reconnect to the paired host. Check that it is online and retry." }
                 else { "Neo timed out. Update Neoism on the paired host and retry." };
             self.cancel_paired_neo();
@@ -201,7 +230,6 @@ impl App {
         let cached = self.neo.id.as_ref().is_some_and(|id| self.sessions.get(id).is_some_and(|s| s.loaded || !s.messages.is_empty()));
         if self.connection != Connection::Connected || !self.workspace_ready || self.agent_resync_due {
             open.request = None;
-            open.chat = None;
             if cached && self.active_session().as_deref() == self.neo.id.as_deref() {
                 self.cancel_paired_neo();
                 return true;
@@ -230,23 +258,21 @@ impl App {
             }
             return true;
         }
-        // The workspace dispatcher cannot open a personal session. Resolve its
-        // identity on an independently authenticated socket, not the project inbox.
+        // Keep the authenticated chat link for the lifetime of the personal stream.
         if let Some(target) = self.neo.target.as_ref().filter(|t| paired_workspace(t)) {
-            let chat = open.chat.get_or_insert_with(|| crate::daemon::workspace_neo(target, open.deadline, self.waker.clone()));
-            return match chat.try_recv() {
-                Err(oneshot::error::TryRecvError::Empty) => false,
-                Ok(Some(id)) if !self.families.is_child(&id) && !self.threads.iter().any(|t| t.session_id == id)
-                    && (!self.sessions.contains_key(&id) || self.is_neo_session(&id)) => {
-                    self.finish_paired_neo(id);
-                    true
-                }
-                _ => {
-                    self.cancel_paired_neo();
-                    self.neo_error(CHAT_ACCESS.into());
-                    true
-                }
+            let Some(chat_target) = daemon::workspace_chat(target) else {
+                self.cancel_paired_neo();
+                self.neo_error(CHAT_ACCESS.into());
+                return true;
             };
+            let wake = self.waker.clone();
+            let chat = self.neo.chat.get_or_insert_with(|| PersonalChat::start(chat_target, wake));
+            if chat.connected {
+                let request_id = uuid::Uuid::new_v4().as_u64_pair().0;
+                open.request = Some(request_id);
+                chat.client.agent(&Request::OpenNeo { request_id });
+            }
+            return false;
         }
         let request_id = uuid::Uuid::new_v4().as_u64_pair().0;
         open.request = Some(request_id);
@@ -255,6 +281,7 @@ impl App {
     }
 
     pub(super) fn paired_neo_reply(&mut self, request_id: u64, session_id: Option<String>) -> bool {
+        if self.neo.chat.is_some() { return false; }
         if !self.neo.paired_pending.as_ref().is_some_and(|open| open.request == Some(request_id)) { return false; }
         if !self.paired_open_current() { self.cancel_paired_neo(); return false; }
         if let Some(id) = session_id.filter(|id| !id.is_empty()) {
@@ -305,13 +332,14 @@ impl App {
     }
 
     pub(crate) fn poll_neo(&mut self, tx: &mut rune::Tx) -> bool {
+        let personal = self.sync_workspace_profile() | self.poll_personal_chat();
         self.poll_neo_tasks(tx);
         if self.neo.paired_pending.is_some() {
             let changed = self.advance_paired_neo();
             if let Some(open) = &self.neo.paired_pending { tx.wake_after(open.deadline.saturating_duration_since(Instant::now())); }
-            return changed;
+            return changed || personal;
         }
-        let Some(pending) = &mut self.neo.pending else { return false; };
+        let Some(pending) = &mut self.neo.pending else { return personal; };
         let result = match pending.try_recv() {
             Ok(result) => result,
             Err(oneshot::error::TryRecvError::Empty) => return false,
@@ -357,6 +385,150 @@ impl App {
     pub(super) fn workspace_neo_target(&self, id: &str) -> Option<&Target> {
         self.neo.target.as_ref().filter(|t| self.neo.id.as_deref() == Some(id) && paired_workspace(t))
     }
+
+    fn personal_current(&self) -> bool {
+        self.workspace_id == self.neo.workspace && self.daemon.as_ref().and_then(|d| d.http_target()) == self.neo.target
+    }
+
+    pub(super) fn paired_neo_stream(&self, id: &str) -> bool {
+        self.workspace_neo_target(id).is_some() || (self.paired_chat_device() && self.is_neo_session(id))
+    }
+
+    pub(crate) fn personal_client(&self) -> Option<&daemon::Daemon> {
+        self.neo.chat.as_ref().filter(|c| c.connected && self.personal_current()).map(|c| &c.client)
+    }
+
+    pub(super) fn route_personal(&self, message: &Request) -> bool {
+        let id = match message {
+            Request::SwitchThread { session_id } | Request::ResumeStream { session_id }
+            | Request::StopStream { session_id } | Request::GetHistory { session_id, .. }
+            | Request::GetChatImage { session_id, .. } | Request::CancelInflight { session_id, .. }
+            | Request::GetNeoTaskActivity { session_id } => session_id,
+            _ => return false,
+        };
+        if self.workspace_neo_target(id).is_none() { return false; }
+        // A disconnected personal link must never fall through to Build.
+        if let Some(client) = self.personal_client() { client.agent(message); }
+        true
+    }
+
+    // The sidebar needs the host identity even when the active tab is Build.
+    fn sync_workspace_profile(&mut self) -> bool {
+        let Some(selection) = self.server.link.current.as_ref() else { return false };
+        if !self.workspace_profile_device() { return false; }
+        let mut changed = false;
+        if !self.neo_lights.follows_host() {
+            self.neo_lights.set_paired(Some(Default::default()));
+            changed = true;
+        }
+        if self.neo.chat.is_some() { return changed; }
+        let Some(target) = self.daemon.as_ref().and_then(|d| d.http_target()) else { return changed };
+        if target.url != selection.endpoint || target.auth_token != selection.auth_token { return changed; }
+        let Some(chat) = daemon::workspace_chat(&target) else { return changed };
+        if self.neo.target.as_ref() != Some(&target) {
+            self.neo = State { target: Some(target), workspace: self.workspace_id.clone(), ..Default::default() };
+        }
+        self.neo.chat = Some(PersonalChat::start(chat, self.waker.clone()));
+        true
+    }
+
+    fn poll_personal_chat(&mut self) -> bool {
+        use daemon::Inbound;
+        let Some(chat) = &self.neo.chat else { return false };
+        if !self.personal_current() || self.server.link.current.as_ref().is_some_and(|s|
+            !self.neo.target.as_ref().is_some_and(|t| s.endpoint == t.url && s.auth_token == t.auth_token)) {
+            self.neo = State::default();
+            self.neo_profile = Default::default();
+            self.neo_lights.rename = None;
+            self.neo_lights.set_paired(self.workspace_profile_device().then(Default::default));
+            return true;
+        }
+        let events = std::mem::take(&mut *chat.inbox.lock().unwrap());
+        let mut changed = false;
+        for event in events {
+            let Some(chat) = &mut self.neo.chat else { break };
+            match event {
+                Inbound::Disconnected(_) => {
+                    self.neo_profile.disconnect();
+                    changed = true;
+                    chat.connected = false;
+                    if let Some(id) = &self.neo.id && let Some(s) = self.sessions.get_mut(id) {
+                        // A lost older-page request must not block the new head.
+                        s.loading_older = false;
+                        self.prefetching.remove(id);
+                    }
+                    if let Some(open) = &mut self.neo.paired_pending { open.request = None; }
+                }
+                Inbound::Connected { .. } | Inbound::Woke => {
+                    if !chat.connected { self.neo_profile.disconnect(); }
+                    chat.connected = true;
+                    if let Some(id) = self.neo.id.clone().filter(|id| self.sessions.contains_key(id)) {
+                        self.send_agent(Request::SwitchThread { session_id: id.clone() });
+                        self.send_agent(Request::ResumeStream { session_id: id.clone() });
+                        self.refresh_transcript(&id);
+                    }
+                }
+                Inbound::Agent(reply) if chat.connected => match *reply {
+                    Reply::NeoProfile { session, avatar, request_id, error } => {
+                        changed |= self.accept_neo_profile(session, avatar, request_id, error);
+                    }
+                    Reply::NeoAppearance(avatar) if !self.neo_profile.ready() => {
+                        self.neo_lights.set_paired(Some(avatar));
+                        changed = true;
+                    }
+                    Reply::NeoOpened { request_id, session_id } if self.paired_open_current()
+                        && self.neo.paired_pending.as_ref().unwrap().request == Some(request_id) => {
+                        if let Some(id) = session_id.filter(|id| !id.is_empty() && id.len() <= 128
+                            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                            && !self.families.is_child(id) && !self.threads.iter().any(|t| &t.session_id == id)
+                            && (!self.sessions.contains_key(id) || self.is_neo_session(id))) {
+                            self.finish_paired_neo(id);
+                        } else {
+                            self.cancel_paired_neo();
+                            self.neo_error(CHAT_ACCESS.into());
+                        }
+                        changed = true;
+                    }
+                    Reply::Error { .. } => {
+                        if let Some(id) = &self.neo.id {
+                            self.prefetching.remove(id);
+                            if let Some(s) = self.sessions.get_mut(id) {
+                                s.loading_older = false;
+                                if !s.loaded { s.first_history.fail(); }
+                            }
+                        } else if self.paired_open_current() {
+                            self.cancel_paired_neo();
+                            self.neo_error(CHAT_ACCESS.into());
+                        }
+                        changed = true;
+                    }
+                    msg if personal_event(&msg).is_some_and(|id| self.neo.id.as_deref() == Some(id) && self.sessions.contains_key(id)) => {
+                        changed |= self.apply_agent(msg);
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        changed
+    }
+}
+
+// Profile events are socket-scoped above. Only this session's transcript belongs here.
+fn personal_event(message: &Reply) -> Option<&str> {
+    use Reply::*;
+    match message {
+        HistoryChunk { session_id, .. } | ChatImage { session_id, .. }
+        | MessageStart { session_id, .. } | ContentDelta { session_id, .. } | MessageEnd { session_id, .. }
+        | SessionEvent { session_id, .. } | MessageUpdated { session_id, .. } | PartRemoved { session_id, .. }
+        | SessionIdle { session_id } | RuntimeSnapshot { session_id, .. } | StreamingState { session_id, .. }
+        | BackgroundTasksUpdated { session_id, .. } | Notice { session_id, .. } | QueueUpdate { session_id, .. }
+        | UsageUpdate { session_id, .. } | TodoUpdate { session_id, .. } | Compaction { session_id, .. }
+        | SubagentUpdate { session_id, .. } | SubagentMetadata { session_id, .. }
+        | ToolUseRequest { session_id, .. } | ToolUseResult { session_id, .. }
+        | PermissionsUpdated { session_id, .. } | QuestionsUpdated { session_id, .. } => Some(session_id),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -378,10 +550,198 @@ mod tests {
     }
 
     #[test]
-    fn workspace_neo_uses_personal_id_on_original_project_socket() {
+    #[ignore = "loopback TLS fixture requires OpenSSL 3+"]
+    fn workspace_neo_profile_before_open_reconnect_and_switch() {
+        use serde_json::json;
+        use tungstenite::Message;
+        use neoism_protocol::agent::{NeoAvatar, NeoProfileChange, NeoProfileUpdate};
+        let (listener, mut target, tls) = daemon::cleanup_tests::paired_tls_fixture();
+        target.url = target.url.replace("/session#", "/workspace#");
+        let (advance, wait) = std::sync::mpsc::channel();
+        let host = std::thread::spawn(move || {
+            for pass in 0..2 {
+                let tcp = listener.accept().unwrap().0;
+                tcp.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+                let socket = rustls::StreamOwned::new(rustls::ServerConnection::new(tls.clone()).unwrap(), tcp);
+                let mut ws = tungstenite::accept(socket).unwrap();
+                let hello: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(hello["Workspace"]["message"]["Hello"]["neo_profile"], true);
+                ws.send(Message::text(json!({"WorkspaceReply":{"request_id":0,"message":{"HelloAck":{"accepted":true}}}}).to_string())).unwrap();
+                let mut avatar = NeoAvatar::default();
+                avatar.name = format!("Host{pass}");
+                avatar.look.shape = 4 + pass;
+                let snapshot = |session: usize, avatar: &NeoAvatar, request_id: u64| Message::text(json!({"AgentReply":{"request_id":request_id,"message":{"NeoProfile":{
+                    "session":format!("link{session}"),"avatar":avatar,"request_id":request_id,"error":null
+                }}}}).to_string());
+                ws.send(snapshot(pass, &avatar, 0)).unwrap();
+                if pass == 0 {
+                    let frame: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                    let edit: NeoProfileUpdate = serde_json::from_value(frame["NeoProfile"]["message"].clone()).unwrap();
+                    assert_eq!(edit.session, "link0");
+                    assert_eq!(edit.expected, avatar);
+                    edit.change.apply(&mut avatar).unwrap();
+                    ws.send(snapshot(pass, &avatar, frame["NeoProfile"]["request_id"].as_u64().unwrap())).unwrap();
+                } else {
+                    ws.send(snapshot(0, &NeoAvatar::default(), 0)).unwrap();
+                }
+                wait.recv_timeout(Duration::from_secs(8)).unwrap();
+            }
+        });
+        let mut app = App::new();
+        let mut local = NeoAvatar::default();
+        local.name = "Local".into();
+        app.neo_lights.set_local(local.clone());
+        let (workspace, requests) = daemon::Daemon::capture_requests();
+        workspace.retarget(target.clone());
+        app.server.link.current = Some(crate::servers::Selection { endpoint: target.url, auth_token: target.auth_token, ..Default::default() });
+        app.daemon = Some(workspace.clone());
+        app.connection = Connection::Connected;
+        app.workspace_ready = true;
+        assert!(app.sync_workspace_profile());
+        assert_ne!(app.neo_lights.name, "Local");
+        let until = |app: &mut App, expected: &str| {
+            let start = Instant::now();
+            while app.neo_lights.name != expected {
+                app.poll_personal_chat();
+                assert!(start.elapsed() < Duration::from_secs(6));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        until(&mut app, "Host0");
+        assert_eq!(app.neo_lights.look.shape, 4);
+        assert!(app.neo.id.is_none());
+        app.edit_neo_profile(NeoProfileChange::Name("Updated".into()));
+        until(&mut app, "Updated");
+        advance.send(()).unwrap();
+        until(&mut app, "Host1");
+        assert_eq!(app.neo_lights.look.shape, 5);
+        assert!(!app.accept_neo_profile("link0".into(), local.clone(), 0, None));
+        assert!(!app.apply_agent(Reply::NeoAppearance(local.clone())));
+        assert_eq!(app.neo_lights.name, "Host1");
+        app.server.link.current = None;
+        app.daemon = None;
+        app.poll_personal_chat();
+        advance.send(()).unwrap();
+        host.join().unwrap();
+        assert!(requests().is_empty());
+        assert_eq!(app.neo_lights.avatar(), local);
+        assert!(!app.neo_profile.ready());
+    }
+
+    #[test]
+    #[ignore = "loopback TLS fixture requires OpenSSL 3+"]
+    fn workspace_neo_tls_history_denial_and_reconnect() {
+        use serde_json::json;
+        use tungstenite::{Message, handshake::server::{Request as Upgrade, Response}};
+        let (listener, mut target, tls) = daemon::cleanup_tests::paired_tls_fixture();
+        target.url = target.url.replace("/session#", "/workspace#");
+        let (advance, wait) = std::sync::mpsc::channel();
+        let host = std::thread::spawn(move || {
+            for pass in 0..2 {
+                let tcp = listener.accept().unwrap().0;
+                tcp.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+                let socket = rustls::StreamOwned::new(rustls::ServerConnection::new(tls.clone()).unwrap(), tcp);
+                let mut ws = tungstenite::accept_hdr(socket, |req: &Upgrade, response: Response| {
+                    assert_eq!(req.uri().to_string(), "/mobile-device/session");
+                    assert!(req.headers()["authorization"] == "Bearer fixture");
+                    Ok(response)
+                }).unwrap();
+                assert!(ws.read().unwrap().to_text().unwrap().contains("Hello"));
+                ws.send(Message::text(json!({"WorkspaceReply":{"request_id":0,"message":{"HelloAck":{"accepted":true}}}}).to_string())).unwrap();
+                let mut subscribed = false;
+                let mut denied = false;
+                loop {
+                    let frame = ws.read().unwrap();
+                    if !frame.is_text() { continue; }
+                    let v: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    let msg = &v["Agent"]["message"];
+                    if let Some(send) = msg.get("SubmitPrompt") {
+                        assert_eq!(pass, 0);
+                        assert_eq!(send["author"], "Mac sender");
+                        assert_eq!(send["session_id"], "personal");
+                        let row = json!({"id":send["message_id"],"role":"User","kind":"User","author":"Paired device","text":"wire echo"});
+                        ws.send(Message::text(json!({"AgentReply":{"request_id":0,"message":{"HistoryChunk":{
+                            "session_id":"personal","messages":[row],"next_cursor":null
+                        }}}}).to_string())).unwrap();
+                        wait.recv_timeout(Duration::from_secs(8)).unwrap();
+                        break;
+                    }
+                    let reply = if let Some(open) = msg.get("OpenNeo") {
+                        assert_eq!(pass, 0);
+                        json!({"NeoOpened":{"request_id":open["request_id"],"session_id":"personal"}})
+                    } else if msg["ResumeStream"]["session_id"] == "personal" {
+                        subscribed = true;
+                        continue;
+                    } else if msg["GetHistory"]["session_id"] == "personal" {
+                        assert!(subscribed);
+                        if pass == 0 && !denied {
+                            denied = true;
+                            json!({"Error":{"message":"denied"}})
+                        } else {
+                            json!({"HistoryChunk":{"session_id":"personal","messages":[{"id":format!("row{pass}"),"role":"User","kind":"User","text":"fixture"}],"next_cursor":null}})
+                        }
+                    } else { continue };
+                    ws.send(Message::text(json!({"AgentReply":{"request_id":0,"message":reply}}).to_string())).unwrap();
+                    if pass == 1 && reply.get("HistoryChunk").is_some() {
+                        wait.recv_timeout(Duration::from_secs(8)).unwrap();
+                        break;
+                    }
+                }
+            }
+        });
+        let mut app = App::new();
+        let (workspace, requests) = daemon::Daemon::capture_requests();
+        app.local_name = "Mac sender".into();
+        app.server.link.current = Some(crate::servers::Selection { endpoint: target.url.clone(), auth_token: target.auth_token.clone(), ..Default::default() });
+        workspace.retarget(target);
+        app.daemon = Some(workspace);
+        app.chat_first = true;
+        app.connection = Connection::Connected;
+        app.workspace_ready = true;
+        app.open_conversation("build");
+        app.tabs[app.active].draft.text = "unfinished".into();
+        app.open_neo();
+        let start = Instant::now();
+        let mut retried = false;
+        for pass in 0..2 {
+            loop {
+                app.poll_personal_chat();
+                if app.neo.paired_pending.is_some() { app.advance_paired_neo(); }
+                if let Some(s) = app.sessions.get("personal") {
+                    if s.loaded && s.messages.iter().any(|m| m.id == format!("row{pass}")) { break; }
+                    if !retried { retried = app.retry_first_history(); }
+                }
+                assert!(start.elapsed() < Duration::from_secs(12), "pass {pass}, retry {retried}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if pass == 0 {
+                app.submit_prompt("personal", "fixture".into());
+                loop {
+                    app.poll_personal_chat();
+                    if let Some(row) = app.sessions["personal"].messages.iter().find(|m| m.text == "wire echo") {
+                        assert_eq!(row.author.as_deref(), Some("Mac sender"));
+                        break;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(12));
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            advance.send(()).unwrap();
+        }
+        host.join().unwrap();
+        assert!(retried && app.is_neo());
+        assert!(requests().iter().all(|(_, m)| !m.to_string().contains("personal")));
+        app.open_conversation("build");
+        assert_eq!(app.active_tab().draft.text, "unfinished");
+    }
+
+    #[test]
+    fn workspace_neo_keeps_personal_requests_off_project_socket() {
         let mut app = App::new();
         let (daemon, requests) = daemon::Daemon::capture_requests();
         let target = Target { url: "wss://desktop.test:8443/mobile-device/workspace#pin".into(), auth_token: Some("device".into()), ..Default::default() };
+        app.local_name = "Mac sender".into();
+        app.server.link.current = Some(crate::servers::Selection { endpoint: target.url.clone(), auth_token: target.auth_token.clone(), ..Default::default() });
         daemon.retarget(target.clone());
         app.daemon = Some(daemon.clone());
         app.chat_first = true;
@@ -390,25 +750,39 @@ mod tests {
         let workspace = app.workspace_id.clone();
         app.workspace_ready = false;
         app.open_neo();
-        let (send, receive) = oneshot::channel();
-        app.neo.paired_pending.as_mut().unwrap().chat = Some(receive);
+        let (client, personal) = daemon::Daemon::capture_requests();
+        client.retarget(daemon::workspace_chat(&target).unwrap());
+        app.neo.chat = Some(PersonalChat { client, inbox: Default::default(), connected: true });
         app.connection = Connection::Connected;
         app.workspace_ready = true;
-        send.send(Some("personal".into())).unwrap();
-        assert!(app.advance_paired_neo());
+        assert!(!app.advance_paired_neo());
+        let request_id = personal()[0].1["OpenNeo"]["request_id"].as_u64().unwrap();
+        let inbox = &app.neo.chat.as_ref().unwrap().inbox;
+        for (request_id, id) in [(request_id ^ 1, "wrong"), (request_id, "personal")] {
+            inbox.lock().unwrap().push_back(Inbound::Agent(Box::new(Reply::NeoOpened { request_id, session_id: Some(id.into()) })));
+        }
+        assert!(app.poll_personal_chat());
         assert!(app.is_neo());
         assert_eq!(app.workspace_id, workspace);
         assert!(app.sessions.contains_key("build"));
         assert!(daemon.http_target() == Some(target));
         app.submit_prompt("personal", "Hello".into());
-        let sent = requests();
+        assert!(requests().iter().all(|(_, m)| !m.to_string().contains("personal")));
+        let sent = personal();
         assert!(sent.iter().all(|(_, m)| m.get("OpenNeo").is_none()));
         assert!(sent.iter().any(|(_, m)| m["GetHistory"]["session_id"] == "personal"));
         assert!(sent.iter().any(|(f, m)| *f == daemon::Family::Agent && m["SubmitPrompt"]["mode"] == "neo"
-            && m["SubmitPrompt"]["session_id"] == "personal"));
+            && m["SubmitPrompt"]["session_id"] == "personal" && m["SubmitPrompt"]["author"] == "Mac sender"));
+        let prompt = sent.iter().find_map(|(_, m)| m.get("SubmitPrompt")).unwrap();
+        let row = serde_json::from_value(serde_json::json!({"id":prompt["message_id"],"role":"User","kind":"User","author":"Device label","text":"Hello"})).unwrap();
+        app.neo.chat.as_ref().unwrap().inbox.lock().unwrap().push_back(Inbound::Agent(Box::new(Reply::HistoryChunk {
+            session_id: "personal".into(), messages: vec![row], next_cursor: None,
+        })));
+        app.poll_personal_chat();
+        assert_eq!(app.sessions["personal"].messages[0].author.as_deref(), Some("Mac sender"));
         daemon.retarget(Target { url: "wss://other.test/mobile-device/workspace".into(), ..Default::default() });
         app.submit_prompt("personal", "private".into());
-        assert!(requests().is_empty());
+        assert!(requests().is_empty() && personal().is_empty());
         daemon.retarget(app.neo.target.clone().unwrap());
         app.open_conversation("build");
         assert_eq!(app.active_tab().draft.text, "unfinished");
@@ -427,9 +801,6 @@ mod tests {
             let tab = app.active_tab().id;
             app.open_neo();
             if stale {
-                let (send, receive) = oneshot::channel();
-                app.neo.paired_pending.as_mut().unwrap().chat = Some(receive);
-                send.send(Some("wrong".into())).unwrap();
                 daemon.retarget(Target { url: "wss://other.test/mobile-device/workspace".into(), ..Default::default() });
                 app.workspace_ready = true;
                 assert!(!app.advance_paired_neo());
@@ -439,6 +810,21 @@ mod tests {
             assert_eq!(app.active_tab().id, tab);
             assert!(requests().is_empty());
         }
+    }
+
+    #[test]
+    fn neo_pokes_during_open_do_not_restart_the_request() {
+        let (mut app, opens) = reconnecting();
+        app.window = [1200.,780.];
+        app.apply_inbound(Inbound::Connected { again: true });
+        app.press_neo(0.,false);
+        let [request] = opens()[..] else { panic!("expected immediate open") };
+        for i in 1..=5 { app.press_neo(i as f64 * 0.2,true); }
+        assert!(opens().is_empty());
+        assert!(app.paired_neo_reply(request,Some("personal".into())));
+        app.press_neo(1.2,true);
+        assert!(opens().is_empty());
+        assert_eq!(app.active_session().as_deref(),Some("personal"));
     }
 
     #[test]

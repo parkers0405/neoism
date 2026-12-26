@@ -27,8 +27,17 @@ impl Profile {
 }
 
 impl App {
+    pub(crate) fn workspace_profile_device(&self) -> bool {
+        self.server.link.current.as_ref().is_some_and(|s| crate::device_pair::is_session(&s.endpoint))
+            && !self.paired_chat_device()
+    }
+
+    pub(crate) fn paired_profile_device(&self) -> bool {
+        self.server.link.current.as_ref().is_some_and(|s| crate::device_pair::is_session(&s.endpoint))
+    }
+
     pub(crate) fn choose_neo_identity(&mut self, clay: Option<usize>, shape: usize) {
-        if self.paired_chat_device() && (!self.neo_profile.ready() || self.neo_profile.saving()
+        if self.paired_profile_device() && (!self.neo_profile.ready() || self.neo_profile.saving()
             || !self.workspace_ready || self.connection != Connection::Connected) {
             self.neo_profile.choice = self.server.link.current.clone().map(|host| (host, clay, shape));
             return;
@@ -50,7 +59,12 @@ impl App {
     }
 
     pub(crate) fn receive_neo_profile(&mut self, session: String, avatar: NeoAvatar, request_id: u64, error: Option<String>) -> bool {
-        if !self.paired_chat_device() || self.connection != Connection::Connected || session.is_empty() { return false; }
+        if !self.paired_chat_device() || self.connection != Connection::Connected { return false; }
+        self.accept_neo_profile(session, avatar, request_id, error)
+    }
+
+    pub(crate) fn accept_neo_profile(&mut self, session: String, avatar: NeoAvatar, request_id: u64, error: Option<String>) -> bool {
+        if session.is_empty() || self.neo_profile.session.as_ref().is_some_and(|current| current != &session) { return false; }
         let profile = &mut self.neo_profile;
         if request_id == 0 {
             if error.is_none() { profile.session = Some(session); }
@@ -98,8 +112,9 @@ impl App {
     fn submit_neo_profile(&mut self, change: NeoProfileChange) -> Result<(), &'static str> {
         let expected = self.neo_lights.avatar();
         change.clone().apply(&mut expected.clone())?;
-        if !self.paired_chat_device() {
-            if cfg!(target_os = "ios") || self.neo_lights.follows_host() { return Err("Reconnect to the paired host first."); }
+        if !self.paired_profile_device() {
+            if cfg!(target_os = "ios") || self.neo_lights.follows_host() || self.server.link.current.is_some()
+                || self.daemon.as_ref().is_some_and(|d| d.http_target().is_some()) { return Err("Reconnect to the paired host first."); }
             let rename = matches!(change, NeoProfileChange::Name(_));
             let avatar = update_neo_avatar(&crate::config::dir().join("neo-avatar.json"), &expected, change)?;
             self.neo_profile.local_edit = Some(Instant::now());
@@ -112,6 +127,9 @@ impl App {
         let selection = self.server.link.current.as_ref().ok_or(offline)?;
         if self.connection != Connection::Connected || !self.workspace_ready || !daemon.http_target().is_some_and(|t|
             t.url == selection.endpoint && t.auth_token.is_some() && t.auth_token == selection.auth_token) { return Err(offline); }
+        let daemon = if self.workspace_profile_device() {
+            self.personal_client().ok_or(offline)?.clone()
+        } else { daemon.clone() };
         let session = self.neo_profile.session.clone().ok_or("Waiting for profile editing support. If this persists, update Neoism on the paired desktop.")?;
         if self.neo_profile.saving() { return Err("Wait for the host to confirm the previous change."); }
         let name = match &change { NeoProfileChange::Name(name) => Some(name.clone()), _ => None };

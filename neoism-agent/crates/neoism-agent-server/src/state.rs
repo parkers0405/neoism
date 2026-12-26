@@ -5696,20 +5696,28 @@ impl SessionStore {
         }
     }
 
-    /// Match the persisted task generation, not just the session owner. A later
-    /// human prompt on the same root must supersede any historical delegation.
+    /// Select the turn before testing its origin. Passive inbox notes don't start
+    /// turns, and a Neo wake can target an ordinary chat with no task owner.
     pub(crate) async fn latest_neo_completion(&self, session_id: &str) -> anyhow::Result<bool> {
         let row = self.db.fetch_optional(
-            "SELECT 1 AS matched FROM sessions s WHERE s.id = ?
-             AND json_extract(s.info_json, '$.neoSessionId') IS NOT NULL
-             AND json_extract(s.info_json, '$.subtaskNotifyOnIdle') IS NULL
-             AND json_extract(s.info_json, '$.subtaskCompletions[#-1].status') = 'completed'
-             AND json_extract(s.info_json, '$.subtaskCompletions[#-1].generation') = (
-                 SELECT id FROM messages WHERE session_id = s.id
-                 AND json_extract(message_json, '$.info.role') = 'user'
-                 ORDER BY position DESC LIMIT 1
-             )",
-            vec![text(session_id)],
+            "WITH prompts AS (
+                SELECT id, session_id, position, message_json,
+                    CASE WHEN id GLOB 'msg_peer_*' AND json_extract(message_json, '$.info.system') = ?2
+                         AND json_valid(json_extract(message_json, '$.parts[0].text'))
+                    THEN json_extract(json_extract(message_json, '$.parts[0].text'), '$.wake') END AS wake
+                FROM messages WHERE session_id = ?1
+                AND json_extract(message_json, '$.info.role') = 'user'
+             ), latest AS (
+                SELECT * FROM prompts WHERE wake IS NOT 0
+                ORDER BY position DESC LIMIT 1
+             )
+             SELECT 1 AS matched FROM latest m JOIN sessions s ON s.id = m.session_id
+             WHERE (m.wake = 1 AND json_extract(m.message_json, '$.info.author') = 'Neo')
+             OR (json_extract(s.info_json, '$.neoSessionId') IS NOT NULL
+                AND json_extract(s.info_json, '$.subtaskNotifyOnIdle') IS NULL
+                AND json_extract(s.info_json, '$.subtaskCompletions[#-1].status') = 'completed'
+                AND json_extract(s.info_json, '$.subtaskCompletions[#-1].generation') = m.id)",
+            vec![text(session_id), text(crate::session_messaging::SYSTEM)],
         ).await?;
         Ok(row.is_some())
     }

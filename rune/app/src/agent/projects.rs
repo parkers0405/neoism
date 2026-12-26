@@ -115,6 +115,15 @@ impl App {
         else { Some(self.cwd.clone()) }
     }
 
+    pub(crate) fn new_chat_folder_label(&self) -> String {
+        // A remote workspace title can be the machine name, not the selected folder.
+        match self.new_chat_directory() {
+            None => "Home".into(),
+            Some(path) if self.server.link.current.is_some() => super::sidebar::project_name(&path),
+            Some(_) => self.workspace_name.clone(),
+        }
+    }
+
     /// The project rows (`openProjectPicker`): `~`, then the current root, the window's other
     /// roots and the projects chats live in (newest first), then "Add workspace…" on `~`.
     pub fn project_rows(&self) -> Vec<ProjectRow> {

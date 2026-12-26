@@ -208,6 +208,26 @@ mod interrupt_tests {
     }
 }
 
+fn pill_inset(app: &App) -> f32 {
+    if cfg!(target_os = "ios") { 6.0 } else { (app.ty.size * 0.25).max(6.0) }
+}
+
+fn pill_height(app: &App) -> f32 {
+    (app.ty.size * 1.6).max(44.0) + 2.0 * pill_inset(app)
+}
+
+/// The measured card still includes the old draft on the commit that clears it.
+pub(super) fn empty_card_height(app: &App, tab: u64) -> f32 {
+    use crate::shells::chat_first::InputBarStyle;
+    let style = app.chat_chrome.input_bar_style;
+    let footer = match style {
+        InputBarStyle::SingleLine => 0.0,
+        _ => app.rects.get(&format!("chat-composer-footer:{tab}")).map_or(0.0, |r| r[3])
+            + if matches!(style, InputBarStyle::BelowInput) { 3.0 * app.ty.scale() } else { 0.0 },
+    };
+    pill_height(app) + footer
+}
+
 /// The floating composer card with its chip row and path bar (`reference/09`).
 pub fn composer(app: &App, max_w: f32) -> El {
     let p = app.pal;
@@ -324,8 +344,8 @@ pub fn composer(app: &App, max_w: f32) -> El {
     let recording = app.mobile_dictation.as_ref().and_then(|d| d.bar(app));
     let bar = if let Some(recording) = recording { recording } else if compact {
         use crate::shells::chat_first::InputBarStyle;
-        let inset = if desktop_chat { (app.ty.size * 0.25).max(6.0) } else { 6.0 };
-        let single_line_height = (app.ty.size * 1.6).max(send_size) + 2.0 * inset;
+        let inset = pill_inset(app);
+        let single_line_height = pill_height(app);
         let style = app.chat_chrome.input_bar_style;
         let buttons_below = matches!(style, InputBarStyle::UnifiedSendBelow | InputBarStyle::OutlinedSendBelow);
         let (send_in_input, send_in_footer) = if buttons_below { (None, Some(send)) } else { (Some(send), None) };
@@ -410,7 +430,7 @@ pub fn composer(app: &App, max_w: f32) -> El {
                 .on_layout(|a: &mut App, rect| { a.rects.insert("mobile-composer-folder".into(), rect); })
                 .grow(1.0).shrink().min_w(0.0)
                 .child(icon(app, glyph::FOLDER, 0.85, rgb(p.dim)))
-                .child(text(if app.new_chat_directory().is_none() { "Home".into() } else { app.workspace_name.clone() }).font(app.ty.small()).color(rgb(p.fg)).truncate().shrink())
+                .child(text(app.new_chat_folder_label()).font(app.ty.small()).color(rgb(p.fg)).truncate().shrink())
                 .on_press(|a: &mut App| {
                     a.close_prompt_picker();
                     a.mobile_composer_menu = false;

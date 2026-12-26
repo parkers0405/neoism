@@ -243,13 +243,8 @@ pub fn run() {
                 app.open_file("example.md", None);
                 app.apply_opened_file("example.md", b"# Markdown heading\n\n- [] Shorthand task\n- [ ] Open task\n- [x] Use the shared renderer\n\nA **bold** word and a [link](https://example.com).\n");
             }),
-            ("queued", |app| {
-                fixture(app);
-                app.apply_agent(neoism_protocol::agent::AgentServerMessage::CatalogActivity { neo_completed: false, session_id: "mobile-preview".into(), activity: "running".into() });
-                app.apply_agent(neoism_protocol::agent::AgentServerMessage::QueueUpdate {
-                    session_id: "mobile-preview".into(), count: 2, preview: None, started_at: None,
-                });
-            }),
+            ("queued", |app| queued(app, false)),
+            ("neo-queued", |app| queued(app, true)),
             ("history", |app| { fixture(app); open_history(app); }),
             ("neo-wrap", neo_wrap),
             ("chat-emoji", |app| {
@@ -587,6 +582,19 @@ pub(super) fn neo_wrap(app: &mut App) {
     app.sessions.get_mut("wrap").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
     app.restore_composer_selection();
     app.tabs[app.active].draft.focused = false;
+}
+
+fn queued(app: &mut App, neo: bool) {
+    use neoism_protocol::agent::AgentServerMessage as M;
+    let id = "mobile-preview";
+    if neo {
+        app.load_fixture(id, "Neo", r#"[{"id":"prompt","kind":"User","role":"User","text":"How could we make onboarding feel lighter?"}]"#);
+        app.sessions.get_mut(id).unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+    } else {
+        fixture(app);
+    }
+    app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: id.into(), activity: "running".into() });
+    app.apply_agent(M::QueueUpdate { session_id: id.into(), count: 2, preview: None, started_at: None });
 }
 
 pub(super) fn fixture(app: &mut App) {

@@ -86,5 +86,17 @@ async fn idle_build_receipt() {
         assert!(envelope.get("user_authorization").is_none());
         assert!(!receipts[0].contains("Ask Build"));
         assert!(state.inner.store.list_queued_prompt_entries(tid).await.unwrap().is_empty());
+        let catalog = || async {
+            let row = state.inner.store.catalog_session(tid).await.unwrap().unwrap();
+            crate::catalog_activity::project_one(&state, row).await.unwrap().neo_completed
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !catalog().await { tokio::time::sleep(Duration::from_millis(20)).await; }
+        }).await.expect("idle Neo wake in an existing chat should auto-read");
+        crate::session_prompt::append_prompt(&state, tid, serde_json::from_value(json!({
+            "author":"Neo", "model":{"providerId":"neoism", "modelId":"stub"},
+            "parts":[{"type":"text", "text":"Continue manually"}]
+        })).unwrap(), false).await.unwrap();
+        assert!(!catalog().await, "display name alone must not suppress a human turn");
     }
 }

@@ -245,89 +245,29 @@ fn endpoint_for(target: &Target) -> Endpoint {
 
 // Only a device workspace has a sibling chat endpoint. Keep its TLS pin and
 // bearer, never a pairing code, query credential, or daemon discovery path.
-fn workspace_chat_endpoint(target: &Target) -> Option<Endpoint> {
+pub(crate) fn workspace_chat(target: &Target) -> Option<Target> {
     let mut url = url::Url::parse(&target.url).ok()?;
     if url.scheme() != "wss" || url.path() != crate::device_pair::WORKSPACE
         || url.query().is_some() || !url.username().is_empty() || url.password().is_some()
         || target.auth_token.as_deref()?.trim().is_empty() || target.pairing_token.is_some() { return None; }
     url.set_path(crate::device_pair::SESSION);
-    Some(Endpoint { url: url.into(), bearer: target.auth_token.clone(), pairing_token: None, publication: None })
-}
-
-pub(crate) fn workspace_neo(target: &Target, deadline: Instant, wake: Option<rune::Waker>)
-    -> tokio::sync::oneshot::Receiver<Option<String>> {
-    let (send, receive) = tokio::sync::oneshot::channel();
-    let Some(endpoint) = workspace_chat_endpoint(target) else { return receive };
-    let _ = std::thread::Builder::new().name("rune-paired-neo".into()).spawn(move || {
-        let result = connect(&endpoint).ok().and_then(|mut socket| {
-            resolve_neo(&mut socket, || send.is_closed() || Instant::now() >= deadline)
-        });
-        if send.send(result).is_ok() && let Some(wake) = wake { wake(); }
-    });
-    receive
-}
-
-fn resolve_neo(socket: &mut Socket, cancelled: impl Fn() -> bool) -> Option<String> {
-    if cancelled() { return None; }
-    let request_id = uuid::Uuid::new_v4().as_u64_pair().0;
-    let hello = json!({"Workspace":{"request_id":1,"message":{"Hello":{}}}});
-    let open = json!({"Agent":{"request_id":2,"message":AgentClientMessage::OpenNeo { request_id }}});
-    for frame in [hello, open] { socket.send(Message::text(frame.to_string())).ok()?; }
-    while !cancelled() {
-        match socket.read() {
-            Ok(Message::Text(text)) => {
-                #[derive(serde::Deserialize)]
-                enum Envelope { AgentReply { message: AgentServerMessage } }
-                if let Ok(Envelope::AgentReply { message: AgentServerMessage::NeoOpened { request_id: id, session_id } })
-                    = serde_json::from_str(&text) && id == request_id {
-                    return session_id.filter(|s| !s.is_empty() && s.len() <= 128
-                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')));
-                }
-            }
-            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
-            Err(_) | Ok(Message::Close(_)) => break,
-            _ => {}
-        }
-    }
-    None
+    Some(Target { url: url.into(), auth_token: target.auth_token.clone(), pairing_token: None })
 }
 
 #[test]
 fn workspace_neo_preserves_origin_pin_and_header_only_credential() {
     let mut target = Target { url: "wss://desktop.test:8443/mobile-device/workspace#pin".into(), auth_token: Some("device".into()), ..Default::default() };
-    let chat = workspace_chat_endpoint(&target).unwrap();
+    let chat = endpoint_for(&workspace_chat(&target).unwrap());
     assert_eq!(chat.url, "wss://desktop.test:8443/mobile-device/session#pin");
     assert_eq!(chat.bearer, target.auth_token);
     assert!(chat.pairing_token.is_none());
     for url in ["ws://desktop.test/mobile-device/workspace", "wss://desktop.test/mobile-device/workspace?token=x",
         "wss://user@desktop.test/mobile-device/workspace", "wss://desktop.test/session"] {
         target.url = url.into();
-        assert!(workspace_chat_endpoint(&target).is_none());
+        assert!(workspace_chat(&target).is_none());
     }
 }
 
-#[test]
-fn workspace_neo_matches_only_scoped_open_reply() {
-    for result in [Some("personal"), None, Some("../build")] {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let host = std::thread::spawn(move || {
-            let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
-            let hello: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
-            assert_eq!(hello["Workspace"]["message"]["Hello"], json!({}));
-            let open: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
-            let id = open["Agent"]["message"]["OpenNeo"]["request_id"].as_u64().unwrap();
-            for (request_id, session_id) in [(id ^ 1, Some("wrong")), (id, result)] {
-                let reply = json!({"AgentReply":{"request_id":2,"message":{"NeoOpened":{"request_id":request_id,"session_id":session_id}}}});
-                socket.send(Message::text(reply.to_string())).unwrap();
-            }
-        });
-        let mut socket = connect(&endpoint_for(&Target { url: format!("ws://{addr}"), ..Default::default() })).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        assert_eq!(resolve_neo(&mut socket, || Instant::now() >= deadline).as_deref(), result.filter(|s| *s == "personal"));
-        host.join().unwrap();
-    }
-}
 
 /// Dial `target` and complete the handshake, then hang up (`prepareServerConnection`'s probe):
 /// a host that can't be reached or refuses the credentials leaves the current connection as is.
@@ -736,7 +676,7 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
             }
         };
         let mut hello = json!({"Workspace": {"request_id": 0, "message": {"Hello": {"token": pairing_token, "client_name": "neoism-rune"}}}});
-        if paired {
+        if mobile_chat {
             hello["Workspace"]["message"]["Hello"]["neo_appearance"] = true.into();
             hello["Workspace"]["message"]["Hello"]["neo_profile"] = true.into();
             hello["Workspace"]["message"]["Hello"]["mobile_prompt"] = true.into();
@@ -1089,7 +1029,7 @@ fn remote_chat_image_formats() {
 }
 
 #[cfg(test)]
-mod cleanup_tests {
+pub(crate) mod cleanup_tests {
     use super::*;
 
     #[test]
@@ -1300,7 +1240,7 @@ mod cleanup_tests {
         }
     }
 
-    fn paired_tls_fixture() -> (std::net::TcpListener, Target, Arc<rustls::ServerConfig>) {
+    pub(crate) fn paired_tls_fixture() -> (std::net::TcpListener, Target, Arc<rustls::ServerConfig>) {
         use base64::{Engine, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
         let output = std::process::Command::new("openssl").args([
             "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",

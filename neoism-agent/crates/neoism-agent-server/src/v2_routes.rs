@@ -1203,11 +1203,19 @@ fn bind_authenticated_author(
     // legacy-token guest into `local-operator` and every paired guest into a
     // device UUID in the transcript.
     //
-    // Desktop catalog/session requests also cross the authenticated daemon,
-    // using its system-workflow capability to reach legacy conversations. That
-    // capability is an authorization principal, not the human prompt's author.
+    // Verification reserves this unscoped subject for LocalAgent. It can
+    // relay a participant label without gaining system-workflow privileges.
     // Direct hosted API callers retain the stricter subject-bound behavior.
+    let local_agent = claims.subject
+        == neoism_agent_service_api::daemon_credential::LOCAL_AGENT_SUBJECT
+        && !claims.hosted
+        && claims.workspace_id.is_none()
+        && claims.tenant_id == "local"
+        && claims.directory_prefixes.is_empty()
+        && claims.resolved.is_none()
+        && claims.worker.is_none();
     if claims.is_system_workflow()
+        || local_agent
         || (claims.workspace_id.is_some() && claims.tenant_id.starts_with("workspace:"))
     {
         request.author = request
@@ -1226,11 +1234,21 @@ fn bind_authenticated_author(
 #[cfg(test)]
 mod authenticated_author_tests {
     use super::*;
+    use neoism_agent_service_api::daemon_credential::{LOCAL_AGENT_SUBJECT, SYSTEM_WORKFLOW_SUBJECT};
 
     #[test]
     fn system_workflow_preserves_participant_author_through_prompt_conversion() {
-        let claims = crate::caller::CallerClaims {
-            subject: neoism_agent_service_api::daemon_credential::SYSTEM_WORKFLOW_SUBJECT.into(),
+        check_daemon_author(SYSTEM_WORKFLOW_SUBJECT, true);
+    }
+
+    #[test]
+    fn local_agent_preserves_participant_author_through_prompt_conversion() {
+        check_daemon_author(LOCAL_AGENT_SUBJECT, false);
+    }
+
+    fn local_claims(subject: &str) -> crate::caller::CallerClaims {
+        crate::caller::CallerClaims {
+            subject: subject.into(),
             workspace_id: None,
             tenant_id: "local".into(),
             directory_prefixes: Vec::new(),
@@ -1243,8 +1261,34 @@ mod authenticated_author_tests {
             max_in_flight: None,
             resolved: None,
             worker: None,
-        };
-        assert!(claims.is_system_workflow());
+        }
+    }
+
+    #[test]
+    fn ordinary_local_and_scoped_callers_cannot_relay_participant_labels() {
+        let mut workspace = local_claims(LOCAL_AGENT_SUBJECT);
+        workspace.workspace_id = Some("workspace-a".into());
+        let mut directory = local_claims(LOCAL_AGENT_SUBJECT);
+        directory.directory_prefixes.push("/project".into());
+        let mut tenant = local_claims(LOCAL_AGENT_SUBJECT);
+        tenant.tenant_id = "other".into();
+
+        for claims in [local_claims("local-operator"), workspace, directory, tenant] {
+            let mut request: V2PromptRequest = serde_json::from_value(serde_json::json!({
+                "prompt": "hello", "author": "Forged person"
+            }))
+            .unwrap();
+            bind_authenticated_author(&mut request, &claims);
+            assert_eq!(
+                request.into_prompt_request().unwrap().author,
+                Some(claims.subject)
+            );
+        }
+    }
+
+    fn check_daemon_author(subject: &str, system_workflow: bool) {
+        let claims = local_claims(subject);
+        assert_eq!(claims.is_system_workflow(), system_workflow);
         // Do not substitute "You": a participant label must survive for remote
         // viewers too. Missing labels still identify the genuine system actor.
         for (supplied, expected) in [

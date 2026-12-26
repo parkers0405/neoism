@@ -997,7 +997,7 @@ pub enum AgentServerMessage {
     CatalogActivity {
         session_id: String,
         activity: String,
-        /// Only true for an idle root whose latest prompt was a successful Neo task.
+        /// Idle root whose latest turn was a Neo wake or a successful Neo task.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         neo_completed: bool,
     },

@@ -113,8 +113,7 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
                         super::studio::dismiss(a);
                         a.neo_lights.open = !a.neo_lights.open;
                     });
-                header.gap(7.0).center_y().child(crate::ui::neo::navigation_avatar(app, 34.0, app.neo_typing()).key("neo-avatar")
-                    .on_layout(|a: &mut App, rect| { a.rects.insert("neo-avatar".into(), rect); })).child(title.shrink())
+                header.gap(7.0).center_y().child(crate::ui::neo::navigation_avatar(app, 34.0, app.neo_typing(), "neo-avatar").key("neo-avatar")).child(title.shrink())
             } else { title }
         })
         .child_if(show_link, || text(link).font(app.ty.sans(11.0, 550.0)).color(rgb(header_colors.dim)));

@@ -48,7 +48,8 @@ pub(crate) fn neo_sidebar_entry(app: &crate::app::App, avatar: rune::El, name: r
         rune::row().h(44.0 * s).center_y().pr(12.0 * s).radius(11.0 * s).fill(selected).hover(hover).child(
             rune::row().key("neo-pill").shrink().min_w(0.0).h_full().center_y().px(inset * s).gap(gap * s)
                 .child(avatar).child(name))
-            .child(rune::el().grow(1.0).min_w(6.0 * s))
+            .child(rune::el().grow(1.0).min_w(6.0 * s).h_full().clip_rounded(0.0).instant_changes()
+                .children(app.neo.greeting.caption(app)))
             .child(status_mark(app, status).key("neo-status"))
     } else {
         rune::row().h(44.0 * s).px(10.0 * s).gap(10.0 * s).center_y().radius(11.0 * s).fill(selected).hover(hover)

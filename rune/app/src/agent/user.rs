@@ -140,8 +140,16 @@ fn bubble(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32,
     }
     let (name, portrait) = if neo {
         (app.neo_lights.name.as_str(), crate::ui::neo::portrait(app, orb, app.neo_lights.look, false))
+    } else if app.active_session().is_some_and(|sid| app.desktop_sender(&sid, entry)) {
+        let portrait = match &app.senders.photo {
+            Some(photo) => rune::el().w(orb).h(orb).radius(orb / 2.0).clip_rounded(orb / 2.0)
+                .child(rune::el().w(orb).h(orb).pixels(photo)),
+            None => app.profile_orb(Some(&app.local_name), orb),
+        };
+        (app.local_name.as_str(), portrait)
     } else {
-        (author.map(str::trim).filter(|name| !name.is_empty()).unwrap_or("Unknown user"), app.profile_orb(author, orb))
+        let label = author.map(str::trim).filter(|name| !name.is_empty() && *name != "daemon:local-agent");
+        (label.unwrap_or("Unknown user"), app.profile_orb(label, orb))
     };
     let tip = row().px(8.0 * s).h(22.0 * s).center_y().radius(6.0 * s)
         .fill(app.surface(app.pal.bg)).border(1.0, crate::ui::theme::rgb(app.pal.border))

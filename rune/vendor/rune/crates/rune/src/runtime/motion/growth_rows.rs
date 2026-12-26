@@ -50,13 +50,22 @@ impl<S: 'static> Runtime<S> {
             for (id, dy) in stack.slides.shifts() {
                 if let Some(&i) = self.node_index.get(&id) { self.row_dy[i] += dy; }
             }
-            let Some(ri) = append.filter(|_| !self.reduced_motion) else { stack.append = None; continue };
             let Some(scroll) = self.nodes[ci].parent.and_then(|i| self.scrolls.get(&self.nodes[i].id))
-                .filter(|s| matches!(s.mode, ScrollMode::Pinned)) else { stack.append = None; continue };
+                .filter(|s| matches!(s.mode, ScrollMode::Pinned)) else {
+                    stack.append = None;
+                    stack.previous_extent = None;
+                    continue;
+                };
+            let previous = stack.previous_extent.replace((self.nodes[ci].local.w, scroll.max));
+            let Some(ri) = append.filter(|_| !self.reduced_motion) else { stack.append = None; continue };
             let row = &self.nodes[ri];
             let height = self.row_h[ri];
-            let track = stack.append.get_or_insert(AppendMotion {
-                row: row.id, width: row.local.w, height, start: self.clock, lag: 0.0,
+            let track = stack.append.get_or_insert_with(|| AppendMotion {
+                row: row.id, width: row.local.w, height, start: self.clock,
+                // The first append can replace a status row. Ease only the net
+                // growth, never the full row on mount, reflow or scroll return.
+                lag: previous.filter(|&(width, _)| width == self.nodes[ci].local.w && !row.virtual_mount)
+                    .map_or(0., |(_, old)| ((scroll.max - old) as f32).clamp(0., height.clamp(0., 80.))),
             });
             let duration = (row.vis.append_duration as f64).max((track.lag as f64 / 360.0).min(0.20));
             let mut lag = track.lag * (1.0 - ((self.clock - track.start) / duration).clamp(0.0, 1.0) as f32).powi(2);

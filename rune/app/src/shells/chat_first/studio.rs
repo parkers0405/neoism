@@ -215,7 +215,7 @@ pub(super) fn panel(app: &App, width: f32) -> El {
     }
     if state.reduced { body = body.child(label(app,"Reduced motion is on",false)); }
     let font = app.ty.sans(14.0,600.0);
-    let paired = app.paired_chat_device() || state.follows_host();
+    let paired = app.paired_profile_device() || state.follows_host();
     let name = if let Some(edit) = &state.rename {
         row().key("neo-name-editor").grow(1.0).shrink().center_y().child(rune::text_input(edit,font).key("neo-name-input").label("Display name")
             .single_line().h(44.0).grow(1.0).shrink().color(rgb(p.fg)).caret(rgb(p.fg),crate::ui::cursor::selection(app))
@@ -250,8 +250,8 @@ pub(super) fn panel(app: &App, width: f32) -> El {
         .child((if compact {row().px(52.0)} else {col()}).w_full().h(if short {62.0} else if compact {98.0} else {186.0}).center().gap(8.0)
             .child({
                 let size = if short {48.0} else if compact {66.0} else {118.0};
-                if look != state.look { portrait(app,size,picker_look(look),false) } else { navigation_avatar(app,size,app.activity.is_some()) }
-            }.key("neo-preview").on_layout(|a: &mut App, rect| {a.rects.insert("neo-preview".into(),rect);}))
+                if look != state.look { portrait(app,size,picker_look(look),false) } else { navigation_avatar(app,size,app.activity.is_some(),"neo-preview") }
+            }.key("neo-preview"))
             // Replace the pencil row immediately: its outgoing hit target must not sit over the editor.
             .child((if compact { row().w(if state.rename.is_some() {width-170.0} else {96.0}).shrink() } else { row().w_full().px(16.0) }).key("neo-name-slot").instant_changes().transition(rune::Transition::none()).h(44.0).center().child(name))
             .children((paired && app.neo_profile.saving()).then(|| text("Saving...").absolute(12.0,16.0).font(font).color(rgb(p.fg))))

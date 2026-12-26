@@ -8,6 +8,9 @@ use crate::ui::theme::rgb;
 #[path = "phone_neo_tests.rs"]
 mod phone_neo;
 
+#[path = "send_tests.rs"]
+mod send;
+
 #[test]
 fn system_theme_first_and_selectable_on_desktop_and_phone() {
     for (width, height) in [(1252.0, 900.0), (320.0, 740.0)] {
@@ -577,6 +580,46 @@ fn desktop_neo_rename_real_input_keeps_focus_and_saves_or_cancels() {
 }
 
 #[test]
+fn neo_sidebar_poke_targets_only_the_visible_portrait() {
+    for width in [390.,1200.] {
+        let phone = width < 640.;
+        let mut app = App::new_surface(String::new(),true);
+        app.window = [width,780.];
+        app.neo_lights.reduced = false;
+        app.neo_lights.look = Default::default();
+        app.load_fixture("personal", "Neo", "[]");
+        app.sessions.get_mut("personal").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+        open_history(&mut app);
+        let mut rt = rune::Runtime::new(app,root,(width,780.),rune::Env::default());
+        for _ in 0..35 { rt.frame(1./60.); }
+        let (x,y) = rt.find("neo-sidebar-avatar").unwrap();
+        if phone {
+            rt.touch(1,rune::TouchPhase::Started,x,y,1.);
+            rt.touch(1,rune::TouchPhase::Ended,x,y,1.05);
+            rt.frame(1./60.);
+            assert!(rt.state.sidebar.is_none());
+            assert!(rt.find("neo-avatar").is_some());
+            let (_,redraw) = rt.state.poll_chat_animation(0.78);
+            assert!(redraw);
+        } else {
+            for i in 1..=4 {
+                rt.pointer_down(x,y);
+                rt.pointer_up(x,y);
+                rt.frame(1./60.);
+                assert_eq!(rt.find("neo-grumble").is_some(), i==4);
+                assert_eq!(rt.find("neo-sidebar-avatar"),Some((x,y)));
+            }
+            rt.update(|a,_| { a.poll_chat_animation(3.); });
+            rt.frame(1./60.);
+            assert!(rt.find("neo-greeting").is_none());
+            assert!(rt.find("neo-grumble").is_none());
+        }
+        assert!(rt.state.modal.is_none());
+        assert_eq!(rt.state.neo_lights.look,Default::default());
+    }
+}
+
+#[test]
 fn phone_neo_avatar_touch_opens_paired_studio_and_returns_to_draft() {
     use neoism_protocol::agent::{AgentServerMessage::NeoProfile, NeoAvatar};
     let mut app = App::new_surface(String::new(), true);
@@ -979,6 +1022,69 @@ fn regular_work_disclosure_precedes_reply_and_reveals_tools() {
                 assert!(rt.find("work-line").unwrap().1 < rt.find("msg:answer").unwrap().1);
             }
         }
+    }
+}
+
+#[test]
+fn reply_tasks_native() {
+    use crate::agent::task_state::host;
+    use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
+    let source = "- [] Review notes\n- [ ] Review notes\n  - [X] Follow the [guide](https://example.invalid) and confirm the details on a narrow screen\n- [x] Finish\n\n```md\n- [] Example\n```";
+    for (w, h, neo) in [(1120, 740, false), (1120, 740, true), (390, 844, false), (390, 844, true)] {
+        let mut app = App::new_surface(String::new(), true);
+        app.window = [w as f32, h as f32];
+        app.ty.size = if w == 390 { 17.0 } else { 15.0 };
+        app.chat_chrome.chat_width_percent = None;
+        let (daemon, requests) = crate::daemon::Daemon::capture_requests();
+        app.daemon = Some(daemon);
+        if w == 390 {
+            app.server.link.current = Some(crate::servers::Selection {
+                endpoint: "wss://preview.invalid/mobile-device/session".into(), auth_token: Some("fixture".into()), ..Default::default()
+            });
+        }
+        app.connection = crate::app::Connection::Connected;
+        app.load_fixture("jobs", "Tasks", &serde_json::json!([{"id":"reply","kind":"Assistant","role":"Assistant","text":source}]).to_string());
+        if neo { app.sessions.get_mut("jobs").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into(); }
+        let mut rt = rune::Runtime::new(app, root, (w as f32, h as f32), rune::Env::default());
+        rt.text = rune::text::TextSystem::new(crate::FONTS,(crate::ui::fonts::CHAT_SLOT,crate::ui::fonts::MONO));
+        for _ in 0..60 { rt.frame(1.0 / 60.0); }
+        let _ = requests();
+        assert_eq!(rt.state.is_neo(), neo);
+        let (x,y) = rt.find("control").expect("native checkbox");
+        let key = host(&rt.state);
+        for checked in [true, false] {
+            if w == 390 {
+                let time = if checked { 2.0 } else { 3.0 };
+                rt.touch(1, rune::TouchPhase::Started, x, y, time);
+                rt.touch(1, rune::TouchPhase::Ended, x, y, time + 0.04);
+            } else {
+                rt.pointer_move(x,y);
+                rt.pointer_down(x,y);
+                rt.pointer_up(x,y);
+            }
+            for _ in 0..24 { rt.frame(1.0 / 60.0); }
+            assert_eq!(rt.state.reply_tasks.get(&key, "jobs", "reply"), Some(&[(2, checked)].into()), "{w} neo={neo} at {x},{y}");
+            if checked && let Ok(prefix) = std::env::var("NEOISM_TASK_CAPTURE") {
+                let gpu = Gpu::headless();
+                let target = Offscreen::with_format(&gpu.device, w, h, OFFSCREEN_FORMAT);
+                let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+                renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (w, h));
+                renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+                target.copy(&mut enc);
+                renderer.submit(&gpu.queue, enc);
+                write_png(std::path::Path::new(&format!("{prefix}-{w}-{neo}.png")), w, h, &target.read(&gpu.device)).unwrap();
+            }
+        }
+        rt.pointer_move(x+20.0,y);
+        rt.pointer_down(x+20.0,y);
+        rt.pointer_move(x+95.0,y);
+        rt.pointer_up(x+95.0,y);
+        assert!(rt.selected_text().is_some());
+        assert_eq!(rt.state.sessions["jobs"].messages[0].text, source);
+        assert!(requests().is_empty());
+        assert_eq!(rt.state.reply_tasks.get(&key, "jobs", "reply"), Some(&[(2, false)].into()));
     }
 }
 
@@ -1510,17 +1616,24 @@ fn desktop_neo_queue_keeps_dots_and_promotes_once() {
             rt.frame(1.0/60.0);
             if frame < 56 {
                 let (rect, ink) = rt.presented("neo-typing").unwrap_or_else(|| panic!("dots missing at {frame}"));
-                assert!(ink > 0.95 && (rect[1]-dots[1]).abs()<1.0, "frame {frame}: {rect:?} vs {dots:?}, ink {ink}");
+                let queued = rt.state.sessions["local"].queued_prompts > 0;
+                let bottom_line = rect[1] + if queued { rect[3] } else { 0.0 };
+                assert!(ink > 0.95 && (bottom_line-dots[1]).abs()<1.0, "frame {frame}: {rect:?} vs {dots:?}, ink {ink}");
+                assert_eq!(rt.find("activity-queued").is_some(), queued);
             } else { assert!(rt.find("neo-typing").is_none(), "stale dots at {frame}"); }
             if frame < 30 {
                 assert!(rt.find(&key).is_none());
-                assert!(rt.find("activity-queued").is_some());
+                if frame == 24 {
+                    let queue = rt.presented("activity-queued").unwrap().0;
+                    assert!((queue[1]-dots[1]).abs()<1.0);
+                    assert_eq!(rt.elements().iter().filter(|e| e.text.as_deref() == Some("╰─ Queued")).count(), 1);
+                }
             } else {
                 assert_eq!(rt.state.sessions["local"].messages.iter().filter(|m| m.id == prompt.id).count(),1);
                 alpha.push(rt.presented(&key).unwrap().1);
             }
         }
-        if history_first || reduced || crate::glass_cursor::reduce_motion() { assert!(alpha.iter().all(|&a| a == 1.0)); }
+        if reduced || crate::glass_cursor::reduce_motion() { assert!(alpha.iter().all(|&a| a == 1.0)); }
         else { assert!(alpha[0] > 0.5 && alpha[0] < alpha[4] && alpha.windows(2).all(|w| w[0] <= w[1]), "{alpha:?}"); }
         assert!(alpha[10..].iter().all(|&a| a == 1.0));
     }
@@ -1588,6 +1701,7 @@ fn phone_neo_stream_grows_up_without_reversing_at_wraps() {
     let prose = "Open Neoism on your desktop and choose Pair a device. A QR code will appear on your screen.\n\nOn your phone, open the Chats menu and tap Choose device. Scan the code, then confirm that the desktop name matches.\n\nOnce connected, your recent chats will appear in the sidebar. Tap any conversation to pick up where you left off.";
     let mut pieces = prose.as_bytes().chunks(4);
     let mut samples = Vec::new();
+    let mut previous_question = None;
     for frame in 0..330 {
         rt.update(|a,tx| {
             if frame >= 60 && frame % 3 == 0 && let Some(part) = pieces.next() {
@@ -1601,6 +1715,11 @@ fn phone_neo_stream_grows_up_without_reversing_at_wraps() {
             a.tick_neo_lights(frame as f64 / 60.0, a.neo_typing());
         });
         rt.frame(1.0 / 60.0);
+        if frame == 59 { previous_question = Some(rt.presented("msg:ask").unwrap().0[1]); }
+        if frame == 60 && !rt.state.neo_lights.reduced && !crate::glass_cursor::reduce_motion() {
+            let y = rt.presented("msg:ask").unwrap().0[1];
+            assert!((y - previous_question.unwrap()).abs() < 1., "first reply snapped the pinned transcript: {previous_question:?} -> {y}, {:?}",rt.presented("msg:response"));
+        }
         if frame >= 60 {
             let [_,y,_,h] = rt.presented("msg:response").unwrap().0;
             let composer = rt.state.rects[&format!("composer-card:{}",rt.state.active_tab().id)][1];

@@ -2,6 +2,8 @@
 use super::{Lights, Look, Pose};
 use rune::{El, Pixels, el};
 use std::{cell::RefCell, collections::HashMap, sync::LazyLock};
+mod shape_eyes;
+pub(super) use shape_eyes::shape_eye;
 
 pub(crate) const CLAY: [&str; Look::CLAY_COUNT] = [
     "Dough", "Burger", "Steak", "Phone", "Milk", "Roast", "Hand", "Head",
@@ -78,13 +80,17 @@ fn pixels(im: image::RgbaImage) -> Pixels {
     p
 }
 
-pub(super) fn shape(look: Look, size: f32) -> El {
+fn artwork(shape: usize) -> image::RgbaImage {
     const BODIES: [&[u8]; super::SHAPES.len()] = [
         include_bytes!("../../../assets/shapes/0.webp"), include_bytes!("../../../assets/shapes/1.webp"),
         include_bytes!("../../../assets/shapes/2.webp"), include_bytes!("../../../assets/shapes/3.webp"),
         include_bytes!("../../../assets/shapes/4.webp"), include_bytes!("../../../assets/shapes/5.webp"),
         include_bytes!("../../../assets/shapes/6.webp"), include_bytes!("../../../assets/shapes/7.webp"),
     ];
+    image::load_from_memory_with_format(BODIES[shape], image::ImageFormat::WebP).unwrap().into_rgba8()
+}
+
+pub(super) fn shape(look: Look, size: f32) -> El {
     thread_local! {
         static SHAPES: RefCell<HashMap<(usize,u32),(Pixels,Pixels)>> = RefCell::new(HashMap::new());
     }
@@ -95,7 +101,7 @@ pub(super) fn shape(look: Look, size: f32) -> El {
             cache.retain(|&(_,c),_| super::COLORS.iter().any(|&(_,preset)| c==preset));
         }
         let (large,small) = cache.entry((look.shape,colour)).or_insert_with(|| {
-            let mut body = image::load_from_memory_with_format(BODIES[look.shape], image::ImageFormat::WebP).unwrap().into_rgba8();
+            let mut body = artwork(look.shape);
             let [_,r,g,b] = colour.to_be_bytes();
             for pixel in body.pixels_mut() {
                 let light = pixel[0] as f32;
@@ -183,12 +189,16 @@ impl Plate {
         self.lids.entry((face,side,level)).or_insert_with(|| {
             let [a,s,c,h,..] = style;
             let f = level as f32/6.;
-            pixels(image::RgbaImage::from_fn(64,64,|i,j| {
+            let profile: [_; 64] = std::array::from_fn(|i| {
                 let x = (i as f32-31.5)*2.3/64.;
-                let y = (j as f32-31.5)*2.3/64.;
                 let seam = 0.11-0.17*x*x+0.017*(6.*x).sin();
                 let mid = seam*(1.-f)+f*(h+s*x*if side==0 {1.} else {-1.}+c*x*x);
-                let edge = (y-mid).abs()-a*f*(1.-(x/1.05).powi(2)).max(0.).sqrt();
+                (x, mid, a*f*(1.-(x/1.05).powi(2)).max(0.).sqrt())
+            });
+            pixels(image::RgbaImage::from_fn(64,64,|i,j| {
+                let (x,mid,radius) = profile[i as usize];
+                let y = (j as f32-31.5)*2.3/64.;
+                let edge = (y-mid).abs()-radius;
                 let mut alpha = ((1.099-x.hypot(y))*21.).clamp(0.,1.);
                 if level>0 { alpha *= (edge*28.+0.61).clamp(0.,1.); }
                 let shade = 1.-0.93*(-(edge/0.052).powi(2)).exp()+0.1*(-((edge-0.095)/0.053).powi(2)).exp();
@@ -207,16 +217,15 @@ thread_local! {
     static CUSTOM: RefCell<Option<([u8;3],Plate)>> = const { RefCell::new(None) };
 }
 
-pub(super) fn portrait(lights: &Lights, id: usize, look: Look, size: f32, animate: bool) -> El {
+pub(super) fn portrait(lights: &Lights, id: usize, look: Look, size: f32, pose: Option<&Pose>) -> El {
     let face = look.face;
     let index = slot(id);
-    let moving = animate && !lights.reduced;
-    let pose = if size>80. { &lights.large } else { &lights.small };
+    let moving = pose.is_some();
     let draw = |plate: &mut Plate| {
         let mut body = el().w(size).h(size).pixels(if size<=44. { &plate.small } else { &plate.body });
         if let Some(jaw) = &plate.jaw {
             let lower = el().absolute(0.,size*0.5).w(size).h(size*0.5).pixels(jaw);
-            body = body.child(if moving { lower.live_offset(&pose.jaw) } else { lower });
+            body = body.child(if let Some(pose) = pose { lower.live_offset(&pose.jaw) } else { lower });
         }
         for (side,&eye) in EYES[index].iter().enumerate() {
             let [x,y,r,..] = eye.map(|v| v*size/100.);
@@ -224,7 +233,7 @@ pub(super) fn portrait(lights: &Lights, id: usize, look: Look, size: f32, animat
             let [dx,dy] = position(id,eye,s,[0.;2]);
             let p = r*s[4]*if id == EYEBALL {0.59} else {0.65};
             let mut pupil = el().absolute(x+r*dx-p,y+r*dy-p).w(2.*p).h(2.*p).pixels(&plate.pupil);
-            if moving { pupil = pupil.live_offset(&pose.pupils[side]); }
+            if let Some(pose) = pose { pupil = pupil.live_offset(&pose.pupils[side]); }
             body = body.child(pupil);
             for (level,opacity) in lights.lids[if single_eye(id) {1} else {side}].iter().enumerate() {
                 if (!moving && level!=6) || (level>=6 && s[0]>=1.) { continue; }
@@ -237,7 +246,7 @@ pub(super) fn portrait(lights: &Lights, id: usize, look: Look, size: f32, animat
         // Transform the whole rig, not the layout/hit box or the outer motion.
         let (scale,[x,y]) = plate.fit;
         let frame = el().w(size).h(size).child(body.absolute(x*size,y*size).scale(scale));
-        if moving { frame.live_scale(&pose.scale).live_offset(&pose.body) } else { frame }
+        if let Some(pose) = pose { frame.live_scale(&pose.scale).live_offset(&pose.body) } else { frame }
     };
     if let (0,Some(rgb)) = (id,look.dough_rgb) {
         return CUSTOM.with_borrow_mut(|slot| {

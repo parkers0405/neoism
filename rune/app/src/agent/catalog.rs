@@ -283,6 +283,19 @@ mod tests {
     }
 
     #[test]
+    fn remote_folder_label_matches_picker_not_host_title() {
+        let mut app = App::new_surface("/home/parkersettle/projects/neo".into(), true);
+        app.server.link.current = Some(crate::servers::Selection {
+            endpoint: "wss://host.example/mobile-device/workspace".into(), ..Default::default()
+        });
+        app.workspace_name = "Parker-Desktop".into();
+        app.conv_all = false;
+        assert_eq!(app.new_chat_folder_label(), "neo");
+        assert!(app.project_rows().iter().any(|row| row.current && row.title == app.new_chat_folder_label()));
+        assert_eq!(app.new_chat_directory().as_deref(), Some("/home/parkersettle/projects/neo"));
+    }
+
+    #[test]
     fn paired_project_picker_keeps_remote_paths_and_shows_folder_names() {
         let mut app = App::new_surface("~".into(), true);
         app.server.link.current = Some(crate::servers::Selection {
@@ -297,6 +310,7 @@ mod tests {
             assert_eq!(row.title, name);
             app.activate_project(&row.value);
             assert_eq!(app.workspace_name, name);
+            assert_eq!(app.new_chat_folder_label(), name);
             assert_eq!(app.new_chat_directory().as_deref(), Some(path));
         }
     }
@@ -324,6 +338,50 @@ mod tests {
 
     fn thread(id: &str, directory: &str, at: u64) -> ThreadSummary {
         serde_json::from_value(serde_json::json!({"session_id": id, "title": id, "directory": directory, "updated_at": at})).unwrap()
+    }
+
+    #[test]
+    fn latest_turn_controls_unread_across_history_and_reconnect() {
+        use crate::agent::sidebar::Status;
+        use neoism_protocol::agent::AgentServerMessage as M;
+        let tab = crate::tabs::TabKind::Agent { session: Some("task".into()) };
+        for paired in [false, true] {
+            let mut app = App::new_surface(String::new(), true);
+            if paired {
+                app.server.link.current = Some(crate::servers::Selection {
+                    endpoint: "wss://host.example/mobile-device/session".into(), ..Default::default()
+                });
+            }
+            app.load_fixture("visible", "Active", "[]");
+            app.sessions.entry("task".into()).or_default();
+            app.finished.insert("other".into());
+            for delegated in [false, true, false] {
+                app.apply_agent(M::CatalogActivity {
+                    session_id: "task".into(), activity: "running".into(), neo_completed: false,
+                });
+                assert_eq!(Status::for_tab(&app, &tab), Status::Running);
+                app.agent_resync(true);
+                app.apply_agent(M::CatalogReset { directory: None });
+                assert!(!app.thread_activity.contains_key("task"));
+                let mut task = thread("task", "/project", 10);
+                task.catalog_activity = Some("idle".into());
+                task.neo_completed = delegated;
+                if paired { app.apply_project_page(IDENTITY, "/project", None, vec![task], None); }
+                else { app.apply_agent(M::ThreadList { threads: vec![task], requested_cursor: None, next_cursor: None }); }
+                app.apply_agent(M::HistoryChunk {
+                    session_id: "task".into(), next_cursor: None,
+                    messages: vec![serde_json::from_value(serde_json::json!({
+                        "id":"older", "role":"User", "kind":"User", "author":"Neo", "text":"older prompt"
+                    })).unwrap()],
+                });
+                assert_eq!(Status::for_tab(&app, &tab), if delegated { Status::Idle } else { Status::Finished });
+                assert!(app.finished.contains("other"));
+            }
+            for (activity, status) in [("permission", Status::NeedsYou), ("background", Status::Background)] {
+                app.note_activity("task", activity, true);
+                assert_eq!(Status::for_tab(&app, &tab), status);
+            }
+        }
     }
 
     #[test]

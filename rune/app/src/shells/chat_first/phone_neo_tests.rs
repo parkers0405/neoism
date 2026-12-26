@@ -348,7 +348,14 @@ fn first_frame_through_work_and_promotion() {
                     95 | 187 => {a.apply_agent(M::MessageUpdated {session_id:"neo".into(),parent_message_id:None,message:serde_json::from_value(serde_json::json!({"id":"step","kind":"Tool","role":"Assistant","tool":"read","title":"Check the walking guide","status":if frame==95 {"running"} else {"completed"}})).unwrap()});}
                     127 => {a.apply_agent(M::ContentDelta{session_id:"neo".into(),message_id:"note".into(),text:"I’m checking the route.".into(),kind:ContentKind::Text,parent_message_id:None});}
                     137 => {a.apply_agent(M::StreamingState{session_id:"neo".into(),state:neoism_protocol::agent::StreamingState::Working,label:None});}
-                    153 => {a.tabs[a.active].draft.paste("Add a tea stop");a.submit();second=a.sessions["neo"].pending_prompts.values().next().unwrap().id.clone();}
+                    153 => {
+                        let follow_up = "Add a tea stop";
+                        a.tabs[a.active].draft.paste(follow_up);
+                        a.submit();
+                        second = a.sessions["neo"].pending_prompts.values()
+                            .find(|prompt| prompt.text == follow_up).unwrap().id.clone();
+                        assert_ne!(second, first);
+                    }
                     155 | 209 => {
                         a.apply_agent(receipt(&second));
                         a.apply_agent(M::SessionEvent{session_id:"neo".into(),kind:"session.queue.updated".into(),properties:serde_json::json!({"action":if frame==155 {"enqueue"} else {"dequeue"},"messageID":second,"queue":{"count":if frame==155 {1} else {0}}})});

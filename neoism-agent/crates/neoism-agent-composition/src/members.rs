@@ -323,6 +323,10 @@ pub(crate) fn date_setter(key: &str) -> Option<(usize, usize)> {
     })
 }
 
+pub(crate) fn canonical_index(key: &str) -> Option<usize> {
+    key.parse::<usize>().ok().filter(|i| i.to_string() == key)
+}
+
 pub(crate) fn allowed(receiver: Receiver, key: &str) -> bool {
     if matches!(receiver, Receiver::Uint8Array) && (uint8_bulk(key) || uint8_walk(key)) { return true; }
     match receiver {

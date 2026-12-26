@@ -1951,7 +1951,7 @@ impl Engine {
         if let V::Array(id) = base {
             let key = self.text(&key)?;
             if blocked(&key) { return Err(fault("security", "Prototype mutation forbidden", at, false)); }
-            let i = key.parse::<usize>().ok().filter(|i| i.to_string() == key)
+            let i = crate::members::canonical_index(&key)
                 .ok_or_else(|| fault("unsupported", "Array deletion requires a canonical index", at, false))?;
             self.step(at, depth)?;
             self.delete_index(id, i)?;

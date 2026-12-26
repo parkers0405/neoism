@@ -1555,8 +1555,9 @@ fn phone_neo_completion_keeps_the_last_line_above_the_composer() {
         let mut previous = samples[0].1;
         for &(frame, top, _, bottom, card) in &samples {
             let floor = if frame < final_frame { samples[0].1 } else { settled.1 };
-            let ceiling = if frame >= final_frame + 8 { settled.1 } else { previous };
-            assert!(top >= floor - 0.5 && top <= ceiling + 0.5 && (bottom - samples[0].3).abs() < 0.5 && card == samples[0].4,
+            // Neo's 180 ms append animation spans 11 frames at 60 Hz.
+            let ceiling = if frame >= final_frame + 11 { settled.1 } else { previous };
+            assert!(top >= floor - 0.5 && top <= ceiling + 0.5 && bottom <= card && (bottom - samples[0].3).abs() < 0.5 && card == samples[0].4,
                 "{case} frame {frame}: top {top} expected {floor}..{ceiling}, bottom {bottom}, composer {card}");
             previous = top;
         }

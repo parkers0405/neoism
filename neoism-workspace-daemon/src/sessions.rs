@@ -1293,6 +1293,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn grid_wrappers_preserve_visible_prompts_and_authenticated_lifecycle() {
         let bash=grid_bash_script();
@@ -1312,6 +1313,7 @@ mod tests {
         assert!(block_zsh_script(&PathBuf::from("/tmp/legacy")).contains("RPROMPT=''"));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn zsh_wrapper_emits_prompt_ready_markers_from_precmd() {
         let script = block_zsh_script(&PathBuf::from("/tmp/neoism-zsh-test"));
@@ -1377,6 +1379,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn bash_shells_get_full_command_lifecycle_markers() {
         let (program, args) = block_shell_for_spawn("/bin/bash").expect("bash wrapper");
@@ -1388,6 +1391,7 @@ mod tests {
         assert!(script.contains("133;A\\007\\002\\001\\033]133;B"));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn integrated_shells_handle_neoism_cd_in_parent_shell() {
         let bash = block_bash_script();
@@ -1400,6 +1404,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn bash_wrapper_changes_the_parent_shell_and_preserves_oldpwd() {
         let root = std::env::temp_dir().join(format!(

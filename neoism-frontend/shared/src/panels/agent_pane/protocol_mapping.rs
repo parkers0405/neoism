@@ -36,6 +36,7 @@ pub struct PendingAgentProtocolPrompt {
     pub message_id: String,
     pub text: String,
     pub author: Option<String>,
+    pub sender: Option<neoism_protocol::agent::SenderProfile>,
     /// Attachments extracted from the prompt's `file` parts. Carried so
     /// the no-session path (prompt queued until `ThreadCreated`) ships
     /// the same attachments a live-session `SubmitPrompt` would.
@@ -50,6 +51,14 @@ pub struct PendingAgentProtocolPrompt {
 pub fn map_outbound_command(
     command: OutboundAgentCommand,
     context: &AgentProtocolMappingContext,
+) -> AgentProtocolMapping {
+    map_outbound_command_with_sender(command, context, None)
+}
+
+pub fn map_outbound_command_with_sender(
+    command: OutboundAgentCommand,
+    context: &AgentProtocolMappingContext,
+    sender: Option<neoism_protocol::agent::SenderProfile>,
 ) -> AgentProtocolMapping {
     use AgentClientMessage as Msg;
     use AgentProtocolMapping as Mapping;
@@ -78,6 +87,7 @@ pub fn map_outbound_command(
                     message_id,
                     text,
                     author: context.local_author.clone(),
+                    sender: sender.filter(|profile| profile.valid()),
                     attachments,
                     mode,
                     model,
@@ -89,6 +99,7 @@ pub fn map_outbound_command(
                     message_id,
                     text,
                     author: context.local_author.clone(),
+                    sender: sender.filter(|profile| profile.valid()),
                     attachments,
                     mode,
                     model,

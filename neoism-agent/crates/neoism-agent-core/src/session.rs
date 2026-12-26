@@ -113,6 +113,48 @@ pub enum MessageInfo {
     Assistant(AssistantMessage),
 }
 
+/// Untrusted presentation only. Never use this for author binding or access control.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SenderPresentation {
+    #[serde(deserialize_with = "SenderPresentation::read_name")]
+    pub name: String,
+    #[serde(deserialize_with = "SenderPresentation::read_seed")]
+    pub seed: String,
+    pub gold: bool,
+    #[serde(deserialize_with = "SenderPresentation::read_version")]
+    pub v: u8,
+}
+
+impl SenderPresentation {
+    fn read_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        let raw = String::deserialize(d)?;
+        let name = raw.trim();
+        if name.is_empty() || name.chars().count() > 32 || raw.chars().any(char::is_control)
+            || ["Neo", "System", UserMessage::NEO_TASK_AUTHOR]
+                .iter().any(|reserved| name.eq_ignore_ascii_case(reserved))
+        {
+            return Err(serde::de::Error::custom("invalid or reserved sender name"));
+        }
+        Ok(name.to_owned())
+    }
+
+    fn read_seed<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        let seed = String::deserialize(d)?;
+        if seed.len() != 32 || !seed.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(serde::de::Error::custom("expected 32 lowercase hex digits"));
+        }
+        Ok(seed)
+    }
+
+    fn read_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+        match u8::deserialize(d)? {
+            1 => Ok(1),
+            _ => Err(serde::de::Error::custom("unsupported sender version")),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserMessage {
@@ -131,6 +173,8 @@ pub struct UserMessage {
     /// attributes the message to the local presence name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<SenderPresentation>,
 }
 
 impl UserMessage {
@@ -407,6 +451,8 @@ pub struct PromptRequest {
     /// presence name at render time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<SenderPresentation>,
     pub parts: Vec<PromptPart>,
 }
 

@@ -4856,6 +4856,9 @@
             ],
             "type": "string"
           },
+          "sender": {
+            "$ref": "#/components/schemas/SenderPresentation"
+          },
           "sessionId": {
             "type": "string"
           },
@@ -5540,6 +5543,9 @@
           "prompt": {
             "type": "string"
           },
+          "sender": {
+            "$ref": "#/components/schemas/SenderPresentation"
+          },
           "system": {
             "type": "string"
           },
@@ -6069,6 +6075,9 @@
             },
             "type": "array"
           },
+          "sender": {
+            "$ref": "#/components/schemas/SenderPresentation"
+          },
           "system": {
             "type": "string"
           },
@@ -6309,6 +6318,34 @@
         "required": [
           "available",
           "hits"
+        ],
+        "type": "object"
+      },
+      "SenderPresentation": {
+        "additionalProperties": false,
+        "properties": {
+          "gold": {
+            "type": "boolean"
+          },
+          "name": {
+            "maxLength": 32,
+            "minLength": 1,
+            "type": "string"
+          },
+          "seed": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "v": {
+            "const": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "seed",
+          "gold",
+          "v"
         ],
         "type": "object"
       },

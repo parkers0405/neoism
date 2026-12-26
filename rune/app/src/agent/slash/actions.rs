@@ -52,7 +52,7 @@ impl App {
         let Some(session) = self.active_session() else { return };
         let id = format!("notice-{}", self.composer.next_notice());
         self.sessions.entry(session).or_default().messages.push(HistoryMessage {
-            id, role: Role::System, kind: HistoryMessageKind::System, author: None, title: title.into(), text: body.into(),
+            id, role: Role::System, kind: HistoryMessageKind::System, author: None, sender: None, title: title.into(), text: body.into(),
             status: String::new(), tool: String::new(), agent_kind: None, tool_batch_id: None, mcp: None,
             composition_children: Vec::new(), output_kind: None, lang: String::new(), line_offset: None,
             detail: String::new(), todos: Vec::new(), usage: None, attachments: Vec::new(), created_at: 0,

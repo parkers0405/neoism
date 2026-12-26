@@ -730,6 +730,7 @@ macro_rules! neoism_ui_impl_agent_timeline_message {
                     detail,
                     usage: None,
                     author: None,
+                    sender: None,
                     images: Vec::new(),
                 }
             }

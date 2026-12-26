@@ -364,6 +364,7 @@ fn live_parent(
             system: None,
             tools: None,
             author: None,
+            sender: None,
         }),
         parts: vec![Part::Tool(ToolPart {
             id: part_id.clone(),

@@ -90,6 +90,7 @@ impl AgentTimelineMessage for NeoismAgentMessage {
             detail,
             usage: None,
             author: None,
+            sender: None,
             images: Vec::new(),
         }
     }

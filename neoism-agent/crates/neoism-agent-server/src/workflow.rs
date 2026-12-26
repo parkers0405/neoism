@@ -3456,6 +3456,7 @@ async fn send_conversation_notice(
                 system: None,
                 tools: None,
                 author: Some("Neoism Workflow".into()),
+                sender: None,
             }),
             parts: vec![part.clone()],
         };
@@ -3595,6 +3596,7 @@ async fn execute_run_inner(
             system: None,
             tools: None,
             author: wake.map(|_| "Neoism Workflow".into()),
+            sender: None,
             parts: vec![PromptPart::Text { text: prompt }],
         },
         true,

@@ -607,6 +607,7 @@ where
             system: Some(system.clone()),
             tools: Some(BTreeMap::new()),
             author: None,
+            sender: None,
         }),
         parts: vec![text_part(run_id, "input", &sid, &uid, untrusted.clone())?],
     };

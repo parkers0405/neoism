@@ -79,10 +79,11 @@ impl Item {
     }
 
     fn echo(&self) -> HistoryMessage {
-        let Request::SubmitPrompt { message_id, text, author, attachments, .. } = &self.prompt else { unreachable!() };
+        let Request::SubmitPrompt { message_id, text, author, sender, attachments, .. } = &self.prompt else { unreachable!() };
         let mut row: HistoryMessage = serde_json::from_value(serde_json::json!({
             "id": message_id, "kind": "User", "role": "User", "text": text, "author": author,
         })).expect("valid user message");
+        row.sender.clone_from(sender);
         row.attachments = attachments.iter().map(|a| neoism_protocol::agent::HistoryAttachment {
             filename: a.path.clone().unwrap_or_default(), mime: a.kind.clone(),
             url: format!("data:{};base64,{}", a.kind, base64::engine::general_purpose::STANDARD.encode(&a.bytes)),

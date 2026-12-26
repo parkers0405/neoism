@@ -162,6 +162,7 @@ pub(super) async fn run(
             system: None,
             tools: None,
             author: None,
+            sender: None,
             parts: vec![PromptPart::Text { text: message }],
         })
         .send()

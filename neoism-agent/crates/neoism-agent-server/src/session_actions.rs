@@ -340,6 +340,7 @@ pub(crate) async fn append_child_subtask_prompt(
             system: None,
             tools: None,
             author: None,
+            sender: None,
             parts,
         },
         true,
@@ -1454,6 +1455,7 @@ fn parent_subtask_completions_request(
         system: Some(parent_subtask_completion_system()),
         tools: None,
         author: None,
+        sender: None,
         parts: vec![PromptPart::Text {
             text: parent_subtask_completions_prompt(completions),
         }],
@@ -1666,6 +1668,7 @@ mod tests {
             system: None,
             tools: None,
             author: None,
+            sender: None,
             parts: vec![PromptPart::Text {
                 text: text.to_string(),
             }],
@@ -2429,6 +2432,7 @@ mod tests {
                         system: None,
                         tools: None,
                         author: None,
+                        sender: None,
                         parts: vec![PromptPart::Text {
                             text: text.to_string(),
                         }],
@@ -3208,6 +3212,7 @@ mod tests {
                 system: None,
                 tools: None,
                 author: None,
+                sender: None,
                 parts: vec![PromptPart::Text {
                     text: "continue after the runtime notification".to_string(),
                 }],
@@ -3453,6 +3458,7 @@ pub(crate) async fn session_command(
                 system: None,
                 tools: None,
                 author: None,
+                sender: None,
                 parts: vec![PromptPart::Subtask {
                     prompt: text,
                     description,
@@ -3477,6 +3483,7 @@ pub(crate) async fn session_command(
             system: None,
             tools: None,
             author: None,
+            sender: None,
             parts: vec![PromptPart::Text { text }],
         },
         true,

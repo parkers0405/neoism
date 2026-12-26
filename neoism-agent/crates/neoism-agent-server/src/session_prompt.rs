@@ -195,6 +195,7 @@ pub(crate) async fn append_prompt_admission(
         system,
         tools,
         author,
+        sender,
         parts: prompt_parts,
     } = request;
     let turn_tools = tools.clone();
@@ -223,7 +224,8 @@ pub(crate) async fn append_prompt_admission(
     let message_id = message_id.unwrap_or_else(|| Id::ascending(IdKind::Message));
     // Only the exact server-issued task generation is from Neo. A human may
     // continue the very same chat, including with the display name "Neo".
-    let author = if crate::session_actions::is_neo_delegation(&info, &message_id) {
+    let delegated = crate::session_actions::is_neo_delegation(&info, &message_id);
+    let author = if delegated {
         Some(neoism_agent_core::UserMessage::NEO_TASK_AUTHOR.to_owned())
     } else {
         author.filter(|name| name != neoism_agent_core::UserMessage::NEO_TASK_AUTHOR)
@@ -253,6 +255,7 @@ pub(crate) async fn append_prompt_admission(
         .map(str::to_string);
     let run_system =
         run_system_for_request(agent_info.prompt.as_deref(), request_system.as_deref());
+    let sender = sender.filter(|_| !delegated && broadcast_system.is_none());
     let user = UserMessage {
         id: message_id.clone(),
         session_id: session_id.clone(),
@@ -262,6 +265,7 @@ pub(crate) async fn append_prompt_admission(
         system: request_system,
         tools,
         author: author.clone(),
+        sender: sender.clone(),
     };
     let mut parts = Vec::new();
     for part in prompt_parts {
@@ -521,6 +525,9 @@ pub(crate) async fn append_prompt_admission(
                 // name — remote falls back to its own local presence name.
                 if let Some(author) = &author {
                     obj.insert("author".to_string(), json!(author));
+                }
+                if let Some(sender) = &sender {
+                    obj.insert("sender".to_string(), json!(sender));
                 }
             }
             state.publish(EventPayload::new(
@@ -2615,6 +2622,7 @@ mod tests {
                 system: None,
                 tools: None,
                 author: None,
+                sender: None,
             }),
             parts: vec![Part::Compaction(neoism_agent_core::CompactionPart {
                 id: Id::ascending(IdKind::Part),
@@ -2668,6 +2676,7 @@ mod tests {
                 system: None,
                 tools: None,
                 author: None,
+                sender: None,
             }),
             parts: vec![Part::Text(TextPart {
                 id: Id::ascending(IdKind::Part),

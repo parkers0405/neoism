@@ -432,6 +432,7 @@ pub(crate) async fn append_external_root_prompt(
             if user.agent == runtime.agent_name()
                 && user.model.provider_id == external_model(runtime).provider_id
                 && user.model.model_id == external_model(runtime).model_id
+                && user.sender == request.sender
                 && user.author.as_deref().map(str::trim).filter(|name| !name.is_empty()) == author)
             && matches!(existing.parts.as_slice(), [Part::Text(part)] if part.text == text);
         if !matches {
@@ -473,7 +474,7 @@ pub(crate) async fn append_external_root_prompt(
             &text,
             runtime,
             None,
-            request.author,
+            Some((request.author, request.sender)),
         )
         .await?;
         // append_prompt's HTTP contract returns the submitted user message.
@@ -491,11 +492,13 @@ pub(crate) async fn append_external_root_prompt(
             &text,
             runtime,
             &external_model(runtime),
-            request.author,
+            Some((request.author, request.sender)),
         )
         .await
     }
 }
+
+type Attribution = (Option<String>, Option<neoism_agent_core::SenderPresentation>);
 
 async fn run_external_subtask_prompt_with_cancel(
     state: &AppState,
@@ -504,7 +507,7 @@ async fn run_external_subtask_prompt_with_cancel(
     prompt: &str,
     runtime: ExternalRuntime,
     cancel: Option<Arc<AtomicBool>>,
-    author: Option<String>,
+    attribution: Option<Attribution>,
 ) -> Result<MessageWithParts, ApiError> {
     let child = state
         .inner
@@ -540,7 +543,7 @@ async fn run_external_subtask_prompt_with_cancel(
             .unwrap_or_else(|| run.cancel.clone());
         let model = external_model(runtime);
         let user_message = append_external_user_message(
-            state, &child, generation, prompt, runtime, &model, author,
+            state, &child, generation, prompt, runtime, &model, attribution,
         )
         .await?;
         let user_id = match &user_message.info {
@@ -647,8 +650,9 @@ pub(crate) async fn append_external_user_message(
     prompt: &str,
     runtime: ExternalRuntime,
     model: &UserModel,
-    author: Option<String>,
+    attribution: Option<Attribution>,
 ) -> Result<MessageWithParts, ApiError> {
+    let (author, sender) = attribution.unwrap_or_default();
     touch_session(state, child.id.as_str()).await?;
     let part = Part::Text(TextPart {
         id: Id::ascending(IdKind::Part),
@@ -665,6 +669,9 @@ pub(crate) async fn append_external_user_message(
     if let Some(name) = &author {
         broadcast_part["author"] = json!(name);
     }
+    if let Some(sender) = &sender {
+        broadcast_part["sender"] = json!(sender);
+    }
     let message = MessageWithParts {
         info: MessageInfo::User(UserMessage {
             id: message_id.clone(),
@@ -677,6 +684,7 @@ pub(crate) async fn append_external_user_message(
             system: None,
             tools: None,
             author,
+            sender,
         }),
         parts: vec![part.clone()],
     };

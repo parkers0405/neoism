@@ -195,6 +195,7 @@ pub struct NeoismAgentMessage {
     /// the server would tag each broadcast user part with its sender's
     /// name; see the `TODO(shared-author)` seam in `api_mapping::part_block`.
     pub author: Option<String>,
+    pub sender: Option<neoism_protocol::agent::SenderProfile>,
     pub images: Vec<NeoismAgentImage>,
 }
 
@@ -478,6 +479,7 @@ impl NeoismAgentMessage {
             detail: String::new(),
             usage: None,
             author: None,
+            sender: None,
             images: Vec::new(),
         }
     }
@@ -1698,9 +1700,9 @@ impl NeoismAgentPane {
         let active = self.session_id.as_deref() == Some(session_id);
         for update in updates {
             match update {
-                SessionEventUpdate::DequeuedPrompt { text, message_id, author } => {
+                SessionEventUpdate::DequeuedPrompt { text, message_id, author, sender } => {
                     if active {
-                        self.note_dequeued_prompt(text, message_id, author);
+                        self.note_dequeued_prompt_with_sender(text, message_id, author, sender);
                     } else {
                         let runtime = &mut self.cached_session_entry(session_id).runtime;
                         runtime.promote_queue_handoff();
@@ -1990,6 +1992,16 @@ impl NeoismAgentPane {
         message_id: Option<String>,
         author: Option<String>,
     ) {
+        self.note_dequeued_prompt_with_sender(text, message_id, author, None);
+    }
+
+    fn note_dequeued_prompt_with_sender(
+        &mut self,
+        text: String,
+        message_id: Option<String>,
+        author: Option<String>,
+        sender: Option<neoism_protocol::agent::SenderProfile>,
+    ) {
         // Mirror desktop `insert_dequeued_user_prompt`: a queued prompt
         // dequeues in expanded form; show the compact composer echo.
         let text = self.compact_user_prompt_text(&text).unwrap_or(text);
@@ -2028,11 +2040,16 @@ impl NeoismAgentPane {
             if self.messages[index].author.is_none() {
                 self.messages[index].author = author;
             }
+            if self.messages[index].sender.is_none() && sender.is_some() {
+                self.messages[index].sender = sender;
+                self.mark_timeline_message_dirty_at(index);
+            }
             return;
         }
         let mut message = NeoismAgentMessage::user(text);
         message.id = message_id;
         message.author = author;
+        message.sender = sender;
         self.messages.push(message);
         self.mark_timeline_message_dirty_at(self.messages.len().saturating_sub(1));
     }
@@ -2623,6 +2640,7 @@ fn merge_part_message(
     if incoming.kind == NeoismAgentMessageKind::User
         && existing.kind == NeoismAgentMessageKind::User
     {
+        if incoming.sender.is_none() { incoming.sender = existing.sender; }
         if incoming.text.trim().is_empty() {
             incoming.text = existing.text.clone();
         }

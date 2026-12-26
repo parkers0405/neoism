@@ -1287,6 +1287,7 @@ pub(crate) async fn steer_child_task_prompt(
         system: None,
         tools: None,
         author: None,
+        sender: None,
         parts,
     };
     // Persist the exact drain generation before the queue row can run.

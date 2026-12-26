@@ -1,6 +1,7 @@
 //! Sender presentation is local. A pairing label or daemon principal is not
 //! evidence that a particular person wrote a message.
 use crate::app::App;
+use crate::device_pair::ChatProfile;
 use neoism_protocol::agent::{HistoryMessage, HistoryMessageKind, Role};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, io::{Read, Write}, path::{Path, PathBuf}};
@@ -8,7 +9,15 @@ use std::{collections::HashSet, io::{Read, Write}, path::{Path, PathBuf}};
 pub(crate) struct Senders {
     path: Option<PathBuf>,
     sent: HashSet<[u8; 32]>,
-    pub(super) photo: Option<rune::Pixels>,
+    pub(super) photo: Option<(rune::Pixels, [u8; 32])>,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(super) struct BubbleSender<'a> {
+    pub own: bool,
+    pub label: &'a str,
+    pub seed: &'a str,
+    pub gold: bool,
 }
 
 impl Default for Senders {
@@ -18,6 +27,7 @@ impl Default for Senders {
         #[cfg(not(test))]
         {
             let dir = crate::config::dir();
+            if cfg!(target_os = "ios") { return Self::load(&dir, None); }
             let config = crate::config::read();
             Self::load(&dir, config["presence"]["avatar-path"].as_str())
         }
@@ -25,7 +35,26 @@ impl Default for Senders {
 }
 
 impl Senders {
-    pub(super) fn load(dir: &Path, photo: Option<&str>) -> Self {
+    fn directory(&self) -> Option<&Path> { self.path.as_deref()?.parent() }
+
+    // Separate from both the QR host profile and shared desktop presence.
+    pub(crate) fn phone_profile(&self) -> ChatProfile {
+        self.directory().and_then(|dir| std::fs::read(dir.join("phone-sender.json")).ok())
+            .and_then(|bytes| serde_json::from_slice::<ChatProfile>(&bytes).ok())
+            .filter(ChatProfile::valid)
+            .unwrap_or_else(|| ChatProfile { author: "You".into(), gold: false })
+    }
+
+    pub(crate) fn save_phone_profile(&self, profile: &ChatProfile) -> std::io::Result<()> {
+        let dir = self.directory().ok_or(std::io::ErrorKind::NotFound)?;
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(file.as_file_mut(), profile)?;
+        file.persist(dir.join("phone-sender.json"))?;
+        Ok(())
+    }
+
+    pub(crate) fn load(dir: &Path, photo: Option<&str>) -> Self {
         let path = dir.join("paired-sender-ids");
         let bytes = std::fs::read(&path).unwrap_or_default();
         let sent = bytes.chunks_exact(32).map(|id| id.try_into().unwrap()).collect();
@@ -36,7 +65,7 @@ impl Senders {
 
 // Only the local presence setting can select a file. Remote labels, paths and
 // attachment URLs never enter this loader or receive the decoded pixels.
-fn local_photo(path: &Path) -> Option<rune::Pixels> {
+fn local_photo(path: &Path) -> Option<(rune::Pixels, [u8; 32])> {
     if !path.is_file() { return None; }
     let mut bytes = Vec::new();
     std::fs::File::open(path).ok()?.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes).ok()?;
@@ -49,36 +78,74 @@ fn local_photo(path: &Path) -> Option<rune::Pixels> {
     reader.limits(limits);
     let image = reader.decode().ok()?.resize_to_fill(128, 128, image::imageops::FilterType::Triangle);
     let pixels = rune::Pixels::new();
-    pixels.set(128, 128, image.into_rgba8().into_raw());
-    Some(pixels)
+    let rgba = image.into_rgba8().into_raw();
+    let key = Sha256::digest(&rgba).into();
+    pixels.set(128, 128, rgba);
+    Some((pixels, key))
 }
 
 impl App {
     fn sender_key(&self, sid: &str, id: &str) -> Option<[u8; 32]> {
-        if !id.starts_with("msg_rune_") || !self.workspace_profile_device() { return None; }
+        if !id.starts_with("msg_rune_") { return None; }
         let host = self.server.link.current.as_ref()?;
+        // MobileAgent replaces the submitted author with the shared device label.
+        // Remember our own IDs independently of outbox lifetime, even after a receipt.
+        // Use the same scope as the mobile outbox, including the exact pin and grant.
+        if self.paired_chat_device() {
+            let token = host.auth_token.as_deref().filter(|s| !s.is_empty())?;
+            let mut hash = Sha256::new().chain_update(b"mobile-sender-v1");
+            for part in [host.endpoint.as_str(), token, sid, id] {
+                hash.update((part.len() as u64).to_le_bytes());
+                hash.update(part);
+            }
+            return Some(hash.finalize().into());
+        }
+        // Preserve existing paired workspace records.
+        if !self.workspace_profile_device() { return None; }
         Some(Sha256::new().chain_update(&host.endpoint).chain_update([0]).chain_update(sid)
             .chain_update([0]).chain_update(id).finalize().into())
     }
 
-    pub(super) fn record_desktop_sender(&mut self, sid: &str, id: &str) {
+    pub(super) fn record_sender(&mut self, sid: &str, id: &str) {
         let Some(key) = self.sender_key(sid, id) else { return };
         if self.senders.sent.insert(key) && let Some(path) = &self.senders.path
+            && let Some(dir) = path.parent() && std::fs::create_dir_all(dir).is_ok()
             && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             // Best effort: a read-only config directory still permits in-memory attribution.
             let _ = file.write_all(&key);
         }
     }
 
-    pub(super) fn desktop_sender(&self, sid: &str, message: &HistoryMessage) -> bool {
+    fn recorded_sender(&self, sid: &str, message: &HistoryMessage) -> bool {
         message.role == Role::User && message.kind == HistoryMessageKind::User
             && self.sender_key(sid, &message.id).is_some_and(|key| self.senders.sent.contains(&key))
     }
 
-    pub(super) fn restore_desktop_senders(&self, sid: &str, messages: &mut [HistoryMessage]) {
+    pub(super) fn restore_senders(&self, sid: &str, messages: &mut [HistoryMessage]) {
+        // Mobile ownership is presentation-only. Keep the echoed author intact
+        // for when the active credential no longer matches the recorded sender.
+        if self.paired_chat_device() { return; }
         for message in messages {
-            if self.desktop_sender(sid, message) { message.author = Some(self.local_name.clone()); }
+            if self.recorded_sender(sid, message) { message.author = Some(self.local_name.clone()); }
         }
+    }
+
+    // Memoization and painting must resolve the same name and palette. Trim the
+    // tooltip, not the raw author used for exact host profile matching.
+    pub(super) fn bubble_sender<'a>(&'a self, sid: &str, message: &'a HistoryMessage) -> BubbleSender<'a> {
+        let own = self.recorded_sender(sid, message);
+        let author = if own { Some(self.local_name.as_str()) } else {
+            message.author.as_deref().filter(|a| !a.trim().is_empty() && a.trim() != "daemon:local-agent")
+        };
+        // A different phone can have the same display name. On the mobile
+        // socket only our IDs get the local palette; an exact QR profile can
+        // still style the host's own rows even if our names collide.
+        let (seed, gold) = if !own && author == Some(self.local_name.as_str()) && self.paired_chat_device() {
+            (self.local_name.as_str(), self.paired_chat_profile().is_some_and(|p| p.gold && p.author == self.local_name))
+        } else {
+            self.chat_orb_identity(author)
+        };
+        BubbleSender { own, label: author.map(str::trim).unwrap_or("Unknown user"), seed, gold }
     }
 }
 
@@ -88,6 +155,74 @@ mod tests {
     use crate::daemon::{Daemon, Target};
     use neoism_protocol::agent::AgentServerMessage as Reply;
     use serde_json::json;
+
+    #[test]
+    fn paired_mobile_sender_matches_first_frame_after_receipt_echo_and_reload() {
+        for sid in ["personal", "regular"] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("sandbox");
+            Senders::load(&home, None).save_phone_profile(&ChatProfile { author: "Phone".into(), gold: true }).unwrap();
+            let fixture = || {
+                let mut app = App::surface_with_senders(String::new(), true, Senders::load(&home, None), true);
+                let (daemon, requests) = Daemon::capture_requests();
+                let target = Target { url: "wss://fixture.invalid/mobile-device/session#pin".into(), auth_token: Some("grant".into()), ..Default::default() };
+                app.server.link.current = Some(crate::servers::Selection { endpoint: target.url.clone(), auth_token: target.auth_token.clone(), ..Default::default() });
+                daemon.retarget(target);
+                app.daemon = Some(daemon);
+                app.connection = crate::app::Connection::Connected;
+                app.workspace_ready = true;
+                app.open_conversation(sid);
+                if sid == "personal" {
+                    app.sessions.get_mut(sid).unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+                }
+                assert_eq!(app.is_neo(), sid == "personal");
+                app.apply_agent(Reply::MobilePromptReady);
+                (app, requests)
+            };
+            let (mut app, requests) = fixture();
+            app.submit_prompt(sid, "fixture".into());
+            let expected = BubbleSender { own: true, label: "Phone", seed: "Phone", gold: true };
+            let first = &app.sessions[sid].messages[0];
+            assert_eq!(app.bubble_sender(sid, first), expected);
+            let id = first.id.clone();
+            app.poll_mobile_outbox(&mut rune::Tx::default(), std::time::Instant::now());
+            let wire = requests().into_iter().find_map(|(_, m)| m.get("SubmitPrompt").cloned()).unwrap();
+            assert_eq!(wire["author"], "Phone");
+            assert_eq!(wire["message_id"], id);
+            app.apply_agent(Reply::MobilePromptReceipt { session_id: sid.into(), message_id: id.clone(), accepted: true, retryable: false, error: None });
+            assert_eq!(app.bubble_sender(sid, &app.sessions[sid].messages[0]), expected);
+
+            // Same ID, different author, exactly as MobileAgent sends it back.
+            let echo: HistoryMessage = serde_json::from_value(json!({"id":id,"role":"User","kind":"User","text":"fixture","author":"Neoism Mobile"})).unwrap();
+            app.apply_agent(Reply::MessageUpdated { session_id: sid.into(), parent_message_id: None, message: echo.clone() });
+            assert_eq!(app.sessions[sid].messages.len(), 1);
+            assert_eq!(app.sessions[sid].messages[0].author, echo.author);
+            assert_eq!(app.bubble_sender(sid, &app.sessions[sid].messages[0]), expected);
+            app.agent_resync(true);
+            assert_eq!(app.bubble_sender(sid, &app.sessions[sid].messages[0]), expected);
+
+            let (mut loaded, _) = fixture();
+            loaded.apply_agent(Reply::HistoryChunk { session_id: sid.into(), next_cursor: None, messages: vec![echo.clone()] });
+            assert_eq!(loaded.bubble_sender(sid, &loaded.sessions[sid].messages[0]), expected);
+            assert!(!loaded.recorded_sender("other", &echo));
+            let mut other = echo.clone();
+            other.id = "msg_rune_unrelated".into();
+            for name in ["Neoism Mobile", "Phone"] {
+                other.author = Some(name.into());
+                let unverified = loaded.bubble_sender(sid, &other);
+                assert!(!unverified.own && !unverified.gold);
+            }
+            let current = loaded.server.link.current.as_mut().unwrap();
+            current.auth_token = Some("different".into());
+            assert!(!loaded.bubble_sender(sid, &echo).own);
+            let current = loaded.server.link.current.as_mut().unwrap();
+            current.auth_token = Some("grant".into());
+            current.endpoint = "wss://other.invalid/mobile-device/session#pin".into();
+            let foreign = loaded.bubble_sender(sid, &echo);
+            assert!(!foreign.own && !foreign.gold);
+            assert_eq!(foreign.seed, "Neoism Mobile");
+        }
+    }
 
     #[test]
     fn paired_desktop_sender_echo_and_reload_are_host_and_session_scoped() {
@@ -125,11 +260,11 @@ mod tests {
         let messages = &loaded.sessions["build"].messages;
         assert_eq!(messages[0].author.as_deref(), Some("Mac sender"));
         assert_eq!(messages[1].author.as_deref(), Some("Another person"));
-        assert!(loaded.desktop_sender("build", &messages[0]));
-        assert!(!loaded.desktop_sender("elsewhere", &messages[0]));
-        assert!(messages[1..].iter().all(|m| !loaded.desktop_sender("build", m)));
+        assert!(loaded.recorded_sender("build", &messages[0]));
+        assert!(!loaded.recorded_sender("elsewhere", &messages[0]));
+        assert!(messages[1..].iter().all(|m| !loaded.recorded_sender("build", m)));
         let first = messages[0].clone();
         loaded.server.link.current.as_mut().unwrap().endpoint = "wss://other.test/mobile-device/workspace#pin".into();
-        assert!(!loaded.desktop_sender("build", &first));
+        assert!(!loaded.recorded_sender("build", &first));
     }
 }

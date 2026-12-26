@@ -159,18 +159,17 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
             .on_press(move |a: &mut App| if let Some(s) = a.settings.as_mut() { s.category = category; })
         };
         let root = col().w_full().padding(20.0).gap(10.0)
-            .child_if(!cfg!(target_os = "ios"), || item("mobile-settings-models", Category::Agent))
+            .child_if(settings.phone_sender.is_some(), || super::phone_sender::view(app, settings.phone_sender.as_ref().unwrap()))
+            .child_if(settings.phone_sender.is_none(), || item("mobile-settings-models", Category::Agent))
             .child(text("Appearance").font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
             .child(item("mobile-settings-themes", Category::Themes))
             .child(item("mobile-settings-backgrounds", Category::Backgrounds))
             .child(item("mobile-settings-top-chrome", Category::Layout))
-            .child_if(!cfg!(target_os = "ios"), || text("Editing").mt(8.0).font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
-            .child_if(!cfg!(target_os = "ios"), || item("mobile-settings-vi", Category::Vi))
-            .child_if(!cfg!(target_os = "ios"), || item("mobile-settings-controls", Category::Keybinds));
-        if cfg!(target_os = "ios") { root } else {
-            col().key("mobile-settings-root-scroll").w_full().h(0.0).grow(1.0).min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false }).child(root)
-        }
+            .child_if(settings.phone_sender.is_none(), || text("Editing").mt(8.0).font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
+            .child_if(settings.phone_sender.is_none(), || item("mobile-settings-vi", Category::Vi))
+            .child_if(settings.phone_sender.is_none(), || item("mobile-settings-controls", Category::Keybinds));
+        col().key("mobile-settings-root-scroll").w_full().h(0.0).grow(1.0).min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false }).child(root)
     };
     if wide {
         let sections = [

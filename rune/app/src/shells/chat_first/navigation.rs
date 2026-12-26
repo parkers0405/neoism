@@ -217,13 +217,7 @@ pub(super) fn open_settings(app: &mut App) {
     app.mobile_composer_menu = false;
     app.close_prompt_picker();
     app.tabs[app.active].draft.focused = false;
-    if app.uses_shared_desktop_settings() { app.open_settings(); return; }
-    let mut settings = crate::settings::Settings::default();
-    settings.category = crate::settings::Category::General;
-    settings.loading = false;
-    settings.values = app.mobile_backgrounds.config.clone();
-    settings.backgrounds = crate::settings::mobile_backgrounds::catalog();
-    app.settings = Some(settings);
+    app.open_settings();
 }
 
 pub(super) fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {

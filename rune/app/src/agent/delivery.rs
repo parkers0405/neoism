@@ -29,6 +29,8 @@ impl Failure {
 struct Item {
     prompt: Request,
     state: State,
+    #[serde(default)]
+    deferred: bool,
     #[serde(skip)]
     attempts: u32,
     #[serde(skip)]
@@ -129,17 +131,33 @@ impl Outbox {
         }
     }
 
-    pub(super) fn enqueue(&mut self, prompt: Request) {
-        let mut item = Item { prompt, attempts: 0, state: State::Queued, due: None };
+    pub(super) fn enqueue(&mut self, prompt: Request, deferred: bool) {
+        let mut item = Item { prompt, deferred, attempts: 0, state: State::Queued, due: None };
         if item.save(self.dir.as_deref()).is_err() { item.state = State::Failed("Storage unavailable".into()); }
         self.items.push(item);
+    }
+
+    pub(super) fn defer(&mut self, session_id: &str, queued: impl Fn(&str) -> bool) {
+        for item in &mut self.items {
+            let (sid, id) = item.ids();
+            if sid == session_id && !item.deferred && queued(id) {
+                item.deferred = true;
+                let _ = item.save(self.dir.as_deref());
+            }
+        }
     }
 
     pub(super) fn overlay(&self, session_id: &str, session: &mut Session) {
         for item in &self.items {
             let (sid, id) = item.ids();
             if sid == session_id && !session.pending_prompts.contains_key(id) && session.message_position(id).is_none() {
-                session.upsert_message(item.echo());
+                let echo = item.echo();
+                if self.failure(sid, id).is_some() {
+                    session.upsert_message(echo);
+                } else {
+                    if !item.deferred && session.queued_prompts == 0 { session.upsert_message(echo.clone()); }
+                    session.pending_prompts.insert(id.to_owned(), echo);
+                }
                 session.structure += 1;
             }
         }
@@ -229,6 +247,7 @@ impl App {
         self.mobile_outbox.remove(index);
         if let Some(session) = self.sessions.get_mut(sid) {
             session.neo_waiting.take_if(|(message, _)| message == id);
+            session.pending_prompts.remove(id);
             session.messages.retain(|row| row.id != id);
             session.invalidate_message_positions();
             session.structure += 1;
@@ -241,7 +260,14 @@ impl App {
         if item.state == State::Unconfirmed {
             if self.connection == Connection::Connected { self.refresh_transcript(sid); }
         } else if matches!(item.state, State::Failed(_)) {
-            if let Some(s) = self.sessions.get_mut(sid) { s.neo_stopped = false; }
+            if let Some(s) = self.sessions.get_mut(sid) {
+                s.neo_stopped = false;
+                s.pending_prompts.insert(id.to_owned(), item.echo());
+                if s.streaming || s.queued_prompts > 0 {
+                    item.deferred = true;
+                    s.hide_pending_prompts(|target| target == id);
+                }
+            }
             item.state = State::Reliable;
             item.attempts = 0;
             item.due = None;
@@ -333,7 +359,8 @@ impl App {
         if changed {
             for item in &queue.items {
                 let (sid, id) = item.ids();
-                if matches!(item.state, State::Failed(_)) && let Some(session) = self.sessions.get_mut(sid)
+                if (matches!(item.state, State::Failed(_)) || (item.state == State::Unconfirmed && item.due.is_none()))
+                    && let Some(session) = self.sessions.get_mut(sid)
                     && let Some(prompt) = session.pending_prompts.remove(id) {
                     session.upsert_message(prompt);
                 }
@@ -427,7 +454,8 @@ mod tests {
         assert!(app.tick_activity().0);
         app.apply_agent(M::CatalogActivity { session_id: "personal".into(), activity: "running".into(), neo_completed: false });
         app.submit_prompt("personal", "Another check".into());
-        let id = app.sessions["personal"].pending_prompts.keys().next().unwrap().clone();
+        let id = app.mobile_outbox.items[0].ids().1.to_owned();
+        assert_ne!(id, first);
         poll(&mut app, Instant::now());
         assert_eq!(app.sessions["personal"].messages.len(), 1);
         app.apply_agent(receipt(&id, false, false));
@@ -708,6 +736,61 @@ mod tests {
         assert!(app.apply_inbound(Inbound::Agent(Box::new(receipt(id, true, false)))));
         poll(&mut app, now + Duration::from_secs(60));
         assert!(sent().is_empty() && app.mobile_outbox.items.is_empty());
+    }
+
+    #[test]
+    fn paired_queue_admission_can_follow_receipt_or_beat_it() {
+        for neo in [true, false] {
+            for receipt_first in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut app, sent) = phone(dir.path());
+                connect(&mut app);
+                if !neo {
+                    app.sessions.get_mut("personal").unwrap().selection.as_mut().unwrap().agent = "build".into();
+                }
+                app.submit_prompt("personal", "wait for the boundary".into());
+                let row = app.sessions["personal"].messages[0].clone();
+                poll(&mut app, Instant::now());
+                assert_eq!(sent().len(), 1);
+                let queue = |action, count| M::SessionEvent {
+                    session_id: "personal".into(), kind: "session.queue.updated".into(),
+                    properties: serde_json::json!({"action":action,"request":{"messageId":row.id},"queue":{"count":count}}),
+                };
+                if receipt_first { app.apply_agent(receipt(&row.id, true, false)); }
+                app.apply_agent(queue("enqueue", 1));
+                assert!(app.sessions["personal"].messages.is_empty(), "admission must retract the optimistic row");
+                poll(&mut app, Instant::now() + Duration::from_secs(90));
+                assert!(sent().is_empty(), "an identified enqueue is already durable");
+                app.apply_agent(M::HistoryChunk { session_id: "personal".into(), messages: vec![], next_cursor: None });
+                assert!(app.sessions["personal"].messages.is_empty());
+                assert_eq!(app.sessions["personal"].queued_prompts, 1);
+                assert!(app.neo_lights.sent.is_none());
+                if !receipt_first { app.apply_agent(receipt(&row.id, true, false)); }
+                let update = || M::MessageUpdated { session_id: "personal".into(), message: row.clone(), parent_message_id: None };
+                if receipt_first { app.apply_agent(queue("dequeue", 0)); } else { app.apply_agent(update()); }
+                assert_eq!(app.sessions["personal"].messages.len(), 1);
+                assert_eq!(app.neo_lights.sent.is_some(), neo && !crate::glass_cursor::reduce_motion());
+                app.neo_lights.finish_send();
+                app.apply_agent(queue("dequeue", 0));
+                app.apply_agent(update());
+                assert!(app.neo_lights.sent.is_none());
+                let session = &app.sessions["personal"];
+                assert_eq!(session.queued_prompts, 0);
+                assert_eq!(session.messages.len(), 1);
+                assert_eq!(session.messages[0].author, row.author);
+            }
+        }
+    }
+
+    #[test]
+    fn paired_queue_busy_before_ready_stays_hidden_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = phone(dir.path());
+        app.sessions.get_mut("personal").unwrap().streaming = true;
+        app.submit_prompt("personal", "offline steer".into());
+        assert!(app.sessions["personal"].messages.is_empty());
+        let (app, _) = phone(dir.path());
+        assert!(app.sessions["personal"].messages.is_empty());
     }
 
     #[test]

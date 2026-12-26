@@ -181,6 +181,9 @@ impl Orbs {
 
     pub(crate) fn uses_gold(&self, seed: &str) -> bool { self.gold_seed.as_deref() == Some(seed) }
 
+    // Memoized rows retain the original pixel handles, including other authors.
+    pub(crate) fn set_gold_seed(&mut self, seed: Option<String>) { self.gold_seed = seed; }
+
     fn orb(&self, seed: &str, side: u32, gold: bool) -> Rc<Orb> {
         let key = (seed.to_owned(), side, gold);
         if let Some(orb) = self.orbs.borrow().get(&key) { return orb.clone(); }

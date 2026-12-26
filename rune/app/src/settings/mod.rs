@@ -11,6 +11,7 @@ mod fonts;
 pub use view::view;
 pub(crate) use view::{mobile_back, mobile_view};
 pub(crate) mod mobile_backgrounds;
+pub(crate) mod phone_sender;
 
 use crate::app::App;
 use crate::daemon::Family;
@@ -336,6 +337,7 @@ const HIDDEN: &[&str] = &["appearance.mashup-pack", "appearance.palette"];
 
 /// The open page's state.
 pub struct Settings {
+    pub(crate) phone_sender: Option<phone_sender::Draft>,
     pub rows: Vec<Row>,
     pub values: Value,
     pub category: Category,
@@ -370,7 +372,7 @@ impl Default for Settings {
     fn default() -> Settings {
         let mut search = TextEdit::new("");
         search.focused = true;
-        Settings { rows: Vec::new(), values: Value::Null, category: Category::General, search, category_search: TextEdit::new(""), focused: 0, dropdown: None, chrome_dropdown: None, editing: None, loading: true, rebinding: None, binding_error: None, scroll: Default::default(), reveal: false, theme_hover: None, theme_search: TextEdit::new(""), backgrounds: Vec::new(), background_hover: None, background_choice: None, background_dragging: false }
+        Settings { phone_sender: None, rows: Vec::new(), values: Value::Null, category: Category::General, search, category_search: TextEdit::new(""), focused: 0, dropdown: None, chrome_dropdown: None, editing: None, loading: true, rebinding: None, binding_error: None, scroll: Default::default(), reveal: false, theme_hover: None, theme_search: TextEdit::new(""), backgrounds: Vec::new(), background_hover: None, background_choice: None, background_dragging: false }
     }
 }
 
@@ -568,7 +570,16 @@ impl App {
         self.menu = None;
         self.picker = None;
         let mut settings = Settings::default();
-        if self.uses_shared_desktop_settings() {
+        if !self.uses_shared_desktop_settings() {
+            settings.phone_sender = Some(phone_sender::Draft::new(self));
+            settings.category = Category::General;
+            settings.loading = false;
+            settings.values = self.mobile_backgrounds.config.clone();
+            settings.backgrounds = mobile_backgrounds::catalog();
+            self.settings = Some(settings);
+            return;
+        }
+        {
             settings.values = crate::config::read();
             let path = settings.values["ui"]["window"]["background-image"]["path"].as_str();
             settings.backgrounds = crate::palette::backgrounds::catalog(&crate::config::dir(), path);

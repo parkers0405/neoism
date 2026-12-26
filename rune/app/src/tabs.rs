@@ -67,6 +67,7 @@ pub struct Tab {
     pub pastes: std::collections::HashMap<String, String>,
     /// Prompt waiting for `ThreadCreated` on a new conversation.
     pub pending_prompt: Option<String>,
+    pub creating_since: Option<std::time::Instant>,
     pub selection: Option<crate::agent::slash::Selection>,
 }
 
@@ -206,7 +207,7 @@ impl App {
         let terminal = matches!(kind, TabKind::Home | TabKind::Terminal);
         // The new tab's composer takes the keyboard from whichever field had it.
         self.tabs.iter_mut().for_each(|t| t.draft.focused = false);
-        self.tabs.push(Tab { id, kind, draft: TextEdit::new(""), pastes: Default::default(), pending_prompt: None, selection: None });
+        self.tabs.push(Tab { id, kind, draft: TextEdit::new(""), pastes: Default::default(), pending_prompt: None, creating_since: None, selection: None });
         self.active = self.tabs.len() - 1;
         self.tabs[self.active].draft.focused = !cfg!(target_os = "ios");
         self.layout.open(id);

@@ -1309,6 +1309,102 @@ fn paired_foreground_status_tracks_link_and_completion() {
 }
 
 #[test]
+fn paired_regular_first_frame_crafting() {
+    use neoism_protocol::agent::AgentServerMessage as M;
+    use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new_surface(String::new(), true);
+    app.window = [390.,844.];
+    app.ty.size = 17.;
+    app.local_name = "Fixture phone".into();
+    let url = "wss://fixture.invalid/mobile-device/session#pin";
+    let (daemon, _) = crate::daemon::Daemon::capture_requests();
+    daemon.retarget(crate::daemon::Target { url:url.into(), auth_token:Some("test".into()), ..Default::default() });
+    app.daemon = Some(daemon);
+    app.server.link.current = Some(crate::servers::Selection {endpoint:url.into(), auth_token:Some("test".into()), ..Default::default()});
+    app.mobile_outbox.bind(url,"test",dir.path());
+    app.connection = crate::app::Connection::Connected;
+    app.workspace_ready = true;
+    app.apply_agent(M::MobilePromptReady);
+    new_chat_tab(&mut app);
+    let mut rt = rune::Runtime::new(app,root,(390.,844.),rune::Env::default());
+    rt.text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT,crate::ui::fonts::MONO));
+    let mut capture = std::env::var("NEOISM_CRAFT_CAPTURE").ok().map(|prefix| {
+        let gpu = Gpu::headless();
+        let target = Offscreen::with_format(&gpu.device,390,844,OFFSCREEN_FORMAT);
+        let renderer = Renderer::new(&gpu.device,OFFSCREEN_FORMAT);
+        (prefix,gpu,target,renderer)
+    });
+    let mut frame = |rt: &mut rune::Runtime<App>, name: &str, visible: bool| {
+        rt.update(|a,tx| { a.conversations_keep_scroll(tx); a.tick_activity(); });
+        rt.frame(1./60.);
+        let status = if name == "returning" { "activity-pinned" } else { "activity" };
+        if let Some((prefix,gpu,target,renderer)) = &mut capture {
+            renderer.prepare(&gpu.device,&gpu.queue,&mut rt.text.atlas,&rt.instances,(390,844));
+            renderer.upload_images(&gpu.device,&gpu.queue,&mut rt.images);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc,&target.view,[0.,0.,0.,1.]);
+            target.copy(&mut enc); renderer.submit(&gpu.queue,enc);
+            let pixels = target.read(&gpu.device);
+            write_png(std::path::Path::new(&format!("{prefix}-{name}.png")),390,844,&pixels).unwrap();
+            if visible {
+                let rect = rt.presented(status).unwrap().0;
+                let y = (rect[1]+rect[3]) as usize;
+                let ink = pixels.chunks_exact(390*4).take(y).skip(y.saturating_sub(32))
+                    .flat_map(|line| line[75*4..195*4].chunks_exact(4))
+                    .filter(|px| px[..3].iter().all(|c| *c>150)).count();
+                assert!(ink>80,"{name}: {ink} bright letter pixels at {rect:?}");
+            }
+        }
+        assert_eq!(rt.state.activity.is_some(),visible,"{name}");
+        if visible {
+            let (rect,alpha) = rt.presented(status).unwrap_or_else(|| panic!("missing {name}"));
+            assert!(alpha > 0.95 && (name=="returning" || rect[1]<350.),"{name}: {rect:?} {alpha}");
+        }
+    };
+    rt.update(|a,_| a.create_thread(a.active,"Check the guide".into()));
+    frame(&mut rt,"creating",true);
+    rt.update(|a,_| a.tabs[a.active].creating_since = Some(std::time::Instant::now()-std::time::Duration::from_secs(31)));
+    frame(&mut rt,"expired",false);
+    rt.update(|a,_| a.tabs[a.active].creating_since = Some(std::time::Instant::now()));
+    frame(&mut rt,"resumed",true);
+    rt.update(|a,_| { a.apply_agent(M::ThreadCreated {session_id:"s".into(), title:None,directory:None,agent:None,model:None}); });
+    frame(&mut rt,"sent",true);
+    let id = rt.state.sessions["s"].messages[0].id.clone();
+    let queue = |action,count| M::SessionEvent {session_id:"s".into(),kind:"session.queue.updated".into(),
+        properties:serde_json::json!({"action":action,"messageID":id,"queue":{"count":count}})};
+    rt.update(|a,_| { a.apply_agent(queue("enqueue",1)); });
+    frame(&mut rt,"waiting",false);
+    assert!(rt.state.sessions["s"].messages.is_empty());
+    rt.update(|a,_| { a.apply_agent(queue("dequeue",0)); });
+    frame(&mut rt,"promoted",true);
+    rt.update(|a,_| { a.apply_agent(M::SessionIdle {session_id:"s".into()}); });
+    frame(&mut rt,"idle",false);
+    for _ in 0..40 { rt.frame(1./60.); }
+    rt.update(|a,_| { a.submit_prompt("s","Next question".into()); });
+    frame(&mut rt,"direct",true);
+    let echo = rt.state.sessions["s"].messages.last().unwrap().clone();
+    rt.update(|a,tx| {
+        a.poll_mobile_outbox(tx,std::time::Instant::now());
+        a.apply_agent(M::MobilePromptReceipt {session_id:"s".into(),message_id:echo.id.clone(),accepted:true,retryable:false,error:None});
+    });
+    frame(&mut rt,"accepted",true);
+    rt.update(|a,_| {
+        a.apply_agent(M::SessionEvent {session_id:"s".into(),kind:"session.error".into(),properties:serde_json::json!({})});
+        a.apply_agent(M::MessageUpdated {session_id:"s".into(),message:echo,parent_message_id:None});
+    });
+    frame(&mut rt,"error",false);
+    rt.update(|a,_| {
+        a.apply_agent(M::CatalogActivity {session_id:"r".into(),activity:"running".into(),neo_completed:false});
+        a.open_conversation("r");
+    });
+    frame(&mut rt,"returning",true);
+    assert!(rt.find("activity-pinned").is_some() && rt.find("history-skeleton").is_some());
+    rt.update(|a,_| {a.open_conversation("idle");});
+    frame(&mut rt,"cold-idle",false);
+}
+
+#[test]
 fn regular_phone_crafting_pins_only_during_initial_history() {
     use neoism_protocol::agent::AgentServerMessage as M;
     for returning in [false, true] {
@@ -1560,6 +1656,82 @@ fn phone_neo_completion_keeps_the_last_line_above_the_composer() {
             assert!(top >= floor - 0.5 && top <= ceiling + 0.5 && bottom <= card && (bottom - samples[0].3).abs() < 0.5 && card == samples[0].4,
                 "{case} frame {frame}: top {top} expected {floor}..{ceiling}, bottom {bottom}, composer {card}");
             previous = top;
+        }
+    }
+}
+
+#[test]
+fn paired_phone_queue_retracts_and_promotes_once() {
+    use neoism_protocol::agent::AgentServerMessage as M;
+    use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
+    for neo in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new_surface(String::new(), true);
+        app.window = [390., 844.];
+        app.local_name = "Phone".into();
+        app.orbs = crate::ui::orb::Orbs::new(Some("Phone".into()));
+        let url = "wss://fixture.invalid/mobile-device/session#fixture";
+        app.server.link.current = Some(crate::servers::Selection { endpoint: url.into(), auth_token: Some("test".into()), ..Default::default() });
+        let (daemon, _) = crate::daemon::Daemon::capture_requests();
+        daemon.retarget(crate::daemon::Target { url: url.into(), auth_token: Some("test".into()), ..Default::default() });
+        app.daemon = Some(daemon);
+        app.mobile_outbox.bind(url, "test", dir.path());
+        app.connection = crate::app::Connection::Connected;
+        app.workspace_ready = true;
+        app.apply_agent(M::MobilePromptReady);
+        app.load_fixture("s", "Fixture", r#"[{"id":"first","kind":"User","role":"User","text":"Check this","author":"Host"}]"#);
+        if neo { app.sessions.get_mut("s").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into(); }
+        let mut rt = rune::Runtime::new(app, root, (390., 844.), rune::Env::default());
+        rt.poll = Some(|a, clock, tx| {
+            let scroll = a.conversations_keep_scroll(tx);
+            let (delay, changed) = a.poll_chat_animation(clock);
+            if let Some(delay) = delay { tx.wake_after(delay); }
+            scroll || changed
+        });
+        for _ in 0..24 { rt.frame(1./60.); }
+        rt.update(|a,tx| {
+            a.submit_prompt("s", "Review this next".into());
+            a.poll_mobile_outbox(tx, std::time::Instant::now());
+        });
+        let mut echo = rt.state.sessions["s"].messages.last().unwrap().clone();
+        echo.author = Some("Neoism Mobile".into());
+        let key = format!("msg:{}", echo.id);
+        let mut capture = std::env::var("NEOISM_PAIR_CAPTURE").ok().map(|prefix| {
+            let gpu = Gpu::headless();
+            let target = Offscreen::with_format(&gpu.device, 390, 844, OFFSCREEN_FORMAT);
+            let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            (prefix, gpu, target, renderer)
+        });
+        let mut alpha = Vec::new();
+        for frame in 0..72 {
+            rt.update(|a,_| {
+                match frame {
+                    18 => { a.apply_agent(M::MobilePromptReceipt { session_id:"s".into(), message_id:echo.id.clone(), accepted:true, retryable:false, error:None }); }
+                    23 => { a.apply_agent(M::CatalogActivity {session_id:"s".into(),activity:"running".into(),neo_completed:false}); }
+                    24 | 28 | 52 => { a.apply_agent(M::SessionEvent {session_id:"s".into(),kind:"session.queue.updated".into(),
+                        properties:serde_json::json!({"action":"enqueue","queue":{"count":1,"primaryMessageID":"first"},"messageID":echo.id})}); }
+                    48 => { a.apply_agent(M::HistoryChunk {session_id:"s".into(), messages:vec![a.sessions["s"].messages[0].clone(),echo.clone()], next_cursor:None}); }
+                    50 | 58 => { a.apply_agent(M::MessageUpdated {session_id:"s".into(), message:echo.clone(), parent_message_id:None}); }
+                    _ => {}
+                }
+            });
+            rt.frame(1./60.);
+            let queued = (24..48).contains(&frame);
+            assert_eq!(rt.find(&key).is_some(), !queued, "frame={frame} neo={neo}");
+            assert_eq!(rt.find("activity-queued").is_some(), queued, "frame={frame} neo={neo}");
+            if frame >= 48 { alpha.push(rt.presented(&key).unwrap().1); }
+            if matches!(frame, 0..=10 | 17 | 21 | 44 | 48..=58 | 70) && let Some((prefix, gpu, target, renderer)) = capture.as_mut() {
+                renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (390,844));
+                renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                renderer.draw(&mut enc, &target.view, [0.,0.,0.,1.]);
+                target.copy(&mut enc);
+                renderer.submit(&gpu.queue, enc);
+                write_png(std::path::Path::new(&format!("{prefix}-{neo}-{frame}.png")), 390, 844, &target.read(&gpu.device)).unwrap();
+            }
+        }
+        if neo && !crate::glass_cursor::reduce_motion() {
+            assert!(alpha[0] < alpha[4] && alpha.windows(2).all(|w| w[0] <= w[1]), "{alpha:?}");
         }
     }
 }

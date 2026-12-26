@@ -18,6 +18,11 @@ ensure_js() {
   fi
 }
 build_services() {
+  if [[ "$NEOISM_GPUIX_RUST_BUILDER" == cargo ]]; then
+    (cd "$repo_root" && cargo build --locked --profile activation --target-dir target -p neoism-workspace-daemon -p neoism-agent -p neoism-update-helper)
+    export NEOISM_GPUIX_WORKSPACE_DAEMON="$repo_root/target/activation/neoism-workspace-daemon"
+    return
+  fi
   # Service compilation retains a large database. Use a private compiler home
   # and close it before the native frontend loads, sharing the pinned toolchain,
   # library sources, and persistent function cache across both stages.

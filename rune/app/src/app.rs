@@ -405,6 +405,10 @@ impl App {
     }
 
     pub(crate) fn new_surface(cwd: String, chat_first: bool) -> App {
+        Self::surface_with_senders(cwd, chat_first, Default::default(), cfg!(target_os = "ios"))
+    }
+
+    pub(crate) fn surface_with_senders(cwd: String, chat_first: bool, senders: crate::agent::sender::Senders, phone: bool) -> App {
         let config = crate::config::load();
         let desktop_zoom = if cfg!(target_os = "ios") { None } else { crate::config::desktop_zoom() };
         let mut wordmark = Wordmark::default();
@@ -413,7 +417,12 @@ impl App {
         cursor.liquid_glass = config.liquid_glass_cursor;
         let home = crate::startup::home();
         let workspace_name = std::path::Path::new(&cwd).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("~".into());
-        let local_name = crate::ui::orb::local_display_name(config.display_name.as_deref());
+        let (local_name, gold) = if phone {
+            let profile = senders.phone_profile();
+            (profile.author, profile.gold)
+        } else {
+            (crate::ui::orb::local_display_name(config.display_name.as_deref()), config.gold_avatar)
+        };
         let mut app = App {
             chat_first,
             chat_chrome: Default::default(),
@@ -548,8 +557,8 @@ impl App {
             collab: crate::collab::Collab::new(&local_name),
             peer_hover: None,
             peer_blink: rune::Live::new(1.0),
-            orbs: crate::ui::orb::Orbs::new(config.gold_avatar.then(|| local_name.clone())),
-            senders: Default::default(),
+            orbs: crate::ui::orb::Orbs::new(gold.then(|| local_name.clone())),
+            senders,
             local_name,
             status_tick: None,
             waker: None,

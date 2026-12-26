@@ -174,6 +174,166 @@ fn paired_neo_appearance_tracks_its_host_without_overwriting_local_choices() {
 }
 
 #[test]
+#[ignore = "requires a native GPU for offscreen readback"]
+fn paired_sender_pixels() {
+    use crate::agent::sender::Senders;
+    use neoism_protocol::agent::AgentServerMessage as M;
+    use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
+    let dir = tempfile::tempdir().unwrap();
+    for (name, color) in [("Phone", [0u8,255,0]), ("Mac", [255,0,0]), ("Remote", [255,0,255]), ("Neo", [0,255,255])] {
+        image::RgbImage::from_pixel(32,32,image::Rgb(color)).save(dir.path().join(format!("{name}.png"))).unwrap();
+    }
+    let gpu = Gpu::headless();
+    // The pre-41 mobile path had no ownership records. Replay the same device
+    // label for that control and for the tracked phone, with and without a PNG.
+    for (name, tracked, photo) in [("old",false,None),("bare",true,None),("phone",true,Some("Phone.png")),("mac",true,Some("Mac.png"))] {
+        let desktop = name == "mac";
+        let senders = Senders::load(dir.path(),photo);
+        if !desktop { senders.save_phone_profile(&ChatProfile { author: "Phone".into(), gold: name == "bare" }).unwrap(); }
+        let mut app = App::surface_with_senders(String::new(),true,senders,!desktop);
+        let (w,h) = if desktop { (1120,740) } else { (390,844) };
+        app.window = [w as f32,h as f32];
+        if desktop { app.local_name = "Mac".into(); app.orbs = crate::ui::orb::Orbs::new(None); }
+        let url = if desktop { "wss://desk.invalid/mobile-device/workspace#pin" } else { "wss://desk.invalid/mobile-device/session#pin" };
+        app.mobile_pairing.saved = serde_json::from_value(serde_json::json!([{"name":"Desk","endpoint":url,"token":"test"}])).unwrap();
+        app.server.link.current = Some(app.mobile_pairing.saved[0].selection());
+        let (daemon, _) = crate::daemon::Daemon::capture_requests();
+        daemon.retarget(crate::daemon::Target {url:url.into(),auth_token:Some("test".into()),..Default::default()});
+        app.daemon = Some(daemon);
+        app.mobile_outbox.bind(url,"test",dir.path());
+        app.connection = crate::app::Connection::Connected;
+        app.workspace_ready = true;
+        app.apply_agent(M::MobilePromptReady);
+        app.load_fixture("s","Fixture",r#"[{"id":"mac","kind":"User","role":"User","author":"Mac","text":"Mac"},{"id":"r","kind":"User","role":"User","author":"Remote","text":"Remote"},{"id":"n","kind":"System","role":"Assistant","tool":"neo_message","text":"Neo"}]"#);
+        let mut rt = rune::Runtime::new(app, super::super::view::root, (w as f32,h as f32), rune::Env::default());
+        let target = Offscreen::with_format(&gpu.device,w,h,OFFSCREEN_FORMAT);
+        let mut renderer = Renderer::new(&gpu.device,OFFSCREEN_FORMAT);
+        let mut draw = |rt: &mut rune::Runtime<App>,stage: &str| {
+            for _ in 0..if stage == "first" { 1 } else { 40 } { rt.frame(1./60.); }
+            renderer.prepare(&gpu.device,&gpu.queue,&mut rt.text.atlas,&rt.instances,(w,h));
+            renderer.upload_images(&gpu.device,&gpu.queue,&mut rt.images);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc,&target.view,[0.,0.,0.,1.]);
+            target.copy(&mut enc); renderer.submit(&gpu.queue,enc);
+            let bytes = target.read(&gpu.device);
+            if let Ok(prefix) = std::env::var("NEOISM_SENDER_CAPTURE") {
+                write_png(std::path::Path::new(&format!("{prefix}-{name}-{stage}.png")),w,h,&bytes).unwrap();
+            }
+            let count = |rgb: [u8;3]| bytes.chunks_exact(4).filter(|p| p[..3]==rgb).count();
+            let colors = [count([0,255,0]),count([255,0,0]),count([255,0,255]),count([0,255,255])];
+            // Fixture avatar column only. Don't compare animated chrome or text.
+            let portrait = |i: usize| {
+                let Some(message) = rt.state.sessions["s"].messages.get(i) else { return Vec::new() };
+                let Some(([x,y,width,height],_)) = rt.presented(&format!("msg:{}",message.id)) else { return Vec::new() };
+                let right = (x+width).round() as usize;
+                let bottom = (y+height).round() as usize;
+                (bottom-25..bottom-7).flat_map(|line| {
+                    let start = (line * w as usize + right-25) * 4;
+                    bytes[start..start+72].iter().copied()
+                }).collect::<Vec<_>>()
+            };
+            let expected = match (name,stage) {
+                (_,"other" | "settings" | "saved") => None,
+                ("bare","Phone.png") | ("phone",_) => Some(0),
+                ("mac",_) => Some(1),
+                ("bare","Remote.png") => Some(2),
+                ("bare","Neo.png") => Some(3),
+                _ => None,
+            };
+            for (i,n) in colors.iter().enumerate() {
+                assert_eq!(*n>100,expected==Some(i),"{name}-{stage}: {colors:?}");
+            }
+            (portrait(0),portrait(1),portrait(3),colors[0],portrait(4))
+        };
+        for _ in 0..40 { rt.frame(1./60.); }
+        rt.update(|a,tx| {
+            a.submit_prompt("s","Outgoing".into());
+            a.poll_mobile_outbox(tx,std::time::Instant::now());
+            if !tracked { a.senders = Default::default(); }
+        });
+        let mut row = rt.state.sessions["s"].messages.last().unwrap().clone();
+        let first = draw(&mut rt,"first");
+        let initial = draw(&mut rt,"initial");
+        if !desktop { assert!(first.2 == initial.2, "{name} first frame"); }
+        rt.update(|a,_| {a.apply_agent(M::MobilePromptReceipt {session_id:"s".into(),message_id:row.id.clone(),accepted:true,retryable:false,error:None});});
+        assert!(draw(&mut rt,"receipt").2 == initial.2, "{name} receipt");
+        row.author = Some("Neoism Mobile".into());
+        rt.update(|a,_| {a.apply_agent(M::MessageUpdated {session_id:"s".into(),message:row.clone(),parent_message_id:None});});
+        let echo = draw(&mut rt,"echo");
+        if !desktop { assert_eq!(initial.2==echo.2,tracked,"{name} echo"); }
+        rt.update(|a,_| {
+            a.mobile_pairing.saved[0].profile = Some(ChatProfile {author:"Mac".into(),gold:true});
+        });
+        let profile = draw(&mut rt,"profile");
+        if !desktop {
+            assert!(profile.0 != echo.0, "Mac palette should refresh");
+            assert!(profile.1 == echo.1 && profile.2 == echo.2, "unrelated portraits changed");
+        }
+        if name == "bare" {
+            for file in ["Phone.png","Remote.png","Neo.png"] {
+                // Substitute the local file, never a path from a remote user.
+                let replacement = Senders::load(dir.path(),Some(file));
+                rt.update(|a,_| a.senders = replacement);
+                draw(&mut rt,file);
+            }
+        }
+        let reloaded = if tracked { Senders::load(dir.path(),photo) } else { Default::default() };
+        rt.update(|a,_| {
+            a.senders = reloaded;
+            a.agent_resync(true);
+            let mut messages = a.sessions["s"].messages.clone();
+            *messages.last_mut().unwrap() = row.clone();
+            a.apply_agent(M::HistoryChunk { session_id:"s".into(),messages,next_cursor:None });
+        });
+        assert!(draw(&mut rt,"history").2 == echo.2, "{name} history");
+        if matches!(name, "bare" | "phone") {
+            // Keep the first bubble visible as a pixel reference for promotion.
+            rt.update(|a,_| {
+                a.apply_agent(M::CatalogActivity {session_id:"s".into(),activity:"running".into(),neo_completed:false});
+                a.submit_prompt("s","Later".into());
+            });
+            let next = rt.state.sessions["s"].pending_prompts.values().next().unwrap().clone();
+            let event = |action,count| M::SessionEvent {session_id:"s".into(),kind:"session.queue.updated".into(),
+                properties:serde_json::json!({"action":action,"messageID":next.id,"queue":{"count":count}})};
+            rt.update(|a,_| {a.apply_agent(event("enqueue",1));});
+            let waiting = draw(&mut rt,"waiting");
+            assert_eq!(waiting.3, initial.3);
+            assert!(waiting.4 != initial.2);
+            rt.update(|a,_| {a.apply_agent(event("dequeue",0));});
+            let promoted = draw(&mut rt,"promoted");
+            assert_eq!(promoted.3, 2 * initial.3);
+            assert!(promoted.4 == initial.2, "{name} promoted sender");
+        }
+        if name == "bare" {
+            rt.update(|a,_| {
+                let mut settings = crate::settings::Settings::default();
+                settings.loading = false;
+                settings.phone_sender = Some(crate::settings::phone_sender::Draft::new(a));
+                a.settings = Some(settings);
+            });
+            draw(&mut rt,"settings");
+            for key in ["phone-sender-name","phone-sender-color","phone-sender-save"] {
+                let (x,y) = rt.find(key).unwrap();
+                rt.pointer_move(x,y);
+                rt.pointer_down(x,y);
+                rt.pointer_up(x,y);
+                if key == "phone-sender-name" { rt.paste("Ari"); }
+                rt.frame(1./60.);
+            }
+            draw(&mut rt,"saved");
+            let saved = Senders::load(dir.path(),None).phone_profile();
+            assert!(!saved.gold && saved.author.contains("Ari"), "{saved:?}");
+            rt.update(|a,_| a.settings = None);
+            let changed = draw(&mut rt,"edited");
+            assert!(changed.2 != echo.2, "saved selection must refresh the existing bubble");
+            assert!(changed.0 == profile.0 && changed.1 == echo.1, "host and remote pixels must stay unchanged");
+        }
+        rt.update(|a,_| a.server.link.current.as_mut().unwrap().endpoint="wss://other.invalid/mobile-device/session#pin".into());
+        draw(&mut rt,"other");
+    }
+}
+
+#[test]
 fn chat_profile_refresh_is_persisted_and_scoped_to_the_paired_credential() {
     let mut app = App::new_surface(String::new(), true);
     app.local_name = "Phone".into();

@@ -219,7 +219,7 @@ impl Activity {
     }
 
     /// Advance every glyph, dot and the timer to `now` (seconds on the frame clock).
-    pub fn tick(&self, p: &Palette, scale: f32, flames: bool) {
+    pub fn tick(&self, p: &Palette, scale: f32, flames: bool, immediate: bool) {
         let now = Instant::now();
         let time = self.turn.elapsed().as_secs_f32() + 1000.0;
         let transition = now.duration_since(self.changed).as_secs_f32();
@@ -232,7 +232,7 @@ impl Activity {
         let mut trailing = accent;
         let colors = fire::colors(p);
         for (i, glyph) in self.glyphs.iter().enumerate() {
-            let locked = self.state.composer_status() || transition >= (i as f32 + 1.0) * (0.7 / count as f32);
+            let locked = immediate || self.state.composer_status() || transition >= (i as f32 + 1.0) * (0.7 / count as f32);
             let shown = if locked || glyph.target == ' ' { glyph.target } else { SCRAMBLE[((time * 44.0) as usize + i * 5) % SCRAMBLE.len()] as char };
             glyph.shown.set(shown.to_string());
             let frame = (shown, (time * 16.0) as u32, colors);
@@ -363,7 +363,9 @@ impl Activity {
                 .instant_changes().transition(rune::Transition::none());
         }
         let rows = rows.child(line).children(warning).children(queued).children(background);
-        if self.state.composer_status() { rows.instant_changes().transition(rune::Transition::none()) } else { rows }
+        if self.state.composer_status() || (self.state == State::Generating && app.phone_crafting()) {
+            rows.instant_changes().transition(rune::Transition::none())
+        } else { rows }
     }
 
     // The catalog and the task list arrive independently. Reserve the same line for both.
@@ -420,6 +422,11 @@ impl App {
                     || self.server.link.verifying_reconnect || s.awaiting_turn_status) { return None; }
             if s.compacting { return Some(State::Compacting); }
             if s.neo_stopped { return None; }
+            if !s.streaming && let Some((id, at)) = &s.crafting_wait
+                && at.elapsed().as_secs() < 30 && self.mobile_outbox.failure(session_id, id).is_none()
+                && s.messages.last().is_some_and(|m| m.id == *id) {
+                return Some(State::Generating);
+            }
             if !s.streaming && let Some((id, at)) = &s.neo_waiting
                 && self.connection == crate::app::Connection::Connected && !self.agent_resync_due
                 && self.mobile_outbox.failure(session_id, id).is_none() {
@@ -521,7 +528,7 @@ impl App {
     fn activity_top_padding(&self, session_id: &str) -> f32 {
         // An optimistic send must reserve the flame clearance before streaming is acknowledged.
         // Otherwise replacing the empty status band with Crafting moves the preceding bubble.
-        let foreground = self.sessions.get(session_id).is_some_and(|s| s.streaming || s.activity_reveal.is_some() || s.neo_waiting.is_some());
+        let foreground = self.sessions.get(session_id).is_some_and(|s| s.streaming || s.activity_reveal.is_some() || s.neo_waiting.is_some() || s.crafting_wait.is_some());
         let flames = self.wordmark.fire_enabled && std::env::var("NEOISM_REDUCED_MOTION").as_deref() != Ok("1");
         18.0 + if foreground && flames { 4.0 * self.ty.scale() } else { 0.0 }
     }
@@ -559,10 +566,19 @@ impl App {
         (wait, changed || redraw)
     }
 
+    pub(super) fn phone_crafting(&self) -> bool {
+        cfg!(any(target_os = "ios", test)) && self.chat_first && self.paired_chat_device()
+    }
+
     /// Move glyphs every frame; the flame textures have their own 16 Hz cache.
     pub fn tick_activity(&mut self) -> (bool, bool) {
         let session = match &self.active_tab().kind { crate::tabs::TabKind::Agent { session: Some(id) } => Some(id.clone()), _ => None };
-        let state = session.as_deref().and_then(|id| self.activity_state(id));
+        let phone = self.phone_crafting() && !self.is_neo();
+        let creating = phone && self.connection == crate::app::Connection::Connected
+            && !self.agent_resync_due && !self.server.link.verifying_reconnect
+            && matches!(self.active_tab().kind, crate::tabs::TabKind::Agent {session:None})
+            && self.active_tab().creating_since.is_some_and(|at| at.elapsed().as_secs() < 30);
+        let state = if creating { Some(State::Generating) } else { session.as_deref().and_then(|id| self.activity_state(id)) };
         let mut background = session.as_deref().map_or(0, |id| self.background_count(id));
         let queued = session.as_deref().and_then(|id| self.sessions.get(id)).map_or(0, |s| s.queued_prompts);
         let id = session.as_deref().unwrap_or_default();
@@ -638,7 +654,8 @@ impl App {
                 ink.a *= activity.work_reveal.opacity(session, Instant::now());
             }
             self.work_ink.set(ink);
-            activity.tick(self.pal, self.ty.scale(), self.wordmark.fire_enabled && std::env::var("NEOISM_REDUCED_MOTION").as_deref() != Ok("1"));
+            activity.tick(self.pal, self.ty.scale(), self.wordmark.fire_enabled && std::env::var("NEOISM_REDUCED_MOTION").as_deref() != Ok("1"),
+                phone && activity.state == State::Generating);
         }
         // Following the end of an overflowing transcript, the line pins above the composer.
         let pinned = self.activity.is_some() && (self.activity_follows_end(id)

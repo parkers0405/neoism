@@ -62,6 +62,7 @@ impl App {
             // page still marked as on its way would never be asked for again.
             for session in self.sessions.values_mut() {
                 if self.server.link.verifying_reconnect {
+                    session.crafting_wait = None;
                     session.awaiting_turn_status = session.streaming || session.neo_waiting.is_some();
                 }
                 if session.compacting { session.set_compacting(false); }

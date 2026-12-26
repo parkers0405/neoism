@@ -17,6 +17,8 @@ use crate::state::AppState;
 mod args;
 #[path = "tool_support/artifact.rs"]
 pub(crate) mod artifact;
+#[path = "tool_support/attachment.rs"]
+mod attachment;
 #[path = "tool_support/bash.rs"]
 pub(crate) mod bash;
 #[path = "tool_support/diagnostics.rs"]

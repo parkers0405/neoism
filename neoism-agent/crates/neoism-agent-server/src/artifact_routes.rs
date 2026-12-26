@@ -352,6 +352,17 @@ async fn prepare_large_image(
     Ok(())
 }
 
+pub(crate) fn matches_media(mime: &str, bytes: &[u8]) -> bool {
+    match mime {
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        "application/pdf" => bytes.starts_with(b"%PDF-"),
+        _ => false,
+    }
+}
+
 /// Resolve only our own session-bound uploads before a model request. Persisted
 /// message parts stay small and never contain the base64 payload.
 pub(crate) async fn hydrate_provider_attachments(
@@ -366,6 +377,10 @@ pub(crate) async fn hydrate_provider_attachments(
     for (index, message) in messages.iter_mut().enumerate() {
         for attachment in &mut message.attachments {
             let image = attachment.mime.starts_with("image/");
+            if image && index < history_end && matches!(message.role, ProviderRole::User) {
+                attachment.url.clear();
+                continue;
+            }
             if image && attachment.url.starts_with("data:image/")
                 && attachment.url.split_once(";base64,").is_some_and(|(_, data)| {
                     data.len() > LARGE_IMAGE_BYTES.div_ceil(3) * 4
@@ -432,24 +447,7 @@ pub(crate) async fn hydrate_provider_attachments(
                     "Attached artifact has invalid content",
                 ));
             }
-            let valid = match artifact.media_type.as_str() {
-                "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-                "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
-                "image/gif" => {
-                    bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
-                }
-                "image/webp" => {
-                    bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
-                }
-                "application/pdf" => bytes.starts_with(b"%PDF-"),
-                _ => {
-                    return Err(ApiError::bad_request(format!(
-                        "Unsupported attachment type: {}",
-                        artifact.media_type
-                    )))
-                }
-            };
-            if !valid {
+            if !matches_media(&artifact.media_type, &bytes) {
                 return Err(ApiError::bad_request(
                     "Attached file does not match its media type",
                 ));
@@ -467,7 +465,7 @@ pub(crate) async fn hydrate_provider_attachments(
         }
         message.attachments.retain(|attachment| {
             if attachment.mime.starts_with("image/") && attachment.url.is_empty() {
-                message.content.push_str("\n[Earlier image omitted to reduce request size. Ask for it again if needed.]");
+                message.content.push_str("\n[Earlier image omitted. Use attachment list/save for received images.]");
                 return false;
             }
             true

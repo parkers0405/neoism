@@ -960,7 +960,10 @@ impl Check<'_> {
             E::Delete(base, key) => {
                 let receiver = self.expr(base, env, depth + 1)?;
                 self.expr(key, env, depth + 1)?;
-                if !matches!(receiver, Ty::Array | Ty::Object | Ty::Unknown) {
+                // Known array keys must satisfy the same canonical-index rule as delete_member.
+                let invalid_index = receiver == Ty::Array && matches!(&key.kind,
+                    E::Literal(serde_json::Value::String(s)) if members::canonical_index(s).is_none());
+                if invalid_index || !matches!(receiver, Ty::Array | Ty::Object | Ty::Unknown) {
                     return Err(diagnostic(
                         self.code,
                         expr.at,
@@ -977,6 +980,11 @@ impl Check<'_> {
                 }
                 let right = self.expr(right, env, depth + 1)?;
                 match op.as_str() {
+                    "==" | "!=" if !matches!(left, Ty::BigInt | Ty::Unknown)
+                        && !matches!(right, Ty::BigInt | Ty::Unknown) => {
+                        return Err(diagnostic(self.code, expr.at, "unsupported",
+                            "Loose equality requires a BigInt operand; otherwise use === or !=="));
+                    }
                     "+" if left == Ty::String || right == Ty::String => Ty::String,
                     op if op.starts_with("#super-method:") => Ty::Unknown,
                     op if op.starts_with("#lookup:") || op=="#bind-method" => Ty::Unknown,

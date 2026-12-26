@@ -43,6 +43,4 @@ jobs:
       - name: Check runtime library loading
         run: nix flake check --no-write-lock-file --max-jobs 1 --cores 2 --print-build-logs
       - name: Build native package
-        # The published Blaze compiler refuses the unmapped owner of Nix's
-        # sandbox root. This derivation opts out; dependencies remain pinned.
-        run: sudo nix build .#neoism-services --option sandbox relaxed --no-write-lock-file --max-jobs 1 --cores 2 --print-build-logs
+        run: nix build .#neoism-services --no-write-lock-file --max-jobs 1 --cores 2 --print-build-logs

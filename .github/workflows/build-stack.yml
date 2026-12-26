@@ -10,7 +10,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 2
-  NEOISM_GPUIX_RUST_BUILDER: blaze
+  NEOISM_GPUIX_RUST_BUILDER: cargo
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
 jobs:
   linux:
     runs-on: ubuntu-24.04
@@ -25,7 +28,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.92'
-      - uses: ./.github/actions/setup-blaze
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -34,7 +36,7 @@ jobs:
             neoism-frontend/gpuix/package-lock.json
             neoism-agent/sdk/typescript/package-lock.json
       - name: Build the application and services
-        run: make build
+        run: make gpuix-build
       - name: Check frontend dependencies
         run: bash scripts/check-frontend-deps.sh
       - name: Check the frontend
@@ -51,9 +53,11 @@ jobs:
           npm run test:assets
           npm test
       - name: Check service and shared code
-        run: node scripts/test-workspace.mjs --locked
+        run: |
+          cargo build --locked --workspace --examples
+          cargo test --locked --workspace --no-fail-fast
       - name: Check native bridge
-        run: CARGO_TARGET_DIR=target/gpuix-core-blaze bash scripts/blaze.sh test --locked --manifest-path neoism-frontend/gpuix/native/Cargo.toml --lib --release
+        run: CARGO_TARGET_DIR=target/gpuix-core-cargo cargo test --locked --manifest-path neoism-frontend/gpuix/native/Cargo.toml --lib --release
       - name: Check installer transaction
         run: bash scripts/test-gpuix-install.sh
       - name: Package

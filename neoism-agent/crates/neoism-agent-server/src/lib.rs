@@ -17,6 +17,7 @@ mod agent_tool_registry;
 mod app_router;
 pub mod client_projection;
 mod artifact_routes;
+mod attachments;
 mod audit_routes;
 pub mod auth_cli;
 mod background_job;

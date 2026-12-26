@@ -46,8 +46,7 @@ jobs:
         with:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@1.92.0
-      - uses: ./.github/actions/setup-blaze
       - name: Check the built-in runtime
-        run: bash scripts/blaze.sh check --locked -p neoism-agent-composition --all-targets
+        run: cargo check --locked -p neoism-agent-composition --all-targets
       - name: Test confinement, limits, and tool composition
-        run: bash scripts/blaze.sh test --locked -p neoism-agent-composition
+        run: cargo test --locked -p neoism-agent-composition

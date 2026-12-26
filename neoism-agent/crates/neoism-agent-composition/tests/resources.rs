@@ -167,8 +167,10 @@ async fn utf8_and_source_locations() {
     assert_eq!(r.error.unwrap().line, Some(3));
     let r = execute("\nreturn (;", host.clone(), Limits::default(), cancel()).await;
     assert_eq!(r.error.unwrap().line, Some(2));
+    let half = execute("return '🎉'.slice(0,1);", host.clone(), Limits::default(), cancel()).await;
+    assert_eq!(half.error.unwrap().kind, "type");
     let r = execute(
-        "console.log('🎉'.repeat(50));return '🎉'.slice(0,1);",
+        "console.log('🎉'.repeat(50));return '🎉x'.slice(0,2);",
         host,
         Limits {
             max_log_bytes: 7,
@@ -204,6 +206,7 @@ async fn expression_target_and_coercive_equality_rejected_before_effects() {
     for code in [
         "tools.test.wait({}); let a={}; a['x'+'y']=1;return 1;",
         "tools.test.wait({});return 1=='1';",
+        "tools.test.wait({});return 1!='1';",
     ] {
         let host = Arc::new(PendingHost::default());
         let r = execute(code, host.clone(), Limits::default(), cancel()).await;
@@ -211,4 +214,7 @@ async fn expression_target_and_coercive_equality_rejected_before_effects() {
         assert!(r.tool_calls.is_empty());
         assert!(host.cancellation.lock().unwrap().is_none());
     }
+    let result = execute("function eq(x) { return x == 1; } return [eq(1n), 2n != 1, 1 == 1n];",
+        Arc::new(PendingHost::default()), Limits::default(), cancel()).await;
+    assert_eq!(result.value, json!([true, true, true]));
 }

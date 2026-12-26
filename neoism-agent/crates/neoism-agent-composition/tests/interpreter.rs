@@ -226,7 +226,8 @@ async fn optional_chain_preflight_still_enforces_live_receiver_and_syntax_limits
         ("return (null?.x).y;", "unsupported"),
         ("return null?.constructor;", "unsupported"),
         ("return null?.['__proto__'];", "unsupported"),
-        ("return null?.(...[]);", "unsupported"),
+        ("return null?.(...tools.constructor);", "unsupported"),
+        ("return 0?.(...[]);", "unsupported"),
         (wide.as_str(), "limit"),
     ] {
         let source = format!("await tools.test.echo(1); {suffix}");
@@ -259,7 +260,8 @@ async fn untagged_templates_use_cooked_text_and_substitute_left_to_right() {
 async fn template_preflight_rejects_unsupported_syntax_and_walks_substitutions_before_effects() {
     let host = Arc::new(Host::default());
     for suffix in [
-        "return String`tagged`;",
+        "return String`tagged ${''.push(1)}`;",
+        "return (0)`tagged`;",
         r"return `\xZ`;",
         r"return `\uD800`;",
         "return `before ${'s'.push(1)} after`;",
@@ -350,7 +352,8 @@ async fn destructuring_rejects_unsupported_or_unsafe_patterns_before_effects() {
         "const {[''.push(1)]: alias} = {};",
         "[tools.test] = [1];",
         "let x = {}; [x.constructor] = [1];",
-        "let x = {}; for ([x.field] of []) {}",
+        "let x = {}; for ([x.prototype] of []) {}",
+        "let x = {}; for ([x[''.push(1)]] of []) {}",
         "[tools] = [1];",
         "let x; ({['constructor']: x} = {});",
         "const f = ([tools]) => tools;",
@@ -359,9 +362,9 @@ async fn destructuring_rejects_unsupported_or_unsafe_patterns_before_effects() {
         "for (const {...tools} of []) {}",
         "for (let {[''.push(1)]: alias} of []) {}",
         "for (let [x = ''.push(1)] of []) {}",
-        "for (var [x] of []) {}",
+        "for (var [tools] of []) {}",
         "for await (const [x, x] of []) {}",
-        "let x; for ([x] of []) {}",
+        "let x; for ([x = ''.push(1)] of []) {}",
         "const [x] = ''.push(1);",
     ] {
         let source = format!("await tools.test.echo(1); {suffix}");
@@ -687,7 +690,7 @@ async fn async_callback_parameter_defaults_park_and_resume_in_their_own_turns() 
 
 #[tokio::test]
 async fn parameter_pattern_validation_precedes_execution() {
-    for params in ["{x}, [x]", "{x: tools}", "{constructor: x}", "{[\"\".push(1)]: x}", "...[x]", "x = [].sort()"] {
+    for params in ["{x}, [x]", "{x: tools}", "{constructor: x}", "{[\"\".push(1)]: x}", "...[x]", "x = [].sort(''.push(1))", "x = [].toFixed()"] {
         let code = format!("await tools.test.echo(1); const f = ({params}) => 0; return f;");
         let host = Arc::new(Host::default());
         let result = execute(&code, host.clone(), Limits::default(), Arc::new(AtomicBool::new(false))).await;
@@ -758,24 +761,46 @@ async fn computed_object_key_and_partial_literal_survive_value_suspension() {
 }
 
 #[tokio::test]
+async fn supported_patterns_and_spreads_execute_after_preflight() {
+    let result = run(r#"
+        await tools.test.echo(1);
+        class X {}
+        const a = {x: 1}; const {x} = a;
+        const target = {};
+        for ([target.field] of [[2]]) {}
+        for (var [v] of [[3]]) {}
+        let item; for ([item] of [[4]]) {}
+        const [...rest] = [x, target.field, v, item];
+        const f = (...rest) => rest;
+        const defaulted = (x = [].sort()) => x;
+        const obj = {...{}, ['method']() { return 5; }};
+        const sparse = [...[], , 1];
+        function tag(parts) { return parts[0]; }
+        return [new X() instanceof X, f(...rest), defaulted(), obj.method(),
+                sparse.length, 0 in sparse, sparse[1], [...'s'], tag`tagged`];
+    "#).await;
+    assert_eq!(result.tool_calls.len(), 1);
+    assert_eq!(value(result), json!([true, [1, 2, 3, 4], [], 5, 2, false, 1, ["s"], "tagged"]));
+}
+
+#[tokio::test]
 async fn literal_spread_preflight_and_type_errors_precede_later_effects() {
     let host = Arc::new(Host::default());
     for suffix in [
         "return [...''.push(1)];",
         "return {...''.push(1)};",
         "return {...{}, [''.push(1)]: 1};",
-        "return {...{}, ['method']() {}};",
+        "return {...{}, ['method']() { return ''.push(1); }};",
         "return {...{}, '__proto__': 1};",
-        "return [...[], , 1];",
-        "const [...rest] = [];",
-        "const f = (...rest) => rest;",
+        "return [...[], , ''.push(1)];",
+        "const [...tools] = [];",
+        "const f = (...tools) => tools;",
     ] {
         let source = format!("await tools.test.echo(1); {suffix}");
         let result = execute(&source, host.clone(), Limits::default(), Arc::new(AtomicBool::new(false))).await;
         assert_eq!(result.error.unwrap().kind, "unsupported", "{suffix}");
     }
     for source in [
-        "return [...'s', await tools.test.echo(1)];",
         "return {...[], later: await tools.test.echo(1)};",
         "return {...null, later: await tools.test.echo(1)};",
         "return {...tools, later: await tools.test.echo(1)};",
@@ -796,16 +821,21 @@ async fn literal_spread_preflight_and_type_errors_precede_later_effects() {
 }
 
 #[tokio::test]
-async fn call_spread_requires_arrays_and_short_circuits_before_expansion() {
+async fn call_spread_requires_iterables_and_short_circuits_before_expansion() {
     let source = "const fn = null; fn?.(...'not an array', await tools.test.echo(1));
-        return [String(...[]), Math.max(...[1, 4], 3)];";
+        return [String(...[]), Math.max(...[1, 4], 3), String(...'not an array'), null?.(...[]) === undefined];";
     let result = run(source).await;
     assert!(result.tool_calls.is_empty());
-    assert_eq!(value(result), json!(["", 4]));
+    assert_eq!(value(result), json!(["", 4, "n", true]));
 
-    let result = run("return String(...'not an array', await tools.test.echo(1));").await;
-    assert!(result.tool_calls.is_empty());
-    assert_eq!(result.error.unwrap().kind, "type");
+    for expression in ["String(...42, await tools.test.echo(1))", "[...42, await tools.test.echo(1)]"] {
+        let result = run(&format!("return {expression};")).await;
+        assert!(result.tool_calls.is_empty());
+        assert_eq!(result.error.unwrap().kind, "throw");
+        let caught = run(&format!("try {{ return {expression}; }} catch (e) {{ return e.name; }}")).await;
+        assert!(caught.tool_calls.is_empty());
+        assert_eq!(value(caught), json!("TypeError"));
+    }
 }
 
 #[tokio::test]
@@ -1485,9 +1515,13 @@ async fn sillyscript_resumes_computed_assignment_target_without_replaying_the_ba
     let limits = Limits::default();
     let cancel = Arc::new(AtomicBool::new(false));
     let source = "const row = {n: 3};
-        function base() { console.log('base'); return row; }
-        base()[suspend()] += suspend();
-        return [row[suspend()]++, row.n];";
+        const rows = [row];
+        function base() { console.log('base'); return 0; }
+        const old = rows[base()][suspend()]++;
+        function rhs() { rows[0] = {n: 100}; row.n = 50; return suspend(); }
+        const key = 'n';
+        rows[0][key] += rhs();
+        return [old, row[suspend()]++, row.n, rows[0].n];";
     let mut outcome = start_durable(source, host.clone(), limits.clone(), cancel.clone()).await;
     for input in [json!("n"), json!(4), json!("n")] {
         let DurableOutcome::Suspended(bytes) = outcome else { panic!("expected an expression checkpoint") };
@@ -1495,7 +1529,7 @@ async fn sillyscript_resumes_computed_assignment_target_without_replaying_the_ba
     }
     let DurableOutcome::Finished(result) = outcome else { panic!("expected completion") };
     assert_eq!(result.logs, ["base"]);
-    assert_eq!(value(result), json!([7, 8]));
+    assert_eq!(value(result), json!([3, 8, 9, 100]));
 }
 
 #[tokio::test]
@@ -1516,12 +1550,13 @@ async fn delete_removes_only_own_properties_and_preserves_guards() {
         const capability = remove(Math, 'abs');
         try { throw {message:'original'}; } catch (err) {
             return [present, removed, absent, 'drop' in alias, alias, trace,
-                    blocked, array, root.items, capability, remove(err, 'message'), String(err)];
+                    blocked, array, root.items.length, 0 in root.items, Object.hasOwn(root.items, '0'),
+                    remove(root.items, 'length'), capability, remove(err, 'message'), String(err)];
         }
     "#;
     assert_eq!(value(run(code).await), json!([
         true, true, true, false, {"keep": 3}, ["base", "key"],
-        "security", "unsupported", [4], "security", true, "[object Object]"
+        "security", true, 1, false, false, "unsupported", "security", true, "[object Object]"
     ]));
 }
 
@@ -1534,7 +1569,8 @@ async fn delete_rejects_invalid_targets_before_effects() {
         "function get() { return {}; } delete get().x;",
         "const obj = {}; delete obj['__proto__'];",
         "delete tools.test.echo;",
-        "const items = [4]; delete items[0];",
+        "const items = [4]; delete items.length;",
+        "const items = [4]; delete items['00'];",
     ] {
         let result = run(&format!("await tools.test.echo({{}}); {code}")).await;
         assert!(!result.ok, "accepted {code}");
@@ -1594,8 +1630,9 @@ async fn sillyscript_resumes_array_iterations_without_replaying_callbacks() {
     }
     let DurableOutcome::Finished(result) = outcome else { panic!("expected completion") };
     assert_eq!(value(result), json!([
-        [1, 12, 3], [2], 2, 1, true, false, [1, 20, 21, 30], 40,
-        ["receiver", 1, 2, 3, 1, 2, 30, 1, 2, 1, 2, 1, 2, 1, 2]
+        // map captures length, not values: the next read sees original[2] = 30.
+        [1, 12, 30], [2], 2, 1, true, false, [1, 20, 21, 30], 40,
+        ["receiver", 1, 2, 30, 1, 2, 30, 1, 2, 1, 2, 1, 2, 1, 2]
     ]));
 }
 
@@ -1621,8 +1658,10 @@ async fn sillyscript_to_sorted_resumes_comparisons_without_replay() {
             if (pair === 'bd') return suspend();
             return left.rank - right.rank;
         });
-        return [sorted !== source, sorted.map(x => x?.id), sorted[2].changed,
-                source.map(x => x?.id), trace];
+        return [sorted !== source, sorted.map(x => x?.id ?? null), sorted[2].changed,
+                source.map(x => x?.id ?? null), trace,
+                Object.hasOwn(sorted, 4) && sorted[4] === undefined,
+                Object.hasOwn(source, 4) && source[4] === undefined];
     "#;
     let mut outcome = start_durable(source, host.clone(), limits.clone(), cancel.clone()).await;
     for comparison in [json!(1), json!(0)] {
@@ -1632,7 +1671,7 @@ async fn sillyscript_to_sorted_resumes_comparisons_without_replay() {
     let DurableOutcome::Finished(result) = outcome else { panic!("expected sorted result") };
     assert_eq!(value(result), json!([
         true, ["a", "c", "b", "d", null], true,
-        ["replacement", "a", "d", "c", null, "extra"], ["ba", "dc", "ac", "bc", "bd"]
+        ["replacement", "a", "d", "c", null, "extra"], ["ba", "dc", "ac", "bc", "bd"], true, true
     ]));
 }
 
@@ -1713,10 +1752,11 @@ async fn discovery_and_errors() {
 #[tokio::test]
 async fn unsupported_program_has_no_effects() {
     for suffix in [
-        "class X {}",
+        "class X { method() { return tools.constructor; } }",
         "import x from 'x';",
         "return /abc/z;",
-        "const {x}=a;",
+        "const {x}=''.push(1);",
+        "function base() { return {}; } base()[suspend()] += suspend();",
         "return new Date();",
         "return tools.constructor;",
     ] {

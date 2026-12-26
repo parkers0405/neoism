@@ -5740,6 +5740,23 @@ impl SessionStore {
         row.map(|row| decode_json(row.get_str("message_json")?)).transpose()
     }
 
+    // Project metadata only, including messages before the current compaction boundary.
+    pub(crate) async fn image_references(&self, session_id: &str, offset: usize) -> anyhow::Result<Vec<serde_json::Value>> {
+        let rows = self.db.fetch_all(
+            "SELECT json_object('reference', m.id || ':' || json_extract(p.value, '$.id'),
+                     'mime', substr(json_extract(p.value, '$.mime'),1,64),
+                     'filename', substr(json_extract(p.value, '$.filename'),1,160),
+                     'source', CASE WHEN m.id GLOB 'msg_peer_*' THEN 'peer' ELSE 'prompt' END) AS item
+             FROM messages m, json_each(m.message_json, '$.parts') p
+             WHERE m.session_id = ? AND json_extract(m.message_json, '$.info.role') = 'user'
+               AND json_extract(p.value, '$.type') = 'file'
+               AND json_extract(p.value, '$.mime') GLOB 'image/*'
+             ORDER BY m.position DESC, p.key ASC LIMIT 21 OFFSET CAST(? AS INTEGER)",
+            vec![text(session_id), text(&offset.to_string())],
+        ).await?;
+        rows.into_iter().map(|row| decode_json(row.get_str("item")?)).collect()
+    }
+
     pub(crate) async fn latest_image_message(&self, session_id: &str) -> anyhow::Result<Option<MessageWithParts>> {
         let row = self.db.fetch_optional(
             "SELECT message_json FROM messages WHERE session_id = ?

@@ -50,9 +50,9 @@ fn value(result: ExecutionResult) -> Value {
 }
 
 #[tokio::test]
-async fn scalar_index_of_unicode_offsets_empty_and_absent() {
-    assert_eq!(value(run("const s='a🎉bé🎉';return [s.length,s.indexOf('🎉'),s.indexOf('🎉',2),s.indexOf('é🎉'),s.indexOf('missing'),s.indexOf('🎉',99),s.indexOf('a',-3),s.indexOf('🎉',1.9)];").await),json!([5,1,4,3,-1,-1,0,1]));
-    assert_eq!(value(run("return ['a🎉b'.indexOf(''), 'a🎉b'.indexOf('',1), 'a🎉b'.indexOf('',100), ''.indexOf(''), ''.indexOf('x'), 'abc'.indexOf('a',1/0), 'abc'.indexOf('',1/0), 'abc'.indexOf('a',-1/0), 'abc'.indexOf('a',0/0)];").await),json!([0,1,3,0,-1,-1,3,0,0]));
+async fn utf16_index_of_unicode_offsets_empty_and_absent() {
+    assert_eq!(value(run("const s='a🎉bé🎉';return [s.length,s.indexOf('🎉'),s.indexOf('🎉',2),s.indexOf('é🎉'),s.indexOf('missing'),s.indexOf('🎉',99),s.indexOf('a',-3),s.indexOf('🎉',1.9),[...s].length];").await),json!([7,1,5,4,-1,-1,0,1,5]));
+    assert_eq!(value(run("return ['a🎉b'.indexOf(''), 'a🎉b'.indexOf('',1), 'a🎉b'.indexOf('',100), ''.indexOf(''), ''.indexOf('x'), 'abc'.indexOf('a',1/0), 'abc'.indexOf('',1/0), 'abc'.indexOf('a',-1/0), 'abc'.indexOf('a',0/0)];").await),json!([0,1,4,0,-1,-1,3,0,0]));
     assert_eq!(value(run("return ['x123x'.indexOf(123),'undefined'.indexOf(),'null'.indexOf(null),'false'.indexOf(false),'xxaxx'.indexOf('a','2.9'),'xxaxx'.indexOf('a','no-number'),'xxaxx'.indexOf('a','')];").await),json!([1,0,0,0,2,2,2]));
     assert_eq!(
         value(run("return 'ababababac'.indexOf('ababac');").await),
@@ -145,12 +145,13 @@ async fn caught_error_text_keeps_json_origin_and_primitive_coercion() {
 }
 #[tokio::test]
 async fn static_unsupported_members_fail_before_any_tools() {
+    assert_eq!(value(run("const p={}; return Object.getPrototypeOf(Object.create(p)) === p;").await), json!(true));
     for suffix in [
         "'x'.noSuchMethod();",
         "[].noSuchMethod();",
         "JSON.noSuchMethod();",
         "Math.noSuchMethod();",
-        "Object.create({});",
+        "Object.noSuchMethod({});",
         "String.noSuchMethod('x');",
         "Number.noSuchMethod(0);",
         "const s='x';s.noSuchMethod();",

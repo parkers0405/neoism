@@ -21,6 +21,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
     steps:
+      - name: Preserve the pinned documentation's line endings
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
           submodules: recursive
@@ -28,7 +31,7 @@ jobs:
         with:
           toolchain: '1.92'
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang cmake pkg-config libfontconfig1-dev libgbm-dev libxkbcommon-dev libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y clang cmake pkg-config libfontconfig1-dev libgbm-dev libxkbcommon-dev libssl-dev libwayland-dev
       - if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
       - run: cargo test --locked -p neoism-workspace-daemon --lib server::mobile_device

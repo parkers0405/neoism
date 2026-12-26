@@ -28,6 +28,10 @@ async fn idle_build_receipt() {
     }).await;
     let token = issue(&DaemonCredentialClaims::system_workflow((now_millis()/1000) as i64, 60).unwrap(), key.as_bytes()).unwrap();
     let text = "Ask Build to update examples.\nOnly after the patch lands.";
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let mut png = std::io::Cursor::new(Vec::new());
+    image_rs::RgbImage::new(3, 4).write_to(&mut png, image_rs::ImageFormat::Png).unwrap();
+    let url = format!("data:image/png;base64,{}", STANDARD.encode(png.get_ref()));
     for (route, signed) in [("mobile-prompt", true), ("prompt", true), ("mobile-prompt", false), ("prompt", false)] {
         let mut build = store_test_session(&neoism_agent_core::new_session_id(), now_millis());
         build.directory = dir.path().to_string_lossy().into_owned();
@@ -39,7 +43,10 @@ async fn idle_build_receipt() {
             permission: permission.into(), pattern: tid.into(), action: PermissionAction::Allow,
         });
         let id = Id::ascending(IdKind::Message);
-        let body = json!({"messageId":id,"author":"Phone","parts":[{"type":"text","text":text}],"delivery":"steer"});
+        let mut body = json!({"messageId":id,"author":"Phone","parts":[{"type":"text","text":text}],"delivery":"steer"});
+        if route == "mobile-prompt" {
+            body["parts"].as_array_mut().unwrap().push(json!({"type":"file","filename":"shot.png","mime":"image/png","url":url}));
+        }
         if signed {
             let mut req = request(Method::POST, &format!("/v2/sessions/{sid}/{route}"), Some(body));
             req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
@@ -57,7 +64,16 @@ async fn idle_build_receipt() {
         assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(&state, sid).await, 1);
         let aid = crate::provider_stream_message::start_assistant_step(&state, &neo.id, sid, &id,
             &neo.directory, now_millis(), "primary".into(), "neo".into(), "model".into(), "provider".into(), true).await.unwrap().assistant_id;
-        let input = json!({"action":"send","target":tid,"message":"Update examples only after the patch lands","delegate":true,"wake":true});
+        let mut input = json!({"action":"send","target":tid,"message":"Update examples only after the patch lands","delegate":true,"wake":true});
+        let source = crate::attachments::list(&state, sid, 0).await.unwrap()["images"][0]["reference"].clone();
+        if route == "mobile-prompt" {
+            input["image_indices"] = json!([1]);
+            let mut denied = input.clone();
+            denied["delegate"] = json!(false);
+            assert!(execute_native(&state, sid, &aid, &denied, &rules).await.is_err());
+        } else if signed {
+            input["image_references"] = json!([source]);
+        }
         let send = || execute_native(&state, sid, &aid, &input, &rules);
         let result = send().await;
         eprintln!("{route} signed={signed}: {:?}", result.as_ref().err());
@@ -77,6 +93,14 @@ async fn idle_build_receipt() {
         assert_eq!(send().await.unwrap().metadata.unwrap()["status"], "delivered");
         let messages = state.inner.store.list_messages(tid).await.unwrap();
         let rendered = crate::message_model::provider_messages(&messages);
+        if signed {
+            let images = crate::attachments::list(&state, tid, 0).await.unwrap();
+            let key = images["images"][0]["reference"].as_str().unwrap();
+            assert_eq!(images["images"][0]["source"], "peer");
+            assert_eq!(&crate::attachments::resolve(&state, tid, key).await.unwrap().1, png.get_ref());
+            assert!(crate::attachments::resolve(&state, tid, source.as_str().unwrap()).await.is_err());
+            assert!(rendered.iter().any(|m| m.attachments.iter().any(|a| a.url == url)));
+        }
         let receipts: Vec<_> = rendered.iter().filter_map(|m| m.content.strip_prefix(DELEGATED)).collect();
         assert_eq!(receipts.len(), 1);
         let envelope: Value = serde_json::from_str(receipts[0]).unwrap();

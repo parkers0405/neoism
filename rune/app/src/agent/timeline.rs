@@ -84,7 +84,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     // Reserve the status band with the optimistic bubble, not in a second layout after
     // the server acknowledges the send.
     let activity = (app.activity.is_some() && app.activity_state(session_id).is_some())
-        || session.is_some_and(|s| s.activity_reveal.is_some());
+        || session.is_some_and(|s| s.activity_reveal.is_some() || s.crafting_wait.is_some());
     // Only replace the inline row once we have enough layout information to draw the overlay.
     // The skeleton isn't a scroll row, so an existing chat can have no scroll range yet.
     let loading_crafting = activity && cfg!(any(target_os = "ios", test))

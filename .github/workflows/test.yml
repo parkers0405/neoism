@@ -61,6 +61,8 @@ jobs:
         with:
           prefix-key: pr-workspace-test-v1
           cache-bin: false
+          # A failing test should not force another cold dependency build.
+          cache-on-failure: ${{ github.event_name == 'pull_request' && 'true' || 'false' }}
       - name: Guard the frontend boundary
         run: bash scripts/check-frontend-deps.sh
       - name: Workspace tests (including Linux phone pairing)

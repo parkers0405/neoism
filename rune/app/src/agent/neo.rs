@@ -526,6 +526,7 @@ fn personal_event(message: &Reply) -> Option<&str> {
         | UsageUpdate { session_id, .. } | TodoUpdate { session_id, .. } | Compaction { session_id, .. }
         | SubagentUpdate { session_id, .. } | SubagentMetadata { session_id, .. }
         | ToolUseRequest { session_id, .. } | ToolUseResult { session_id, .. }
+        | PermissionRemoved { session_id, .. } | QuestionRemoved { session_id, .. } | QuestionAsked { session_id, .. }
         | PermissionsUpdated { session_id, .. } | QuestionsUpdated { session_id, .. } => Some(session_id),
         _ => None,
     }
@@ -780,6 +781,21 @@ mod tests {
         })));
         app.poll_personal_chat();
         assert_eq!(app.sessions["personal"].messages[0].author.as_deref(), Some("Mac sender"));
+        let inbox = app.neo.chat.as_ref().unwrap().inbox.clone();
+        let receive = |msg| inbox.lock().unwrap().push_back(Inbound::Agent(Box::new(msg)));
+        receive(Reply::PermissionsUpdated { session_id: "personal".into(), requests: vec![serde_json::json!({"id":"perm"})] });
+        assert!(app.poll_personal_chat() && app.submit_pending_prompt());
+        assert!(requests().is_empty() && personal().is_empty(), "chat pairing cannot approve tools");
+        receive(Reply::PermissionRemoved { session_id: "personal".into(), request_id: "perm".into() });
+        assert!(app.poll_personal_chat() && !app.has_prompt());
+        app.submit_prompt("personal", "Unavailable model".into());
+        let rejected = personal().into_iter().find_map(|(_, m)| m["SubmitPrompt"]["message_id"].as_str().map(str::to_owned)).unwrap();
+        receive(Reply::SessionEvent { session_id: "personal".into(), kind: "prompt.rejected".into(),
+            properties: serde_json::json!({"messageId": rejected, "message":"Model unavailable"}) });
+        assert!(app.poll_personal_chat());
+        assert!(app.sessions["personal"].neo_waiting.is_none() && app.modal.is_some());
+        assert!(!app.sessions["personal"].messages.iter().any(|m| m.id == rejected));
+        app.modal = None;
         daemon.retarget(Target { url: "wss://other.test/mobile-device/workspace".into(), ..Default::default() });
         app.submit_prompt("personal", "private".into());
         assert!(requests().is_empty() && personal().is_empty());

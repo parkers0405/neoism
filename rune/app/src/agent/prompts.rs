@@ -143,8 +143,14 @@ impl App {
     /// A click carries its request identity: a delayed click must never approve the next card.
     fn reply_prompt(&mut self, identity: (String, String), choice: Option<usize>, reject: bool) {
         let Some(i) = self.prompt_index() else { return };
+        let paired_neo = self.paired_neo_stream(self.families.root_of(&identity.0));
         let p = &mut self.composer.prompts.pending[i];
         if (p.session.clone(), p.id.clone()) != identity || p.responding { return; }
+        // The personal chat grant cannot answer prompts, even alongside a full workspace socket.
+        if paired_neo {
+            p.error = Some("Respond to this request on the paired desktop.".into());
+            return;
+        }
         let message = if p.permission.is_some() {
             let selected = if reject { 2 } else { choice.unwrap_or(p.selected) };
             C::ApproveTool { session_id: p.session.clone(), request_id: p.id.clone(), decision: match selected { 0 => D::Always, 1 => D::Yes, _ => D::No } }

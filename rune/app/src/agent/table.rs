@@ -148,13 +148,12 @@ pub fn view(app: &App, table: &Table, width: f32, style: &MarkdownStyle, scroll_
     let rows = &table.rows;
     let font = |r: usize| app.ty.sans(13.0, if r == 0 { 600.0 } else { 400.0 }).lh(18.0 * s);
     let mut widths = vec![48.0 * s; rows.iter().map(Vec::len).max().unwrap_or(1)];
-    let measured: Vec<Vec<f32>> = rows.iter().enumerate().map(|(r, cells)| {
-        cells.iter().enumerate().map(|(c, text)| {
+    for (r, cells) in rows.iter().enumerate() {
+        for (c, text) in cells.iter().enumerate() {
             let w = rune::text::measure(text, &[], font(r), None).0.ceil() + 1.0;
             widths[c] = widths[c].max(w + 2.0 * CELL_PAD_X * s);
-            w
-        }).collect()
-    }).collect();
+        }
+    }
     let natural: f32 = widths.iter().sum();
     let extra = (width - natural).max(0.0) / widths.len() as f32;
     let content = natural.max(width);
@@ -181,7 +180,9 @@ pub fn view(app: &App, table: &Table, width: f32, style: &MarkdownStyle, scroll_
                     // A link in a cell opens like one in prose: the browser, or the file.
                     .on_link_tx(|a: &mut App, url: &str, _: &mut Tx| a.open_link(url))
                     .render(&cell_style).selection_group(false);
-            line = line.child(cell.child(body.w(measured[r].get(c).copied().unwrap_or(1.0))));
+            // Markdown fills its parent. Align an intrinsic-width wrapper so invisible
+            // markup never offsets the shaped text within the shared column.
+            line = line.child(cell.child(col().child(body)));
         }
         grid = grid.child(line);
     }

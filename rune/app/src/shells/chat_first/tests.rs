@@ -1321,6 +1321,84 @@ fn bind_phone_outbox(app: &mut App, url: &str, dir: &std::path::Path) {
 }
 
 #[test]
+fn desktop_regular_first_frame_crafting() {
+    use neoism_protocol::agent::AgentServerMessage as M;
+    use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
+    let mut app = App::new_surface(String::new());
+    app.daemon = Some(crate::daemon::Daemon::capture_requests().0);
+    app.connection = crate::app::Connection::Connected;
+    app.workspace_ready = true;
+    app.window = [1252., 800.];
+    app.pal = crate::ui::theme::palette("neoism_dark");
+    new_chat_tab(&mut app);
+    let mut rt = chat_runtime(app, (1252., 800.));
+    for _ in 0..40 { rt.frame(1./60.); }
+    let mut capture = std::env::var("NEOISM_CRAFT_CAPTURE").ok().map(|prefix| {
+        let gpu = Gpu::headless();
+        let target = Offscreen::with_format(&gpu.device,1252,800,OFFSCREEN_FORMAT);
+        let renderer = Renderer::new(&gpu.device,OFFSCREEN_FORMAT);
+        (prefix,gpu,target,renderer)
+    });
+    let mut frame = |rt: &mut rune::Runtime<App>, name: &str, visible: bool| {
+        rt.update(|a,tx| { a.conversations_keep_scroll(tx); a.tick_activity(); });
+        rt.frame(1./60.);
+        if let Some((prefix,gpu,target,renderer)) = &mut capture {
+            renderer.prepare(&gpu.device,&gpu.queue,&mut rt.text.atlas,&rt.instances,(1252,800));
+            renderer.upload_images(&gpu.device,&gpu.queue,&mut rt.images);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc,&target.view,[0.,0.,0.,1.]);
+            target.copy(&mut enc); renderer.submit(&gpu.queue,enc);
+            let pixels = target.read(&gpu.device);
+            write_png(std::path::Path::new(&format!("{prefix}-{name}.png")),1252,800,&pixels).unwrap();
+            // Scan the label column, including the pinned slot. A clipped word or
+            // second copy must fail even when the layout reports full opacity.
+            let mut ink = 0;
+            let mut first = 800;
+            let mut last = 0;
+            let bottom = if name == "creating" { 628 } else { 730 };
+            for (y, line) in pixels.chunks_exact(1252*4).enumerate().take(bottom).skip(86) {
+                let bright = line[250*4..360*4].chunks_exact(4).filter(|p| p[..3].iter().all(|v| *v > 150)).count();
+                if bright > 0 { ink += bright; first = first.min(y); last = y; }
+            }
+            eprintln!("{name}: {ink} bright label pixels, rows {first}..{last}");
+            assert!(if visible { ink > 100 && last - first < 32 } else { ink == 0 }, "{name}");
+        }
+        assert_eq!(rt.state.activity.is_some(), visible, "{name}");
+        if visible {
+            let (rect, alpha) = rt.presented("activity").unwrap_or_else(|| panic!("missing {name}"));
+            assert!(alpha > 0.95 && rect[3] > 20. && rect[1] < 600., "{name}: {rect:?} {alpha}");
+            assert!(rt.find("activity-pinned").is_none(), "{name}");
+        }
+    };
+    rt.update(|a,_| a.create_thread(a.active,"Check the guide".into()));
+    frame(&mut rt,"creating",true);
+    rt.update(|a,_| { a.apply_agent(M::ThreadCreated {session_id:"s".into(), title:None,directory:None,agent:None,model:None}); });
+    frame(&mut rt,"sent",true);
+    let id = rt.state.sessions["s"].messages[0].id.clone();
+    let queue = |action,count| M::SessionEvent {session_id:"s".into(),kind:"session.queue.updated".into(),
+        properties:serde_json::json!({"action":action,"messageID":id,"queue":{"count":count}})};
+    rt.update(|a,_| { a.apply_agent(queue("enqueue",1)); });
+    frame(&mut rt,"waiting",false);
+    rt.update(|a,_| { a.apply_agent(queue("dequeue",0)); });
+    frame(&mut rt,"promoted",true);
+    rt.update(|a,_| { a.apply_agent(M::SessionIdle {session_id:"s".into()}); });
+    frame(&mut rt,"idle",false);
+    for _ in 0..40 { rt.frame(1./60.); }
+    rt.update(|a,_| a.submit_prompt("s","Next question".into()));
+    frame(&mut rt,"direct",true);
+    rt.update(|a,_| { a.apply_agent(M::CatalogActivity {session_id:"s".into(),activity:"running".into(),neo_completed:false}); });
+    frame(&mut rt,"ack",true);
+    rt.update(|a,_| { a.apply_agent(M::SessionIdle {session_id:"s".into()}); });
+    frame(&mut rt,"finished",false);
+    for _ in 0..40 { rt.frame(1./60.); }
+    rt.update(|a,_| {
+        a.submit_prompt("s","One more".into());
+        a.apply_agent(M::CatalogActivity {session_id:"s".into(),activity:"running".into(),neo_completed:false});
+    });
+    frame(&mut rt,"fast-ack",true);
+}
+
+#[test]
 fn paired_regular_first_frame_crafting() {
     use neoism_protocol::agent::AgentServerMessage as M;
     use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
@@ -2116,6 +2194,26 @@ fn desktop_neo_sidebar_uses_only_root_activity_and_waits_for_visible_reply() {
     rt.update(|a,_| { super::close_history(a); a.apply_agent(activity("personal", "running", false)); });
     for _ in 0..30 { rt.frame(1.0/60.0); }
     assert!(!rt.state.sidebar_working() && rt.find("neo-status").is_none());
+}
+
+#[test]
+fn markdown_table_inline_alignment() {
+    let mut app = App::new_surface(String::new());
+    app.ty.size = 16.0;
+    app.load_fixture("alignment", "Tables", r#"[{"id":"reply","kind":"Assistant","role":"Assistant","text":"| Episodes | Existing files | Transfers started | Pending |\n|---|---:|---:|:---:|\n| S01E08–09 | 0 | 0/12 | 12 |\n| **Total** | **0** | **0**/12 | *12* |"}]"#);
+    let mut rt = rune::Runtime::new(app, root, (1180.0, 780.0), rune::Env::default());
+    for _ in 0..16 { rt.frame(1.0 / 60.0); }
+    let elements = rt.elements();
+    for (header, value, anchor) in [("Existing files", "0", 1.0), ("Transfers started", "0/12", 1.0), ("Pending", "12", 0.5)] {
+        let [x, _, w, _] = elements.iter().find(|e| e.text.as_deref() == Some(header)).unwrap().rect;
+        let cells: Vec<_> = elements.iter().filter(|e| e.text.as_deref() == Some(value)).map(|e| e.rect).collect();
+        assert_eq!(cells.len(), 2, "{value}: {cells:?}");
+        for [left, _, width, _] in &cells {
+            assert!((left + anchor * width - (x + anchor * w)).abs() < 1.0, "{header}: {cells:?}");
+        }
+        // Even a box inflated by hidden markup can have the correct right edge.
+        assert!((cells[0][0] - cells[1][0]).abs() < 3.0, "{value}: {cells:?}");
+    }
 }
 
 #[test]

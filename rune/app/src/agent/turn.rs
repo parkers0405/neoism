@@ -97,12 +97,13 @@ impl App {
         let mut busy = false;
         let open = |s: &super::Session| s.shown && s.turn.as_ref().is_some_and(|t| !t.settled);
         let ids: Vec<String> = self.sessions.iter().filter(|(_, s)| open(s)).map(|(id, _)| id.clone()).collect();
+        let desktop = self.desktop_crafting();
         for id in ids {
             let key = format!("conversation:{id}");
             let Some(session) = self.sessions.get_mut(&id) else { continue };
             let (offset, max) = session.scroll.get();
             let works = session.turn_works();
-            let live = session.streaming || session.activity_reveal.is_some();
+            let live = session.streaming || session.activity_reveal.is_some() || (desktop && session.crafting_wait.is_some());
             let Some(turn) = session.turn.as_mut() else { continue };
             let rested = (offset - turn.last).abs() < 0.01;
             turn.last = offset;

@@ -56,7 +56,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     let Some(session_id) = session else {
         let tight = available < 640.0 && app.window[1] < 450.0;
         if let Some(activity) = app.activity.as_ref().filter(|a| a.session.is_empty())
-            && app.phone_crafting() && app.active_tab().pending_prompt.is_some() {
+            && app.instant_crafting() && app.active_tab().pending_prompt.is_some() {
             return col().key("agent-pane").w_full().h_full().px(composer_pad).pb(10.0).instant_changes()
                 .child(activity.view(app).instant_changes())
                 .child(el().grow(1.0))
@@ -189,8 +189,12 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     let appending = app.stream_pace.live_append.as_ref().is_some_and(|(id,part,_)|
         id == session_id && messages.last().is_some_and(|m| &m.id == part));
     // The growing stack clips even fully opaque status glyphs until the
-    // preceding prompt has opened. Place the pending phone turn immediately.
-    let rows = if (activity && session.is_some_and(|s| s.crafting_wait.is_some()))
+    // preceding prompt has opened. An ack can clear crafting_wait before first paint.
+    let opening = activity && (session.is_some_and(|s| s.crafting_wait.is_some())
+        || (messages.last().is_some_and(|m| m.kind == HistoryMessageKind::User)
+            && app.desktop_crafting() && !app.is_neo_session(session_id)
+            && app.activity.as_ref().is_some_and(|a| a.state == super::activity::State::Generating)));
+    let rows = if opening
         || (compact && (app.neo_lights.reduced || crate::glass_cursor::reduce_motion()))
         || session.is_none_or(|s| s.arriving() || ((appending || final_layout) && app.is_neo())) {
         rows.instant_changes()
@@ -227,7 +231,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         .child(rows);
     let mut pane = col().key("agent-pane").w_full().min_w(0.0).h_full().fill(app.surface(p.bg)).items_center()
         .on_layout(move |a: &mut App, r: [f32; 4]| { a.rects.insert(format!("agent-area:{tab_id}"), r); });
-    if activity && app.phone_crafting() && app.activity.as_ref().is_some_and(|a| a.state == super::activity::State::Generating)
+    if activity && app.instant_crafting() && app.activity.as_ref().is_some_and(|a| a.state == super::activity::State::Generating)
         && !app.is_neo() && session.is_some_and(|s| s.arriving()) {
         pane = pane.instant_changes();
     }

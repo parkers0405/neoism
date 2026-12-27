@@ -295,8 +295,15 @@ impl MobileAgent {
                         }
                     }
                     Request::SubmitPrompt { session_id, message_id, text, sender, attachments, delivery, model, connection_id, thinking, .. } => {
-                        if let Some(choice) = validated_selection(&inner, model, connection_id, thinking, Some(&session_id)).await {
+                        if let Ok(choice) = validate_selection(&inner, model, connection_id, thinking, Some(&session_id)).await {
                             handle_submit_prompt(inner, session_id, message_id, text, Some(author), sender, attachments, None, choice.model, choice.connection_id, choice.thinking, delivery).await;
+                        } else {
+                            // Personal chat over a workspace uses Agent, not MobilePrompt receipts.
+                            let _ = inner.tx.send(Reply::SessionEvent {
+                                session_id, kind: "prompt.rejected".into(),
+                                properties: json!({"messageId": message_id, "message": MODEL_ERROR}),
+                            });
+                            let _ = inner.tx.send(Reply::Error { message: MODEL_ERROR.into() });
                         }
                     }
                     Request::CreateThread { title, directory, model, connection_id, thinking, .. } => {
@@ -587,6 +594,9 @@ mod tests {
         }});
         for invalid in [prompt("missing", "high"), prompt("acct-1", "unsupported")] {
             admit(&mut agent, invalid).unwrap();
+            assert!(matches!(timeout(Duration::from_secs(5), rx.recv()).await.unwrap(),
+                Some(Reply::SessionEvent { session_id, kind, properties }) if session_id == "test-session"
+                    && kind == "prompt.rejected" && properties["messageId"] == "msg-1" && properties["message"] == MODEL_ERROR));
             assert!(matches!(timeout(Duration::from_secs(5), rx.recv()).await.unwrap(), Some(Reply::Error { .. })));
             assert!(recorded.try_recv().is_err());
         }

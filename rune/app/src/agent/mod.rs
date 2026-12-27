@@ -191,7 +191,7 @@ pub struct Session {
     pub pending_prompts: std::collections::HashMap<String, HistoryMessage>,
     /// An idle send's bubble must reach the viewport before its activity line is revealed.
     pub activity_reveal: Option<(String, Option<std::time::Instant>)>,
-    // Phone-only visual bridge; never mark the agent busy from an optimistic send.
+    // Visual bridge only; never mark the agent busy from an optimistic send.
     crafting_wait: Option<(String, std::time::Instant)>,
     // A dispatched Neo prompt can precede the host's running event. Never set
     // streaming from a local echo: that would change queue and cancel semantics.
@@ -320,10 +320,10 @@ impl Session {
 
     // The user echo (including a refreshed head) can beat dequeue. Retire its
     // connector in the insertion layout, not a second layout one line later.
-    fn consume_echo(&mut self, message: &HistoryMessage, phone: bool) -> bool {
+    fn consume_echo(&mut self, message: &HistoryMessage, immediate: bool) -> bool {
         if message.kind != HistoryMessageKind::User || self.pending_prompts.remove(&message.id).is_none()
             || self.message_position(&message.id).is_some() { return false; }
-        if phone && !self.streaming { self.crafting_wait = Some((message.id.clone(), std::time::Instant::now())); }
+        if immediate && !self.streaming { self.crafting_wait = Some((message.id.clone(), std::time::Instant::now())); }
         if self.queued_prompts > 0 {
             self.queued_prompts -= 1;
             self.structure += 1;
@@ -1035,7 +1035,8 @@ impl App {
             self.modal = Some(crate::ui::modal::Modal::notice("Remote folder not confirmed", "Select a folder before starting a new chat."));
             return;
         }
-        self.tabs[index].creating_since = (self.phone_crafting() && !text.starts_with('/')).then(std::time::Instant::now);
+        self.tabs[index].creating_since = (self.instant_crafting() && !text.starts_with('/')
+            && (self.phone_crafting() || self.composer.selection.agent != "neo")).then(std::time::Instant::now);
         self.tabs[index].pending_prompt = Some(text);
         self.send_or_queue_prompt(AgentClientMessage::CreateThread {
             title: None,
@@ -1059,7 +1060,7 @@ impl App {
         }).filter(|p| p.valid());
         let turn_at_top = self.turn_at_top;
         let paired = self.paired_chat_device() && self.server.link.current.as_ref().is_some_and(|s| s.auth_token.is_some());
-        let phone = self.phone_crafting() && !self.is_neo_session(session_id);
+        let immediate = self.instant_crafting() && !self.is_neo_session(session_id);
         let message_id = format!("msg_rune_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
         let message_id = if paired || self.workspace_profile_device() { format!("{message_id}_{}", uuid::Uuid::new_v4().simple()) } else { message_id };
         self.record_sender(session_id, &message_id);
@@ -1101,7 +1102,7 @@ impl App {
                 // A paired echo can wait behind another request. Only dispatch
                 // transfers the waiting indicator to the new prompt.
                 if !paired { session.neo_waiting = None; }
-            } else if phone {
+            } else if immediate {
                 session.crafting_wait = Some((message_id.clone(), std::time::Instant::now()));
             } else { session.activity_reveal = Some((message_id.clone(), None)); }
             if turn_at_top { session.open_turn(&message_id); }
@@ -1262,7 +1263,7 @@ impl App {
             if kind == "session.queue.updated" {
                 let neo = self.is_neo_session(session_id);
                 let animate = self.active_session().as_deref() == Some(session_id.as_str()) && neo;
-                let phone = self.phone_crafting() && !neo;
+                let immediate = self.instant_crafting() && !neo;
                 let session = self.sessions.entry(session_id.clone()).or_default();
                 primary = properties["queue"]["primaryMessageID"].as_str();
                 let id = properties["messageID"].as_str()
@@ -1291,7 +1292,7 @@ impl App {
                             self.mobile_outbox.reconcile(session_id, std::slice::from_ref(&prompt));
                             if session.message_position(&prompt.id).is_none() {
                                 if animate { self.neo_lights.direct_send(&prompt.id); }
-                                if phone && !session.streaming { session.crafting_wait = Some((prompt.id.clone(), std::time::Instant::now())); }
+                                if immediate && !session.streaming { session.crafting_wait = Some((prompt.id.clone(), std::time::Instant::now())); }
                                 if !session.streaming && !session.neo_stopped && self.mobile_outbox.ready && neo {
                                     session.neo_waiting = Some((prompt.id.clone(), std::time::Instant::now()));
                                 }
@@ -1483,7 +1484,7 @@ impl App {
                 identify_anonymous_rows(&mut messages);
                 let id = session_id.clone();
                 let active_neo = self.active_session().as_deref() == Some(id.as_str()) && self.is_neo_session(&id);
-                let phone = self.phone_crafting() && !self.is_neo_session(&id);
+                let immediate = self.instant_crafting() && !self.is_neo_session(&id);
                 let session = self.sessions.entry(session_id).or_default();
                 session.first_history = Default::default();
                 let older = session.loading_older;
@@ -1492,7 +1493,7 @@ impl App {
                     settle_task_card(&self.families, message, session.streaming);
                 }
                 for message in &messages {
-                    if !older && session.consume_echo(message, phone) && active_neo {
+                    if !older && session.consume_echo(message, immediate) && active_neo {
                         self.neo_lights.direct_send(&message.id);
                     }
                     session.note_snapshot(&id, message, &mut self.stream_pace);
@@ -1555,7 +1556,7 @@ impl App {
             AgentServerMessage::MessageUpdated { session_id, mut message, parent_message_id } => {
                 let paired_reply = message.kind == HistoryMessageKind::Assistant && self.paired_neo_stream(&session_id);
                 let local_echo = message.kind == HistoryMessageKind::User && self.active_session().as_deref() == Some(session_id.as_str()) && self.is_neo_session(&session_id);
-                let phone = message.kind == HistoryMessageKind::User && self.phone_crafting() && !self.is_neo_session(&session_id);
+                let immediate = message.kind == HistoryMessageKind::User && self.instant_crafting() && !self.is_neo_session(&session_id);
                 if message.tool == "neo_task" && self.is_neo_session(&session_id) { self.refresh_neo_tasks(); }
                 let live = self.session_live(&session_id);
                 let session = self.sessions.entry(session_id.clone()).or_default();
@@ -1573,7 +1574,7 @@ impl App {
                 // Some hosts echo before dequeue. Only the first insertion owns the lift;
                 // immediate sends and subsequent acknowledgements don't.
                 session.preserve_sender(&mut message);
-                if session.consume_echo(&message, phone) && local_echo {
+                if session.consume_echo(&message, immediate) && local_echo {
                     self.neo_lights.direct_send(&message.id);
                     if self.mobile_outbox.ready && !session.streaming && !session.neo_stopped {
                         session.neo_waiting = Some((message.id.clone(), std::time::Instant::now()));
@@ -1749,9 +1750,10 @@ impl App {
             AgentServerMessage::ProviderState { session_id, context_limit, .. } => {
                 if let Some(limit) = context_limit.filter(|l| *l > 0) { self.sessions.entry(session_id).or_default().context_limit = Some(limit); }
             }
-            AgentServerMessage::SessionEvent { session_id, kind, .. } if kind == "session.error" && self.phone_crafting()
+            AgentServerMessage::SessionEvent { session_id, kind, .. } if kind == "session.error" && self.instant_crafting()
                 && !self.is_neo_session(&session_id) && !self.sidebar_neo(&session_id) => {
-                self.set_streaming(&session_id, false);
+                if self.phone_crafting() { self.set_streaming(&session_id, false); }
+                else if let Some(session) = self.sessions.get_mut(&session_id) { session.crafting_wait = None; }
             }
             AgentServerMessage::SessionEvent { session_id, kind, .. } if kind == "session.error" && (self.is_neo_session(&session_id) || self.sidebar_neo(&session_id)) => {
                 if self.sidebar_neo(&session_id) {

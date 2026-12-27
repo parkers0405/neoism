@@ -183,7 +183,6 @@ impl App {
     }
 
     pub(crate) fn touch_history_tick(&mut self) {
-        if !self.chat_first { return; }
         let crate::tabs::TabKind::Agent { session: Some(id) } = &self.active_tab().kind else { return };
         let id = id.clone();
         if let Some(session) = self.sessions.get_mut(&id) && session.touch_scrolled_up.replace(false) {

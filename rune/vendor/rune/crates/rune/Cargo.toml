@@ -68,7 +68,7 @@ rune-motion = { path = "../rune-motion" }
 rune-staging = { path = "../rune-staging" }
 rune-taffy = { path = "../rune-taffy" }
 # Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
-wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 # Keep Wayland client-side frames/buttons without the title font's ab_glyph/ttf-parser.
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
 taffy = { version = "0.15", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
@@ -87,7 +87,7 @@ half = "2"
 unicode-segmentation = "1.13"
 # Bidi classes for `Direction::Auto` (Parley already builds it, with its data).
 icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
-resvg = { version = "0.45", default-features = false, optional = true }
+resvg = { version = "0.47", default-features = false, optional = true }
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
 # The thread CPU clock for frame profiles and debug builds' stall warnings.
@@ -134,7 +134,7 @@ raw-window-metal = { version = "1.1", optional = true }
 wgpu-naga-bridge = { version = "~30.0.1", optional = true }
 # wgpu's `custom` backend, which `metal-backend` plugs into, on Apple targets alone: off them,
 # wgpu's calls dispatch to one backend with no branch.
-wgpu = { version = "~30.0.1", default-features = false, features = ["custom"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["custom", "metal"] }
 objc2-foundation-video = { package = "objc2-foundation", version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSObject", "NSRange", "NSString", "NSURL", "NSURLConnection", "NSURLRequest", "NSURLResponse"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -183,7 +183,11 @@ tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"], opt
 futures-util = { version = "0.3", optional = true }
 
 [target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32")))'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["vulkan", "dx12"] }
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+
+[target.'cfg(windows)'.dependencies]
+# Windows prefers DX12 and falls back to Vulkan when no DX12 adapter exists.
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
 
 [dev-dependencies]
 # The HLSL wgpu generates, for the precompiled uber shader (`render/dxbc_tests.rs`).

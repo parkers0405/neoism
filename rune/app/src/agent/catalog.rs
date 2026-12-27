@@ -231,7 +231,15 @@ mod tests {
         app.open_workspace(Opening {
             id: new_id(), title: "Remote".into(), cwd: "/remote/current".into(), target: None, link,
         });
+        app.daemon = Some(crate::daemon::Daemon::capture_requests().0);
+        app.workspace_ready = true;
         app.activate_project(super::super::projects::ALL_PROJECTS);
+        let Some(crate::workspace::DirectoryChange::Workspace { request_id, .. }) = app.pending_cd else {
+            panic!("expected a remote home request");
+        };
+        app.workspace_reply(request_id, &serde_json::json!({"HostWorkspaceUpserted": {
+            "workspace": {"id": app.workspace_id, "root_dir": "/remote/current"}
+        }}));
         app.conv_query.replace_text("remote chat");
         let project = |directory: &str| vec![SessionProjectSummary { directory: directory.into(), updated_ms: 1 }];
         app.apply_session_projects(IDENTITY, project("/remote/other"), vec![serde_json::json!({
@@ -262,7 +270,7 @@ mod tests {
 
     #[test]
     fn paired_new_chat_defaults_to_host_home_and_keeps_a_chosen_root() {
-        let mut app = App::new_surface("~".into(), true);
+        let mut app = App::new_surface("~".into());
         app.server.link.current = Some(crate::servers::Selection {
             endpoint: "wss://mac.example/mobile-device/session".into(), ..Default::default()
         });
@@ -284,7 +292,7 @@ mod tests {
 
     #[test]
     fn remote_folder_label_matches_picker_not_host_title() {
-        let mut app = App::new_surface("/home/parkersettle/projects/neo".into(), true);
+        let mut app = App::new_surface("/home/parkersettle/projects/neo".into());
         app.server.link.current = Some(crate::servers::Selection {
             endpoint: "wss://host.example/mobile-device/workspace".into(), ..Default::default()
         });
@@ -297,7 +305,7 @@ mod tests {
 
     #[test]
     fn paired_project_picker_keeps_remote_paths_and_shows_folder_names() {
-        let mut app = App::new_surface("~".into(), true);
+        let mut app = App::new_surface("~".into());
         app.server.link.current = Some(crate::servers::Selection {
             endpoint: "wss://host.example/mobile-device/session".into(), ..Default::default()
         });
@@ -346,7 +354,7 @@ mod tests {
         use neoism_protocol::agent::AgentServerMessage as M;
         let tab = crate::tabs::TabKind::Agent { session: Some("task".into()) };
         for paired in [false, true] {
-            let mut app = App::new_surface(String::new(), true);
+            let mut app = App::new_surface(String::new());
             if paired {
                 app.server.link.current = Some(crate::servers::Selection {
                     endpoint: "wss://host.example/mobile-device/session".into(), ..Default::default()
@@ -388,7 +396,7 @@ mod tests {
     fn neo_completion_clears_only_the_delegated_finish_without_opening_it() {
         use neoism_protocol::agent::AgentServerMessage as M;
         for paired in [false, true] {
-            let mut app = App::new_surface(String::new(), true);
+            let mut app = App::new_surface(String::new());
             if paired {
                 app.server.link.current = Some(crate::servers::Selection {
                     endpoint: "wss://host.example/mobile-device/session".into(), ..Default::default()

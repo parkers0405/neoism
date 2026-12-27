@@ -230,6 +230,8 @@ pub(super) fn view(app: &App, panel: &Panel, draft: &Draft, width: f32) -> El {
     let editing = draft.original.is_some();
     let label = |value: &str| text(value).font(app.ty.sans(12.0,550.0)).color(rgb(p.dim));
     let field = |name: &'static str, hint: &'static str, value: &TextEdit, get: fn(&mut Draft)->&mut TextEdit| {
+        let value = &*app.pane_field(value);
+        let hint = if value.text.is_empty() { hint } else { "" };
         let input = rune::text_input(value, app.ty.chat_sized(14.0)).key(format!("automation-input:{name}"))
             .label(name).placeholder(hint, rgb(p.muted)).color(rgb(p.fg)).w_full()
             .caret(rgb(p.fg), crate::ui::cursor::selection(app))
@@ -290,7 +292,7 @@ pub(super) fn view(app: &App, panel: &Panel, draft: &Draft, width: f32) -> El {
 
 #[test]
 fn automation_row_edits_only_pinned_local_sources() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     scene(&mut app);
     app.open_automation_row(0);
     let panel = app.workflows.as_mut().unwrap();

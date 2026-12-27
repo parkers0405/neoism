@@ -1,8 +1,4 @@
-//! Presence on screen, as GPUiX draws it: everyone in the workspace as orbs on the activity
-//! rail (`chrome_topbar.rs` peer cluster), the people in a file on its row of the tree
-//! (`file_tree/render.rs`), and their carets, selections and name flags in the editor
-//! (`editor_presence.rs`). An orb is the person's name as a flowing pixel disc (`ui/orb.rs`);
-//! their colour is the caret's, the selection's and the flag's.
+//! Presence in the chat titlebar, file tree and editor.
 
 use super::byte_col;
 use crate::app::App;
@@ -15,10 +11,6 @@ const RAIL_CAP: usize = 4;
 /// A tree row shows this many (`PRESENCE_ROW_CAP`), each overlapping the last by 38%.
 const ROW_CAP: usize = 3;
 const ROW_STEP: f32 = 0.62;
-/// Orb diameter on the rail: GPUiX's 28 in its 52 pt rail, at this rail's width.
-const RAIL_ORB: f32 = 30.0;
-/// Rail slot height, the buttons' own.
-const SLOT_H: f32 = 51.5;
 
 fn color_of([r, g, b]: [u8; 3]) -> Color { rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)) }
 
@@ -42,38 +34,6 @@ fn ringed(app: &App, name: &str, size: f32) -> El {
 
 fn tooltip_text(peer: &PresenceAvatarPeer) -> String {
     if peer.client_os.as_deref() == Some("windows") { format!("{} (Windows)", peer.display_name) } else { peer.display_name.clone() }
-}
-
-/// The people in the workspace, under the rail's buttons: this user first, one slot each.
-/// Hovering one names them beside the rail.
-pub fn rail(app: &App) -> Vec<El> {
-    let peers = app.collab.rail_peers(app.presence_color());
-    let s = app.ty.scale();
-    let p = app.pal;
-    let mut slots = Vec::new();
-    for peer in peers.iter().take(RAIL_CAP) {
-        let id = peer.peer_id.clone();
-        let hovered = app.peer_hover.as_deref() == Some(id.as_str());
-        let track = id.clone();
-        let mut slot = el().key(format!("presence:{id}")).w(crate::shells::full_workspace::RAIL_W).h(SLOT_H).center()
-            .child(el().center().child(ringed(app, &peer.display_name, RAIL_ORB))
-                .scale(if hovered { 1.12 } else { 1.0 }).scale_motion(rune::Spring::new(0.22, 0.0)))
-            .on_hover_change(move |a: &mut App, inside: bool, _: &mut rune::Tx| {
-                if inside { a.peer_hover = Some(track.clone()); } else if a.peer_hover.as_deref() == Some(track.as_str()) { a.peer_hover = None; }
-            });
-        if hovered {
-            // The name, beside the rail and level with the orb, over whatever is there.
-            slot = slot.child(row().key("presence-tooltip").h(20.0 * s).px(7.0 * s).center_y().radius(5.0 * s).fill(rgb(p.surface))
-                .child(text(tooltip_text(peer)).font(app.ty.sized(11.0)).color(rgb(p.fg)))
-                .absolute(crate::shells::full_workspace::RAIL_W + 4.0 * s, (SLOT_H - 20.0 * s) / 2.0).raise());
-        }
-        slots.push(slot);
-    }
-    if peers.len() > RAIL_CAP {
-        slots.push(el().key("presence-more").w(crate::shells::full_workspace::RAIL_W).center()
-            .child(text(format!("+{}", peers.len() - RAIL_CAP)).font(app.ty.sized(13.0 * 0.82)).color(rgb(p.dim))));
-    }
-    slots
 }
 
 pub(crate) fn titlebar_peers(app: &App) -> Option<El> {

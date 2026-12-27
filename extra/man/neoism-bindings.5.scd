@@ -2,11 +2,11 @@ NEOISM-BINDINGS(5)
 
 # NAME
 
-Neoism-bindings - Default key bindings for Neoism terminal emulator.
+Neoism-bindings - Neoism workspace key bindings.
 
 # DESCRIPTION
 
-This page documents the default key bindings for Neoism terminal emulator. Key bindings can be customized in the configuration file under the *[bindings]* section.
+This page documents the default key bindings for the Neoism workspace. Key bindings can be customized in the configuration file under the *[bindings]* section.
 
 # SYNTAX
 

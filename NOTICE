@@ -1,16 +1,14 @@
 Neoism
 ======
 
-Neoism is a terminal-first workspace for code, notes, agents, and multiplayer
+Neoism is a chat-first workspace for code, notes, agents, and multiplayer
 editing. The great majority of Neoism — its editor, agent runtime, workspace
 daemon, sync/CRDT layer, notebooks, drawing surfaces, extensions system, and UI
 chrome — is original work by the Neoism contributors, licensed under the MIT
 License (see LICENSE).
 
-This branch uses GPUIX for its frontend and Ghostty for terminal emulation.
-GPUIX native and Solid bindings are distributed under Apache-2.0; their licenses
-are included in desktop bundles as licenses/GPUIX-native.txt and licenses/GPUIX-solid.txt.
-The retained CPU font/paint code, PTY support and configuration code include
+Neoism uses Rune for its frontend and Ghostty for terminal emulation.
+The retained PTY support and configuration code include
 Rio Terminal lineage. Upstream copyright and license notices remain applicable
 where code is retained; source-file headers are authoritative.
 
@@ -18,10 +16,8 @@ Retained renderer and PTY lineage
 ---------------------------------
 
 Rio Terminal — MIT License, Copyright (c) 2022-present Raphael Amorim and
-contributors. Retained code in `neoism-paint`, `teletypewriter`, `corcovado`,
-`neoism-terminal-types`, and `neoism-backend` descends from Rio. Neoism's
-virtual-surface and UI code includes first-party extensions. See LICENSE and
-neoism-paint/LICENSE.
+contributors. Retained code in `teletypewriter`, `corcovado`,
+`neoism-terminal-types`, and `neoism-backend` descends from Rio. See LICENSE.
 
 Alacritty — Apache-2.0 License, Copyright (c) The Alacritty Project.
 Retained terminal value types preserve their source-file attribution.
@@ -34,9 +30,9 @@ contributors. See corcovado/ORIGINAL_LICENSE.
 
 wezterm-char-props (via `neoism-grapheme-width`) — MIT, Copyright (c) Wez Furlong.
 
-Ghostty (`neoism-frontend/gpuix/artifacts/ghostty`) — MIT License, Copyright (c)
+Ghostty (`target/rune-artifacts/ghostty`) — MIT License, Copyright (c)
 Mitchell Hashimoto and contributors. The packaged libghostty-vt includes
-LICENSE.ghostty; the pinned source revision is recorded in neoism-frontend/gpuix/native/ghostty-pin.json.
+LICENSE.ghostty; the pinned source revision is recorded in packaging/ghostty-pin.json.
 
 models.dev provider/model catalog metadata - MIT License, Copyright (c) 2025 models.dev. The bundled catalog snapshot is derived from https://models.dev/api.json; see misc/licenses/models.dev.txt for the upstream license.
 
@@ -79,14 +75,14 @@ Fonts
 -----
 
 Cascadia Code — SIL Open Font License 1.1, Copyright (c) Microsoft Corporation.
-Geist — SIL Open Font License 1.1, Copyright 2024 The Geist Project Authors. Native and web documentation popups embed the unmodified upright variable face; full license: neoism-paint/src/font/resources/Geist/OFL.txt. Browser pages embed a WOFF2 conversion of the website font; full license: neoism-agent/crates/neoism-agent-service-api/src/browser_pages/geist-LICENSE.txt.
+Geist — SIL Open Font License 1.1, Copyright 2024 The Geist Project Authors. Native and web documentation popups embed the unmodified upright variable face; full license: assets/fonts/native/Geist/OFL.txt. Browser pages embed a WOFF2 conversion of the website font; full license: neoism-agent/crates/neoism-agent-service-api/src/browser_pages/geist-LICENSE.txt.
 Symbols Nerd Font — MIT License, Copyright (c) Ryan L McIntyre (Nerd Fonts).
 DejaVu fonts (test resources) — Bitstream Vera / DejaVu license (permissive).
 Exo 2 (test resources) — SIL Open Font License 1.1.
 Cinzel Decorative, MedievalSharp, Pirata One, UnifrakturCook — SIL Open Font
 License 1.1. See neoism-frontend/shared/assets/illuminated/fonts/google-ofl.
 Press Start 2P — SIL Open Font License 1.1, Copyright 2012 The Press Start 2P
-Project Authors (cody@zone38.net). See neoism-paint/src/font/resources/PressStart2P/OFL.txt.
+Project Authors (cody@zone38.net). See assets/fonts/native/PressStart2P/OFL.txt.
 
 
 Pinned compiler compatibility sources

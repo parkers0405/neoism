@@ -1,5 +1,7 @@
 # Rune validation — November 9, 2026
 
+Historical results only. For current chat-first interaction commands see [the Rune README](README.md). Use `--list-scenes` for registered scenes.
+
 The preview runs separately from the installed app. No daemon/protocol source changes or packaging cutover
 are included. The native tests use real Wayland windows, actual keyboard/wheel input, Rune element traces,
 and compositor presentation feedback. All timings below are short local samples, not a guarantee for every file.
@@ -355,7 +357,7 @@ second daemon or a real SSH system in this pass.
 
 The Rune app had no multiplayer layer. It now speaks the daemon's `Crdt` family
 (`daemon::Family::Crdt`, typed `Inbound::Crdt`) with the Yrs replica and presence plane every
-Neoism client uses, compiled in by path (`neoism-frontend/shared/src/editor/crdt`).
+Neoism client uses, compiled in by path (`rune/app/src/crdt`).
 
 - **Shared documents** (`collab/doc.rs`, after `CodeDocBinding` and GPUiX's
   `editor_collaboration.rs`). Every loaded file takes a lease (`AcquireBuffer`) and holds a

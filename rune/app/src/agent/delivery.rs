@@ -382,7 +382,7 @@ mod tests {
     const URL: &str = "wss://desk.invalid/mobile-device/session#pin";
 
     fn phone(root: &Path) -> (App, impl Fn() -> Vec<(Family, serde_json::Value)>) {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.server.link.current = Some(crate::servers::Selection { endpoint: URL.into(), auth_token: Some("one".into()), ..Default::default() });
         let (daemon, sent) = crate::daemon::Daemon::capture_requests();
         daemon.retarget(crate::daemon::Target { url: URL.into(), auth_token: Some("one".into()), ..Default::default() });
@@ -779,6 +779,8 @@ mod tests {
                 assert_eq!(session.queued_prompts, 0);
                 assert_eq!(session.messages.len(), 1);
                 assert_eq!(session.messages[0].author, row.author);
+                assert!(row.sender.is_some());
+                assert_eq!(session.messages[0].sender, row.sender);
             }
         }
     }

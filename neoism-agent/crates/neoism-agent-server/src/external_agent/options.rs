@@ -141,9 +141,9 @@ async fn ephemeral(
         .as_str()
         .ok_or_else(|| ApiError::bad_request("ACP session has no ID"))?;
     // Consume setup notifications without ever routing them into a Neoism root.
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    let mut window = SetupWindow::new();
     let mut available_commands = Vec::new();
-    while let Ok(event) = events.try_recv() {
+    while let Some(event) = window.next(&mut events).await {
         match event {
             AcpEvent::SessionUpdate {
                 session_id, update, ..
@@ -165,6 +165,7 @@ async fn ephemeral(
                     config_options = updated;
                 }
                 Some("available_commands_update") => {
+                    window.commands_received();
                     available_commands = validate_commands(&update).unwrap_or_default();
                 }
                 _ => {}
@@ -1046,6 +1047,30 @@ async fn idle(state: &AppState, id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+// Commands can arrive after the setup RPC. Providers without commands must
+// not block discovery indefinitely, even if they continuously replay history.
+struct SetupWindow(tokio::time::Instant);
+
+impl SetupWindow {
+    fn new() -> Self {
+        Self(tokio::time::Instant::now() + Duration::from_millis(250))
+    }
+
+    fn commands_received(&mut self) {
+        self.0 = self.0.min(tokio::time::Instant::now() + Duration::from_millis(25));
+    }
+
+    async fn next(
+        &self,
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<AcpEvent>,
+    ) -> Option<AcpEvent> {
+        if tokio::time::Instant::now() >= self.0 {
+            return None;
+        }
+        tokio::time::timeout_at(self.0, events.recv()).await.ok().flatten()
+    }
+}
+
 async fn drain_control_events(
     state: &AppState,
     session_id: &str,
@@ -1056,10 +1081,8 @@ async fn drain_control_events(
     // ACP request responses are read after preceding updates on the same
     // stream. The options route owns this receiver, so it must NOT call
     // client.drain_events() here (that barrier waits for a separate consumer).
-    // Give queued post-setup notifications a bounded quiet window; loading a
-    // provider session can replay its command snapshot just after the RPC reply.
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    while let Ok(event) = events.try_recv() {
+    let mut window = SetupWindow::new();
+    while let Some(event) = window.next(events).await {
         match event {
             AcpEvent::SessionUpdate {
                 session_id: from,
@@ -1075,6 +1098,7 @@ async fn drain_control_events(
             } if from == acp_id
                 && update["sessionUpdate"] == "available_commands_update" =>
             {
+                window.commands_received();
                 apply_commands(state, session_id, acp_id, &update).await?
             }
             AcpEvent::Request { id, .. } => {

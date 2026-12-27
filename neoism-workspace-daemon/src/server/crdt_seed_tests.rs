@@ -1,7 +1,7 @@
 use super::*;
 use crate::crdt::crdt_buffer_id_for_path;
 use neoism_protocol::crdt::CrdtClientMessage;
-use neoism_ui::editor::crdt::CrdtTextBuffer;
+use neoism_workspace_domain::crdt::CrdtTextBuffer;
 use std::path::PathBuf;
 
 #[test]
@@ -55,7 +55,7 @@ fn reseeding_same_file_is_idempotent_and_preserves_client_edits() {
     };
     peer.apply_update_v1(update_v1).unwrap();
     let edit = peer
-        .apply_local_edit(neoism_ui::editor::crdt::CrdtTextEdit::Insert {
+        .apply_local_edit(neoism_workspace_domain::crdt::CrdtTextEdit::Insert {
             index: 8,
             content: " edited".into(),
         })

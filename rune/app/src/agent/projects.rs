@@ -151,7 +151,7 @@ impl App {
         discovered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let mut seen = std::collections::HashSet::from([project_key(&home)]);
         let host = self.server.link.current.as_ref().map(|s| s.id.clone());
-        let added = self.added_projects.get(&host).filter(|_| self.chat_first && !self.paired_chat_device());
+        let added = self.added_projects.get(&host).filter(|_| !self.paired_chat_device());
         let paths = std::iter::once(current.clone()).chain(self.window_roots())
             .chain(added.into_iter().flatten().cloned()).chain(discovered.into_iter().map(|(_, d)| d))
             // Projects the catalog knows of whose chats are not loaded yet.
@@ -160,9 +160,6 @@ impl App {
             if path.is_empty() || path == "/" || (self.paired_chat_device() && !crate::startup::absolute(&path)) || !seen.insert(project_key(&path)) { continue; }
             let title = super::sidebar::project_name(&path);
             rows.push(ProjectRow { value: format!("project:{path}"), title, description: path.clone(), footer: String::new(), current: !self.conv_all && path == current, disabled: false });
-        }
-        if !self.chat_first && self.conversations_dashboard() && !self.paired_chat_device() {
-            rows.push(ProjectRow { value: ADD_WORKSPACE.into(), title: "Add workspace…".into(), description: "Choose a project folder".into(), footer: String::new(), current: false, disabled: false });
         }
         rows
     }
@@ -191,7 +188,7 @@ impl App {
         self.conv_selected = 0;
         self.conv_header = None;
         if value == ALL_PROJECTS {
-            if self.chat_first && !cfg!(target_os = "ios") && !self.paired_chat_device() {
+            if !cfg!(target_os = "ios") && !self.paired_chat_device() {
                 self.reset_project_directory();
                 return;
             }
@@ -249,7 +246,7 @@ pub fn view(app: &App) -> El {
     let margin = 8.0 * s;
     let w = (WIDTH * s).min((app.window[0] - 2.0 * margin).max(0.0));
     let row_h = ROW_H * s;
-    let add_new = app.chat_first && !app.paired_chat_device();
+    let add_new = !app.paired_chat_device();
     let fixed = 2.0 + INPUT_H * s + SEPARATOR * s + 2.0 * pad + if add_new { row_h } else { 0.0 };
     let gap = 6.0 * s;
     let below = anchor[1] + anchor[3] + gap;
@@ -260,8 +257,8 @@ pub fn view(app: &App) -> El {
     let full_h = fixed + menu.rows.len().clamp(1, MAX_ROWS) as f32 * row_h;
     let flip = room_below < full_h && room_above > room_below;
     let room = if flip { room_above } else { room_below };
-    // Chat-first uses a native scroll viewport; the workspace pages by MAX_ROWS.
-    let capacity = if app.chat_first { ((room - fixed) / row_h).floor().max(1.0) as usize } else { MAX_ROWS };
+    // Fit the native scroll viewport into the available room.
+    let capacity = ((room - fixed) / row_h).floor().max(1.0) as usize;
     let visible = rows.len().clamp(1, MAX_ROWS.min(capacity));
     let h = fixed + visible as f32 * row_h;
     let x = anchor[0].clamp(margin, (app.window[0] - margin - w).max(margin));
@@ -286,9 +283,6 @@ pub fn view(app: &App) -> El {
     let reset = menu.query.text.clone();
     let content_h = rows.len().max(1) as f32 * row_h;
     let mut content = col().key(format!("project-menu-content:{reset}")).w(body_w).h(content_h).min_h(content_h);
-    if !app.chat_first {
-        content = content.absolute(0.0, 0.0).offset(0.0, -(menu.top as f32) * row_h).offset_motion(MOTION);
-    }
     if rows.is_empty() {
         content = content.child(text("No matching projects").key("empty").font(app.ty.chat_sized(ROW_FONT)).color(rgb(p.muted)).absolute(10.0 * s, 9.0 * s));
     } else {
@@ -335,19 +329,8 @@ pub fn view(app: &App) -> El {
     }
     let list = col().key(LIST_KEY).w(body_w).h(visible as f32 * row_h).clip_rounded(7.0 * s)
         .on_layout(|a: &mut App, r: [f32; 4]| { a.rects.insert(LIST_KEY.into(), r); });
-    let list = if app.chat_first {
-        list.child(col().key(format!("project-scroll:{reset}")).w_full().h(visible as f32 * row_h)
-            .scroll(rune::ScrollSpec { stick_bottom: false }).blur_after_touch_scroll().child(content))
-    } else {
-        list.on_wheel(|a: &mut App, e: rune::WheelEvent, _: &mut Tx| {
-            let Some(menu) = a.project_menu.as_mut() else { return false };
-            let count = menu.visible().len();
-            let steps = if e.dy > 0.0 { -1 } else if e.dy < 0.0 { 1 } else { 0 };
-            menu.top = (menu.top as isize + steps).clamp(0, count.saturating_sub(MAX_ROWS) as isize) as usize;
-            true
-        })
-        .child(content)
-    };
+    let list = list.child(col().key(format!("project-scroll:{reset}")).w_full().h(visible as f32 * row_h)
+        .scroll(rune::ScrollSpec { stick_bottom: false }).blur_after_touch_scroll().child(content));
 
     let card = col().key("project-menu").w(w).h(h).absolute(x, y)
         .fill(panel).radius(RADIUS * s).border(1.0, rgb(p.fg).alpha(0.1))
@@ -375,7 +358,7 @@ mod tests {
 
     #[test]
     fn swipe_started_on_a_project_row_scrolls_the_dropdown() {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.window = [390.0, 844.0];
         app.rects.insert("conv-header:projects".into(), [134.0, 110.0, 40.0, 40.0]);
         app.project_menu = Some(ProjectMenu {

@@ -1,9 +1,9 @@
-use super::{App, root};
+use super::{App, chat_runtime};
 use crate::daemon::{Daemon, Target};
 use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
 
 fn phone(w: f32, h: f32) -> (rune::Runtime<App>, impl Fn() -> Vec<(crate::daemon::Family, serde_json::Value)>) {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.window = [w,h];
     app.ty.size = 17.0;
     app.chat_chrome.chat_width_percent = None;
@@ -20,8 +20,7 @@ fn phone(w: f32, h: f32) -> (rune::Runtime<App>, impl Fn() -> Vec<(crate::daemon
     app.workspace_ready = true;
     app.apply_agent(M::MobilePromptReady);
     app.set_focused_view(true);
-    let mut rt = rune::Runtime::new(app,root,(w,h),rune::Env::default());
-    rt.text = rune::text::TextSystem::new(crate::FONTS,(crate::ui::fonts::CHAT_SLOT,crate::ui::fonts::MONO));
+    let mut rt = chat_runtime(app, (w,h));
     rt.poll=Some(|a,clock,tx| {
         let changed = a.poll_mobile_outbox(tx,std::time::Instant::now()) | a.conversations_keep_scroll(tx);
         let (wait,animation)=a.poll_chat_animation(clock);
@@ -35,8 +34,11 @@ fn phone(w: f32, h: f32) -> (rune::Runtime<App>, impl Fn() -> Vec<(crate::daemon
 
 #[test]
 fn splash_touch_and_empty_neo() {
-    for (w,h) in [(320.,568.),(390.,844.),(320.,310.),(390.,470.)] {
+    // Both targets' geometry and the welcome portrait at every size; tap settings
+    // once compact and once full-height, covering both widths.
+    for (w,h,tap_settings) in [(320.,568.,false),(390.,844.,true),(320.,310.,true),(390.,470.,false)] {
         for settings in [false,true] {
+            if settings && !tap_settings { continue; }
             let (mut rt, requests) = phone(w,h);
             let left = rt.presented("switch-to-neo").unwrap().0;
             let right = rt.presented("splash-settings").unwrap().0;

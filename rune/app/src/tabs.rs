@@ -42,6 +42,26 @@ mod git_tests {
     }
 }
 
+#[cfg(all(test, not(target_os = "ios")))]
+#[test]
+fn database_split_keeps_chat_navigable_with_the_tab_strip_hidden() {
+    let mut app = App::new();
+    app.chat_chrome.content_tabs = false;
+    let chat = app.active_tab().id;
+    app.open_tab(TabKind::Database { path: "example.db".into() });
+    let db = app.active_tab().id;
+    assert_ne!(chat, db);
+    app.layout.remove(db);
+    app.layout.split(crate::panes::Axis::Horizontal, db);
+    assert!(!app.single_chat_view());
+    assert!(app.focus_split(false));
+    assert_eq!(app.active_tab().id, chat);
+    app.select_tab(db);
+    app.close_tab_now(app.active);
+    assert_eq!(app.active_tab().id, chat);
+    assert!(app.single_chat_view());
+}
+
 /// Exact close aliases precede fuzzy palette matches on every surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CloseCommand { pub workspace: bool, pub discard: bool }
@@ -102,7 +122,15 @@ impl App {
         self.focus = crate::app::Focus::Content;
     }
 
-    // Only the visible page belongs in the global input/clipboard dispatch slots.
+    // An inert tree still paints its fields. Suppress the caret and Vi cursor
+    // without changing the parked selection, focus, composition or undo stack.
+    pub(crate) fn pane_field<'a>(&self, field: &'a TextEdit) -> std::borrow::Cow<'a, TextEdit> {
+        if self.render_tab.get().is_some() && field.focused {
+            std::borrow::Cow::Owned(TextEdit::new(&field.text))
+        } else { std::borrow::Cow::Borrowed(field) }
+    }
+
+    // Only the focused page belongs in the global input/clipboard dispatch slots.
     pub(crate) fn park_management_tab(&mut self) {
         match self.tabs.get(self.active).map(|t| &t.kind) {
             Some(TabKind::Skills) => {
@@ -143,11 +171,20 @@ impl App {
     }
 
     pub(crate) fn single_chat_view(&self) -> bool {
-        self.chat_first && (cfg!(target_os = "ios") || !self.chat_chrome.content_tabs)
+        cfg!(target_os = "ios") || (!self.chat_chrome.content_tabs && !self.layout.is_split())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_home_tab() -> Self {
+        let mut app = Self::new();
+        app.chat_chrome.content_tabs = true;
+        app.open_tab(TabKind::Home);
+        app.close_tab_now(0);
+        app
     }
 
     pub(crate) fn open_starting_tab(&mut self) {
-        let index = self.open_tab(if self.chat_first { TabKind::Agent { session: None } } else { TabKind::Home });
+        let index = self.open_tab(TabKind::Agent { session: None });
         if self.single_chat_view() { self.chat_navigation.view = Some(self.tabs[index].id); }
     }
 
@@ -198,18 +235,15 @@ impl App {
     }
 
     pub(crate) fn open_tab_with_terminal_command(&mut self, kind: TabKind, command: Option<(&'static str, &'static [&'static str])>) -> usize {
-        if self.chat_first && !(matches!(kind, TabKind::Agent { .. }) || (!cfg!(target_os = "ios")
-            && matches!(kind, TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Terminal | TabKind::GitDiff | TabKind::Skills | TabKind::Automations))) { return self.active; }
+        if cfg!(target_os = "ios") && !matches!(kind, TabKind::Agent { .. }) { return self.active; }
         self.close_automations();
         let id = self.next_tab;
         self.discard_build_link();
         self.next_tab += 1;
         let terminal = matches!(kind, TabKind::Home | TabKind::Terminal);
-        // The new tab's composer takes the keyboard from whichever field had it.
-        self.tabs.iter_mut().for_each(|t| t.draft.focused = false);
         self.tabs.push(Tab { id, kind, draft: TextEdit::new(""), pastes: Default::default(), pending_prompt: None, creating_since: None, selection: None });
         self.active = self.tabs.len() - 1;
-        self.tabs[self.active].draft.focused = !cfg!(target_os = "ios");
+        self.focus_active_draft();
         self.layout.open(id);
         self.restore_composer_selection();
         self.restore_management_tab();
@@ -217,7 +251,14 @@ impl App {
         self.active
     }
 
-    /// Close a tab; its pane closes with its last tab, and the last tab anywhere leaves a Home.
+    pub(crate) fn focus_active_draft(&mut self) {
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            tab.draft.focused = i == self.active && !cfg!(target_os = "ios")
+                && matches!(tab.kind, TabKind::Agent { .. } | TabKind::Home | TabKind::Terminal);
+        }
+    }
+
+    /// Close a tab; its pane closes with its last tab, and the last tab anywhere leaves a new chat.
     pub fn close_tab(&mut self, index: usize) {
         let Some(tab) = self.tabs.get(index) else { return };
         let (dirty, can_save) = match &tab.kind {
@@ -318,8 +359,9 @@ impl App {
     pub fn submit(&mut self) {
         let index = self.active;
         let text = self.expanded_composer_text(index).trim().to_owned();
-        if self.chat_first && matches!(self.tabs[index].kind, TabKind::Agent { .. }) {
-            if text.is_empty() || self.tabs[index].pending_prompt.is_some() { return; }
+        if text.is_empty() { self.replay_empty_wordmark(); return; }
+        if matches!(self.tabs[index].kind, TabKind::Agent { .. }) {
+            if self.tabs[index].pending_prompt.is_some() { return; }
             if matches!(self.tabs[index].kind, TabKind::Agent { session: None }) && self.waiting_for_remote_project() {
                 self.modal = Some(crate::ui::modal::Modal::notice("Waiting for remote folder", "Your draft is still here. Send it once the host confirms the folder."));
                 return;
@@ -327,14 +369,6 @@ impl App {
             let paired = self.paired_chat_device() && matches!(self.tabs[index].kind, TabKind::Agent { session: Some(_) });
             if !paired && !self.recovering_chat() && (!matches!(self.connection, crate::app::Connection::Connected) || !self.workspace_ready) {
                 self.modal = Some(crate::ui::modal::Modal::notice("Not connected", "Your message is still in the composer. Connect to a Neoism host before sending."));
-                return;
-            }
-        }
-        if text.is_empty() { self.replay_empty_wordmark(); return; }
-        if !self.chat_first && matches!(self.tabs[index].kind, TabKind::Agent { .. }) {
-            if let Some(command) = CloseCommand::parse(&text) {
-                self.tabs[index].draft.clear();
-                self.run_close_command(command);
                 return;
             }
         }

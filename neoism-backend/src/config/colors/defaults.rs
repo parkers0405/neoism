@@ -1,21 +1,12 @@
-use crate::config::colors::{ColorArray, ColorBuilder, ColorComposition, Format};
+use crate::config::colors::{ColorArray, ColorBuilder, Format};
 
 // These functions are expected to panic if cannot convert the hex string
 
 #[inline]
-pub fn background() -> ColorComposition {
-    let color = ColorBuilder::from_hex(String::from("#0F0D0E"), Format::SRGB0_1)
+pub fn background() -> ColorArray {
+    ColorBuilder::from_hex(String::from("#0F0D0E"), Format::SRGB0_1)
         .unwrap()
-        .to_arr();
-    (
-        color,
-        neoism_paint::Color {
-            r: color[0] as f64,
-            g: color[1] as f64,
-            b: color[2] as f64,
-            a: color[3] as f64,
-        },
-    )
+        .to_arr()
 }
 
 #[inline]

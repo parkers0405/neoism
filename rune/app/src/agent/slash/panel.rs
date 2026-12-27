@@ -23,7 +23,7 @@ pub(super) fn view(app: &App, composer: [f32; 4], top: f32, key: &str, title: St
         let previous = a.rects.insert(measure_key.clone(), rect);
         if previous.is_some_and(|old| old[2] == rect[2] && old[3] == rect[3]) { tx.live_only(); }
     });
-    let animated_context = app.chat_first && kind == super::Kind::Context;
+    let animated_context = kind == super::Kind::Context;
     let base = el().key(format!("{key}-picker")).w(cw).h(height).fill(rgb(p.bg));
     let base = if animated_context { base.transition(super::view::composer_transition(s)) } else { base };
     let mut card = base

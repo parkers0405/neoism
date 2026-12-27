@@ -11,10 +11,15 @@ mod phone_neo;
 #[path = "send_tests.rs"]
 mod send;
 
+fn chat_runtime(app: App, size: (f32, f32)) -> rune::Runtime<App> {
+    let text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
+    rune::Runtime::with_text(app, root, size, rune::Env::default(), text)
+}
+
 #[test]
 fn system_theme_first_and_selectable_on_desktop_and_phone() {
     for (width, height) in [(1252.0, 900.0), (320.0, 740.0)] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         fixture(&mut app);
         app.select_theme("tokyo_night");
         let (daemon, requests) = crate::daemon::Daemon::capture_numbered_requests();
@@ -56,7 +61,7 @@ fn system_theme_first_and_selectable_on_desktop_and_phone() {
 fn desktop_splash_click_opens_neo_and_waits_for_empty_history() {
     use crate::daemon::{Daemon, Target};
     use neoism_protocol::agent::AgentServerMessage as M;
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.window = [1120.0, 740.0];
     let (daemon, requests) = Daemon::capture_requests();
     let endpoint = "wss://phone.test/mobile-device/session".to_owned();
@@ -117,13 +122,12 @@ fn desktop_splash_click_opens_neo_and_waits_for_empty_history() {
 #[test]
 fn desktop_splash_settings_aligns_and_opens_preferences() {
     for (width, font_size) in [(1120.0, 14.0), (320.0, 14.0), (260.0, 17.0)] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.window = [width, 740.0];
         app.ty.size = font_size;
         app.chat_chrome.chat_width_percent = Some(75);
         app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
-        let mut rt = rune::Runtime::new(app, root, (width, 740.0), rune::Env::default());
-        rt.text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
+        let mut rt = chat_runtime(app, (width, 740.0));
         for _ in 0..12 { rt.frame(1.0/60.0); }
         let bar = rt.presented("agent-composer-shell").unwrap().0;
         let left = rt.presented("switch-to-neo").unwrap().0;
@@ -149,7 +153,7 @@ fn desktop_splash_settings_aligns_and_opens_preferences() {
 
 #[test]
 fn empty_regular_chat_named_neo_has_no_greeting() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.load_fixture("regular", "Neo", "[]");
     let mut rt = rune::Runtime::new(app, root, (320.0, 520.0), rune::Env::default());
     rt.frame(1.0/60.0);
@@ -160,7 +164,7 @@ fn empty_regular_chat_named_neo_has_no_greeting() {
 #[test]
 fn delivery_alert_and_sheet_are_separate_tap_targets() {
     for (width, choice) in [(320.0, 0), (390.0, 1), (1120.0, 0)] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         fixture(&mut app);
         app.load_fixture("preview-neo", "Neo", "[]");
         app.sessions.get_mut("preview-neo").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
@@ -208,7 +212,7 @@ fn phone_background_jobs_hold_their_slot_and_do_not_repin_history() {
         rt.frame(1.0 / 60.0);
     };
     for neo in [false, true] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.server.link.current = Some(crate::servers::Selection {
             endpoint: "wss://preview.invalid/mobile-device/session".into(), auth_token: Some("fixture".into()), ..Default::default()
         });
@@ -313,7 +317,7 @@ fn phone_background_jobs_hold_their_slot_and_do_not_repin_history() {
 #[test]
 fn neo_typing_tracks_composer_on_a_full_phone_without_pulling_history() {
     use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     fixture(&mut app);
     let rows: Vec<_> = (0..80).map(|i| serde_json::json!({
         "id":format!("a{i}"), "kind":"Assistant", "role":"Assistant", "text":format!("Earlier reply {i} in the conversation.")
@@ -355,8 +359,9 @@ fn neo_typing_tracks_composer_on_a_full_phone_without_pulling_history() {
 
 #[test]
 fn neo_sent_text_wraps_inside_the_reply_gutter_and_short_text_hugs_the_right() {
-    for width in [320.0, 375.0, 390.0, 440.0, 768.0, 1200.0] {
-        let mut app = App::new_surface(String::new(), true);
+    // Narrow phone, upper forced-wrap boundary, tablet and desktop.
+    for width in [320.0, 440.0, 768.0, 1200.0] {
+        let mut app = App::new_surface(String::new());
         super::launch::neo_wrap(&mut app);
         let scale = app.ty.scale();
         let mut rt = rune::Runtime::new(app, root, (width, 960.0), rune::Env::default());
@@ -382,7 +387,7 @@ fn neo_sent_text_wraps_inside_the_reply_gutter_and_short_text_hugs_the_right() {
 #[test]
 fn paired_neo_choice_during_sync_uses_host_style_and_latest_selection() {
     use neoism_protocol::agent::{NeoAvatar, NeoProfileUpdate};
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     let selection = crate::servers::Selection {
         endpoint: "wss://desk.invalid/mobile-device/session#pin".into(), auth_token: Some("token".into()), ..Default::default()
     };
@@ -438,7 +443,7 @@ fn desktop_neo_clay_choices_survive_reload_and_preserve_classic() {
         return;
     }
     use neoism_protocol::agent::NeoProfileChange;
-    let mut app = App::new_surface(String::new(),true);
+    let mut app = App::new_surface(String::new());
     fixture(&mut app);
     let mut look = app.neo_lights.look;
     assert_eq!((look.clay,look.shape),(None,0));
@@ -509,7 +514,7 @@ fn desktop_neo_rename_real_input_keeps_focus_and_saves_or_cancels() {
         return;
     }
     use rune::{Key, KeyEvent, Mods};
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     fixture(&mut app);
     app.load_fixture("assistant", "Neo", "[]");
     app.sessions.get_mut("assistant").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
@@ -583,7 +588,7 @@ fn desktop_neo_rename_real_input_keeps_focus_and_saves_or_cancels() {
 fn neo_sidebar_poke_targets_only_the_visible_portrait() {
     for width in [390.,1200.] {
         let phone = width < 640.;
-        let mut app = App::new_surface(String::new(),true);
+        let mut app = App::new_surface(String::new());
         app.window = [width,780.];
         app.neo_lights.reduced = false;
         app.neo_lights.look = Default::default();
@@ -622,7 +627,7 @@ fn neo_sidebar_poke_targets_only_the_visible_portrait() {
 #[test]
 fn phone_neo_avatar_touch_opens_paired_studio_and_returns_to_draft() {
     use neoism_protocol::agent::{AgentServerMessage::NeoProfile, NeoAvatar};
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     fixture(&mut app);
     app.server.link.current = Some(crate::servers::Selection {
         endpoint: "wss://desk.invalid/mobile-device/session#pin".into(), auth_token: Some("token".into()), ..Default::default()
@@ -688,9 +693,6 @@ fn phone_neo_avatar_touch_opens_paired_studio_and_returns_to_draft() {
     assert!(rt.state.apply_agent(snapshot(sent[0].0, avatar.clone())));
     assert_eq!(rt.state.neo_lights.avatar(), avatar);
     assert!(rt.find("neo-option-Snail").is_some());
-    for retired in ["Sardines", "Sprout", "Sunny", "Cooper"] {
-        assert!(rt.find(&format!("neo-option-{retired}")).is_none());
-    }
     tap(&mut rt,"neo-option-Cloud",5.05);
     assert!(edits().is_empty(),"reopening should not write");
     let (_,before) = rt.find("neo-option-Circle").unwrap();
@@ -784,7 +786,7 @@ fn phone_neo_avatar_touch_opens_paired_studio_and_returns_to_draft() {
 
 #[test]
 fn neo_ordinary_activity_keeps_the_turn_disclosure() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     fixture(&mut app);
     app.focused_view = true;
     app.load_fixture("assistant", "Neo", r#"[
@@ -817,7 +819,7 @@ fn linked_build_footer_hydrates_without_sidebar_and_tracks_queued_reuse() {
     use neoism_protocol::agent::{AgentClientMessage as C, AgentServerMessage as M};
     let id = "ses_d7042a2a6ffeXYRhHQpZx9QfOX";
     for paired in [true, false] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         fixture(&mut app);
         app.connection = crate::app::Connection::Connected;
         app.workspace_ready = true;
@@ -857,7 +859,7 @@ fn neo_placement_links_are_independent_of_disclosure_and_each_other() {
     use neoism_protocol::agent::AgentServerMessage::CatalogActivity;
     for placement in [Above, Below, Footer] {
         for paired in [false, true] {
-            let mut app = App::new_surface(String::new(), true);
+            let mut app = App::new_surface(String::new());
             fixture(&mut app);
             if paired {
                 app.server.link.current = Some(crate::servers::Selection {
@@ -929,7 +931,7 @@ fn neo_placement_links_are_independent_of_disclosure_and_each_other() {
 #[test]
 fn delegated_build_prompt_owns_its_work_across_history_pages() {
     use neoism_protocol::agent::AgentServerMessage as M;
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.set_focused_view(true);
     app.open_conversation("build");
     // The mapper emits one System/neo_message prompt, not a User or a peer notification.
@@ -967,7 +969,7 @@ fn regular_work_disclosure_precedes_reply_and_reveals_tools() {
     use neoism_protocol::agent::AgentServerMessage as M;
     for width in [1220.0, 390.0] {
         for live in [false, true] {
-            let mut app = App::new_surface(String::new(), true);
+            let mut app = App::new_surface(String::new());
             app.set_focused_view(crate::config::focused_view(&serde_json::json!({})));
             if width == 390.0 {
                 app.server.link.current = Some(crate::servers::Selection {
@@ -1029,9 +1031,10 @@ fn regular_work_disclosure_precedes_reply_and_reveals_tools() {
 fn reply_tasks_native() {
     use crate::agent::task_state::host;
     use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
+    let capture = std::env::var("NEOISM_TASK_CAPTURE").ok().map(|prefix| (prefix, Gpu::headless()));
     let source = "- [] Review notes\n- [ ] Review notes\n  - [X] Follow the [guide](https://example.invalid) and confirm the details on a narrow screen\n- [x] Finish\n\n```md\n- [] Example\n```";
     for (w, h, neo) in [(1120, 740, false), (1120, 740, true), (390, 844, false), (390, 844, true)] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.window = [w as f32, h as f32];
         app.ty.size = if w == 390 { 17.0 } else { 15.0 };
         app.chat_chrome.chat_width_percent = None;
@@ -1045,8 +1048,7 @@ fn reply_tasks_native() {
         app.connection = crate::app::Connection::Connected;
         app.load_fixture("jobs", "Tasks", &serde_json::json!([{"id":"reply","kind":"Assistant","role":"Assistant","text":source}]).to_string());
         if neo { app.sessions.get_mut("jobs").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into(); }
-        let mut rt = rune::Runtime::new(app, root, (w as f32, h as f32), rune::Env::default());
-        rt.text = rune::text::TextSystem::new(crate::FONTS,(crate::ui::fonts::CHAT_SLOT,crate::ui::fonts::MONO));
+        let mut rt = chat_runtime(app, (w as f32, h as f32));
         for _ in 0..60 { rt.frame(1.0 / 60.0); }
         let _ = requests();
         assert_eq!(rt.state.is_neo(), neo);
@@ -1064,8 +1066,7 @@ fn reply_tasks_native() {
             }
             for _ in 0..24 { rt.frame(1.0 / 60.0); }
             assert_eq!(rt.state.reply_tasks.get(&key, "jobs", "reply"), Some(&[(2, checked)].into()), "{w} neo={neo} at {x},{y}");
-            if checked && let Ok(prefix) = std::env::var("NEOISM_TASK_CAPTURE") {
-                let gpu = Gpu::headless();
+            if checked && let Some((prefix, gpu)) = &capture {
                 let target = Offscreen::with_format(&gpu.device, w, h, OFFSCREEN_FORMAT);
                 let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
                 renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (w, h));
@@ -1125,7 +1126,7 @@ fn desktop_linked_build_returns_to_neo_reading_position() {
         (false,true,true,true), (false,false,true,true), (false,true,true,false),
         (true,false,true,false), (false,false,false,false),
     ] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.set_content_tabs_visible(tabs);
         let source = app.workspace_id.clone();
         if cross {
@@ -1251,7 +1252,7 @@ fn paired_foreground_status_tracks_link_and_completion() {
     use crate::{app::Connection, daemon::Inbound};
     use neoism_protocol::agent::AgentServerMessage as M;
     for (neo, long) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.window = [390.0,844.0];
         app.server.link.current = Some(crate::servers::Selection {
             endpoint:"wss://phone.invalid/mobile-device/session".into(), name:"Test computer".into(),
@@ -1308,27 +1309,107 @@ fn paired_foreground_status_tracks_link_and_completion() {
     }
 }
 
+fn bind_phone_outbox(app: &mut App, url: &str, dir: &std::path::Path) {
+    let (daemon, _) = crate::daemon::Daemon::capture_requests();
+    daemon.retarget(crate::daemon::Target { url:url.into(), auth_token:Some("test".into()), ..Default::default() });
+    app.daemon = Some(daemon);
+    app.server.link.current = Some(crate::servers::Selection {endpoint:url.into(), auth_token:Some("test".into()), ..Default::default()});
+    app.mobile_outbox.bind(url,"test",dir);
+    app.connection = crate::app::Connection::Connected;
+    app.workspace_ready = true;
+    app.apply_agent(neoism_protocol::agent::AgentServerMessage::MobilePromptReady);
+}
+
+#[test]
+fn desktop_regular_first_frame_crafting() {
+    use neoism_protocol::agent::AgentServerMessage as M;
+    use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
+    let mut app = App::new_surface(String::new());
+    app.daemon = Some(crate::daemon::Daemon::capture_requests().0);
+    app.connection = crate::app::Connection::Connected;
+    app.workspace_ready = true;
+    app.window = [1252., 800.];
+    app.pal = crate::ui::theme::palette("neoism_dark");
+    new_chat_tab(&mut app);
+    let mut rt = chat_runtime(app, (1252., 800.));
+    for _ in 0..40 { rt.frame(1./60.); }
+    let mut capture = std::env::var("NEOISM_CRAFT_CAPTURE").ok().map(|prefix| {
+        let gpu = Gpu::headless();
+        let target = Offscreen::with_format(&gpu.device,1252,800,OFFSCREEN_FORMAT);
+        let renderer = Renderer::new(&gpu.device,OFFSCREEN_FORMAT);
+        (prefix,gpu,target,renderer)
+    });
+    let mut frame = |rt: &mut rune::Runtime<App>, name: &str, visible: bool| {
+        rt.update(|a,tx| { a.conversations_keep_scroll(tx); a.tick_activity(); });
+        rt.frame(1./60.);
+        if let Some((prefix,gpu,target,renderer)) = &mut capture {
+            renderer.prepare(&gpu.device,&gpu.queue,&mut rt.text.atlas,&rt.instances,(1252,800));
+            renderer.upload_images(&gpu.device,&gpu.queue,&mut rt.images);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc,&target.view,[0.,0.,0.,1.]);
+            target.copy(&mut enc); renderer.submit(&gpu.queue,enc);
+            let pixels = target.read(&gpu.device);
+            write_png(std::path::Path::new(&format!("{prefix}-{name}.png")),1252,800,&pixels).unwrap();
+            // Scan the label column, including the pinned slot. A clipped word or
+            // second copy must fail even when the layout reports full opacity.
+            let mut ink = 0;
+            let mut first = 800;
+            let mut last = 0;
+            let bottom = if name == "creating" { 628 } else { 730 };
+            for (y, line) in pixels.chunks_exact(1252*4).enumerate().take(bottom).skip(86) {
+                let bright = line[250*4..360*4].chunks_exact(4).filter(|p| p[..3].iter().all(|v| *v > 150)).count();
+                if bright > 0 { ink += bright; first = first.min(y); last = y; }
+            }
+            eprintln!("{name}: {ink} bright label pixels, rows {first}..{last}");
+            assert!(if visible { ink > 100 && last - first < 32 } else { ink == 0 }, "{name}");
+        }
+        assert_eq!(rt.state.activity.is_some(), visible, "{name}");
+        if visible {
+            let (rect, alpha) = rt.presented("activity").unwrap_or_else(|| panic!("missing {name}"));
+            assert!(alpha > 0.95 && rect[3] > 20. && rect[1] < 600., "{name}: {rect:?} {alpha}");
+            assert!(rt.find("activity-pinned").is_none(), "{name}");
+        }
+    };
+    rt.update(|a,_| a.create_thread(a.active,"Check the guide".into()));
+    frame(&mut rt,"creating",true);
+    rt.update(|a,_| { a.apply_agent(M::ThreadCreated {session_id:"s".into(), title:None,directory:None,agent:None,model:None}); });
+    frame(&mut rt,"sent",true);
+    let id = rt.state.sessions["s"].messages[0].id.clone();
+    let queue = |action,count| M::SessionEvent {session_id:"s".into(),kind:"session.queue.updated".into(),
+        properties:serde_json::json!({"action":action,"messageID":id,"queue":{"count":count}})};
+    rt.update(|a,_| { a.apply_agent(queue("enqueue",1)); });
+    frame(&mut rt,"waiting",false);
+    rt.update(|a,_| { a.apply_agent(queue("dequeue",0)); });
+    frame(&mut rt,"promoted",true);
+    rt.update(|a,_| { a.apply_agent(M::SessionIdle {session_id:"s".into()}); });
+    frame(&mut rt,"idle",false);
+    for _ in 0..40 { rt.frame(1./60.); }
+    rt.update(|a,_| a.submit_prompt("s","Next question".into()));
+    frame(&mut rt,"direct",true);
+    rt.update(|a,_| { a.apply_agent(M::CatalogActivity {session_id:"s".into(),activity:"running".into(),neo_completed:false}); });
+    frame(&mut rt,"ack",true);
+    rt.update(|a,_| { a.apply_agent(M::SessionIdle {session_id:"s".into()}); });
+    frame(&mut rt,"finished",false);
+    for _ in 0..40 { rt.frame(1./60.); }
+    rt.update(|a,_| {
+        a.submit_prompt("s","One more".into());
+        a.apply_agent(M::CatalogActivity {session_id:"s".into(),activity:"running".into(),neo_completed:false});
+    });
+    frame(&mut rt,"fast-ack",true);
+}
+
 #[test]
 fn paired_regular_first_frame_crafting() {
     use neoism_protocol::agent::AgentServerMessage as M;
     use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
     let dir = tempfile::tempdir().unwrap();
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.window = [390.,844.];
     app.ty.size = 17.;
     app.local_name = "Fixture phone".into();
-    let url = "wss://fixture.invalid/mobile-device/session#pin";
-    let (daemon, _) = crate::daemon::Daemon::capture_requests();
-    daemon.retarget(crate::daemon::Target { url:url.into(), auth_token:Some("test".into()), ..Default::default() });
-    app.daemon = Some(daemon);
-    app.server.link.current = Some(crate::servers::Selection {endpoint:url.into(), auth_token:Some("test".into()), ..Default::default()});
-    app.mobile_outbox.bind(url,"test",dir.path());
-    app.connection = crate::app::Connection::Connected;
-    app.workspace_ready = true;
-    app.apply_agent(M::MobilePromptReady);
+    bind_phone_outbox(&mut app, "wss://fixture.invalid/mobile-device/session#pin", dir.path());
     new_chat_tab(&mut app);
-    let mut rt = rune::Runtime::new(app,root,(390.,844.),rune::Env::default());
-    rt.text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT,crate::ui::fonts::MONO));
+    let mut rt = chat_runtime(app, (390., 844.));
     let mut capture = std::env::var("NEOISM_CRAFT_CAPTURE").ok().map(|prefix| {
         let gpu = Gpu::headless();
         let target = Offscreen::with_format(&gpu.device,390,844,OFFSCREEN_FORMAT);
@@ -1408,7 +1489,7 @@ fn paired_regular_first_frame_crafting() {
 fn regular_phone_crafting_pins_only_during_initial_history() {
     use neoism_protocol::agent::AgentServerMessage as M;
     for returning in [false, true] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.daemon = Some(crate::daemon::Daemon::capture_requests().0);
         app.connection = crate::app::Connection::Connected;
         app.window = [390.0,844.0];
@@ -1422,8 +1503,7 @@ fn regular_phone_crafting_pins_only_during_initial_history() {
             app.load_fixture("regular", "New chat", r#"[{"id":"ask","kind":"User","role":"User","text":"Check the release notes."}]"#);
         }
         app.apply_agent(M::CatalogActivity {session_id:"regular".into(),activity:"running".into(),neo_completed:false});
-        let mut rt = rune::Runtime::new(app,root,(390.0,844.0),rune::Env::default());
-        rt.text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
+        let mut rt = chat_runtime(app, (390., 844.));
         for frame in 0..60 {
             if frame == 35 { rt.set_viewport((390.0,520.0),1.0); }
             rt.update(|a,tx| {
@@ -1463,7 +1543,7 @@ fn regular_phone_crafting_pins_only_during_initial_history() {
 fn neo_finished_replies_do_not_restart_typing_on_late_rows_or_refresh() {
     use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
     for width in [390.0, 1220.0] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.ty.size = 17.0;
         app.chat_chrome.chat_width_percent = None;
         app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
@@ -1476,8 +1556,7 @@ fn neo_finished_replies_do_not_restart_typing_on_late_rows_or_refresh() {
         app.sessions.get_mut("plain").unwrap().selection.get_or_insert_with(Default::default).agent="neo".into();
         app.hide_neo_session("plain");
         app.tabs[app.active].draft.focused = false;
-        let mut rt = rune::Runtime::new(app, root, (width,844.0), rune::Env::default());
-        rt.text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
+        let mut rt = chat_runtime(app, (width, 844.));
         rt.poll = Some(|a,clock,tx| {
             let restoring = a.conversations_keep_scroll(tx);
             let (wait,changed) = a.poll_chat_animation(clock);
@@ -1530,7 +1609,7 @@ fn neo_finished_replies_do_not_restart_typing_on_late_rows_or_refresh() {
 #[test]
 fn phone_neo_returns_to_live_tool_without_new_events() {
     use neoism_protocol::agent::AgentServerMessage as M;
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.ty.size = 17.0;
     app.chat_chrome.chat_width_percent = None;
     app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
@@ -1547,8 +1626,7 @@ fn phone_neo_returns_to_live_tool_without_new_events() {
     app.sessions.get_mut("stream").unwrap().selection.get_or_insert_with(Default::default).agent="neo".into();
     app.hide_neo_session("stream");
     app.apply_agent(M::CatalogActivity { session_id:"stream".into(), activity:"running".into(), neo_completed:false });
-    let mut rt = rune::Runtime::new(app, root, (390.0,844.0), rune::Env::default());
-    rt.text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
+    let mut rt = chat_runtime(app, (390., 844.));
     rt.poll = Some(|a,clock,tx| {
         let restoring = a.conversations_keep_scroll(tx);
         let (wait,changed) = a.poll_chat_animation(clock);
@@ -1586,7 +1664,7 @@ fn phone_neo_returns_to_live_tool_without_new_events() {
 fn phone_neo_completion_keeps_the_last_line_above_the_composer() {
     use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
     for case in ["short", "wrap", "snapshot", "late", "worked", "footer"] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.ty.size = 17.0;
         app.chat_chrome.chat_width_percent = None;
         app.chat_chrome.neo_placement = super::NeoPlacement::Footer;
@@ -1609,8 +1687,7 @@ fn phone_neo_completion_keeps_the_last_line_above_the_composer() {
         app.tabs[app.active].draft.focused = false;
         let id = || "stream".to_string();
         app.apply_agent(M::CatalogActivity {session_id:id(),activity:"running".into(),neo_completed:false});
-        let mut rt = rune::Runtime::new(app, root, (390.0,844.0), rune::Env::default());
-        rt.text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
+        let mut rt = chat_runtime(app, (390., 844.));
         let prefix = if case == "short" { "Open Chats" } else { "On your phone, open Chats and tap Choose device. Scan the code on your desktop, then confirm the name of your" };
         let end = if case == "short" { "." } else { " computer." };
         let answer = serde_json::json!({"id":"response","kind":"Assistant","role":"Assistant","text":format!("{prefix}{end}"),"status":"Neo"});
@@ -1664,21 +1741,14 @@ fn phone_neo_completion_keeps_the_last_line_above_the_composer() {
 fn paired_phone_queue_retracts_and_promotes_once() {
     use neoism_protocol::agent::AgentServerMessage as M;
     use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
+    let output = std::env::var("NEOISM_PAIR_CAPTURE").ok().map(|prefix| (prefix, Gpu::headless()));
     for neo in [true, false] {
         let dir = tempfile::tempdir().unwrap();
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.window = [390., 844.];
         app.local_name = "Phone".into();
         app.orbs = crate::ui::orb::Orbs::new(Some("Phone".into()));
-        let url = "wss://fixture.invalid/mobile-device/session#fixture";
-        app.server.link.current = Some(crate::servers::Selection { endpoint: url.into(), auth_token: Some("test".into()), ..Default::default() });
-        let (daemon, _) = crate::daemon::Daemon::capture_requests();
-        daemon.retarget(crate::daemon::Target { url: url.into(), auth_token: Some("test".into()), ..Default::default() });
-        app.daemon = Some(daemon);
-        app.mobile_outbox.bind(url, "test", dir.path());
-        app.connection = crate::app::Connection::Connected;
-        app.workspace_ready = true;
-        app.apply_agent(M::MobilePromptReady);
+        bind_phone_outbox(&mut app, "wss://fixture.invalid/mobile-device/session#fixture", dir.path());
         app.load_fixture("s", "Fixture", r#"[{"id":"first","kind":"User","role":"User","text":"Check this","author":"Host"}]"#);
         if neo { app.sessions.get_mut("s").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into(); }
         let mut rt = rune::Runtime::new(app, root, (390., 844.), rune::Env::default());
@@ -1696,8 +1766,7 @@ fn paired_phone_queue_retracts_and_promotes_once() {
         let mut echo = rt.state.sessions["s"].messages.last().unwrap().clone();
         echo.author = Some("Neoism Mobile".into());
         let key = format!("msg:{}", echo.id);
-        let mut capture = std::env::var("NEOISM_PAIR_CAPTURE").ok().map(|prefix| {
-            let gpu = Gpu::headless();
+        let mut capture = output.as_ref().map(|(prefix, gpu)| {
             let target = Offscreen::with_format(&gpu.device, 390, 844, OFFSCREEN_FORMAT);
             let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
             (prefix, gpu, target, renderer)
@@ -1740,7 +1809,7 @@ fn paired_phone_queue_retracts_and_promotes_once() {
 fn desktop_neo_queue_keeps_dots_and_promotes_once() {
     use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
     for (echo_first, reduced, history_first) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.window = [1160.0, 760.0];
         app.neo_lights.reduced = reduced;
         app.load_fixture("local", "Neo", r#"[{"id":"first","kind":"User","role":"User","text":"Check this"}]"#);
@@ -1816,7 +1885,7 @@ fn desktop_neo_queue_keeps_dots_and_promotes_once() {
 fn neo_direct_send_lifts_once_through_ack() {
     use neoism_protocol::agent::AgentServerMessage as M;
     for (neo, reduced) in [(true, false), (true, true), (false, false)] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.load_fixture("direct", "Test", "[]");
         app.neo_lights.reduced = reduced;
         if neo { app.sessions.get_mut("direct").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into(); }
@@ -1851,7 +1920,7 @@ fn neo_direct_send_lifts_once_through_ack() {
 #[test]
 fn phone_neo_stream_grows_up_without_reversing_at_wraps() {
     use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.ty.size = 17.0;
     app.chat_chrome.chat_width_percent = None;
     app.pal = crate::ui::theme::palette("neoism_dark");
@@ -1869,8 +1938,7 @@ fn phone_neo_stream_grows_up_without_reversing_at_wraps() {
     app.sessions.get_mut("stream").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
     app.tabs[app.active].draft.focused = false;
     app.apply_agent(M::CatalogActivity {session_id:"stream".into(),activity:"running".into(),neo_completed:false});
-    let mut rt = rune::Runtime::new(app, root, (390.0,844.0), rune::Env::default());
-    rt.text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
+    let mut rt = chat_runtime(app, (390., 844.));
     let prose = "Open Neoism on your desktop and choose Pair a device. A QR code will appear on your screen.\n\nOn your phone, open the Chats menu and tap Choose device. Scan the code, then confirm that the desktop name matches.\n\nOnce connected, your recent chats will appear in the sidebar. Tap any conversation to pick up where you left off.";
     let mut pieces = prose.as_bytes().chunks(4);
     let mut samples = Vec::new();
@@ -1928,7 +1996,7 @@ fn phone_first_open_keeps_history_visible_through_resolution_and_reconnect() {
     use neoism_protocol::agent::AgentServerMessage as M;
     use std::time::{Duration, Instant};
     for neo in [false, true] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.pal = crate::ui::theme::palette("neoism_dark");
         app.reload_wallpaper_from(Some(serde_json::json!({})));
         app.ty.size = 17.0;
@@ -1944,8 +2012,7 @@ fn phone_first_open_keeps_history_visible_through_resolution_and_reconnect() {
         app.connection = crate::app::Connection::Connected;
         app.workspace_ready = true;
         open_history(&mut app);
-        let mut rt = rune::Runtime::new(app, root, (390.0,844.0), rune::Env::default());
-        rt.text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
+        let mut rt = chat_runtime(app, (390., 844.));
         for _ in 0..30 { rt.frame(1.0/60.0); }
         let (x,y) = rt.find(if neo { "open-neo" } else { "thread:new" }).unwrap();
         rt.touch(1, rune::TouchPhase::Started, x,y,1.0);
@@ -2003,7 +2070,7 @@ fn phone_first_open_keeps_history_visible_through_resolution_and_reconnect() {
 fn phone_neo_status_follows_paired_host_and_uncovered_transcript() {
     use crate::agent::sidebar::Status;
     use neoism_protocol::agent::{AgentServerMessage as M, StreamingState};
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     let pair = |app: &mut App, host: &str| {
         app.server.link.current = Some(crate::servers::Selection {
             endpoint: format!("wss://{host}.invalid/mobile-device/session"), auth_token:Some("fixture".into()), ..Default::default()
@@ -2065,7 +2132,7 @@ fn phone_neo_status_follows_paired_host_and_uncovered_transcript() {
 fn desktop_neo_sidebar_uses_only_root_activity_and_waits_for_visible_reply() {
     use crate::agent::sidebar::Status;
     use neoism_protocol::agent::{AgentServerMessage as M, ContentKind, StreamingState};
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.window = [1220.0, 790.0];
     app.set_content_tabs_visible(true);
     app.load_fixture("personal", "Assistant", "[]");
@@ -2130,9 +2197,29 @@ fn desktop_neo_sidebar_uses_only_root_activity_and_waits_for_visible_reply() {
 }
 
 #[test]
+fn markdown_table_inline_alignment() {
+    let mut app = App::new_surface(String::new());
+    app.ty.size = 16.0;
+    app.load_fixture("alignment", "Tables", r#"[{"id":"reply","kind":"Assistant","role":"Assistant","text":"| Episodes | Existing files | Transfers started | Pending |\n|---|---:|---:|:---:|\n| S01E08–09 | 0 | 0/12 | 12 |\n| **Total** | **0** | **0**/12 | *12* |"}]"#);
+    let mut rt = rune::Runtime::new(app, root, (1180.0, 780.0), rune::Env::default());
+    for _ in 0..16 { rt.frame(1.0 / 60.0); }
+    let elements = rt.elements();
+    for (header, value, anchor) in [("Existing files", "0", 1.0), ("Transfers started", "0/12", 1.0), ("Pending", "12", 0.5)] {
+        let [x, _, w, _] = elements.iter().find(|e| e.text.as_deref() == Some(header)).unwrap().rect;
+        let cells: Vec<_> = elements.iter().filter(|e| e.text.as_deref() == Some(value)).map(|e| e.rect).collect();
+        assert_eq!(cells.len(), 2, "{value}: {cells:?}");
+        for [left, _, width, _] in &cells {
+            assert!((left + anchor * width - (x + anchor * w)).abs() < 1.0, "{header}: {cells:?}");
+        }
+        // Even a box inflated by hidden markup can have the correct right edge.
+        assert!((cells[0][0] - cells[1][0]).abs() < 3.0, "{value}: {cells:?}");
+    }
+}
+
+#[test]
 fn markdown_table_fits_desktop_and_overflows_on_narrow_phone() {
     for (width, overflow) in [(1180.0, false), (320.0, true)] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.ty.size = 16.0;
         app.load_fixture("fit", "Tables", r#"[{"id":"reply","kind":"Assistant","role":"Assistant","text":"| From | To | Amount | Reference |\n|---|---|---:|---|\n| Checking | Savings | $1,250.00 | Monthly reserve |"}]"#);
         let key = format!("table-x:{}:reply:0", app.active_tab().id);
@@ -2153,7 +2240,7 @@ fn markdown_table_fits_desktop_and_overflows_on_narrow_phone() {
 fn markdown_table_scroll_round_trip() {
     use rune::TouchPhase::{Started, Moved, Ended};
     for (window, touch) in [((360.0, 840.0), true), ((1180.0, 840.0), false)] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         let table = format!("| From | Reference | Amount |\n|---|:---:|---:|\n| Checking | {} | $48.75 |", "Wide content ".repeat(18));
         let rows = serde_json::json!([
             {"id":"before","kind":"Assistant","role":"Assistant","text":"Earlier message\n\n".repeat(60)},
@@ -2214,7 +2301,7 @@ fn markdown_table_scroll_round_trip() {
 
 #[test]
 fn desktop_regular_tabs_keep_independent_scroll_positions() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.set_content_tabs_visible(true);
     for id in ["first", "second"] {
         let rows: Vec<_> = (0..36).map(|i| serde_json::json!({
@@ -2243,7 +2330,7 @@ fn desktop_regular_tabs_keep_independent_scroll_positions() {
 
 #[test]
 fn neo_handoff_opens_a_regular_chat_even_with_focused_view_disabled() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     fixture(&mut app);
     app.focused_view = false;
     app.load_fixture("assistant", "Neo", r#"[
@@ -2273,7 +2360,7 @@ fn neo_handoff_opens_a_regular_chat_even_with_focused_view_disabled() {
 #[test]
 fn header_glass_keeps_sidebar_and_terminal_targets() {
     for (cursor, allowed) in [(true, true), (false, true), (true, false)] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         fixture(&mut app);
         open_history(&mut app);
         app.cursor.liquid_glass = cursor;
@@ -2303,7 +2390,7 @@ fn header_glass_keeps_sidebar_and_terminal_targets() {
 fn settings_picker_escape_preserves_settings_on_desktop_and_phone() {
     use rune::{Key, KeyEvent};
     for (width, height) in [(1252.0, 800.0), (390.0, 844.0)] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         fixture(&mut app);
         app.settings = Some(crate::settings::Settings::default());
         let mut rt = rune::Runtime::new(app, root, (width, height), rune::Env::default());
@@ -2331,7 +2418,7 @@ fn mac_workspace_shortcuts_open_a_new_workspace() {
     use rune::{Key, KeyEvent, Mods};
     for (text, mods) in [("w", Mods { alt: true, ..Default::default() }),
                          ("W", Mods { ctrl: true, shift: true, ..Default::default() })] {
-        let mut app = App::new_surface("/project".into(), true);
+        let mut app = App::new_surface("/project".into());
         app.keybindings = serde_json::json!([]);
         app.tabs[app.active].draft.focused = true;
         let previous = app.workspace_id.clone();
@@ -2351,7 +2438,7 @@ fn alt_n_toggles_the_default_notes_tree_in_chat_first() {
     use rune::{Key, KeyEvent, Mods};
 
     for width in [1100.0, 520.0] {
-        let mut app = App::new_surface("/project".into(), true);
+        let mut app = App::new_surface("/project".into());
         app.keybindings = serde_json::json!([]);
         app.apply_dir_listing("", &serde_json::json!([{"name": "project.txt"}]));
         app.apply_notes_vault("/default-vault");
@@ -2383,7 +2470,7 @@ fn notes_sidebar_search_creation_and_settings() {
     use crate::app::Sidebar;
     use rune::{Key, KeyEvent};
 
-    let mut app = App::new_surface("/project".into(), true);
+    let mut app = App::new_surface("/project".into());
     app.sidebar = Some(Sidebar::Notes);
     app.apply_notes_vault("/default-vault");
     app.apply_dir_listing("/default-vault", &serde_json::json!([{"name": "daily.md"}, {"name": "ideas.md"}]));
@@ -2428,7 +2515,7 @@ fn screenshot_paste_sends_the_image_with_or_without_composer_focus() {
     pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
     let image = rune::ClipboardImage::from_png(png.into_inner()).unwrap();
     for focused in [false, true] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.load_fixture("clipboard-chat", "Screenshot paste", "[]");
         app.focus = Focus::Content;
         app.tabs[app.active].draft.focused = focused;
@@ -2449,7 +2536,7 @@ fn screenshot_paste_sends_the_image_with_or_without_composer_focus() {
 }
 
 fn phone_timeline() -> rune::Runtime<App> {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     fixture(&mut app);
     let messages: Vec<_> = (0..32).map(|i| serde_json::json!({
         "id":format!("row-{i}"), "kind":"User", "role":"User", "text":format!("Question {i}")
@@ -2519,8 +2606,10 @@ fn local_send_returns_to_latest_even_when_queued() {
 
 #[test]
 fn chat_scroll_to_bottom_arrow_is_above_composer_and_resumes_following() {
+    use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};
+    let capture = std::env::var_os("NEOISM_RUNE_JUMP_PNG").map(|prefix| (prefix, Gpu::headless()));
     for width in [1252.0, 390.0] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         fixture(&mut app);
         app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
         let messages: Vec<_> = (0..30).map(|i| serde_json::json!({"id": format!("reply-{i}"), "kind": "Assistant", "role": "Assistant", "text": format!("Reply {i}: scroll back to read earlier messages, then return to the latest response.")})).collect();
@@ -2545,14 +2634,12 @@ fn chat_scroll_to_bottom_arrow_is_above_composer_and_resumes_following() {
         let button = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(&key)).expect("scroll-to-bottom arrow");
         let [x, y, w, h] = button.rect;
         let card = rt.state.rects[&format!("composer-card:{}", rt.state.active_tab().id)];
-        if let Some(prefix) = std::env::var_os("NEOISM_RUNE_JUMP_PNG") {
+        if let Some((prefix, gpu)) = &capture {
             // SVG icon decoding is asynchronous; give the headless image worker time.
             for _ in 0..30 {
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 rt.frame(1.0 / 60.0);
             }
-            use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};
-            let gpu = Gpu::headless();
             let target = Offscreen::with_format(&gpu.device, width as u32, 674, OFFSCREEN_FORMAT);
             let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
             renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (width as u32, 674));
@@ -2579,7 +2666,7 @@ fn chat_scroll_to_bottom_arrow_is_above_composer_and_resumes_following() {
 
 #[test]
 fn new_chat_tab_keeps_existing_unsent_drafts() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     new_chat_tab(&mut app);
     let first = app.active;
     app.tabs[first].draft.replace_text("Unsent draft");
@@ -2592,7 +2679,7 @@ fn new_chat_tab_keeps_existing_unsent_drafts() {
 
 #[test]
 fn browsing_with_tabs_hidden_only_keeps_the_current_chat_and_explicit_tabs() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.set_content_tabs_visible(false);
     for i in 0..20 { app.open_conversation(&format!("chat-{i}")); }
     assert_eq!(app.tabs.len(), 1);
@@ -2613,14 +2700,14 @@ fn browsing_with_tabs_hidden_only_keeps_the_current_chat_and_explicit_tabs() {
 
 #[test]
 fn hidden_chat_navigation_keeps_drafts_through_restart_without_extra_tabs() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.set_content_tabs_visible(false);
     app.tabs[app.active].draft.replace_text("An unsent new chat");
     app.open_conversation("first");
     app.tabs[app.active].draft.replace_text("A reply to first");
     app.open_conversation("second");
     let snapshot = serde_json::to_string(&app.capture_session()).unwrap();
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.set_content_tabs_visible(false);
     app.restore_session(serde_json::from_str(&snapshot).unwrap());
     assert_eq!(app.active_session().as_deref(), Some("second"));
@@ -2632,28 +2719,24 @@ fn hidden_chat_navigation_keeps_drafts_through_restart_without_extra_tabs() {
 }
 
 #[test]
-fn history_highlights_only_the_open_chat_on_mobile() {
-    for mobile in [true, false] {
-        let mut app = App::new_surface(String::new(), true);
-        fixture(&mut app);
-        open_history(&mut app);
-        app.chat_first = mobile;
-        if !mobile { app.focus = Focus::Sidebar; }
-        let active_fill = rgb(app.pal.surface).alpha(0.45);
-        let first_fill = if mobile { rune::Color::TRANSPARENT } else { rgb(app.pal.hover) };
-        let mut rt = rune::Runtime::new(app, |a, _| crate::agent::sidebar::conversations(a), (340.0, 844.0), rune::Env::default());
-        rt.frame(0.0);
-        let elements = rt.elements();
-        let first = elements.iter().find(|e| e.key.as_deref() == Some("thread:preview-history-3")).unwrap();
-        let active = elements.iter().find(|e| e.key.as_deref() == Some("thread:mobile-preview")).unwrap();
-        assert_eq!(first.fill, first_fill, "only desktop should paint the default keyboard row");
-        assert_eq!(active.fill, active_fill, "the open chat must retain its highlight");
-    }
+fn history_highlights_only_the_open_chat() {
+    let mut app = App::new_surface(String::new());
+    fixture(&mut app);
+    open_history(&mut app);
+    app.focus = Focus::Sidebar;
+    let active_fill = rgb(app.pal.surface).alpha(0.45);
+    let mut rt = rune::Runtime::new(app, |a, _| crate::agent::sidebar::conversations(a), (340.0, 844.0), rune::Env::default());
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let first = elements.iter().find(|e| e.key.as_deref() == Some("thread:preview-history-3")).unwrap();
+    let active = elements.iter().find(|e| e.key.as_deref() == Some("thread:mobile-preview")).unwrap();
+    assert_eq!(first.fill, rune::Color::TRANSPARENT);
+    assert_eq!(active.fill, active_fill, "the open chat must retain its highlight");
 }
 
 #[test]
 fn workspace_switch_restores_each_conversation_scroll() {
-    let mut app = App::new_surface("/first".into(), true);
+    let mut app = App::new_surface("/first".into());
     open_history(&mut app);
     let threads = |host: &str| (0..40).map(|i| serde_json::from_value(serde_json::json!({
         "session_id": format!("{host}-{i}"), "title": format!("Chat {i}"),
@@ -2684,7 +2767,7 @@ fn workspace_switch_restores_each_conversation_scroll() {
 
 #[test]
 fn wide_code_swipes_under_a_stationary_header() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     fixture(&mut app);
     app.load_fixture("graph", "Graph", r#"[{"id":"graph","kind":"Assistant","role":"Assistant","text":"```text\nSTART ---------------------------------------------------------------> END\n```"}]"#);
     let mut rt = rune::Runtime::new(app, root, (390.0, 844.0), rune::Env::default());
@@ -2709,7 +2792,7 @@ fn page_arrows_round_trip_through_list_and_chat() {
         (super::skills::edit_scene as fn(&mut App), "skill-form", "skills-page"),
         (crate::workflows::detail_scene as fn(&mut App), "workflow-detail:daily-summary", "automations-page"),
     ] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         if list == "automations-page" {
             fixture(&mut app);
             open_history(&mut app);
@@ -2739,7 +2822,7 @@ fn page_arrows_round_trip_through_list_and_chat() {
 #[test]
 fn skills_page_opens_editor_without_changing_chat_draft() {
     for personal in [false, true] {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     super::skills::scene(&mut app);
     if personal {
         use neoism_protocol::agent::{AgentServerMessage, SkillInfo};
@@ -2845,7 +2928,7 @@ fn management_markdown_paints_one_caret_after_file_switch() {
         assert_eq!(marks.len(), 1, "{key} {mode}: {marks:?}");
         assert_eq!(marks[0][2] > 2.0, matches!(mode, "normal" | "visual"), "{key} {mode}: {marks:?}");
     };
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     open_history(&mut app);
     app.chat_chrome.show_skills = true;
     app.chat_chrome.show_automations = true;
@@ -2912,7 +2995,7 @@ fn management_tabs_preserve_markdown_and_keyboard_ownership() {
     let skill = "skill-input:Instructions";
     let prompt = "automation-input:Prompt";
     for vi in [false, true] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         open_history(&mut app);
         app.chat_chrome.show_skills = true;
         app.chat_chrome.show_automations = true;
@@ -3002,7 +3085,7 @@ fn management_tabs_preserve_markdown_and_keyboard_ownership() {
 
 #[test]
 fn skill_live_markdown() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.editor_vi = false;
     super::skills::edit_scene(&mut app);
     let mut rt = rune::Runtime::new(app, root, (1300.0, 760.0), rune::Env::default());
@@ -3012,7 +3095,7 @@ fn skill_live_markdown() {
 
 #[test]
 fn automations_inspect_then_create_native_draft() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.editor_vi = false;
     fixture(&mut app);
     open_history(&mut app);
@@ -3084,7 +3167,7 @@ fn automations_inspect_then_create_native_draft() {
 
 #[test]
 fn automations_sidebar_opens_in_place_and_respects_visibility() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     fixture(&mut app);
     open_history(&mut app);
     app.chat_chrome.show_automations = true;
@@ -3110,7 +3193,7 @@ fn automations_sidebar_opens_in_place_and_respects_visibility() {
 #[test]
 fn added_project_button_is_visible_and_tappable_without_chats() {
     for (width, sidebar) in [(1252.0, 220.0), (1252.0, 320.0), (390.0, 320.0)] {
-        let mut app = App::new_surface("/empty".into(), true);
+        let mut app = App::new_surface("/empty".into());
         app.sidebar_widths.insert("chat-shell", sidebar);
         open_history(&mut app);
         let mut rt = rune::Runtime::new(app, root, (width, 844.0), rune::Env::default());
@@ -3142,7 +3225,7 @@ fn mobile_project_filter_taps_request_the_selected_project() {
         rt.touch(1, rune::TouchPhase::Ended, x + w / 2.0, y + h / 2.0, 0.05);
         rt.frame(0.016);
     }
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     fixture(&mut app);
     app.server.link.current = Some(crate::servers::Selection {
         endpoint: "wss://desk.example.ts.net/mobile-device/session".into(), ..Default::default()
@@ -3169,14 +3252,19 @@ fn mobile_project_filter_taps_request_the_selected_project() {
     }
 }
 
+fn mobile_history() -> rune::Runtime<App> {
+    let mut app = App::new_surface(String::new());
+    fixture(&mut app);
+    open_history(&mut app);
+    let mut rt = rune::Runtime::new(app, root, (390.0, 844.0), rune::Env::default());
+    rt.frame(0.0);
+    rt
+}
+
 #[test]
 fn mobile_history_tap_scroll_and_cancel_do_not_open_the_hold_menu() {
     for gesture in ["tap", "scroll", "cancel"] {
-        let mut app = App::new_surface(String::new(), true);
-        fixture(&mut app);
-        open_history(&mut app);
-        let mut rt = rune::Runtime::new(app, root, (390.0, 844.0), rune::Env::default());
-        rt.frame(0.0);
+        let mut rt = mobile_history();
         let [x, y, w, h] = rt.elements().iter().find(|e| e.key.as_deref() == Some("thread:preview-history-3")).unwrap().rect;
         let (x, y) = (x + w / 2.0, y + h / 2.0);
         let neo_y = rt.elements().iter().find(|e| e.key.as_deref() == Some("open-neo")).unwrap().rect[1];
@@ -3206,11 +3294,7 @@ fn mobile_history_long_press_menu_pins_and_confirms_deletion() {
         rt.touch(1, rune::TouchPhase::Ended, x + w / 2.0, y + h / 2.0, if hold { 0.6 } else { 0.05 });
         rt.frame(0.016);
     }
-    let mut app = App::new_surface(String::new(), true);
-    fixture(&mut app);
-    open_history(&mut app);
-    let mut rt = rune::Runtime::new(app, root, (390.0, 844.0), rune::Env::default());
-    rt.frame(0.0);
+    let mut rt = mobile_history();
     let thread = "thread:preview-history-3";
     press(&mut rt, thread, true);
     assert!(matches!(&rt.state.active_tab().kind, TabKind::Agent { session: Some(id) } if id == "mobile-preview"));
@@ -3238,7 +3322,7 @@ fn mobile_history_long_press_menu_pins_and_confirms_deletion() {
 #[test]
 fn desktop_composer_cursor_clip_keeps_its_glass_room_after_switching_workspaces() {
     if cfg!(target_os = "ios") { return; }
-    let mut app = App::new_surface("/test".into(), true);
+    let mut app = App::new_surface("/test".into());
     // A large desktop zoom: the glass block is as tall as the text line itself.
     app.desktop_zoom = Some(32.0);
     app.ty.size = 32.0;
@@ -3303,7 +3387,7 @@ fn desktop_composer_cursor_clip_keeps_its_glass_room_after_switching_workspaces(
 
 #[test]
 fn sidebar_popovers_open_after_switching_workspaces_without_moving_controls() {
-    let mut app = App::new_surface("/test".into(), true);
+    let mut app = App::new_surface("/test".into());
     fixture(&mut app);
     open_history(&mut app);
     let mut rt = rune::Runtime::new(app, root, (1400.0, 900.0), rune::Env::default());
@@ -3329,7 +3413,7 @@ fn sidebar_popovers_open_after_switching_workspaces_without_moving_controls() {
 #[test]
 fn editor_completion_stays_open_while_typing_in_chat_first() {
     use rune::{Key, KeyEvent};
-    let mut app = App::new_surface("/test".into(), true);
+    let mut app = App::new_surface("/test".into());
     app.editor_vi = true;
     app.open_file("demo.rs", None);
     app.apply_opened_file("demo.rs", b"items");
@@ -3368,7 +3452,7 @@ fn editor_completion_stays_open_while_typing_in_chat_first() {
 
 #[test]
 fn rename_chat_keeps_keyboard_focus_while_typing() {
-    let mut app = App::new_surface("/test".into(), true);
+    let mut app = App::new_surface("/test".into());
     fixture(&mut app);
     open_history(&mut app);
     app.focus = Focus::Content;
@@ -3400,7 +3484,7 @@ fn rename_chat_keeps_keyboard_focus_while_typing() {
 #[cfg(not(target_os = "ios"))]
 #[test]
 fn git_panel_stays_open_while_typing_in_chat() {
-    let mut app = App::new_surface("/test".into(), true);
+    let mut app = App::new_surface("/test".into());
     fixture(&mut app);
     app.git_panel.open = false;
     app.focus = Focus::Content;

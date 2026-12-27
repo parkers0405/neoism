@@ -26,9 +26,9 @@ The tests exercise greedy breaks in quotes/comments, stable nested-bracket inden
 ## Headless visual checks
 
 ```sh
-NEOISM_RUNE_OFFLINE=1 /home/parkersettle/.cache/neoism-rune-target/debug/neoism-rune --scene editor-wrap --snap /tmp/neoism-wrap-wide.png --size 1252x674 --scale 2 --at 1
-NEOISM_RUNE_OFFLINE=1 /home/parkersettle/.cache/neoism-rune-target/debug/neoism-rune --scene editor-wrap --snap /tmp/neoism-wrap-narrow.png --size 650x674 --scale 2 --at 1
-NEOISM_RUNE_OFFLINE=1 /home/parkersettle/.cache/neoism-rune-target/debug/neoism-rune --scene editor-long --snap /tmp/neoism-editor-reference.png --size 1252x674 --scale 2 --at 1
+NEOISM_RUNE_OFFLINE=1 "${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/neoism-rune-target}/debug/neoism-rune" --scene editor-markdown --snap /tmp/neoism-wrap-wide.png --size 1252x674 --scale 2 --at 1
+NEOISM_RUNE_OFFLINE=1 "${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/neoism-rune-target}/debug/neoism-rune" --scene editor-markdown --snap /tmp/neoism-wrap-narrow.png --size 650x674 --scale 2 --at 1
+NEOISM_RUNE_OFFLINE=1 "${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/neoism-rune-target}/debug/neoism-rune" --scene editor-scroll --snap /tmp/neoism-editor-reference.png --size 1252x674 --scale 2 --at 1
 ```
 
 Inspected these PNGs alongside `reference/18-editor-code.png`: editor gutter/breadcrumb/monospace structure retained; continuations use constant source indentation, strings wrap at words, no repeated gutter arrows, and only the visual row containing the caret is washed. The fixture deliberately places the caret on a continuation; changing viewport width moves the highlight with it. The shipping reference uses a different theme/content and includes a continuation arrow; removing that arrow and bracket-position alignment is intentional for the requested VS Code-like behavior, not pixel-for-pixel parity. The fixture also includes combining text, a ZWJ emoji, CJK, nested calls and an overlong identifier. Rune logs an ICU4X Chinese/Japanese segmentation-model warning, although the grapheme geometry tests and rendered sample pass.
@@ -40,7 +40,7 @@ Linux, unoptimized debug build, 20,000 logical lines, 600×674 editor-only Runti
 Full application/headless GPU trace:
 
 ```sh
-NEOISM_RUNE_OFFLINE=1 NEOISM_RUNE_DRIVE='wait:0.5;mark:scroll-start;touch:-2400:3;touch:2400:3;mark:scroll-end' /home/parkersettle/.cache/neoism-rune-target/debug/neoism-rune --scene editor-stress --size 650x674 --scale 2 --fps 120 --frames 840 --trace /tmp/neoism-wrap-scroll.json --snap /tmp/neoism-wrap-stress.png
+NEOISM_RUNE_OFFLINE=1 NEOISM_RUNE_DRIVE='wait:0.5;mark:scroll-start;touch:-2400:3;touch:2400:3;mark:scroll-end' "${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/neoism-rune-target}/debug/neoism-rune" --scene editor-input --size 650x674 --scale 2 --fps 120 --frames 840 --trace /tmp/neoism-wrap-scroll.json --snap /tmp/neoism-wrap-stress.png
 ```
 
 This completed 840 frames at a **virtual** 120-Hz clock: CPU p50 **2.842 ms**, p95 **7.152 ms**, max **736.410 ms**, with 839 animating frames. Wall throughput was **63.7 frames/s**, not 120. The run includes initial split-width animation and document layout/cache construction (the early trace already contains a 640 ms frame), GPU readback and trace output. Do not substitute that throughput or its virtual clock for display pacing. The CPU control excludes initial layout and proves steady scrolling separately.

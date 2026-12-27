@@ -622,7 +622,7 @@ mod tests {
         use crate::{app::Connection, daemon::Inbound, servers::Selection};
         use serde_json::json;
 
-        let mut app = App::new_surface("~".into(), true);
+        let mut app = App::new_surface("~".into());
         app.server.link.current = Some(Selection { endpoint: "wss://host.example/session".into(), ..Default::default() });
         app.connection = Connection::Connected;
         app.toggle_file_tree();
@@ -650,7 +650,7 @@ mod tests {
 
     #[test]
     fn paired_desktop_loads_files_without_host_locations() {
-        let mut app = App::new_surface("~".into(), true);
+        let mut app = App::new_surface("~".into());
         app.server.link.current = Some(crate::servers::Selection { endpoint: "wss://host.example/mobile-device/session".into(), ..Default::default() });
         app.apply(crate::daemon::Inbound::Connected { again: false });
         let request_id = app.tree.requested[""];
@@ -663,19 +663,17 @@ mod tests {
     }
 
     #[test]
-    fn host_locations_resume_an_already_open_tree_in_both_shells() {
-        for chat_first in [false, true] {
-            let mut app = App::new_surface("/chat-project".into(), chat_first);
-            app.server.link.current = Some(crate::servers::Selection { endpoint: "wss://host.example/mobile-device/session".into(), ..Default::default() });
-            app.apply(crate::daemon::Inbound::Connected { again: false });
-            app.toggle_file_tree();
-            assert!(app.tree.requested.contains_key(""));
-            app.apply(crate::daemon::Inbound::Reply { family: "Files".into(), request_id: 0,
-                message: serde_json::json!({"BrowserLocations":{"locations":[{"kind":"workspace","label":"Workspace","path":"/host-project"}]}}) });
-            assert_eq!(app.tree.paired_root.as_deref(), Some("/host-project"));
-            assert!(app.tree.requested.contains_key(""));
-            assert_eq!(app.cwd, "/chat-project");
-        }
+    fn host_locations_resume_an_already_open_tree() {
+        let mut app = App::new_surface("/chat-project".into());
+        app.server.link.current = Some(crate::servers::Selection { endpoint: "wss://host.example/mobile-device/session".into(), ..Default::default() });
+        app.apply(crate::daemon::Inbound::Connected { again: false });
+        app.toggle_file_tree();
+        assert!(app.tree.requested.contains_key(""));
+        app.apply(crate::daemon::Inbound::Reply { family: "Files".into(), request_id: 0,
+            message: serde_json::json!({"BrowserLocations":{"locations":[{"kind":"workspace","label":"Workspace","path":"/host-project"}]}}) });
+        assert_eq!(app.tree.paired_root.as_deref(), Some("/host-project"));
+        assert!(app.tree.requested.contains_key(""));
+        assert_eq!(app.cwd, "/chat-project");
     }
 
     #[test]
@@ -684,7 +682,7 @@ mod tests {
         use serde_json::json;
 
         for root in ["/", "/srv/project", "C:\\"] {
-            let mut app = App::new_surface("/chat-project".into(), true);
+            let mut app = App::new_surface("/chat-project".into());
             app.server.link.current = Some(crate::servers::Selection { endpoint: "wss://host.example/mobile-device/session".into(), ..Default::default() });
             app.apply(Inbound::Connected { again: false });
             app.apply(Inbound::Reply { family: "Files".into(), request_id: 0, message: json!({"BrowserLocations":{"locations":[{"kind":"workspace","label":"Shared files","path":root}]}}) });

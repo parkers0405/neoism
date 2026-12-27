@@ -1,5 +1,5 @@
 use super::*;
-use neoism_protocol::agent::HistoryAttachment;
+use neoism_workspace_domain::agent::history::{history_from_agent_message, part_created_at};
 
 // -- Session lifecycle ------------------------------------------------------
 
@@ -692,12 +692,6 @@ pub(crate) async fn fetch_history(
     }
 }
 
-/// Creation is the original start, never a completion or last-update time.
-pub(crate) fn part_created_at(part: &Value) -> Option<u64> {
-    part.pointer("/time/start")
-        .and_then(Value::as_u64)
-        .or_else(|| part.pointer("/state/time/start").and_then(Value::as_u64))
-}
 
 pub(crate) fn history_messages_from_response(items: &[Value]) -> Vec<HistoryMessage> {
     // Pane blocks do not retain timestamps. Recover them by identity without
@@ -719,7 +713,7 @@ pub(crate) fn history_messages_from_response(items: &[Value]) -> Vec<HistoryMess
             }
         }
     }
-    neoism_ui::panels::agent_pane::api_mapping::message_blocks_from_response(items, true)
+    neoism_workspace_domain::agent::api_mapping::message_blocks_from_response(items, true)
         .into_iter()
         .map(|block| {
             let mut message = history_from_agent_message(block);
@@ -770,90 +764,6 @@ mod history_pagination_tests {
     }
 }
 
-/// Lower a shared-pane timeline block into the wire `HistoryMessage`.
-/// The two structs mirror each other field-for-field (the protocol
-/// struct was modelled on `NeoismAgentMessage`), except role and creation
-/// time. Derive the role here; callers restore creation time from the raw
-/// part/envelope because the pane block does not retain it.
-pub(crate) fn history_from_agent_message(
-    message: neoism_ui::panels::agent_pane::state::NeoismAgentMessage,
-) -> HistoryMessage {
-    use neoism_ui::panels::agent_pane::state::NeoismAgentMessageKind as PaneKind;
-    use neoism_ui::panels::agent_pane::state::NeoismAgentOutputKind as PaneOutput;
-    use neoism_protocol::agent::HistoryOutputKind;
-    let (kind, role) = match message.kind {
-        PaneKind::User => (HistoryMessageKind::User, Role::User),
-        PaneKind::Assistant => (HistoryMessageKind::Assistant, Role::Assistant),
-        PaneKind::Reasoning => (HistoryMessageKind::Reasoning, Role::Assistant),
-        PaneKind::Tool => (HistoryMessageKind::Tool, Role::Assistant),
-        PaneKind::System => (HistoryMessageKind::System, Role::System),
-        PaneKind::Subtask => (HistoryMessageKind::Subtask, Role::Assistant),
-        PaneKind::Compaction => (HistoryMessageKind::Compaction, Role::System),
-    };
-    HistoryMessage {
-        id: message.id,
-        role,
-        kind,
-        output_kind: Some(match message.output_kind {
-            PaneOutput::Text => HistoryOutputKind::Text,
-            PaneOutput::Code => HistoryOutputKind::Code,
-            PaneOutput::Todos => HistoryOutputKind::Todos,
-        }),
-        author: message.author,
-        sender: message.sender.filter(|profile| profile.valid()),
-        title: message.title,
-        text: message.text,
-        status: message.status,
-        tool: message.tool,
-        agent_kind: message.agent_kind.map(|kind| kind.id().to_owned()),
-        tool_batch_id: message.tool_batch_id,
-        mcp: message.mcp.as_ref().map(|mcp| mcp.to_wire()),
-        composition_children: message
-            .composition_children
-            .into_iter()
-            .map(history_from_agent_message)
-            .collect(),
-        lang: message.lang,
-        line_offset: message.line_offset.map(|offset| offset as u32),
-        detail: message.detail,
-        todos: message
-            .todos
-            .into_iter()
-            .map(|todo| TodoItem {
-                status: todo.status,
-                content: todo.content,
-            })
-            .collect(),
-        usage: message.usage.map(|usage| Usage {
-            input: usage.input,
-            output: usage.output,
-            reasoning: usage.reasoning,
-            cache_read: usage.cache_read,
-            cache_write: usage.cache_write,
-            total: usage.total,
-            cost_micros: usage.cost_micros,
-            context_limit: usage.context_limit,
-        }),
-        attachments: message
-            .images
-            .into_iter()
-            .map(|image| HistoryAttachment {
-                filename: image.filename,
-                url: image.url.to_string(),
-                mime: image.mime,
-            })
-            .collect(),
-        created_at: 0,
-    }
-}
-
-#[cfg(test)]
-#[path = "composition_transport_tests.rs"]
-mod composition_transport_tests;
-
-#[cfg(test)]
-#[path = "todo_transport_tests.rs"]
-mod todo_transport_tests;
 
 // -- Prompt / submission ----------------------------------------------------
 
@@ -1586,7 +1496,7 @@ pub(crate) async fn handle_get_config_defaults(
                 http_get_json(&inner, &provider_path)
                     .await
                     .ok()
-                    .and_then(|providers| neoism_ui::panels::agent_pane::api_mapping::default_model_from_providers_json(&providers))
+                    .and_then(|providers| neoism_workspace_domain::agent::api_mapping::default_model_from_providers_json(&providers))
             };
             let _ = inner.tx.send(AgentServerMessage::ConfigDefaults {
                 agent: value
@@ -2070,7 +1980,7 @@ fn session_queue_hydration_message(session_id: String, status: Option<&Value>) -
     if let Some(message) = status.and_then(|status| running_state_message(session_id.clone(), status)) {
         return message;
     }
-    let (count, preview) = neoism_ui::panels::agent_pane::stream_events::queue_snapshot_fields(
+    let (count, preview) = neoism_workspace_domain::agent::stream_events::queue_snapshot_fields(
         status.and_then(|status| status.get("queue")).unwrap_or(&Value::Null),
     );
     AgentServerMessage::QueueUpdate {
@@ -2093,7 +2003,7 @@ pub(crate) fn running_state_message(
     // Pondering/Tinkering. Claiming Working here made reconnect invent tool
     // activity that never happened.
     let (count, preview) =
-        neoism_ui::panels::agent_pane::stream_events::queue_snapshot_fields(
+        neoism_workspace_domain::agent::stream_events::queue_snapshot_fields(
             status.get("queue").unwrap_or(&Value::Null),
         );
     Some(AgentServerMessage::QueueUpdate {

@@ -1,5 +1,14 @@
 .git
 .gitignore
+**/.git
+.github
+.tmp
+.stable-*
+**/*.tsbuildinfo
+
+# Independent desktop workspace and local screenshots, not daemon inputs.
+rune
+/*.png
 
 target
 **/target

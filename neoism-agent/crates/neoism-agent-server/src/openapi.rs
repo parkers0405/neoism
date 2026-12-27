@@ -2273,6 +2273,7 @@ fn apply_authoritative_contract(document: &mut Value) {
     );
     for (suffix, id) in [
         ("prompt", "v2.sessions.prompt"),
+        ("mobile-prompt", "v2.sessions.mobilePrompt"),
         ("prompt-async", "v2.sessions.promptAsync"),
         ("prompt-if-idle", "v2.sessions.promptIfIdle"),
     ] {
@@ -2492,6 +2493,20 @@ fn apply_authoritative_contract(document: &mut Value) {
             json!([session_id()]),
             Some(json_request(true, r("SessionCommandRequest"))),
             success("200", "Command message", r("Message")),
+        ),
+    );
+    add(
+        "/v2/sessions/{session_id}/shell",
+        "get",
+        op(
+            "v2.sessions.shellCapabilities",
+            "sessions",
+            json!([session_id()]),
+            None,
+            success("200", "Shell capabilities", json!({
+                "type": "object", "required": ["execution"],
+                "properties": {"execution": {"type": "string", "enum": ["direct"]}}
+            })),
         ),
     );
     add(

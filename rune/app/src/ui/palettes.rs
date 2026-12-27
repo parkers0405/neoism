@@ -1,5 +1,4 @@
-//! Generated from the shared Rust theme catalogs by `rune/generate-palettes.py`.
-//! Regenerate rather than editing by hand.
+//! Rune's built-in palette catalog. Names are persisted in appearance preferences.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {

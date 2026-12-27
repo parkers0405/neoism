@@ -1,6 +1,8 @@
 # Neoism's pinned Rune input patch
 
-These packages are imported unchanged from `anomalyco/rune` at `e970367bd7d2a51e2e7d58e2978ea32eac7780cb`, except for the touch-policy, native Metal frame-extension and live-text remount changes described below and the reduced workspace manifest with explicit package workspace paths. Upstream's MIT license and package assets/licenses are included. Only Rune and its four local package dependencies are included; unrelated upstream packages and workspace-level examples are not vendored.
+These packages are imported from `anomalyco/rune` at `e970367bd7d2a51e2e7d58e2978ea32eac7780cb` with the changes described below and a reduced workspace manifest with explicit package workspace paths. Upstream's MIT license and package assets/licenses are included. Only Rune and its four local package dependencies are included; unrelated upstream packages and workspace-level examples are not vendored.
+
+The Rune manifest shares `resvg` 0.47 with Neoism's diagram renderer. It requests wgpu Metal on Apple targets, DX12 on Windows, and Vulkan on non-Apple native targets including Windows for adapter fallback.
 
 Local changes separate touch panning from mouse selection/dragging and cancel read-only selection tracking when a finger starts panning. File-tree rows opt into hold-to-drag; editor text opts into touch scrolling. Ordinary sliders and scrollbars retain their existing touch-drag behavior. Regression tests live in `rune/app/src/touch_tests.rs`.
 

@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use neoism_protocol::agent::{
     AgentClientMessage, AgentInfo, AgentServerMessage, Attachment, CompactionPhase,
-    ContentKind, HistoryMessage, HistoryMessageKind, ModelInfo, NoticeLevel,
+    ContentKind, HistoryMessage, ModelInfo, NoticeLevel,
     PermissionDecision, ProviderInfo, Role, SkillInfo, StreamingState, SubagentStatus,
     ThreadSummary, TodoItem, ToolStatus, Usage,
 };

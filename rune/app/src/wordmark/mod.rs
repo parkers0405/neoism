@@ -179,7 +179,7 @@ pub fn host_key(kind: &str, tab: u64) -> String { format!("{kind}-wordmark:{tab}
 fn decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     let mut reader = decoder.read_info().ok()?;
-    let mut buffer = vec![0; reader.output_buffer_size()];
+    let mut buffer = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buffer).ok()?;
     buffer.truncate(info.buffer_size());
     let rgba = match info.color_type {
@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn empty_submit_replays_only_the_active_welcome_wordmark() {
         use crate::tabs::TabKind;
-        let mut app = App::new();
+        let mut app = App::with_home_tab();
         let home = host_key("splash", app.active_tab().id);
         app.submit();
         assert!(app.wordmark.hosts[&home].animation.frame(0.1).is_some());
@@ -323,7 +323,7 @@ mod tests {
     fn unfocused_enter_replays_the_logo_without_stealing_other_focus_or_modified_enter() {
         use crate::app::Focus;
         use rune::{Key, KeyEvent, Mods, Tx};
-        let mut app = App::new();
+        let mut app = App::with_home_tab();
         app.tabs[app.active].draft.focused = false;
         app.focus = Focus::Content;
         let key = host_key("splash", app.active_tab().id);
@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn terminal_prompts_and_just_started_commands_never_replay_the_logo() {
-        let mut app = App::new();
+        let mut app = App::with_home_tab();
         let tab = app.active_tab().id;
         let term = app.terminals.get_mut(&tab).unwrap();
         term.shell.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07read answer\r\n\x1b]133;C\x07Press Enter to continue", None);
@@ -390,7 +390,7 @@ mod tests {
 
     #[test]
     fn splash_and_agent_in_separate_panes_both_ease_hover() {
-        let mut app = App::new();
+        let mut app = App::with_home_tab();
         let splash = host_key("splash", app.active_tab().id);
         app.split(crate::panes::Axis::Horizontal);
         app.open_tab(crate::tabs::TabKind::Agent { session: None });

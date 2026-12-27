@@ -66,7 +66,7 @@ def classify(comm, args):
         name == "neoism" and tokens & {"--daemon", "--server", "daemon", "--neoism-internal-workspace-daemon"}
     ):
         return "workspace_server"
-    if name in {"neoism", "neoism-gpuix", "neoism-preview"}:
+    if name in {"neoism", "neoism-rune"}:
         return "frontend"
     if "rust-analyzer" in name:
         return "rust_analyzer"
@@ -76,41 +76,20 @@ def classify(comm, args):
     # containing 'typescript-language-server'. Neither script args nor project
     # paths are ownership evidence.
     entrypoint = name
-    source_entrypoint = None
-    preloads = []
     if name in {"node", "nodejs", "bun", "deno"}:
         skip = False
-        preload_next = False
         for word in words[1:]:
-            if preload_next:
-                preloads.append(word)
-                preload_next = False
-                continue
             if skip:
                 skip = False
                 continue
-            if name == "bun" and word == "--preload":
-                preload_next = True
-                continue
-            if name == "bun" and word.startswith("--preload="):
-                preloads.append(word.partition("=")[2])
-                continue
-            if word in {"-r", "--require", "--loader", "--import"}:
+            if word in {"-r", "--require", "--loader", "--import", "--preload"}:
                 skip = True
                 continue
             if word in {"-e", "--eval", "-p", "--print"}:
                 break
             if not word.startswith("-"):
-                source_entrypoint = word
                 entrypoint = word.lower()
                 break
-    # The source GPUIX frontend uses Bun, but ordinary Bun/Node main.tsx
-    # programs are not Neoism roots. Require both distinctive launch paths,
-    # parsed as preload option + actual entrypoint, not later script arguments.
-    if name == "bun" and source_entrypoint is not None and re.search(r"(?:^|/)src/main\.tsx$", source_entrypoint) and any(
-        re.search(r"(?:^|/)scripts/display-binding-preload\.ts$", path) for path in preloads
-    ):
-        return "frontend"
     if re.search(r"(?:^|/)tsserver(?:\.js)?$", entrypoint):
         return "tsserver"
     if re.search(r"(?:^|/)typingsinstaller(?:\.js)?$", entrypoint):

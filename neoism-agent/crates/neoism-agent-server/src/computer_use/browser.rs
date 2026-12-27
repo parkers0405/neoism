@@ -1767,6 +1767,18 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn wrong_target_rejection_preserves_healthy_binding_but_dead_listener_clears_it() {
+        // Supply the compositor identity in an isolated process on headless CI.
+        // Never change the shared environment of other window security tests.
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name])
+                .env("HYPRLAND_INSTANCE_SIGNATURE", "binding_fixture")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         let _revocation = TEST_REVOCATION_LOCK.blocking_lock();
         let pid = std::process::id();
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();

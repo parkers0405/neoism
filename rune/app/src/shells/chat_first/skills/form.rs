@@ -108,6 +108,8 @@ impl Form {
         let editing = !self.path.is_empty() && (self.original.is_some() || self.output.is_empty());
         let busy = self.busy();
         let field = |label: &'static str, hint: &'static str, value: &TextEdit, get: fn(&mut Form)->&mut TextEdit| {
+            let value = &*app.pane_field(value);
+            let hint = if value.text.is_empty() { hint } else { "" };
             let input = rune::text_input(value,app.ty.chat_sized(14.0)).key(format!("skill-input:{label}"))
                 .label(label).w_full().color(rgb(p.fg)).placeholder(hint,rgb(p.muted))
                 .caret(rgb(p.fg),crate::ui::cursor::selection(app))
@@ -222,7 +224,7 @@ impl App {
                 form.copy_next(self.daemon.as_ref());
             }
             Step::Write if message["FileWritten"]["path"] == form.path => {
-                if background { self.chat_navigation.skills = None; } else { self.load_skills_page(); }
+                if background { self.reload_parked_skills(); } else { self.load_skills_page(); }
             }
             _ => form.error = Some("Unexpected workspace response.".into()),
         }

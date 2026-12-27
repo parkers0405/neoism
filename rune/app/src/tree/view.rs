@@ -17,7 +17,7 @@ const ICON_GAP: f32 = 8.0;
 pub(crate) const HEADER_H: f32 = 36.0;
 pub(crate) const SCROLL_KEY: &str = "file-tree-rows";
 pub(crate) fn row_height(app: &App) -> f32 {
-    (if app.chat_first && app.sidebar == Some(crate::app::Sidebar::Files) { 34.0 } else { ROW_H }) * app.ty.scale()
+    (if app.sidebar == Some(crate::app::Sidebar::Files) { 34.0 } else { ROW_H }) * app.ty.scale()
 }
 /// The Notes header's buttons (Material Design: file-plus, folder-plus).
 const NEW_NOTE: &str = "\u{f0752}";
@@ -46,7 +46,7 @@ pub(crate) fn view_with_header(app: &App, header: Option<El>) -> El {
     let rows = tree.rows();
     let focused = app.focus == Focus::Sidebar;
     let notes = app.sidebar == Some(crate::app::Sidebar::Notes);
-    let chat_shell = app.chat_first && !notes;
+    let chat_shell = !notes;
     let searching = !tree.query.text.trim().is_empty();
     let mut list = col().w_full().px(6.0 * s);
     for (index, item) in rows.iter().enumerate() {
@@ -88,8 +88,7 @@ pub(crate) fn view_with_header(app: &App, header: Option<El>) -> El {
                 // The release that ends a drag is not a click on the row it started on.
                 if std::mem::take(&mut a.tree_press_suppressed) { return; }
                 a.tree_of(if notes { crate::app::Sidebar::Notes } else { crate::app::Sidebar::Files }).query.focused = false;
-                if !a.chat_first { a.focus = Focus::Sidebar; }
-                else { a.focus = Focus::Content; }
+                a.focus = Focus::Content;
                 a.tree_activate(Some(index));
             })
             .touch_drag_after_hold()
@@ -113,7 +112,7 @@ pub(crate) fn view_with_header(app: &App, header: Option<El>) -> El {
     let mirror = app.tree_follow.scroll.clone();
     let notch = 3.0 * crate::editor::view::line_height(app);
     let panel = col().key("file-tree").w_full().h_full().fill(rgb(p.bg));
-    let panel = if app.chat_first { panel } else { panel.border_sides([0.0, 1.0, 0.0, 0.0], rgb(p.border)) };
+    let panel = panel;
     panel
         .child(header.unwrap_or_else(|| {
             let mut header = row().w_full().h(if chat_shell { 39.0 } else { HEADER_H * s }).pl(if chat_shell { 16.0 } else { 16.0 * s }).pr(8.0 * s).center_y()

@@ -108,8 +108,8 @@ pub(crate) fn app_with_cors(state: AppState, allowed_origins: &[String]) -> Rout
         )
         .route(
             "/v2/subagents/default",
-            get(crate::plugins::subagents::get_default)
-                .post(crate::plugins::subagents::set_default),
+            get(crate::subagent_defaults::get_default)
+                .post(crate::subagent_defaults::set_default),
         )
         .route("/v2/session-projects", get(v2_session_projects))
         .route("/v2/sessions", get(v2_session_list).post(session_create))

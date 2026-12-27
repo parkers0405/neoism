@@ -1,4 +1,4 @@
-// Maintained TypeScript port of shared/src/editor/crdt/presence_avatar.rs.
+// Maintained TypeScript port of rune/app/src/crdt/presence_avatar.rs.
 // Arithmetic helpers preserve Rust f32 rounding, including the PRNG conversion.
 const f = Math.fround;
 const add = (a: number, b: number) => f(f(a) + f(b));

@@ -97,7 +97,7 @@ mod tests {
 
     #[test]
     fn the_first_shell_owns_the_directory_until_the_star_moves_it() {
-        let mut app = App::new();
+        let mut app = App::with_home_tab();
         let home = shell(&mut app);
         app.open_tab(TabKind::Terminal);
         let second = shell(&mut app);
@@ -111,7 +111,7 @@ mod tests {
 
     #[test]
     fn only_the_owning_terminal_moves_the_workspace_view() {
-        let mut app = App::new();
+        let mut app = App::with_home_tab();
         let home = shell(&mut app);
         app.open_tab(TabKind::Terminal);
         let second = shell(&mut app);
@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn filters_and_collapse_shape_a_blocks_output() {
-        let mut app = App::new();
+        let mut app = App::with_home_tab();
         let tab = app.active_tab().id;
         app.fixture_blocks(&[("ls", &["a.rs", "b.txt", "c.rs"], 0)]);
         app.toggle_block_filter(tab, 9000);

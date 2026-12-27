@@ -25,7 +25,6 @@ base64.workspace = true
 futures-core.workspace = true
 futures.workspace = true
 flate2.workspace = true
-git2.workspace = true
 gethostname = "1.1"
 hmac = "0.12"
 tempfile = "3"

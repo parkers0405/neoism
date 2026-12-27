@@ -301,6 +301,13 @@ impl App {
         self.agent_send(Client::ListSkills { directory: Some(self.cwd.clone()) });
     }
 
+    pub(crate) fn reload_parked_skills(&mut self) {
+        let mut picker = Picker::loading(Kind::Skill, "Skills");
+        picker.skills_page = true;
+        self.chat_navigation.skills = Some(Box::new(picker));
+        self.agent_send(Client::ListSkills { directory: Some(self.cwd.clone()) });
+    }
+
     // -- selections ----------------------------------------------------------------------
 
     /// Model, agent and reasoning pickers (also opened from the composer chips).
@@ -350,7 +357,7 @@ impl App {
     }
 
     fn default_model_provider(&self) -> Option<String> {
-        if self.chat_first && self.configured_model().is_some() { return Some(FAVORITES.into()); }
+        if self.configured_model().is_some() { return Some(FAVORITES.into()); }
         let listed = |id: &str| self.composer.providers.iter().any(|p| p.id == id && !p.models.is_empty());
         self.composer.selection.model.split_once('/').map(|(p, _)| p.to_owned()).filter(|p| listed(p))
             .or_else(|| self.composer.providers.iter().find(|p| !p.models.is_empty()).map(|p| p.id.clone()))
@@ -474,11 +481,9 @@ impl App {
 
     pub(super) fn toggle_picker_modal(&mut self, tx: &mut Tx) {
         self.composer.card_modal = !self.composer.card_modal;
-        if self.chat_first {
-            if let Some(picker) = &mut self.composer.picker { picker.query.focused = false; }
-            self.tabs[self.active].draft.focused = false;
-            tx.blur();
-        }
+        if let Some(picker) = &mut self.composer.picker { picker.query.focused = false; }
+        self.tabs[self.active].draft.focused = false;
+        tx.blur();
     }
 
     /// Close any picker and give the composer its focus back.
@@ -657,7 +662,7 @@ impl App {
                     return;
                 }
                 self.tabs[i].draft.clear();
-                let original = self.chat_first.then(|| self.active_session()).flatten();
+                let original = self.active_session();
                 self.run_slash(&row.value, tx);
                 // A picker can dismiss the keyboard and resize the transcript. Keep the
                 // reader's place rather than re-centering on another part of the chat.
@@ -686,7 +691,7 @@ impl App {
                 if on_providers && !row.value.is_empty() && !row.value.contains('/') {
                     return self.open_provider_models(&row.value, &row.title);
                 }
-                if self.chat_first && self.settings.is_some() {
+                if self.settings.is_some() {
                     self.write_setting("agent.model", serde_json::json!(row.value));
                     self.close_prompt_picker();
                 } else { self.choose_model(row.value); }
@@ -1196,7 +1201,8 @@ impl App {
                 true
             }
             Server::SkillCatalog { skills } => {
-                if let Some(picker) = self.composer.picker.as_mut().filter(|p| p.kind == Kind::Skill) {
+                for picker in self.composer.picker.iter_mut().filter(|p| p.kind == Kind::Skill)
+                    .chain(self.chat_navigation.skills.as_deref_mut().filter(|p| p.loading)) {
                     picker.replace(skills.iter().map(|s| {
                         let footer = if picker.skills_page { s.path.as_deref().unwrap_or_default() } else { "skill" };
                         Row::new(s.name.clone(), s.description.clone(), footer, s.name.clone())
@@ -1561,6 +1567,8 @@ mod selection_tests {
 
     fn onboarding_app() -> App {
         let mut app = App::new();
+        app.connection = crate::app::Connection::Connected;
+        app.workspace_ready = true;
         app.composer = super::super::Composer::new(None, None);
         app.open_tab(TabKind::Agent { session: None });
         app.agent_sent.borrow_mut().clear();
@@ -1619,7 +1627,6 @@ mod selection_tests {
     #[test]
     fn reloaded_default_applies_to_new_tabs_and_survives_picker_refresh() {
         let mut app = onboarding_app();
-        app.chat_first = true;
         onboarding_catalog(&mut app, "ready", &["one", "two"]);
         app.set_model("local/one".into());
         app.apply_config_reply(0, &serde_json::json!({"Config":{"value":{"agent":{"model":"local/two"}}}}));
@@ -1637,7 +1644,6 @@ mod selection_tests {
     #[test]
     fn settings_model_choice_changes_only_the_new_chat_default() {
         let mut app = onboarding_app();
-        app.chat_first = true;
         let (daemon, _requests) = crate::daemon::Daemon::capture_requests();
         app.daemon = Some(daemon);
         onboarding_catalog(&mut app, "ready", &["one", "two"]);

@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// RGBA. reMarkable 2 ink renders grayscale on-device, but we keep full
-/// colour so Neoism-side ink (and a colour Paper Pro later) round-trips
-/// losslessly.
+/// Full RGBA ink, independent of display capabilities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Color(pub [u8; 4]);
 
@@ -43,7 +41,7 @@ pub struct Stroke {
     /// page coordinates instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<Vec<u8>>,
-    /// Which reMarkable page this stroke came from, for multi-page
+    /// Which page this stroke came from, for multi-page
     /// notebooks stacked into one note. `None` = authored in Neoism.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<String>,

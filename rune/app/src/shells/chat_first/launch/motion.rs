@@ -50,7 +50,7 @@ pub(crate) fn event(app: &mut App, step: usize) {
 #[test]
 fn desktop_neo_frames_continue_through_queue_and_tools() {
     for reduced in [false, true] {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.window = [1060.0, 660.0];
         super::neo_wrap(&mut app);
         super::super::close_history(&mut app);

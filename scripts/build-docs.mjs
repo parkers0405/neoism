@@ -8,7 +8,7 @@ import {createHash} from 'node:crypto';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const docsSource = join(root, 'vendor/neoism-docs');
-export const docsDestination = join(root, 'neoism-frontend/gpuix/dist/resources/docs');
+export const docsDestination = join(root, 'target/rune-dist/resources/docs');
 
 export function verifyDocsArtifact(directory, {source, strict = false} = {}) {
   directory = resolve(directory);

@@ -71,7 +71,7 @@ impl Logos {
 
 fn decode(bytes: &[u8]) -> Option<(u32, Vec<u8>)> {
     let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().ok()?;
-    let mut buffer = vec![0; reader.output_buffer_size()];
+    let mut buffer = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buffer).ok()?;
     buffer.truncate(info.buffer_size());
     (info.color_type == png::ColorType::Rgba).then_some((info.width, buffer))

@@ -6,7 +6,7 @@
 //!   dirty bit.
 
 use neoism_protocol::crdt::{CrdtBufferUpdate, CrdtClientMessage, CrdtServerMessage};
-use neoism_ui::editor::crdt::{CrdtTextBuffer, CrdtTextEdit};
+use neoism_workspace_domain::crdt::{CrdtTextBuffer, CrdtTextEdit};
 use neoism_workspace_daemon::crdt::sync::CrdtSyncHub;
 use neoism_workspace_daemon::crdt::{crdt_buffer_id_for_path, CrdtBufferRegistry};
 

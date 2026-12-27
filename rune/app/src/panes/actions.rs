@@ -25,8 +25,8 @@ impl App {
 
     /// Show a tab (by id) in its pane and focus that pane.
     pub fn select_tab(&mut self, tab: u64) {
-        if self.active_tab().id != tab { self.discard_build_link(); }
         if self.active_tab().id != tab {
+            self.discard_build_link();
             self.close_automations();
         }
         self.layout.select(tab);
@@ -41,6 +41,7 @@ impl App {
 
     /// Split the focused pane with a new terminal beside (`Horizontal`) or below it.
     pub fn split(&mut self, axis: Axis) {
+        if cfg!(target_os = "ios") { return; }
         let id = self.next_tab;
         self.open_tab(TabKind::Terminal);
         // `open_tab` filed the tab in the focused pane; move it into the new split.

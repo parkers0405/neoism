@@ -157,7 +157,7 @@ mod tests {
     fn neo_stack_swipes_or_scrolls_and_opens_the_selected_member() {
         use crate::app::App;
         use rune::TouchPhase::{Cancelled, Ended, Moved, Started};
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
         scene(&mut app);
         app.sessions.get_mut("assistant-gallery").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
@@ -193,7 +193,7 @@ mod tests {
     fn neo_photo_keeps_its_preview_name_but_only_draws_it_on_failure() {
         use crate::app::App;
         for neo in [false, true] {
-            let mut app = App::new_surface(String::new(), true);
+            let mut app = App::new_surface(String::new());
             app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
             scene(&mut app);
             if neo { app.sessions.get_mut("assistant-gallery").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into(); }

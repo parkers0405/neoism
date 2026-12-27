@@ -5,7 +5,7 @@ use rune::{Cx, El, el, text};
 
 /// Report the focused field's caret line (and its font) so `poll` can trail the block to it.
 pub(crate) fn track_caret(app: &App, cx: &mut Cx<App>) {
-    let line = if app.chat_first && app.picker.is_none() && app.finder.is_none() {
+    let line = if app.picker.is_none() && app.finder.is_none() {
         match app.active_tab().kind {
             TabKind::Agent { .. } => cx.caret(&format!("composer:{}", app.active_tab().id)),
             TabKind::Skills | TabKind::Automations => None,

@@ -1514,8 +1514,24 @@ fn enrich_runtime_suggestions(rows: &mut [D]) {
 }
 
 pub fn installed_font_families() -> Vec<String> {
-    let (library, _) = neoism_paint::font::FontLibrary::new(Default::default());
-    library.family_names()
+    #[cfg(target_os = "macos")]
+    let mut families: Vec<String> = {
+        let collection = core_text::font_collection::create_for_all_families();
+        let Some(descriptors) = collection.get_descriptors() else {
+            return Vec::new();
+        };
+        descriptors.iter().map(|desc| desc.family_name()).collect()
+    };
+    #[cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))]
+    let mut families = font_kit::source::SystemSource::new()
+        .all_families()
+        .unwrap_or_default();
+    #[cfg(target_arch = "wasm32")]
+    let mut families = Vec::new();
+
+    families.sort_unstable();
+    families.dedup();
+    families
 }
 
 fn installed_themes() -> Vec<String> {

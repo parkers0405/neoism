@@ -1,4 +1,4 @@
-/** Palette contract mirrored from shared/src/syntax.rs::tree_sitter_capture_kind/syn_color.
+/** Palette contract for tree-sitter captures and syntax colors.
  * Native code spans change color only: no added bold/italic styling. */
 export type Token = "plain" | "keyword" | "type" | "string" | "number" | "comment" | "func" | "property" | "constructor" | "special";
 export interface Span { start: number; end: number; token: Token }

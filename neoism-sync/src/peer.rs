@@ -1,6 +1,6 @@
 //! Transport-agnostic peer abstraction.
 //!
-//! Every transport — the LAN socket, the reMarkable bridge, a future
+//! Every transport — the LAN socket, a future
 //! cloud relay — implements [`SyncPeer`]. The sync loop is identical for
 //! all of them: drain local CRDT updates and `send` them, then `poll` for
 //! remote blobs and import them. The transport only moves bytes.

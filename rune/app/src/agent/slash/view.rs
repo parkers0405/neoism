@@ -109,19 +109,15 @@ pub(super) fn chat_picker_scrim(app: &App, modal: bool) -> El {
 
 // Chat pickers may cover the conversation tabs, but not the workspace tabs.
 pub(super) fn picker_top(app: &App, safe_top: f32) -> f32 {
-    let edge = if app.chat_first {
-        app.rects.get("workspace-tabs").filter(|_| app.chat_chrome.workspace_tabs).map(|r| r[1] + r[3])
-    } else {
-        app.rects.get(&format!("agent-area:{}", app.active_tab().id)).map(|r| r[1])
-    };
+    let edge = app.rects.get("workspace-tabs").filter(|_| app.chat_chrome.workspace_tabs).map(|r| r[1] + r[3]);
     edge.unwrap_or(safe_top).max(safe_top) + 8.0 * app.ty.scale()
 }
 
 pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
-    let settings = app.chat_first && app.settings.is_some();
+    let settings = app.settings.is_some();
     let anchor = app.rects.get(&format!("composer-card:{}", app.active_tab().id)).copied().or_else(|| settings.then_some([0.0; 4]));
     let (Some(picker), Some(composer)) = (app.composer.picker.as_ref(), anchor) else {
-        return if app.chat_first { chat_picker_layer() } else { el() };
+        return chat_picker_layer();
     };
     let p = app.pal;
     let s = app.ty.scale();
@@ -129,7 +125,7 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
     // window. The `/` list and `$` completion follow the composer's own text and stay put.
     let can_modal = picker.kind != Kind::Slash && picker.mention.is_none();
     let directory = picker.kind == Kind::Connect && picker.activity.is_none() && app.composer.connect.is_some();
-    let palette = app.chat_first && directory;
+    let palette = directory;
     let modal = settings || (can_modal && app.composer.card_modal);
     let anchored = composer;
     let show_rail = app.composer.connect_from_model && matches!(picker.kind, Kind::Connect | Kind::ConnectAccount |
@@ -154,7 +150,7 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
         picker.activity.as_ref().filter(|a| a.busy && !a.show_input && a.url.is_none()).map(|a| a.body.as_str())
     };
     let strip = oauth.is_some() || connected || progress.is_some();
-    let (cx, card_w) = if strip && app.chat_first && card_w < 350.0 * s && app.window[0] < 600.0 * s {
+    let (cx, card_w) = if strip && card_w < 350.0 * s && app.window[0] < 600.0 * s {
         let width = (app.window[0] - safe_left - safe_right - 24.0 * s).max(1.0);
         (safe_left + 12.0 * s, width)
     } else { (cx, card_w) };
@@ -167,7 +163,7 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
     if picker.kind == Kind::Goals { return super::goals::view(app, anchored, top); }
     let rail_w = if show_rail && !directory { model_rail::width(s) } else { 0.0 };
     let cw = (card_w - rail_w).max(1.0);
-    let cy = if !strip && show_rail && !directory && app.chat_first && !modal && cy - top < 175.0 * s { app.window[1] - safe_bottom - 6.0 } else { cy };
+    let cy = if !strip && show_rail && !directory && !modal && cy - top < 175.0 * s { app.window[1] - safe_bottom - 6.0 } else { cy };
     let guidance = match picker.kind {
         Kind::ConnectLabel => Some("Use a name like Work or Personal."),
         Kind::ConnectSecret if picker.activity.is_none() => Some("Use the credential from your provider."),
@@ -193,7 +189,7 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
         .transition(composer_transition(s))
         .clip_rounded(RADIUS * s)
         .on_press(|_: &mut App| {})
-        .preserve_focus_on_press(app.chat_first).on_drag(drag_rows(ROW_H * s))
+        .preserve_focus_on_press(true).on_drag(drag_rows(ROW_H * s))
         .on_wheel(move |a: &mut App, e: WheelEvent, tx: &mut Tx| {
             // Notches step a row each; trackpad distance adds up to whole rows. Either way the
             // window slides on the list spring.
@@ -228,7 +224,7 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
         let header_w = cw;
         let back = show_rail && header_w > 320.0 * s;
         let x = if back { 104.0 } else { 16.0 } * s;
-        if show_rail && app.chat_first && app.window[0] < 600.0 {
+        if show_rail && app.window[0] < 600.0 {
             header = header.child(model_rail::tabs(app, true, cw - 44.0*s).absolute(0.0, 0.0));
         } else {
         header = header
@@ -496,7 +492,7 @@ fn drag_rows(row_h: f32) -> impl Fn(&mut App, &mut rune::Drag, &mut Tx) + 'stati
         let Some(picker) = a.composer.picker.as_mut() else { return };
         if d.phase == rune::Phase::Down { d.data = 0.0; picker.dragged = false; return; }
         if d.dy.abs() > 4.0 { picker.dragged = true; }
-        if a.chat_first && d.phase == rune::Phase::Up && !d.cancelled() && picker.dragged {
+        if d.phase == rune::Phase::Up && !d.cancelled() && picker.dragged {
             tx.blur();
         }
         let steps = ((d.dy - d.data) / row_h.max(1.0)).trunc();
@@ -520,25 +516,24 @@ fn swallow_drag(_: &mut App, _: &mut rune::Drag, _: &mut Tx) {}
 fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_right, safe_bottom, safe_left]: [f32; 4]) -> El {
     const STRIP: f32 = super::subagent_models::RAIL_WIDTH;
     const SEARCH_H: f32 = 46.0;
-    const SIDE: f32 = 190.0;
     let (p, s) = (app.pal, app.ty.scale());
     // Opened out, the card is a modal in the middle of the window with room for more models.
-    let settings = app.chat_first && app.settings.is_some();
+    let settings = app.settings.is_some();
     let modal = settings || app.composer.card_modal;
-    let footer_h = if settings { 40.0 * s } else if app.chat_first { (66.0 * s).max(50.0) } else { 0.0 };
+    let footer_h = if settings { 40.0 * s } else { (66.0 * s).max(50.0) };
     let [cx, cy, card_w, _] = if modal {
         let width = app.window[0] - safe_left - safe_right;
         let w = (820.0 * s).min((width - 48.0).max(1.0));
         [safe_left + (width - w) / 2.0, app.window[1] - safe_bottom, w, 0.0]
     } else { model_rail::chat_anchor(app, composer, safe_left, safe_right) };
-    let compact = app.chat_first && app.window[0] < 600.0;
+    let compact = app.window[0] < 600.0;
     let tabs_h = if compact { 44.0*s } else { 0.0 };
     let rail_w = if compact { 0.0 } else { model_rail::width(s) };
     let cw = (card_w - rail_w).max(1.0);
     let top = if modal { safe_top + 24.0 } else { picker_top(app, safe_top) };
     let usable_bottom = app.window[1] - safe_bottom - 12.0;
     let anchored_bottom = (cy - 6.0 * s).min(usable_bottom);
-    let (top, bottom, opens_below) = if app.chat_first && !modal {
+    let (top, bottom, opens_below) = if !modal {
         // The New Chat folder bar sits immediately below the composer card.
         let mut edge = cy + composer[3];
         if let Some([_, y, _, h]) = app.rects.get("mobile-composer-folder") {
@@ -566,11 +561,9 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
     let body_h = SEARCH_H * s + list_h;
     let height = body_h + footer_h + tabs_h;
     let favorites = app.favorite_models();
-    let y = if app.chat_first && modal { (top + (bottom - top - height) / 2.0).max(top) }
-        else if modal { ((app.window[1] - height) / 2.0).max(top) }
+    let y = if modal { (top + (bottom - top - height) / 2.0).max(top) }
         else if opens_below { top }
-        else if app.chat_first { (bottom - height).max(top) }
-        else { (cy - height - 6.0 * s).max(top) };
+        else { (bottom - height).max(top) };
     let glyph = |g: &'static str, size: f32, color: u32| text(g).font(TextStyle::new(size * s, 400.0).family(NERD)).color(rgb(color));
 
     // Providers: a mark each, the shown one filled with an accent bar.
@@ -602,19 +595,18 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
         .child(rune::col().key("model-provider-scroll").w_full().grow(1.0).min_h(0.0)
             .scroll(rune::ScrollSpec { stick_bottom: false }).blur_after_touch_scroll().child(strip));
 
-    let side_w = if app.chat_first { 0.0 } else { (SIDE * s).min(cw * 0.34) };
-    let list_w = (cw - STRIP * s - side_w).max(1.0);
-    let close_w = if app.chat_first { 32.0 * s } else { 0.0 };
+    let list_w = (cw - STRIP * s).max(1.0);
+    let close_w = 32.0 * s;
     let expand_w = close_w;
     let search = el().key("picker-header").w(list_w).h(SEARCH_H * s).min_h(SEARCH_H * s).instant_changes()
         .child(field_background(app, list_w - close_w - expand_w - 10.0 * s).absolute(6.0 * s, 3.0 * s))
         .child(glyph(crate::ui::theme::glyph::SEARCH_LINE, 14.0, p.muted).absolute(16.0 * s, 15.0 * s))
         .child(query_row(app, picker, (list_w - 60.0 * s - close_w - expand_w).max(1.0)).absolute(40.0 * s, 13.0 * s))
-        .child_if(app.chat_first && !settings, || el().key("model-card-expand").role("button").label(if modal { "Collapse model selector" } else { "Expand model selector" })
+        .child_if(!settings, || el().key("model-card-expand").role("button").label(if modal { "Collapse model selector" } else { "Expand model selector" })
             .w(expand_w).h(SEARCH_H * s).center().absolute(list_w - close_w - expand_w, 0.0)
             .child(glyph(if modal { "\u{f0615}" } else { "\u{f0616}" }, 14.0, p.dim))
             .on_press_tx(App::toggle_picker_modal))
-        .child_if(app.chat_first, || el().key("model-card-close").label("Close model selector")
+        .child(el().key("model-card-close").label("Close model selector")
             .w(close_w).h(SEARCH_H * s).center().absolute(list_w - close_w, 0.0)
             .child(glyph("\u{f0156}", 15.0, p.dim)).on_press(|a: &mut App| a.close_prompt_picker()))
         .child(el().w(list_w - 28.0 * s).h(1.5 * s).fill(rgb(p.blue).alpha(0.75)).absolute(14.0 * s, SEARCH_H * s - 2.0 * s));
@@ -642,25 +634,12 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
         list = list.child(text(note).font(sans(13.0 * s, 400.0)).color(rgb(p.muted)).w((list_w - 36.0 * s).max(1.0)).wrap().absolute(18.0 * s, 16.0 * s));
     }
 
-    // Reasoning: its own column on the right, a row a level, the one in use ticked.
     let model = &app.composer.selection.model;
     let levels = super::catalog::thinking(model, &app.composer.selection.thinking);
-    let side = rune::col().key("model-thinking").w(side_w).h(body_h).px(8.0 * s)
-        .border_sides([0.0, 0.0, 0.0, 1.0], rgb(p.fg).alpha(0.08))
-        .child(rune::row().h(SEARCH_H * s).px(8.0 * s).gap(8.0 * s).center_y()
-            .child(text(if model.to_lowercase().contains("claude") { "Thinking" } else { "Reasoning" }).font(sans(13.0 * s, 500.0)).color(rgb(p.dim)).grow(1.0))
-            // The corner arrows: open the card out into a modal, or fold it back over the composer.
-            .child(el().key("model-card-expand").w(24.0 * s).h(24.0 * s).radius(6.0 * s).center().hover(rgb(p.fg).alpha(0.1))
-                .child(glyph(if modal { "\u{f0615}" } else { "\u{f0616}" }, 14.0, p.dim))
-                .on_press_tx(App::toggle_picker_modal))
-            .child(el().w(22.0 * s).h(22.0 * s).radius(6.0 * s).center().hover(rgb(p.red).alpha(0.15)).child(text("\u{f0156}").font(rune::tok::TextStyle::new(14.0 * s, 400.0).family(crate::ui::theme::NERD)).color(rgb(p.red))).key("model-card-close").on_press(|a: &mut App| a.close_prompt_picker())))
-        .child(el().h(1.0).mx(8.0 * s).mb(6.0 * s).fill(rgb(p.fg).alpha(0.08)));
-    let mut options = rune::col().w_full();
-    let footer = app.chat_first.then(|| {
-        if settings {
-            return rune::row().w(cw).h(footer_h).px(16.0 * s).center_y().fill(rgb(p.surface))
-                .child(text("Select a default model for new chats").font(sans(12.0 * s, 550.0)).color(rgb(p.dim)).truncate());
-        }
+    let footer = if settings {
+        rune::row().w(cw).h(footer_h).px(16.0 * s).center_y().fill(rgb(p.surface))
+            .child(text("Select a default model for new chats").font(sans(12.0 * s, 550.0)).color(rgb(p.dim)).truncate())
+    } else {
         let selected = levels.iter().position(|level| level.current).unwrap_or(0);
         let label = levels.get(selected).filter(|_| levels.len() > 1).map(|level| thinking_label(&level.title))
             .unwrap_or_else(|| "Unavailable".into());
@@ -707,24 +686,7 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
                 .child(text(if model.to_ascii_lowercase().contains("claude") { "Thinking" } else { "Reasoning" }).font(sans(12.0 * s, 550.0)).color(rgb(p.dim)).grow(1.0))
                 .child(text(label).font(sans(12.0 * s, 550.0)).color(rgb(p.fg))))
             .children(track)
-    });
-    if model.is_empty() {
-        options = options.child(text("Pick a model first").font(sans(12.5 * s, 400.0)).color(rgb(p.muted)).mx(8.0 * s).mt(8.0 * s));
-    } else if levels.len() < 2 {
-        options = options.child(text(levels.first().map(|r| r.description.clone()).unwrap_or_default()).font(sans(12.5 * s, 400.0).lh(18.0 * s)).color(rgb(p.muted)).wrap().mx(8.0 * s).mt(8.0 * s));
-    } else {
-        for level in levels {
-            let value = level.value.clone();
-            let name = thinking_label(&level.title);
-            options = options.child(rune::row().key(format!("think:{}", level.title)).h(MODEL_H * s - 4.0 * s).px(10.0 * s).radius(8.0 * s).center_y()
-                .hover(rgb(p.fg).alpha(0.07))
-                .child(text(name).font(sans(14.0 * s, if level.current { 500.0 } else { 400.0 })).color(rgb(if level.current { p.fg } else { p.dim })).grow(1.0))
-                .child_if(level.current, || glyph(crate::ui::theme::glyph::CHECK, 12.0, p.fg))
-                .touch_scroll().on_press(move |a: &mut App| a.set_thinking(value.clone())));
-        }
-    }
-    let side = side.child(rune::col().key("model-thinking-scroll").w_full().grow(1.0).min_h(0.0)
-        .scroll(rune::ScrollSpec { stick_bottom: false }).child(options));
+    };
 
     let card = rune::row().key("prompt-picker").w(card_w).h(height).fill(rgb(p.bg)).radius(RADIUS * s).border(1.0, rgb(p.fg).alpha(0.1))
         .shadow(8.0 * s, 28.0 * s, Color::BLACK.alpha(0.45)).transition(composer_transition(s)).clip_rounded(RADIUS * s)
@@ -735,16 +697,10 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
         .on_wheel(|_: &mut App, _, tx: &mut Tx| { tx.live_only(); true })
         .child(rune::col().w(cw).h(height)
             .child_if(compact, || model_rail::tabs(app, false, cw))
-            .child(rune::row().w(cw).h(body_h).child(strip).child(rune::col().w(list_w).h(body_h).child(search).child(list))
-                .child_if(!app.chat_first, || side))
-            .children(footer))
+            .child(rune::row().w(cw).h(body_h).child(strip).child(rune::col().w(list_w).h(body_h).child(search).child(list)))
+            .child(footer))
         .child_if(!compact, || model_rail::view(app, false, height));
-    if app.chat_first { return chat_picker_layer().child(chat_picker_scrim(app, modal)).child(card.absolute(cx, y)); }
-    let scrim = el().key("prompt-picker-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(if modal { Color::BLACK.alpha(0.4) } else { Color::TRANSPARENT })
-        .on_drag(swallow_drag)
-        .on_press(|a: &mut App| a.dismiss_prompt_picker());
-    el().key("prompt-picker-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(scrim).child(card.absolute(cx, y))
+    chat_picker_layer().child(chat_picker_scrim(app, modal)).child(card.absolute(cx, y))
 }
 
 fn thinking_label(title: &str) -> String {
@@ -854,8 +810,8 @@ pub(super) fn query_row(app: &App, picker: &Picker, width: f32) -> El {
         // it Rune lands every change in the commit at once, cutting the slides mid-list.
         .animate_edit_layout()
         .key("prompt-picker-query")
-        .caret(if app.chat_first { rgb(p.fg) } else { Color::TRANSPARENT }, crate::ui::cursor::selection(app))
-        .placeholder(if app.chat_first && picker.query.focused { format!(" {placeholder}") } else { placeholder.to_owned() }, rgb(if hint { p.dim } else { p.muted }))
+        .caret(rgb(p.fg), crate::ui::cursor::selection(app))
+        .placeholder(if picker.query.focused { format!(" {placeholder}") } else { placeholder.to_owned() }, rgb(if hint { p.dim } else { p.muted }))
         .color(rgb(p.fg)).w(width)
         .on_edit(|a: &mut App| match &mut a.composer.picker {
             Some(picker) => &mut picker.query,
@@ -868,7 +824,7 @@ pub(super) fn query_row(app: &App, picker: &Picker, width: f32) -> El {
         })
         .on_input_key(|a: &mut App, e: &rune::KeyEvent, tx: &mut Tx| a.picker_key(e, tx))
         .on_submit(|a: &mut App, tx: &mut Tx| a.accept_picker_row(None, tx));
-    if app.chat_first && picker.kind == Kind::Model { input = input.single_line(); }
+    if picker.kind == Kind::Model { input = input.single_line(); }
     if picker.kind == Kind::ConnectSecret { input = input.secure(); }
     input
 }

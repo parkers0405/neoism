@@ -18,19 +18,19 @@ class InstallerTests(unittest.TestCase):
             mock.mkdir()
             install = root / 'installed'
             payload = root / 'neoism-linux-x86_64'
-            gui = payload / 'web/app/assets'
-            gui.mkdir(parents=True)
+            (payload / 'web/app').mkdir(parents=True)
             (payload / 'web/native').mkdir()
-            (payload / 'web/app/manifest.json').write_text('{}')
-            (gui / 'app.js').write_text('new JS')
+            manifest = '{"runtime":"rune","entry":null,"files":{}}'
+            (payload / 'web/app/manifest.json').write_text(manifest)
+            (payload / 'web/native/neoism-update-helper').write_text('helper')
             (payload / 'licenses').mkdir()
             for name in ['api/docs/index.html', 'api/docs/reference/index.html', 'content.json']:
                 path = payload / 'resources/docs' / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('{}' if name.endswith('.json') else '<html>Docs</html>')
-            for name in ['libneoism_gpuix_core.so', 'libghostty-vt.so', 'LICENSE.ghostty', 'LICENSE', 'NOTICE']:
+            for name in ['libghostty-vt.so', 'LICENSE.ghostty', 'LICENSE', 'NOTICE']:
                 (payload / name).write_text(name)
-            shutil.copy2(SCRIPT.with_name('install-gpuix-bundle.sh'), payload / 'install-bundle.sh')
+            shutil.copy2(SCRIPT.with_name('install-neoism-bundle.sh'), payload / 'install-bundle.sh')
             for binary in ['neoism', 'neoism-agent', 'neoism-agent-lua-runner', 'neoism-workspace-daemon']:
                 path = payload / binary
                 path.write_text('#!/bin/sh\necho new\n')
@@ -53,7 +53,8 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
             pack()
             run(True)
-            self.assertEqual((install / 'web/app/assets/app.js').read_text(), 'new JS')
+            self.assertEqual((install / 'web/app/manifest.json').read_text(), manifest)
+            self.assertEqual((install / 'web/native/neoism-update-helper').read_text(), 'helper')
             self.assertTrue((install / 'resources/docs/api/docs/reference/index.html').is_file())
             marker = '<!-- Neoism native runtime resources; no browser UI. -->\n'
             self.assertEqual((install / 'web/agent-gui/index.html').read_text(), marker)
@@ -64,10 +65,10 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual((install / 'web/index.html').read_text(), marker)
             (install / 'neoism').write_text('#!/bin/sh\necho original\n')
             (install / 'unrelated').write_text('keep')
-            (install / 'web/app/assets/app.js').write_text('original JS')
+            (install / 'web/app/manifest.json').write_text('original manifest')
             run(False, FAIL_MOVE='1')
             self.assertIn('original', (install / 'neoism').read_text())
-            self.assertEqual((install / 'web/app/assets/app.js').read_text(), 'original JS')
+            self.assertEqual((install / 'web/app/manifest.json').read_text(), 'original manifest')
             (payload / 'web/app/manifest.json').unlink()
             pack()
             run(False)

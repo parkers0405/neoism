@@ -7,7 +7,6 @@ pub(super) fn width(s: f32) -> f32 { 76.0 * s }
 
 /// The chat composer can be narrower than the space available to the picker on phones.
 pub(super) fn chat_anchor(app: &App, [x, y, w, h]: [f32; 4], safe_left: f32, safe_right: f32) -> [f32; 4] {
-    if !app.chat_first { return [x, y, w, h]; }
     let usable = app.window[0] - safe_left - safe_right;
     let wider = w.max((370.0 * app.ty.scale()).min(usable - 24.0));
     if wider == w { return [x, y, w, h]; }

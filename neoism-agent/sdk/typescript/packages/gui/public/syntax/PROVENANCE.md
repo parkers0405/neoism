@@ -12,7 +12,7 @@ Highlight queries from these upstream npm packages (MIT):
 - tree-sitter-css@0.20.0
 - tree-sitter-html@0.20.0
 
-TS includes JavaScript queries; TSX additionally includes JSX queries. Rust appends Neoism RUST_NVIM_CONTEXT_QUERY from shared/src/syntax.rs. No injection queries are executed; HTML embedded scripts and nested fenced Markdown are not separately parsed. Markdown fences remain plain text.
+TS includes JavaScript queries; TSX additionally includes JSX queries. Rust includes the retained Neoism RUST_NVIM_CONTEXT_QUERY. No injection queries are executed; HTML embedded scripts and nested fenced Markdown are not separately parsed. Markdown fences remain plain text.
 
 SHA-256:
 - bash.wasm: `807dcdb1380a59befb112ed8fbd3d3872c7fadaf5903a769282b50973b30696d`

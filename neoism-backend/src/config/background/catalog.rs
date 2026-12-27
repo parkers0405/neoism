@@ -1,7 +1,7 @@
 //! Pure catalog used by the backend and native hosts, with caller-owned config/pack loading.
+use super::ImageProperties;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
-use neoism_paint::ImageProperties;
 #[derive(Clone, Debug)]
 pub struct PackWallpaper {
     pub id: String,

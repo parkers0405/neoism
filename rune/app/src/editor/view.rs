@@ -82,6 +82,8 @@ pub fn view(app: &App) -> El {
         col().w_full().grow(1.0).padding(24.0).child(text(error.clone()).font(app.ty.body()).color(rgb(p.muted)))
     } else if !buffer.loaded {
         col().w_full().grow(1.0)
+    } else if super::drawing::enabled(buffer) {
+        super::drawing::view(app, buffer)
     } else {
         if super::markdown::enabled(buffer) { super::markdown::view(app, buffer) } else { code(app, buffer) }
     };
@@ -455,6 +457,7 @@ pub fn cursor_row_y(app: &App, buffer: &Buffer) -> (f32, f32) {
 /// Compute the cursor even when its row is unmounted. Scrolling it out of view must
 /// never leave a stale layout rectangle over another line or over the chrome.
 pub fn cursor_rect(app: &App, buffer: &Buffer) -> Option<[f32; 4]> {
+    if super::drawing::enabled(buffer) { return None; }
     if buffer.prompt.is_some() { return buffer.cursor_rect; }
     if super::markdown::enabled(buffer) { return super::markdown::cursor_rect(app, buffer); }
     let rect = buffer.view_rect?;

@@ -423,6 +423,7 @@ export interface ApiOperations {
   "v2.sessions.messages": { method: "GET"; path: "/v2/sessions/{session_id}/messages"; input: { path: { session_id: string; }; query?: { limit?: number; order?: "asc" | "desc"; slim?: boolean; cursor?: string; }; signal?: AbortSignal; }; responses: { "200": MessagePage; }; response: MessagePage; };
   "v2.sessions.messages.delete": { method: "DELETE"; path: "/v2/sessions/{session_id}/messages/{message_id}"; input: { path: { session_id: string; message_id: string; }; signal?: AbortSignal; }; responses: { "200": boolean; }; response: boolean; };
   "v2.sessions.messages.get": { method: "GET"; path: "/v2/sessions/{session_id}/messages/{message_id}"; input: { path: { session_id: string; message_id: string; }; signal?: AbortSignal; }; responses: { "200": Message; }; response: Message; };
+  "v2.sessions.mobilePrompt": { method: "POST"; path: "/v2/sessions/{session_id}/mobile-prompt"; input: { path: { session_id: string; }; body: PromptRequest; signal?: AbortSignal; }; responses: { "204": void; }; response: void; };
   "v2.sessions.participants.list": { method: "GET"; path: "/v2/sessions/{session_id}/participants"; input: { path: { session_id: string; }; signal?: AbortSignal; }; responses: { "200": Array<SessionParticipant>; }; response: Array<SessionParticipant>; };
   "v2.sessions.parts.delete": { method: "DELETE"; path: "/v2/sessions/{session_id}/messages/{message_id}/parts/{part_id}"; input: { path: { session_id: string; message_id: string; part_id: string; }; signal?: AbortSignal; }; responses: { "200": boolean; }; response: boolean; };
   "v2.sessions.parts.update": { method: "PATCH"; path: "/v2/sessions/{session_id}/messages/{message_id}/parts/{part_id}"; input: { path: { session_id: string; message_id: string; part_id: string; }; body: Part; signal?: AbortSignal; }; responses: { "200": Part; }; response: Part; };
@@ -438,6 +439,7 @@ export interface ApiOperations {
   "v2.sessions.revert": { method: "POST"; path: "/v2/sessions/{session_id}/revert"; input: { path: { session_id: string; }; body: RevertRequest; signal?: AbortSignal; }; responses: { "200": Session; }; response: Session; };
   "v2.sessions.runtime": { method: "GET"; path: "/v2/sessions/{session_id}/runtime"; input: { path: { session_id: string; }; signal?: AbortSignal; }; responses: { "200": SessionRuntimeSnapshot; }; response: SessionRuntimeSnapshot; };
   "v2.sessions.shell": { method: "POST"; path: "/v2/sessions/{session_id}/shell"; input: { path: { session_id: string; }; body: SessionShellRequest; signal?: AbortSignal; }; responses: { "200": Message; }; response: Message; };
+  "v2.sessions.shellCapabilities": { method: "GET"; path: "/v2/sessions/{session_id}/shell"; input: { path: { session_id: string; }; signal?: AbortSignal; }; responses: { "200": { execution: "direct"; }; }; response: { execution: "direct"; }; };
   "v2.sessions.status": { method: "GET"; path: "/v2/sessions/status"; input: { signal?: AbortSignal; }; responses: { "200": SessionStatusMap; }; response: SessionStatusMap; };
   "v2.sessions.summarize": { method: "POST"; path: "/v2/sessions/{session_id}/summarize"; input: { path: { session_id: string; }; body: EmptyObject; signal?: AbortSignal; }; responses: { "200": boolean; }; response: boolean; };
   "v2.sessions.todos": { method: "GET"; path: "/v2/sessions/{session_id}/todos"; input: { path: { session_id: string; }; signal?: AbortSignal; }; responses: { "200": Array<Todo>; }; response: Array<Todo>; };
@@ -642,6 +644,7 @@ export const operationDescriptors = {
   "v2.sessions.messages": {"method":"GET","path":"/v2/sessions/{session_id}/messages","transport":"http","response":"json","responses":{"200":["application/json"]}},
   "v2.sessions.messages.delete": {"method":"DELETE","path":"/v2/sessions/{session_id}/messages/{message_id}","transport":"http","response":"json","responses":{"200":["application/json"]}},
   "v2.sessions.messages.get": {"method":"GET","path":"/v2/sessions/{session_id}/messages/{message_id}","transport":"http","response":"json","responses":{"200":["application/json"]}},
+  "v2.sessions.mobilePrompt": {"method":"POST","path":"/v2/sessions/{session_id}/mobile-prompt","transport":"http","requestMediaType":"application/json","responses":{"204":[]}},
   "v2.sessions.participants.list": {"method":"GET","path":"/v2/sessions/{session_id}/participants","transport":"http","response":"json","responses":{"200":["application/json"]}},
   "v2.sessions.parts.delete": {"method":"DELETE","path":"/v2/sessions/{session_id}/messages/{message_id}/parts/{part_id}","transport":"http","response":"json","responses":{"200":["application/json"]}},
   "v2.sessions.parts.update": {"method":"PATCH","path":"/v2/sessions/{session_id}/messages/{message_id}/parts/{part_id}","transport":"http","requestMediaType":"application/json","response":"json","responses":{"200":["application/json"]}},
@@ -657,6 +660,7 @@ export const operationDescriptors = {
   "v2.sessions.revert": {"method":"POST","path":"/v2/sessions/{session_id}/revert","transport":"http","requestMediaType":"application/json","response":"json","responses":{"200":["application/json"]}},
   "v2.sessions.runtime": {"method":"GET","path":"/v2/sessions/{session_id}/runtime","transport":"http","response":"json","responses":{"200":["application/json"]}},
   "v2.sessions.shell": {"method":"POST","path":"/v2/sessions/{session_id}/shell","transport":"http","requestMediaType":"application/json","response":"json","responses":{"200":["application/json"]}},
+  "v2.sessions.shellCapabilities": {"method":"GET","path":"/v2/sessions/{session_id}/shell","transport":"http","response":"json","responses":{"200":["application/json"]}},
   "v2.sessions.status": {"method":"GET","path":"/v2/sessions/status","transport":"http","response":"json","responses":{"200":["application/json"]}},
   "v2.sessions.summarize": {"method":"POST","path":"/v2/sessions/{session_id}/summarize","transport":"http","requestMediaType":"application/json","response":"json","responses":{"200":["application/json"]}},
   "v2.sessions.todos": {"method":"GET","path":"/v2/sessions/{session_id}/todos","transport":"http","response":"json","responses":{"200":["application/json"]}},

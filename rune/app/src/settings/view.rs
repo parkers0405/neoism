@@ -14,45 +14,16 @@ use rune::{Color, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 const MARGIN: f32 = 40.0;
 const COMPACT_W: f32 = 720.0;
 const COMPACT_H: f32 = 430.0;
-const HEADER_H: f32 = 54.0;
 const SIDEBAR_W: f32 = 220.0;
-const PAD: f32 = 20.0;
-const CATEGORY_H: f32 = 34.0;
-const CONTROL_H: f32 = 30.0;
 const PILL_W: f32 = 240.0;
 const PILL_H: f32 = 28.0;
 const SWITCH_W: f32 = 40.0;
 const SWITCH_H: f32 = 22.0;
-const DROPDOWN_ROWS: usize = 10;
 /// The blur slider's far end, in source pixels (the setting itself allows 100).
 const MAX_BLUR: f32 = 40.0;
 
 fn icon(glyph: &'static str, size: f32, color: u32) -> El {
     text(glyph).font(TextStyle::new(size, 400.0).family(NERD)).color(rgb(color))
-}
-
-pub fn view(app: &App) -> El {
-    let Some(settings) = &app.settings else { return el() };
-    let p = app.pal;
-    let s = app.ty.scale().clamp(0.75, 2.0);
-    let [win_w, win_h] = app.window;
-    let compact = win_w < COMPACT_W * s || win_h < COMPACT_H * s;
-    let margin = if compact { 0.0 } else { MARGIN * s };
-
-    let panel = col().key("settings").w((win_w - 2.0 * margin).max(1.0)).h((win_h - 2.0 * margin).max(1.0))
-        .radius(if compact { 0.0 } else { 12.0 * s }).fill(rgb(panel_bg(p))).clip_rounded(if compact { 0.0 } else { 12.0 * s })
-        .on_press(|_: &mut App| {})
-        .child(header(app, settings, compact, s))
-        .child(el().w_full().h(s).fill(rgb(p.border)))
-        .child(row().w_full().grow(1.0).shrink().min_h(0.0)
-            .child_if(!compact, || crate::ui::sidebar::view(app, "settings", sidebar(app, settings, s), SIDEBAR_W * s, 160.0 * s, (win_w - 2.0 * margin - 320.0 * s).min(360.0 * s), false))
-            .child_if(!compact, || el().w(s).h_full().fill(rgb(p.border)))
-            .child(content(app, settings, s)));
-    // The scrim dims whatever is behind the page.
-    let mut scrim = el().key("settings-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(rgb(p.black).alpha(0.45))
-        .child(panel.absolute(margin, margin));
-    if let Some(list) = dropdown(app, settings, s) { scrim = scrim.child(list); }
-    scrim
 }
 
 fn is_mobile_subpage(category: Category) -> bool {
@@ -403,38 +374,6 @@ impl ChildIf for El {
     fn child_if(self, condition: bool, f: impl FnOnce() -> El) -> El { if condition { self.child(f()) } else { self } }
 }
 
-/// The query field: at the top of the category sidebar, or in the header when the page is
-/// too small to show the sidebar.
-fn search_field(app: &App, settings: &Settings, s: f32) -> El {
-    let p = app.pal;
-    let search = rune::text_input(&settings.search, app.ty.chat_sized(13.5))
-        .key("settings-search")
-        .placeholder("Search", rgb(p.muted))
-        .color(rgb(p.fg)).grow(1.0).shrink()
-        .on_edit(|a: &mut App| &mut a.settings.as_mut().expect("settings open").search)
-        .on_input_change(|a: &mut App, _: &mut Tx| { if let Some(s) = &mut a.settings { s.focused = 0; } })
-        .on_input_key(keys);
-    row().h(CONTROL_H * s).gap(9.0 * s).center_y()
-        .child(icon(glyph::SEARCH_LINE, 15.0 * s, p.muted))
-        .child(search)
-}
-
-/// `Settings / Category`, then the config document and close buttons.
-fn header(app: &App, settings: &Settings, compact: bool, s: f32) -> El {
-    let p = app.pal;
-    let button = |glyph: &'static str, key: &'static str| el().key(key).w(CONTROL_H * s).h(CONTROL_H * s).radius(8.0 * s).center()
-        .hover(rgb(p.hover)).child(icon(glyph, 16.0 * s, p.dim));
-    let place = if settings.searching() { "Search" } else { settings.category.label() };
-    let mut bar = row().key("settings-header").w_full().h(HEADER_H * s).px(PAD * s).center_y()
-        .child(text("Settings").font(app.ty.sans(14.0, 500.0)).color(rgb(p.muted)))
-        .child(text("/").font(app.ty.sans(14.0, 400.0)).color(rgb(p.muted)).mx(10.0 * s))
-        .child(text(place).font(app.ty.sans(14.0, 600.0)).color(rgb(p.fg)))
-        .child(el().grow(1.0));
-    if compact { bar = bar.child(search_field(app, settings, s).w(220.0 * s).px(10.0 * s).radius(8.0 * s).fill(rgb(p.surface))); }
-    bar.child(button("\u{f0219}", "settings-document").ml(8.0 * s).on_press(|a: &mut App| a.open_config_document()))
-        .child(button("\u{f0156}", "settings-close").ml(4.0 * s).on_press(|a: &mut App| a.settings = None))
-}
-
 fn keys(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if app.capture_binding(event, tx) { return true; }
     // Left/Right edit the query while there is one; otherwise they change category.
@@ -443,36 +382,6 @@ fn keys(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if matches!(event.key, Key::Up | Key::Down | Key::Enter | Key::Escape) && app.settings_key(event) { return true; }
     crate::keys::shortcut(app, event, tx)
-}
-
-fn sidebar(app: &App, settings: &Settings, s: f32) -> El {
-    let p = app.pal;
-    let item = |key: String, glyph: &'static str, label: &'static str, selected: bool| row().key(key).w_full().h(CATEGORY_H * s).radius(8.0 * s).center_y()
-        .fill(if selected { rgb(p.surface) } else { Color::TRANSPARENT })
-        .hover(rgb(p.hover))
-        .child(el().w(24.0 * s).ml(12.0 * s).child(icon(glyph, 15.0 * s, if selected { p.fg } else { p.dim })))
-        .child(text(label).font(app.ty.sans(13.5, if selected { 500.0 } else { 400.0 })).color(rgb(if selected { p.fg } else { p.dim })));
-    let heading = |label: &'static str| text(label).font(app.ty.sans(11.5, 500.0)).color(rgb(p.muted)).ml(12.0 * s).mt(14.0 * s).mb(4.0 * s);
-    let mut list = col().w_full().px(10.0 * s).pb(12.0 * s).gap(2.0 * s);
-    let mut group = None;
-    for category in settings.categories() {
-        if category.group() != group {
-            group = category.group();
-            if let Some(label) = group { list = list.child(heading(label)); }
-        }
-        let selected = !settings.searching() && category == settings.category;
-        list = list.child(item(format!("settings-category:{}", category.label()), category.icon(), category.label(), selected)
-            .on_press(move |a: &mut App| if let Some(s) = &mut a.settings { s.category = category; s.focused = 0; s.dropdown = None; s.theme_hover = None; s.background_hover = None; }));
-    }
-    // What the app menu used to hold.
-    list = list.child(heading("More"))
-        .child(item("settings-more:database".into(), "\u{f01bc}", "Database", false)
-            .on_press(|a: &mut App| { a.settings = None; a.open_database(""); }))
-        .child(item("settings-more:about".into(), "\u{f02fd}", "About", false)
-            .on_press(|a: &mut App| { a.settings = None; a.modal = Some(crate::ui::modal::Modal::about()); }));
-    col().w(SIDEBAR_W * s).h_full().pt(8.0 * s)
-        .child(search_field(app, settings, s).mx(22.0 * s).mb(6.0 * s))
-        .child(col().key("settings-categories").w_full().grow(1.0).shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
 }
 
 /// A page heading with its one-line summary.
@@ -518,13 +427,9 @@ fn summary(category: Category) -> &'static str {
     }
 }
 
-fn content(app: &App, settings: &Settings, s: f32) -> El {
-    content_with_inset(app, settings, s, 0.0)
-}
-
 fn content_with_inset(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) -> El {
     let p = app.pal;
-    let mut page = col().w_full().px(if app.chat_first { 18.0 } else { 28.0 * s }).pt(24.0 * s).pb(28.0 * s);
+    let mut page = col().w_full().px(18.0).pt(24.0 * s).pb(28.0 * s);
     let visible = settings.visible();
     if settings.searching() {
         page = page.child(page_title(app, "Search", &format!("{} matching settings", visible.len()), s));
@@ -534,7 +439,7 @@ fn content_with_inset(app: &App, settings: &Settings, s: f32, horizontal_inset: 
             (true, Category::Backgrounds) => "Choose a picture for your chats on this device.",
             _ => summary(settings.category),
         };
-        if !(app.chat_first && settings.category == Category::Themes && app.window[0] < 640.0) {
+        if !(settings.category == Category::Themes && app.window[0] < 640.0) {
             page = page.child(page_title(app, settings.category.label(), note, s));
         }
     }
@@ -597,11 +502,11 @@ fn themes(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) -> El {
     let selected = app.theme_selection();
     let shown = settings.theme_hover.map(|name| app.theme_preview(name)).unwrap_or(p);
     let gap = 12.0 * s;
-    let (columns, card_w) = if app.chat_first {
+    let (columns, card_w) = {
         let width = ((app.window[0] - horizontal_inset).min(MOBILE_SETTINGS_MAX_W) - 36.0).max(1.0);
         let columns = ((width + gap) / (132.0 * s)).floor().clamp(1.0, 5.0);
         (columns as usize, ((width - gap * (columns - 1.0)) / columns).floor())
-    } else { gallery(app, s, gap) };
+    };
     let tile = |name: &'static str| {
         let t = app.theme_preview(name);
         let current = name == selected;
@@ -635,8 +540,8 @@ fn themes(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) -> El {
         grid = grid.child(cards);
     }
     col().w_full().gap(18.0 * s)
-        .child(if app.chat_first && app.window[0] < 640.0 { mock_phone(app, shown, s) } else { mock_window(app, shown, None, s) })
-        .child_if(app.chat_first, || row().w_full().h(44.0).px(12.0).gap(9.0).center_y().radius(10.0)
+        .child(if app.window[0] < 640.0 { mock_phone(app, shown, s) } else { mock_window(app, shown, None, s) })
+        .child(row().w_full().h(44.0).px(12.0).gap(9.0).center_y().radius(10.0)
             .fill(rgb(p.surface)).border(1.0, rgb(p.border))
             .child(feather::view(app, Icon::Search, 16.0, p.muted))
             .child(rune::text_input(&settings.theme_search, app.ty.chat_sized(13.5))
@@ -719,17 +624,6 @@ fn mock_window(app: &App, t: &'static crate::ui::theme::Palette, wallpaper: Opti
         .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(12.0 * s).border(1.0, rgb(app.pal.fg).alpha(0.12)))
 }
 
-/// The gallery's column count and card width for the page as it is laid out now.
-fn gallery(app: &App, s: f32, gap: f32) -> (usize, f32) {
-    let [win_w, win_h] = app.window;
-    let compact = win_w < COMPACT_W * s || win_h < COMPACT_H * s;
-    let panel_w = win_w - if compact { 0.0 } else { 2.0 * MARGIN * s };
-    let side = if compact { 0.0 } else { app.sidebar_widths.get("settings").copied().unwrap_or(SIDEBAR_W * s) + s };
-    let width = (panel_w - side - 56.0 * s).max(200.0 * s);
-    let columns = ((width + gap) / (210.0 * s)).floor().clamp(1.0, 5.0);
-    (columns as usize, ((width - gap * (columns - 1.0)) / columns).floor())
-}
-
 /// The Backgrounds page: the window as it will look, the picture's adjustments, then
 /// every installed picture.
 fn backgrounds(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) -> El {
@@ -738,7 +632,7 @@ fn backgrounds(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) ->
     let current = settings.background();
     let device_local = !app.uses_shared_desktop_settings();
     let image = &settings.values["ui"]["window"]["background-image"];
-    let opacity = image["opacity"].as_f64().map_or(if app.wallpaper.active() { app.wallpaper.opacity } else if app.chat_first { 0.35 } else { 1.0 }, |o| o as f32).clamp(0.0, 1.0);
+    let opacity = image["opacity"].as_f64().map_or(if app.wallpaper.active() { app.wallpaper.opacity } else { 0.35 }, |o| o as f32).clamp(0.0, 1.0);
     let cover = image["fit"].as_str() != Some("contain");
     let effects = Effects::from_image(image);
     let blur = f32::from(effects.blur);
@@ -749,30 +643,23 @@ fn backgrounds(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) ->
     let shown = settings.background_hover.and_then(|i| settings.backgrounds.get(i)).map(|b| b.choice.clone()).unwrap_or_else(|| current.clone());
     let picture = match &shown { Choice::Image(path) => app.background_image(path, effects).or_else(|| app.background_preview(path)), _ => None };
     let wallpaper = picture.as_ref().map(|image| (image, opacity, cover));
-    let preview = if app.chat_first { mobile_background_preview(app, wallpaper, s) } else { mock_window(app, p, wallpaper, s) };
+    let preview = mobile_background_preview(app, wallpaper, s);
 
-    let words = |title: &'static str, note: &'static str| col().grow(1.0).shrink().min_w(0.0).gap(3.0 * s)
-        .child(text(title).font(app.ty.sans(13.5, 500.0).lh(19.0 * s)).color(rgb(p.fg)))
-        .child(text(note).font(app.ty.chat_sized(12.0).lh(17.0 * s)).color(rgb(p.muted)).wrap());
     let line = |title: &'static str, note: &'static str, control: El| {
-        if app.chat_first {
-            return row().w_full().min_h(44.0).px(12.0).gap(8.0).center_y().help(note)
-                .child(text(title).font(app.ty.sans(13.5, 550.0)).color(rgb(p.fg)).grow(1.0).shrink().wrap())
-                .child(control);
-        }
-        row().gap(24.0 * s).center_y().w_full().px(16.0 * s).py(13.0 * s).opacity(if has_image { 1.0 } else { 0.45 })
-            .child(words(title, note)).child(control)
+        row().w_full().min_h(44.0).px(12.0).gap(8.0).center_y().help(note)
+            .child(text(title).font(app.ty.sans(13.5, 550.0)).color(rgb(p.fg)).grow(1.0).shrink().wrap())
+            .child(control)
     };
     // A track to drag: the window follows it, and the setting is written when it is let go.
     let width = ((app.window[0] - horizontal_inset).min(MOBILE_SETTINGS_MAX_W) - 36.0).max(1.0);
-    let track_w = if app.chat_first { (width * 0.42).clamp(48.0, 200.0 * s) } else { 200.0 * s };
+    let track_w = (width * 0.42).clamp(48.0, 200.0 * s);
     let knob = 16.0 * s;
     let slider = |key: &'static str, at: f32, reading: String, field: &'static str, value_at: fn(f32) -> f64| row().center_y().gap(12.0 * s)
         .child(text(reading).font(app.ty.sized(12.0)).color(rgb(p.dim)).w(44.0 * s))
-        .child(el().key(key).w(track_w).h(if app.chat_first { 44.0 } else { 24.0 * s }).cursor(rune::Cursor::Pointer)
-            .child(el().w(track_w).h(4.0 * s).radius(2.0 * s).fill(rgb(p.fg).alpha(0.12)).absolute(0.0, if app.chat_first { 22.0 - 2.0 * s } else { 10.0 * s }))
-            .child(el().w(track_w * at).h(4.0 * s).radius(2.0 * s).fill(rgb(p.blue)).absolute(0.0, if app.chat_first { 22.0 - 2.0 * s } else { 10.0 * s }))
-            .child(el().w(knob).h(knob).radius(knob / 2.0).fill(rgb(p.fg)).absolute((track_w - knob) * at, if app.chat_first { 22.0 - knob / 2.0 } else { 4.0 * s }))
+        .child(el().key(key).w(track_w).h(44.0).cursor(rune::Cursor::Pointer)
+            .child(el().w(track_w).h(4.0 * s).radius(2.0 * s).fill(rgb(p.fg).alpha(0.12)).absolute(0.0, 22.0 - 2.0 * s))
+            .child(el().w(track_w * at).h(4.0 * s).radius(2.0 * s).fill(rgb(p.blue)).absolute(0.0, 22.0 - 2.0 * s))
+            .child(el().w(knob).h(knob).radius(knob / 2.0).fill(rgb(p.fg)).absolute((track_w - knob) * at, 22.0 - knob / 2.0))
             .on_drag(move |a: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
                 a.set_background_field(field, serde_json::json!(value_at((d.x / d.w.max(1.0)).clamp(0.0, 1.0))), d.phase == rune::Phase::Up);
                 tx.instant();
@@ -801,10 +688,10 @@ fn backgrounds(app: &App, settings: &Settings, s: f32, horizontal_inset: f32) ->
     ], s);
 
     let gap = 12.0 * s;
-    let (columns, card_w) = if app.chat_first {
+    let (columns, card_w) = {
         let columns = ((width + gap) / (146.0 * s)).floor().clamp(2.0, 4.0);
         (columns as usize, ((width - gap * (columns - 1.0)) / columns).floor())
-    } else { gallery(app, s, gap) };
+    };
     let thumb = || el().w_full().h(card_w * 0.56).fill(rgb(p.fg).alpha(0.04));
     let frame = |key: String, preview: El, label: String, chosen: bool| {
         col().key(key).w(card_w).radius(12.0 * s).clip_rounded(12.0 * s)
@@ -935,38 +822,6 @@ fn select(app: &App, settings: &Settings, index: usize, s: f32) -> El {
         .child(icon("\u{f078}", 9.0 * s, p.dim))
 }
 
-/// The open select's options, floating over the rows below its pill (window coordinates).
-fn dropdown(app: &App, settings: &Settings, s: f32) -> Option<El> {
-    let p = app.pal;
-    let (open, highlight) = settings.dropdown?;
-    let anchor = app.rects.get(&format!("settings-control:{open}"))?;
-    let row_def = settings.rows.get(open)?;
-    let options = settings.options(row_def);
-    let current = settings.string_at(row_def);
-    let mut list = col().w_full();
-    for (i, (label, _)) in options.iter().enumerate() {
-        let chosen = *label == current;
-        list = list.child(row().key(format!("setting-option:{i}")).w_full().h(PILL_H * s).px(12.0 * s).center_y().radius(4.0 * s)
-            .fill(if i == highlight { rgb(p.hover) } else { Color::TRANSPARENT })
-            .child(text(label.clone()).font(app.ty.chat_sized(12.5)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
-            .child_if(chosen, || icon("\u{f00c}", 11.0 * s, p.accent))
-            .on_hover_change(move |a: &mut App, inside: bool, _: &mut Tx| {
-                if let (true, Some(s)) = (inside, &mut a.settings) { s.dropdown = Some((open, i)); }
-            })
-            .on_press(move |a: &mut App| a.choose_option(open, i)));
-    }
-    let height = options.len().clamp(1, DROPDOWN_ROWS) as f32 * PILL_H * s + 8.0 * s;
-    // Below the pill, or above it when the window has no room underneath.
-    let below = anchor[1] + anchor[3] + 4.0 * s;
-    let y = if below + height > app.window[1] - 8.0 * s { (anchor[1] - 4.0 * s - height).max(8.0 * s) } else { below };
-    Some(col().key("settings-dropdown").w(anchor[2]).h(height).padding(4.0 * s)
-        .radius(6.0 * s).fill(rgb(panel_bg(p))).border(s, rgb(p.border))
-        .scroll(ScrollSpec { stick_bottom: false })
-        .on_press(|_: &mut App| {})
-        .child(list)
-        .absolute(anchor[0], y))
-}
-
 fn text_field(app: &App, settings: &Settings, index: usize, s: f32) -> El {
     let p = app.pal;
     let row_def = &settings.rows[index];
@@ -992,23 +847,16 @@ fn keybind_rows(app: &App, settings: &Settings, s: f32) -> El {
     let mut group: Option<KeyGroup> = None;
     let mut rows: Vec<El> = Vec::new();
     for (index, def) in KEYBINDS.iter().enumerate() {
-        let label = if app.chat_first {
-            let Some(label) = super::rebind::chat_label(def.action) else { continue; };
-            label
-        } else { def.label };
+        let Some(label) = super::rebind::chat_label(def.action) else { continue; };
         if group != Some(def.group) {
             if !rows.is_empty() { list = list.child(card(app, std::mem::take(&mut rows), s)); }
             group = Some(def.group);
             list = list.child(text(def.group.title()).font(app.ty.sans(12.0, 600.0)).color(rgb(p.dim)).mt(22.0 * s).mb(8.0 * s).ml(2.0 * s));
         }
         let combo = if settings.rebinding == Some(index) { "Press shortcut · Esc cancels".into() }
-            else if app.chat_first { let hint = app.binding_hint(def.action); if hint.is_empty() { "Not bound".into() } else { hint } }
-            else { settings.keybind(def) };
+            else { let hint = app.binding_hint(def.action); if hint.is_empty() { "Not bound".into() } else { hint } };
         let mut words = col().grow(1.0).shrink().min_w(0.0).gap(3.0 * s)
             .child(text(label).font(app.ty.sans(13.5, 500.0).lh(19.0 * s)).color(rgb(p.fg)).wrap());
-        if !app.chat_first && !def.action.is_empty() {
-            words = words.child(text(def.action).font(app.ty.sized(11.5).lh(16.0 * s)).color(rgb(p.muted)));
-        }
         if settings.rebinding == Some(index) && let Some(error) = &settings.binding_error {
             words = words.child(text(error.clone()).font(app.ty.chat_sized(12.0)).color(rgb(p.red)));
         }

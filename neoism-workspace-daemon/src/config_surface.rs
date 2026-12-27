@@ -638,7 +638,7 @@ fn language_server_entries(
 
 /// Cards for the tree-sitter grammars compiled into Neoism itself.
 fn built_in_grammar_entries() -> Vec<ExtensionSummary> {
-    neoism_ui::syntax::built_in_grammars()
+    neoism_workspace_domain::syntax::built_in_grammars()
         .iter()
         .map(|(grammar_id, language)| ExtensionSummary {
             id: format!("grammar-{grammar_id}"),

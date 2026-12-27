@@ -1,6 +1,6 @@
 # Agent plugin API
 
-The GPUIX branch supports native Rust Agent plugins and supervised process plugins.
+Neoism supports native Rust Agent plugins and supervised process plugins.
 Read [plugin authoring](plugins.md) for manifests, exact-revision approval, scopes,
 and capability boundaries. The bundled editor and Agent Lua runtimes are removed.
 
@@ -401,7 +401,7 @@ This is a trusted cooperative tier, not a third-party sandbox. Native code share
 The reusable conformance fixture demonstrates installation, manifest publication, contribution ownership, tool execution, hook lifecycle, and structural absence when disabled. Native plugin authors should copy that public-API-only harness and also test capability denial, conflicting IDs, startup failure cleanup, and idempotent shutdown.
 
 ```sh
-bash scripts/blaze.sh test -p neoism-agent-plugin-api --test plugin_conformance
+cargo test -p neoism-agent-plugin-api --test plugin_conformance
 ```
 
 ## Opaque remote resources

@@ -15,9 +15,7 @@ on:
       - 'corcovado/**'
       - 'assets/omarchy/**'
       - 'README.md'
-      - 'scripts/blaze.sh'
-      - 'scripts/test-workspace.mjs'
-      - 'scripts/prepare-blaze-runner.sh'
+      - 'scripts/prepare-runner.sh'
       - '.cargo/**'
       - 'vendor/blaze-compat/**'
       - 'vendor/neoism-docs'
@@ -25,6 +23,9 @@ on:
       - 'misc/**'
       - '.github/workflows/nix-build.yml'
 
+concurrency:
+  group: nix-build-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   build:
     name: Build
@@ -34,7 +35,7 @@ jobs:
         with:
           submodules: recursive
       - name: Provision compiler memory
-        run: bash scripts/prepare-blaze-runner.sh
+        run: bash scripts/prepare-runner.sh
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
       - uses: DeterminateSystems/flake-checker-action@main

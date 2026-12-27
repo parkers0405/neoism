@@ -16,7 +16,7 @@ import time
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--binary', default=default_binary())
 parser.add_argument('--output', default='/tmp/neoism-rune-verify/native-editor')
-parser.add_argument('--scene', default='editor-long')
+parser.add_argument('--scene', default='editor-scroll')
 parser.add_argument('--workspace', type=int, default=5)
 parser.add_argument('--size', help='Resize only the test window, for example 624x674')
 parser.add_argument('--frames', type=int, default=720)

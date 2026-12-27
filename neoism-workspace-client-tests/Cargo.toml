@@ -1,0 +1,21 @@
+[package]
+name = "neoism-workspace-client-tests"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+neoism-workspace-domain = { workspace = true }
+neoism-workspace-daemon = { workspace = true }
+neoism-protocol = { workspace = true }
+neoism-agent-server = { workspace = true }
+neoism-agent-neoism-adapter = { workspace = true }
+axum = { version = "0.7", features = ["ws"] }
+futures = { workspace = true }
+rand = "0.8"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }
+tokio-tungstenite = "0.24"

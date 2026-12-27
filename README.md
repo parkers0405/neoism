@@ -37,7 +37,7 @@ Download a native bundle from [Releases](https://github.com/parkers0405/neoism/r
 | macOS Apple Silicon | Open the `neoism-darwin-aarch64.dmg` disk image and drag `Neoism.app` into Applications. |
 | Windows x86_64 | Run `Neoism-x86_64.msi`. A portable `neoism-windows-x86_64.zip` is also available. |
 
-Keep the complete extracted bundle together: executables, native libraries, runtime resources, and licenses are required. The bundle's `web/app` and `web/native` directories contain resources for the native desktop application. See the [packaging notes](neoism-frontend/gpuix/README.md#run) for distribution details.
+Keep the complete extracted bundle together: executables, native libraries, runtime resources, and licenses are required. The `web/app` and `web/native` paths are part of the updater contract.
 
 ### Nightly and updates
 
@@ -55,7 +55,7 @@ Open your project, press Alt+T for a terminal, and run your first command. Alt+E
 
 Open **Documentation** from the command palette, or run `neoism docs`, for the local handbook and Scalar API reference. The same documentation is [available online](https://neoism.ai/api/docs/). New Notes vaults start with one root-level `Welcome.md` checklist covering the basics; the full handbook stays out of your notes.
 
-Start with [documentation access](docs/README.md), explore the [block terminal](docs/terminal.md), or build with the [Agent SDK](neoism-agent/sdk/typescript/README.md). The [frontend reference](neoism-frontend/gpuix/README.md) covers detailed behavior, shortcuts, and current limitations.
+See the [handbook](docs/README.md), [terminal guide](docs/terminal.md), [Agent SDK](neoism-agent/sdk/typescript/README.md), and [native frontend](rune/README.md).
 
 ## Software is art, too
 
@@ -88,22 +88,20 @@ scripts/dev-neoism.sh dev -- --new-window  # pass arguments directly to Rune
 
 Builds go under `target/dev-neoism-rune/`. Launch with `make dev` or `make run` to keep daemon discovery, the workspace registry, and window recovery under `.tmp/dev-neoism-rune/` instead of using the installed app's state. Launches still use your normal configuration by default; set `NEOISM_DEV_FULL_ISOLATION=1` for a fresh profile. Rune development builds don't hot-reload or install an application bundle.
 
-Terminal rendering needs `libghostty-vt` at runtime. Set `NEOISM_GHOSTTY_VT` to an existing library, or build the pinned library with Bun via `(cd neoism-frontend/gpuix && bun scripts/build-ghostty.ts)`. Rune discovers that artifact automatically; you don't need to build the GPUiX frontend.
+Terminal rendering needs `libghostty-vt`. Set `NEOISM_GHOSTTY_VT` or run `python3 scripts/build-rune-release.py --ghostty-only` to build the pinned library in `target/rune-artifacts`.
 
-For GPUiX compatibility and testing, use `make gpuix-build`, `make gpuix-run`, `make gpuix-dev`, `make gpuix-check`, or `make gpuix-test`; `scripts/dev-neoism.sh --gpuix dev` retains the legacy isolated launcher. The existing Linux source installer is also legacy: `make gpuix-install` (or the compatibility alias `make install`) calls `./install.sh`, which still defaults to `~/.local/lib/neoism-gpuix/bin` and accepts the same flags. Use `./install.sh --help` for options or see the [GPUiX guide](neoism-frontend/gpuix/README.md#run). For an installed Rune application, use the [native bundles](#install).
+On Linux, `make install` builds and installs the native Rune bundle. For other platforms see [native bundles](#install).
 
 Nix users can run a built Linux bundle with `nix run .#neoism-runtime -- /path/to/neoism`. The Nix source package provides daemon/Agent services; building those services with Blaze uses `nix build .#neoism-services --option sandbox relaxed` and requires a trusted Nix user. `nix develop` runs the pinned compiler outside that filesystem sandbox.
 
 ## Architecture and extensions
 
-The local Rune desktop frontend is written in Rust and uses Ghostty for terminal emulation. Both Rune and the legacy SolidJS/GPUiX frontend connect to the same workspace services and embeddable Agent runtime.
+The Rune client connects to the workspace daemon and Agent runtime. Ghostty handles terminal emulation.
 
 | Path | Responsibility |
 |---|---|
 | [`rune/app`](rune/README.md) | Native Rune application and workspace UI |
-| [`neoism-frontend/gpuix`](neoism-frontend/gpuix/README.md) | Legacy GPUIX application and Ghostty adapter |
-| `neoism-frontend/shared` | Shared editor, Markdown, panel state, layout, interaction, and paint interfaces |
-| `neoism-paint` | CPU fonts, shaping, glyph rasters, image data, and retained document layout |
+| `neoism-frontend/shared/assets` | Shared assets, including the Linux bundle icon |
 | `neoism-workspace-daemon` | Workspace services, PTYs, transport, persistence, and collaboration |
 | [`neoism-agent`](neoism-agent/README.md) | Embeddable agent runtime, server launcher, plugins, SDK, and tools |
 | `neoism-backend` | Shared persistent configuration and server registry |

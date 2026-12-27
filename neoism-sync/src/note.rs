@@ -122,7 +122,7 @@ impl NoteDoc {
         out
     }
 
-    /// Strokes belonging to one reMarkable page.
+    /// Strokes belonging to one notebook page.
     pub fn page_strokes(&self, page_id: &str) -> Vec<Stroke> {
         self.strokes()
             .into_iter()
@@ -173,17 +173,6 @@ impl NoteDoc {
         }
         self.inner.commit();
         Ok(())
-    }
-
-    /// Apply one message from the reMarkable bridge. `PageInk` merges that
-    /// page's strokes; `Hello` is informational.
-    pub fn apply_bridge(&self, msg: &crate::bridge::BridgeMsg) -> Result<(), SyncError> {
-        match msg {
-            crate::bridge::BridgeMsg::PageInk { page_id, strokes } => {
-                self.sync_page(page_id, strokes)
-            }
-            crate::bridge::BridgeMsg::Hello { .. } => Ok(()),
-        }
     }
 
     // ---- anchoring ------------------------------------------------------

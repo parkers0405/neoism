@@ -1,6 +1,6 @@
 use super::*;
 use neoism_protocol::files::{FilesClientMessage, FilesServerMessage};
-use neoism_ui::editor::crdt::{CrdtTextBuffer, CrdtTextEdit};
+use neoism_workspace_domain::crdt::{CrdtTextBuffer, CrdtTextEdit};
 
 fn acquire(hub: &CrdtSyncHub, id: &str) -> CrdtTextBuffer {
     let replies = hub.handle_socket_message(1, CrdtClientMessage::AcquireBuffer {

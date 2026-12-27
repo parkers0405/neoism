@@ -14,6 +14,6 @@ check_graph() {
     [[ $? == 1 ]] || return 1
   fi
 }
-check_graph --manifest-path neoism-frontend/gpuix/native/Cargo.toml
+(cd rune/app && unset RUSTUP_TOOLCHAIN && check_graph)
 check_graph -p neoism-workspace-daemon
-echo 'GPUIX and the daemon have no retired renderer, window host, VT emulator, or Lua runtime dependencies.'
+echo 'Rune and the daemon have no retired renderer, window host, VT emulator, or Lua runtime dependencies.'

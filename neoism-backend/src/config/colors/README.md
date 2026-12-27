@@ -19,23 +19,13 @@ sRGB   0-1.0 =  1.00000  1.00000  1.00000
 RGB Adobe 98 =  255.000  255.000  255.000
 ```
 
-## Conversion to WGPU Color
-
-[WGPU Color](https://docs.rs/wgpu/latest/wgpu/struct.Color.html)
+## Conversion to normalized RGBA
 
 ```rust
-let color: wgpu::Color =
+let color: ColorArray =
     ColorBuilder::from_hex(String::from("#151515"), Format::SRGB0_1)
         .unwrap()
-        .to_wgpu();
+        .to_arr();
 
-assert_eq!(
-    color,
-    Color {
-        r: 0.08235294117647059,
-        g: 0.08235294117647059,
-        b: 0.08235294117647059,
-        a: 1.0
-    }
-);
+assert_eq!(color, [21.0 / 255.0, 21.0 / 255.0, 21.0 / 255.0, 1.0]);
 ```

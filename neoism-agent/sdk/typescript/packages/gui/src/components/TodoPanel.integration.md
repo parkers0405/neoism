@@ -4,7 +4,7 @@ No App, Timeline, ToolPart, Markdown, useChat, or activity-popover files were ch
 
 ## Native source findings
 
-- `neoism-frontend/shared/src/panels/agent_pane/view/side_panel/sections.rs`:
+- Side panel:
   `latest_todos` walks backwards to the latest non-empty tool list; Tasks is below
   subagents, after the goal/session sections. Completed tasks remain visible.
 - `view/tool_message/render.rs`: todos also have a dedicated inline renderer, a

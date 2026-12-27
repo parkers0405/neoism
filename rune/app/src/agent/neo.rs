@@ -59,7 +59,7 @@ impl App {
     }
 
     pub(super) fn sidebar_neo(&self, id: &str) -> bool {
-        self.chat_first && self.neo_sidebar_id() == Some(id)
+        self.neo_sidebar_id() == Some(id)
     }
 
     pub(super) fn note_neo_reply(&mut self, id: &str) {
@@ -70,7 +70,7 @@ impl App {
 
     // Neo isn't a regular list row, but its catalog status still matters before first open.
     pub(super) fn note_neo_summary(&mut self, id: &str, activity: Option<&str>) {
-        if !self.chat_first || self.families.is_child(id) { return; }
+        if self.families.is_child(id) { return; }
         self.neo.catalog_id = Some(id.to_owned());
         if let Some(activity) = activity {
             self.set_streaming(id, activity == "running");
@@ -92,7 +92,7 @@ impl App {
     }
 
     pub(crate) fn read_neo_reply(&mut self) -> bool {
-        if !self.chat_first || (self.finished.is_empty() && self.neo.attention.is_none()) { return false; }
+        if self.finished.is_empty() && self.neo.attention.is_none() { return false; }
         let Some(id) = self.neo_sidebar_id() else { return false };
         let error = self.neo.attention.as_deref() == Some(id);
         if (!error && !self.finished.contains(id)) || !self.neo_seen(id) { return false; }
@@ -122,7 +122,7 @@ impl App {
         } else if !self.paired_open_current() {
             self.open_neo();
         }
-        if self.chat_first && !self.neo_lights.reduced {
+        if !self.neo_lights.reduced {
             self.neo.greeting.press(clock, poke && !drawer, drawer);
         }
     }
@@ -526,6 +526,7 @@ fn personal_event(message: &Reply) -> Option<&str> {
         | UsageUpdate { session_id, .. } | TodoUpdate { session_id, .. } | Compaction { session_id, .. }
         | SubagentUpdate { session_id, .. } | SubagentMetadata { session_id, .. }
         | ToolUseRequest { session_id, .. } | ToolUseResult { session_id, .. }
+        | PermissionRemoved { session_id, .. } | QuestionRemoved { session_id, .. } | QuestionAsked { session_id, .. }
         | PermissionsUpdated { session_id, .. } | QuestionsUpdated { session_id, .. } => Some(session_id),
         _ => None,
     }
@@ -543,7 +544,6 @@ mod tests {
         daemon.retarget(Target { url: endpoint.clone(), ..Default::default() });
         app.server.link.current = Some(crate::servers::Selection { endpoint, ..Default::default() });
         app.daemon = Some(daemon);
-        app.chat_first = true;
         app.connection = Connection::Reconnecting { since: Instant::now(), visible: false };
         app.sidebar = Some(crate::app::Sidebar::Conversations);
         (app, move || requests().into_iter().filter_map(|(_, v)| v["OpenNeo"]["request_id"].as_u64()).collect())
@@ -696,7 +696,6 @@ mod tests {
         app.server.link.current = Some(crate::servers::Selection { endpoint: target.url.clone(), auth_token: target.auth_token.clone(), ..Default::default() });
         workspace.retarget(target);
         app.daemon = Some(workspace);
-        app.chat_first = true;
         app.connection = Connection::Connected;
         app.workspace_ready = true;
         app.open_conversation("build");
@@ -747,7 +746,6 @@ mod tests {
         app.server.link.current = Some(crate::servers::Selection { endpoint: target.url.clone(), auth_token: target.auth_token.clone(), ..Default::default() });
         daemon.retarget(target.clone());
         app.daemon = Some(daemon.clone());
-        app.chat_first = true;
         app.open_conversation("build");
         app.tabs[app.active].draft.text = "unfinished".into();
         let workspace = app.workspace_id.clone();
@@ -783,6 +781,21 @@ mod tests {
         })));
         app.poll_personal_chat();
         assert_eq!(app.sessions["personal"].messages[0].author.as_deref(), Some("Mac sender"));
+        let inbox = app.neo.chat.as_ref().unwrap().inbox.clone();
+        let receive = |msg| inbox.lock().unwrap().push_back(Inbound::Agent(Box::new(msg)));
+        receive(Reply::PermissionsUpdated { session_id: "personal".into(), requests: vec![serde_json::json!({"id":"perm"})] });
+        assert!(app.poll_personal_chat() && app.submit_pending_prompt());
+        assert!(requests().is_empty() && personal().is_empty(), "chat pairing cannot approve tools");
+        receive(Reply::PermissionRemoved { session_id: "personal".into(), request_id: "perm".into() });
+        assert!(app.poll_personal_chat() && !app.has_prompt());
+        app.submit_prompt("personal", "Unavailable model".into());
+        let rejected = personal().into_iter().find_map(|(_, m)| m["SubmitPrompt"]["message_id"].as_str().map(str::to_owned)).unwrap();
+        receive(Reply::SessionEvent { session_id: "personal".into(), kind: "prompt.rejected".into(),
+            properties: serde_json::json!({"messageId": rejected, "message":"Model unavailable"}) });
+        assert!(app.poll_personal_chat());
+        assert!(app.sessions["personal"].neo_waiting.is_none() && app.modal.is_some());
+        assert!(!app.sessions["personal"].messages.iter().any(|m| m.id == rejected));
+        app.modal = None;
         daemon.retarget(Target { url: "wss://other.test/mobile-device/workspace".into(), ..Default::default() });
         app.submit_prompt("personal", "private".into());
         assert!(requests().is_empty() && personal().is_empty());
@@ -897,7 +910,6 @@ mod tests {
         app.daemon = Some(daemon);
         app.connection = crate::app::Connection::Connected;
         app.workspace_ready = true;
-        app.chat_first = true;
         app.open_neo();
         let request_id = requests()[0].1["OpenNeo"]["request_id"].as_u64().unwrap();
         app.apply_agent(M::NeoOpened { request_id, session_id: Some("personal".into()) });
@@ -956,7 +968,6 @@ mod tests {
         use crate::agent::slash::Kind;
         use neoism_protocol::agent::AgentClientMessage as Client;
         let mut app = App::new();
-        app.chat_first = true;
         app.open_neo_session("root-neo");
         for (command, kind) in [("/connect", Kind::Connect), ("/mcp", Kind::Mcp)] {
             app.agent_sent.borrow_mut().clear();
@@ -972,6 +983,8 @@ mod tests {
     #[test]
     fn typing_hands_off_to_first_visible_reply_during_streaming() {
         let mut app = App::new();
+        // Compact chat hands off on the first reply; desktop waits for settlement.
+        app.window = [390., 844.];
         app.neo_lights.reduced = false;
         app.load_fixture("root-neo", "Neo", r#"[
             {"id":"q","kind":"User","role":"User","text":"Hello"},

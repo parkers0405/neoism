@@ -4,6 +4,7 @@ use super::*;
 async fn fixture(action: &str) -> (AppState, SessionInfo, PathBuf) {
     let root = std::env::temp_dir().join(format!("neoism-shell-{}", Id::ascending(IdKind::Event)));
     std::fs::create_dir_all(&root).unwrap();
+    super::enable_permission_prompts(&root);
     let state = AppState::open_database(root.join("agent.db")).await.unwrap();
     let session = response_json(app(state.clone()).oneshot(request(Method::POST,
         &format!("/v2/sessions?directory={}", root.display()),

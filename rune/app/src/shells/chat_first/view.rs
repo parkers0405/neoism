@@ -19,7 +19,7 @@ pub(super) const HEADER_HEIGHT: f32 = 56.0;
 pub(super) const HEADER_INSET: f32 = 12.0;
 pub(super) const HEADER_BUTTON: f32 = 44.0;
 
-pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
+pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let p = app.pal;
     let [top, right, bottom, left] = cx.safe_area();
     let chrome = cx.chrome_insets();
@@ -78,7 +78,9 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let git_width = if show_git { crate::ui::sidebar::width(app, "git", git_default, 180.0, git_max) } else { 0.0 };
     let chat_width = (available - studio_width - git_width - if docked && !pairing { sidebar_width } else { 0.0 }).max(0.0);
     let workspace_tabs = desktop_chrome && app.chat_chrome.workspace_tabs;
-    let content_tabs = desktop_chrome && app.content_tabs_visible();
+    // Keep the original strip mounted during a drag. Committed splits own their strips.
+    let split = desktop_chrome && app.layout.is_split();
+    let content_tabs = desktop_chrome && !split && app.content_tabs_visible();
     let tabs_visible = workspace_tabs || content_tabs;
     let nav_height = if workspace_tabs && content_tabs { 84.0 } else { HEADER_HEIGHT };
     let titlebar_height = if native_titlebar { chrome.height } else if desktop_chrome { 30.0 } else { 0.0 };
@@ -159,17 +161,11 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
                 pairing_view(app, chat_width, height)
             } else if let Some(loading) = resolving {
                 loading
-            } else if let Some(picker) = app.skills_page() {
-                super::skills::view(app, picker, chat_width)
-            } else if app.workflows.is_some() {
-                crate::workflows::page(app, chat_width)
-            } else { match &app.active_tab().kind {
-                TabKind::Editor { .. } => crate::editor::view(app),
-                TabKind::Image { path } => crate::image_viewer::view(app, path),
-                TabKind::Terminal => crate::home::view(app),
-                TabKind::GitDiff => crate::git::review(app),
-                _ => crate::agent::timeline::mobile_pane(app, session, chat_width),
-            } }.w_full().grow(1.0).shrink())
+            } else if split || content_tabs {
+                crate::panes::view(app, chat_width, tab_content)
+            } else {
+                tab_content(app, chat_width)
+            }.w_full().grow(1.0).shrink())
             .child_if(side_open && !docked && !pairing, || el().key("mobile-close-chats-edge").label("Close sidebar")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(close_history)))
         .child_if(studio, || super::studio::panel(app, studio_width))
@@ -185,7 +181,10 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         })
     } else { shell };
     // A screenshot has no text, and the transcript can be active without a focused input.
-    let shell = if desktop_chrome && chat_visible && (!side_open || docked) && app.modal.is_none() && app.accepts_chat_image_paste() {
+    let editor_paste = app.focus == crate::app::Focus::Content && app.active_buffer().is_some()
+        && app.settings.is_none() && app.picker.is_none() && app.browser.is_none();
+    let shell = if desktop_chrome && (!side_open || docked) && app.modal.is_none()
+        && (editor_paste || (chat_visible && app.accepts_chat_image_paste())) {
         shell.on_paste_content(|a: &mut App, content, _| a.paste_window_content(content))
     } else { shell };
     shell
@@ -233,11 +232,14 @@ pub(super) fn root(app: &App, cx: &mut Cx<App>) -> El {
         })
         .children(crate::workflows::automation_menu(app))
         .children(crate::workflows::schedule_modal(app))
+        .child_if(desktop_chrome && app.menu.is_some(), || crate::ui::menu::view(app))
         .child_if(app.modal.is_some(), || crate::ui::modal::chat_view(app, bottom))
         .child_if(app.context.is_some(), || crate::ui::context::menu_view(app))
         .child_if(app.prompt.is_some(), || crate::ui::context::prompt_view(app))
         .child_if(app.server.progress().is_some(), || crate::servers::flow::progress_view(app))
         .child(crate::agent::pdf::preview(app, [top, right, bottom, left], chrome.height))
+        .child_if(desktop_chrome, || crate::goal_celebration::view(app))
+        .child_if(desktop_chrome, || crate::connection_celebration::view(app))
         .child_if(!cfg!(target_os = "ios"), || app.heartbeat.view())
         .children(crate::ui::phone_share::copy_toast(app))
 }
@@ -281,6 +283,79 @@ pub(crate) fn composer_footer(app: &App, plus: Option<El>, send: Option<El>) -> 
                 tx.animated();
             }))
         .children(send.map(|button| button.ml(8.0 * s)))
+}
+
+fn tab_content(app: &App, width: f32) -> El {
+    if app.render_tab.get().is_none() {
+        if let Some(picker) = app.skills_page() { return super::skills::view(app, picker, width); }
+        if let Some(panel) = &app.workflows { return crate::workflows::page(app, panel, width); }
+    }
+    match &app.active_tab().kind {
+        TabKind::Editor { .. } => crate::editor::view(app),
+        TabKind::Image { path } => crate::image_viewer::view(app, path),
+        TabKind::Home | TabKind::Terminal => crate::home::view(app),
+        TabKind::Database { .. } => crate::database::view(app),
+        TabKind::GitDiff => crate::git::review(app),
+        TabKind::Agent { session } => crate::agent::timeline::mobile_pane(app, session.as_deref(), width),
+        TabKind::Skills => match app.chat_navigation.skills.as_deref() {
+            Some(picker) => super::skills::view(app, picker, width),
+            None => el().center().child(text("Loading skills…").font(app.ty.tab()).color(rgb(app.pal.dim))),
+        },
+        TabKind::Automations => match app.chat_navigation.automations.as_deref() {
+            Some(panel) => crate::workflows::page(app, panel, width),
+            None => el().center().child(text("Loading automations…").font(app.ty.tab()).color(rgb(app.pal.dim))),
+        },
+    }
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+#[test]
+fn split_management_pages_render_and_focus_before_dispatch() {
+    use neoism_protocol::agent::{AgentServerMessage, SkillInfo};
+    let mut app = App::new_surface(String::new());
+    app.chat_chrome.show_skills = true;
+    app.chat_chrome.show_automations = true;
+    app.open_management_tab(TabKind::Skills);
+    let skills = app.active_tab().id;
+    crate::workflows::scene(&mut app);
+    let automations = app.active_tab().id;
+    app.layout.remove(automations);
+    app.layout.split(crate::panes::Axis::Horizontal, automations);
+    app.show_focused_pane();
+    app.apply_slash_event(&AgentServerMessage::SkillCatalog { skills: vec![SkillInfo {
+        name: "review".into(), description: "Review code".into(), path: None,
+    }] });
+    let mut rt = rune::Runtime::new(app, root, (1440.0, 920.0), rune::Env::default());
+    let settle = |rt: &mut rune::Runtime<App>| { for _ in 0..24 { rt.frame(0.016); } };
+    let click = |rt: &mut rune::Runtime<App>, key: &str| {
+        let [x,y,w,h] = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+        let (x,y) = (x + w/2.0, y + h/2.0);
+        rt.pointer_move(x,y);
+        rt.pointer_down(x,y);
+        rt.pointer_up(x,y);
+        settle(rt);
+    };
+    let inert = |rt: &rune::Runtime<App>, key: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().inert
+    };
+    settle(&mut rt);
+    assert!(inert(&rt, "skills-row:0"));
+    assert!(!inert(&rt, "workflow-row:0"));
+    assert!(rt.state.composer.picker.is_none());
+    click(&mut rt, "add:New Skill");
+    assert_eq!(rt.state.active_tab().id, skills);
+    assert!(rt.state.skills_page().unwrap().skill_form.is_none());
+    assert!(inert(&rt, "workflow-row:0"));
+    click(&mut rt, "add:New Skill");
+    click(&mut rt, "add:New Automation");
+    assert_eq!(rt.state.active_tab().id, automations);
+    assert!(inert(&rt, "skill-input:Instructions"));
+    assert!(!rt.state.workflows.as_ref().unwrap().editing_draft());
+    click(&mut rt, "add:New Automation");
+    click(&mut rt, "skill-input:Instructions");
+    assert!(!inert(&rt, "skill-input:Instructions"));
+    assert!(inert(&rt, "automation-input:Prompt"));
+    assert!(rt.state.workflows.is_none() && rt.state.render_tab.get().is_none());
 }
 
 fn sidebar(app: &App) -> El {

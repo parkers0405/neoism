@@ -7,7 +7,7 @@ fn picker_card(app: &App) -> rune::El { super::picker_card(app, [0.0; 4]) }
 
 #[test]
 fn mobile_model_picker_keeps_reasoning_above_the_keyboard() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.window = [440.0, 956.0];
     app.ty.size = 16.0;
     app.rects.insert(format!("composer-card:{}", app.active_tab().id), [14.0, 230.0, 412.0, 140.0]);
@@ -290,7 +290,6 @@ fn agent_connections_skips_install_and_sign_in_for_an_existing_login() {
 #[test]
 fn chat_model_tabs_open_provider_setup_and_return_to_models() {
     let mut app = App::new();
-    app.chat_first = true;
     app.window = [900.0, 674.0];
     let tab = app.active_tab().id;
     app.rects.insert(format!("composer-card:{tab}"), [100.0, 600.0, 700.0, 60.0]);

@@ -1,19 +1,18 @@
-//! Render markdown to a page-sized PDF the reMarkable can display, plus a
+//! Render markdown to a page-sized PDF, plus a
 //! **layout map** so ink drawn over a line can be anchored back to the
 //! source text.
 //!
 //! This is a deliberately small, dependency-free PDF writer: one built-in
 //! font (Helvetica), text positioned line by line on `1404×1872` pages
-//! (the reMarkable frame). It's not a full markdown renderer — headings
+//! (the shared ink frame). It's not a full markdown renderer — headings
 //! get a bigger size and inline markers are stripped for display — but it
 //! produces a valid PDF and, crucially, the per-line `LayoutItem`s that
 //! tie rendered position ↔ source offset. A richer renderer can replace
-//! it later without changing the bundle/anchor plumbing.
+//! it later without changing the anchor plumbing.
 
 use crate::{PAGE_HEIGHT, PAGE_WIDTH};
 
-/// Generous margin so the text block clears the reMarkable's left tool
-/// palette (and top bar) and reads centered, like a native page.
+/// Keep the original margin so stored annotations remain aligned.
 const MARGIN: f32 = 160.0;
 const BODY_SIZE: f32 = 32.0;
 const LINE_GAP: f32 = 1.4;
@@ -108,7 +107,7 @@ fn strip_heading(line: &str) -> (String, f32) {
 }
 
 /// Drop the most common inline markers for display (the real text stays
-/// canonical in Neoism; this is just what shows on the tablet page).
+/// canonical in Neoism; this is just what shows on the PDF page).
 fn strip_inline(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();

@@ -338,7 +338,7 @@ impl Activity {
             text(warning.to_owned()).key("activity-retry-warning").font(app.ty.sans(13.0, 400.0)).color(rgb(p.red))
                 .w_full().h(LINE_H * s).pl(3.3 * s).truncate()
         });
-        let neo_typing = !self.state.composer_status() && app.chat_first && app.is_neo_session(&self.session);
+        let neo_typing = !self.state.composer_status() && app.is_neo_session(&self.session);
         let queued = (self.queued > 0).then(|| {
             let label = if self.queued == 1 { "Queued".into() } else { format!("Queued x{}", self.queued) };
             let branch = if self.has_background_line() { "\u{251c}\u{2500}" } else { "\u{2570}\u{2500}" };
@@ -363,7 +363,7 @@ impl Activity {
                 .instant_changes().transition(rune::Transition::none());
         }
         let rows = rows.child(line).children(warning).children(queued).children(background);
-        if self.state.composer_status() || (self.state == State::Generating && app.phone_crafting()) {
+        if self.state.composer_status() || (self.state == State::Generating && app.instant_crafting()) {
             rows.instant_changes().transition(rune::Transition::none())
         } else { rows }
     }
@@ -423,6 +423,7 @@ impl App {
             if s.compacting { return Some(State::Compacting); }
             if s.neo_stopped { return None; }
             if !s.streaming && let Some((id, at)) = &s.crafting_wait
+                && self.connection == crate::app::Connection::Connected && !self.agent_resync_due && !self.server.link.verifying_reconnect
                 && at.elapsed().as_secs() < 30 && self.mobile_outbox.failure(session_id, id).is_none()
                 && s.messages.last().is_some_and(|m| m.id == *id) {
                 return Some(State::Generating);
@@ -559,7 +560,7 @@ impl App {
                 self.neo_lights.finish_send();
             }
         }
-        let lights = self.chat_first && self.is_neo() && self.tick_neo_lights(clock, self.neo_typing());
+        let lights = self.is_neo() && self.tick_neo_lights(clock, self.neo_typing());
         let (greeting, redraw) = self.neo.greeting.tick(clock, self.neo_lights.look, self.neo_lights.reduced);
         let wait = if busy { Some(std::time::Duration::ZERO) }
             else if lights || greeting { Some(std::time::Duration::from_millis(16)) } else { None };
@@ -567,14 +568,22 @@ impl App {
     }
 
     pub(super) fn phone_crafting(&self) -> bool {
-        cfg!(any(target_os = "ios", test)) && self.chat_first && self.paired_chat_device()
+        cfg!(any(target_os = "ios", test)) && self.paired_chat_device()
+    }
+
+    pub(super) fn desktop_crafting(&self) -> bool {
+        crate::shells::chat_first::desktop_chat(self) && !self.paired_chat_device()
+    }
+
+    pub(super) fn instant_crafting(&self) -> bool {
+        self.phone_crafting() || self.desktop_crafting()
     }
 
     /// Move glyphs every frame; the flame textures have their own 16 Hz cache.
     pub fn tick_activity(&mut self) -> (bool, bool) {
         let session = match &self.active_tab().kind { crate::tabs::TabKind::Agent { session: Some(id) } => Some(id.clone()), _ => None };
-        let phone = self.phone_crafting() && !self.is_neo();
-        let creating = phone && self.connection == crate::app::Connection::Connected
+        let immediate = self.instant_crafting() && !self.is_neo();
+        let creating = immediate && self.connection == crate::app::Connection::Connected
             && !self.agent_resync_due && !self.server.link.verifying_reconnect
             && matches!(self.active_tab().kind, crate::tabs::TabKind::Agent {session:None})
             && self.active_tab().creating_since.is_some_and(|at| at.elapsed().as_secs() < 30);
@@ -655,11 +664,11 @@ impl App {
             }
             self.work_ink.set(ink);
             activity.tick(self.pal, self.ty.scale(), self.wordmark.fire_enabled && std::env::var("NEOISM_REDUCED_MOTION").as_deref() != Ok("1"),
-                phone && activity.state == State::Generating);
+                immediate && activity.state == State::Generating);
         }
         // Following the end of an overflowing transcript, the line pins above the composer.
         let pinned = self.activity.is_some() && (self.activity_follows_end(id)
-            || (self.neo_typing() && self.chat_first && self.is_neo_session(id)
+            || (self.neo_typing() && self.is_neo_session(id)
                 && self.sessions.get(id).is_some_and(|s| s.scroll.get().1 <= 1.0)));
         let flipped = pinned != self.activity_pinned;
         self.activity_pinned = pinned;
@@ -919,26 +928,64 @@ mod tests {
     }
 
     #[test]
-    fn a_late_acknowledgement_keeps_the_reserved_status_band() {
-        use std::time::Duration;
+    fn desktop_crafting_is_readable_before_and_after_a_late_acknowledgement() {
         let mut app = App::new();
+        app.connection = crate::app::Connection::Connected;
         app.load_fixture("send", "Send", "[]");
         app.submit_prompt("send", "Hello".into());
-        app.sessions.get_mut("send").unwrap().activity_reveal.as_mut().unwrap().1 =
-            Some(Instant::now() - Duration::from_millis(100));
-        app.tick_activity();
-        assert!(app.activity.is_none());
-        assert!(app.sessions["send"].activity_reveal.is_some(), "keep space until the server acknowledges the turn");
+        let check = |app: &mut App| {
+            app.tick_activity();
+            let a = app.activity.as_ref().unwrap();
+            assert_eq!(a.opacity.get(), 1.0);
+            assert_eq!(a.glyphs.iter().map(|g| g.shown.get().to_string()).collect::<String>(), "Crafting");
+            a.changed
+        };
+        let start = check(&mut app);
+        assert!(!app.session_live("send"));
+        app.sessions.get_mut("send").unwrap().crafting_wait.as_mut().unwrap().1 -= std::time::Duration::from_secs(12);
+        assert_eq!(check(&mut app), start);
         app.set_streaming("send", true);
-        app.tick_activity();
-        assert_eq!(app.activity.as_ref().unwrap().opacity.get(), 1.0);
-        assert!(app.sessions["send"].activity_reveal.is_none());
+        assert_eq!(check(&mut app), start);
+        assert!(app.sessions["send"].crafting_wait.is_none());
     }
 
     #[test]
-    fn idle_send_reveals_activity_just_after_its_bubble_without_relayout() {
+    fn desktop_crafting_reconnect_cancel_and_echo_promotion() {
+        use neoism_protocol::agent::AgentServerMessage as M;
+        use crate::app::Connection;
+        let mut app = App::new_surface(String::new());
+        app.daemon = Some(crate::daemon::Daemon::capture_requests().0);
+        app.load_fixture("send", "Send", "[]");
+        app.connection = Connection::Reconnecting { since: Instant::now(), visible: true };
+        app.agent_resync_due = true;
+        app.submit_prompt("send", "Hello".into());
+        assert!(!app.tick_activity().0);
+        app.connection = Connection::Connected;
+        assert!(!app.tick_activity().0);
+        app.workspace_chat_ready();
+        assert!(app.tick_activity().0);
+        app.stop("send");
+        let echo = |message| M::MessageUpdated { session_id: "send".into(), message, parent_message_id: None };
+        app.apply_agent(echo(app.sessions["send"].messages[0].clone()));
+        assert!(!app.tick_activity().0, "a late echo must not undo stop");
+
+        app.set_streaming("send", true);
+        app.submit_prompt("send", "Follow up".into());
+        let next = app.sessions["send"].pending_prompts.values().next().unwrap().clone();
+        app.set_streaming("send", false);
+        assert!(!app.tick_activity().0, "pending work is not running");
+        app.apply_agent(echo(next.clone()));
+        assert!(app.tick_activity().0, "the user echo promotes the queued turn");
+        app.apply_agent(M::SessionEvent { session_id: "send".into(), kind: "session.error".into(), properties: serde_json::json!({}) });
+        app.apply_agent(echo(next));
+        assert!(!app.tick_activity().0);
+    }
+
+    #[test]
+    fn compact_unpaired_send_reveals_activity_just_after_its_bubble_without_relayout() {
         use std::time::Duration;
         let mut app = App::new();
+        app.window = [390., 844.];
         app.load_fixture("send", "Send", "[]");
         app.submit_prompt("send", "Hello".into());
         assert_eq!(app.sessions["send"].messages.last().unwrap().text, "Hello");
@@ -969,9 +1016,10 @@ mod tests {
     }
 
     #[test]
-    fn a_fast_reply_waits_for_the_bubble_but_idle_cancels_the_reveal() {
+    fn compact_unpaired_fast_reply_waits_for_the_bubble_but_idle_cancels_the_reveal() {
         use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
         let mut app = App::new();
+        app.window = [390., 844.];
         app.load_fixture("send", "Send", "[]");
         app.submit_prompt("send", "Hello".into());
         app.set_streaming("send", true);
@@ -989,27 +1037,21 @@ mod tests {
     }
 
     #[test]
-    fn optimistic_status_reserves_the_acknowledged_height_through_reveal() {
+    fn desktop_crafting_keeps_the_acknowledged_height() {
         for flames in [false, true] {
             for size in [14.0, 20.0] {
                 let mut app = App::new();
+                app.connection = crate::app::Connection::Connected;
                 app.wordmark.fire_enabled = flames;
                 app.ty.size = size;
                 app.load_fixture("send", "Send", "[]");
                 app.submit_prompt("send", "Hello".into());
                 app.tick_activity();
-                assert!(app.activity.is_none());
+                assert!(app.activity.is_some());
                 let reserved = app.activity_row_height();
                 app.set_streaming("send", true);
                 app.tick_activity();
                 assert!((app.activity_row_height() - reserved).abs() < 0.001, "acknowledgement preserves the reserved band");
-                // Runtime::frame advances springs, not Instant: finish the wall-clock reveal
-                // explicitly so optimized test speed cannot leave this transition untested.
-                app.sessions.get_mut("send").unwrap().activity_reveal.as_mut().unwrap().1 =
-                    Some(Instant::now() - std::time::Duration::from_millis(100));
-                app.tick_activity();
-                assert!(app.sessions["send"].activity_reveal.is_none());
-                assert!((app.activity_row_height() - reserved).abs() < 0.001, "finishing the reveal preserves the reserved band");
             }
         }
     }
@@ -1100,7 +1142,6 @@ mod tests {
 
     fn working_turn(reply: &str, reduced: bool, neo: bool) -> App {
         let mut app = App::new();
-        app.chat_first = true;
         app.focused_view = true;
         app.neo_lights.reduced = reduced;
         app.load_fixture("work", "Work", "[]");

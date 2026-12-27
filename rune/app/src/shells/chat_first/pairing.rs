@@ -327,7 +327,7 @@ pub(crate) fn poll_pairing(app: &mut App) -> bool {
 }
 
 pub(crate) fn pairing_wordmark(app: &App) -> Option<String> {
-    (app.chat_first && app.settings.is_none() && (app.mobile_pairing.gate || app.mobile_pairing.adding))
+    (app.settings.is_none() && (app.mobile_pairing.gate || app.mobile_pairing.adding))
         .then(|| crate::wordmark::host_key("pairing", app.active_tab().id))
 }
 

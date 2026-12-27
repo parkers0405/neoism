@@ -182,6 +182,9 @@ fn fetch() -> Result<Usage, String> {
         .or_else(|_| std::env::var("NEOISM_SERVER"))
         .ok();
     // Beside the daemon's own endpoint, wherever this system keeps it.
+    #[cfg(target_os = "ios")]
+    let published = None;
+    #[cfg(not(target_os = "ios"))]
     let published = std::fs::read(neoism_agent_service_api::daemon_credential::canonical_daemon_token_path().with_file_name("agent-endpoint.json")).ok()
         .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
         .and_then(|record| record["address"].as_str().map(|a| format!("http://{a}")));

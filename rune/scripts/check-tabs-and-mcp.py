@@ -1,88 +1,106 @@
 #!/usr/bin/env python3
 """Exercise actual Rune pointer drags, reorder chords, and supplied MCP artwork."""
-import argparse
-import json
-import os
-from pathlib import Path
-from rune_paths import default_binary
 import subprocess
-from PIL import Image
+from scene_fixture import SceneFixture
 
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--binary', default=default_binary())
-parser.add_argument('--output', default='/tmp/neoism-rune-tabs-mcp')
-args = parser.parse_args()
-out = Path(args.output); out.mkdir(parents=True, exist_ok=True)
+fixture = SceneFixture(__doc__, '/tmp/neoism-rune-tabs-mcp')
 
-def nodes(value):
-    if isinstance(value, dict):
-        yield value
-        for child in value.values(): yield from nodes(child)
-    elif isinstance(value, list):
-        for child in value: yield from nodes(child)
+out = fixture.out
 
-def render(name, scene, events=()):
-    script = out / f'{name}-input.json'; script.write_text(json.dumps(events))
-    p = subprocess.run([args.binary, '--scene', scene, '--size', '1252x674', '--at', '2', '--script', str(script), '--snap', str(out/f'{name}.png'), '--tree', str(out/f'{name}.json')], env={**os.environ, 'NEOISM_RUNE_OFFLINE':'1'}, capture_output=True, text=True)
-    (out/f'{name}.log').write_text(p.stderr)
-    assert p.returncode == 0, p.stderr
-    return {n['key']:n for n in nodes(json.loads((out/f'{name}.json').read_text())['accessibility']) if 'key' in n}
+def render(name, events=(), size='1700x800', at=2):
+    return fixture.indexed(name, 'chat-tab-reorder', events, size=size, at=at)
 
 def slots(tree, prefix):
     return sorted((n for k,n in tree.items() if k.startswith(prefix)), key=lambda n:n['bounds'][0])
-def names(tree, prefix):
-    return [next((x['name'] for x in n.get('children',[]) if x.get('role')=='label' and x.get('name') in ('First','Second','Third')), n.get('name','')) for n in slots(tree,prefix)]
-def drag(source, target, after=True, leave=False):
-    x,y,w,h=source['bounds']; tx,ty,tw,th=target['bounds']; sx=x+w/2; sy=y+h/2
-    dx=tx+tw*(.85 if after else .15)
-    return [{'t':.3,'type':'down','x':sx,'y':sy}, {'t':.6,'type':'move','x':dx,'y':sy if not leave else sy+100}, {'t':1,'type':'up','x':dx,'y':sy if not leave else sy+100}]
+def workspaces(tree):
+    return [n['name'] for n in slots(tree,'workspace-tab:')]
+
+def order(tree):
+    return [n['key'] for n in slots(tree,'pane-tab:')]
+
+def drag(source, target, leave=False):
+    x,y,w,h=source['bounds']; tx,_,tw,_=target['bounds']; sx=x+w/2; sy=y+h/2
+    # The history rail is outside both the tab strip and the split zones.
+    dx,dy=(100,sy+100) if leave else (tx+tw*.85,sy)
+    # Leave the tab so its marquee returns to a plain accessible title.
+    return [{'t':.3,'type':'down','x':sx,'y':sy}, {'t':.6,'type':'move','x':dx,'y':dy},
+            {'t':1,'type':'up','x':dx,'y':dy}, {'t':1.2,'type':'move','x':5,'y':5}]
 def key(t,name,**mods):return {'t':t,'type':'key','name':name,**mods}
 
-idle=render('tabs-idle','tab-reorder')
-panes=slots(idle,'pane-tab:'); workspaces=slots(idle,'workspace-tab:')
-assert [n['key'] for n in panes]==['pane-tab:1','pane-tab:2','pane-tab:3']
+idle=render('tabs-idle')
+panes=slots(idle,'pane-tab:')
+initial=order(idle)
+assert initial==[f'pane-tab:{i}' for i in range(1,6)]
+assert 'timeline:mobile-preview' in idle
 x,y,w,h=panes[0]['bounds']
-closed=render('inactive-close','tab-reorder',[{'t':.3,'type':'move','x':x+w/2,'y':y+h/2},{'t':.6,'type':'click','key':'pane-close:1'}])
-assert any(k.startswith('agent-wordmark:3') for k in closed) and 'pane-tab:1' not in closed, 'Closing an inactive tab must preserve the active content'
-moved=render('buffer-drag','tab-reorder',drag(panes[0],panes[-1]))
-assert [n['key'] for n in slots(moved,'pane-tab:')]==['pane-tab:2','pane-tab:3','pane-tab:1'], 'Pointer drag must reorder buffer tabs'
-assert any(k.startswith('splash-wordmark:1') for k in moved), 'Pressing a tab to drag must activate it, matching the reference'
-left=render('buffer-key-left','tab-reorder',[key(.3,'Left',shift=True,alt=True)])
-assert [n['key'] for n in slots(left,'pane-tab:')]==['pane-tab:1','pane-tab:3','pane-tab:2']
-right=render('buffer-key-right','tab-reorder',[key(.3,'Left',shift=True,alt=True),key(.6,'Right',shift=True,alt=True)])
-assert [n['key'] for n in slots(right,'pane-tab:')]==['pane-tab:1','pane-tab:2','pane-tab:3']
-cancel=render('buffer-outside-drop','tab-reorder',drag(panes[0],panes[-1],leave=True))
-assert [n['key'] for n in slots(cancel,'pane-tab:')]==['pane-tab:1','pane-tab:2','pane-tab:3']
-moved=render('workspace-drag','tab-reorder',drag(workspaces[0],workspaces[-1]))
-assert names(moved,'workspace-tab:')==['Second','Third','First'], names(moved,'workspace-tab:')
-assert 'pane-tab:3' in moved, 'Workspace reorder must retain its active content'
-keyboard=render('workspace-key','tab-reorder',[key(.3,'Right',ctrl=True,shift=True,alt=True)])
-assert names(keyboard,'workspace-tab:')==['Second','First','Third']
+closed=render('inactive-close',[{'t':.3,'type':'move','x':x+w/2,'y':y+h/2},{'t':.6,'type':'click','key':'pane-close:1'}])
+assert 'timeline:mobile-preview' in closed and order(closed)==initial[1:], 'Closing an inactive tab must preserve the active content'
+moved=render('buffer-drag',drag(panes[0],panes[-1]))
+assert order(moved)==initial[1:]+initial[:1], 'Pointer drag must reorder buffer tabs'
+assert 'agent-wordmark:1-hit-0' in moved, 'Pressing a tab to drag must activate it'
+left=render('buffer-key-left',[key(.3,'Left',shift=True,alt=True)])
+assert order(left)==initial[:-2]+initial[-2:][::-1]
+right=render('buffer-key-right',[key(.3,'Left',shift=True,alt=True),key(.6,'Right',shift=True,alt=True)])
+assert order(right)==initial
+cancel=render('buffer-outside-drop',drag(panes[0],panes[-1],leave=True))
+assert order(cancel)==initial and not any(k.startswith('pane:') for k in cancel)
+# Add a third workspace from the second project, then return to the first.
+# This distinguishes moving one step by key from dragging across both peers.
+three=[key(.2,'2',alt=True),key(.5,'w',alt=True),key(.8,'1',alt=True)]
+ready=render('workspace-start',three)
+projects=slots(ready,'workspace-tab:')
+assert len(projects)==3 and 'timeline:mobile-preview' in ready
+first,second,third=workspaces(ready)
+assert first!=second and first!=third
+cross=drag(projects[0],projects[-1])
+moved=render('workspace-drag',three+[dict(e,t=e['t']+1) for e in cross],at=3)
+assert workspaces(moved)==[second,third,first], workspaces(moved)
+assert slots(moved,'workspace-tab:')[0]['key']=='workspace-tab:preview-second'
+assert 'timeline:mobile-preview' in moved, 'Workspace reorder must retain its active content'
+expected=[second,first,third]
+keyboard=render('workspace-key',three+[key(1.3,'Right',ctrl=True,shift=True,alt=True)],at=3)
+assert workspaces(keyboard)==expected
 # Alt+Up walks through buffer and workspace focus. Shift+Alt then targets that strip.
-keyboard=render('workspace-focused-key','tab-reorder',[key(.3,'Up',alt=True),key(.6,'Up',alt=True),key(.9,'Right',shift=True,alt=True)])
-assert names(keyboard,'workspace-tab:')==['Second','First','Third']
-overflow=render('tab-overflow', 'tab-overflow')
-# The last selected buffer must be fully revealed; Alt+9 must reveal its workspace.
-last=overflow['pane-tab:17']['bounds']; assert last[0]>=55 and last[0]+last[2]<=1253,last
-shifted=render('workspace-overflow', 'tab-overflow', [key(.5,'9',alt=True)])
-active=next(n for n in slots(shifted,'workspace-tab:') if 'Workspace 7' in n.get('name',''))
-x,y,w,h=active['bounds']; assert x>=55 and x+w<=1253,active
-first=render('buffer-overflow-wrap', 'tab-overflow', [key(.5,'Right',ctrl=True,shift=True)])
-x,y,w,h=first['pane-tab:1']['bounds']; assert x>=55 and x+w<=1253,(x,y,w,h)
+keyboard=render('workspace-focused-key',three+[key(1.3,'Up',alt=True),key(1.6,'Up',alt=True),key(1.9,'Right',shift=True,alt=True)],at=3)
+assert workspaces(keyboard)==expected
+
+def revealed(tree, prefix, index):
+    strip='workspace-tabs' if prefix=='workspace-tab:' else 'pane-tab-strip:'
+    left,_,width,_=slots(tree,strip)[0]['bounds']
+    x,_,w,_=slots(tree,prefix)[index]['bounds']
+    return left-1<=x and x+w<=left+width+1
+
+narrow='1252x674'
+overflow=render('tab-overflow',size=narrow)
+assert revealed(overflow,'pane-tab:',-1) and not revealed(overflow,'pane-tab:',0)
+first=render('buffer-overflow-wrap',[key(.5,'Right',ctrl=True,shift=True)],size=narrow)
+assert revealed(first,'pane-tab:',0) and 'agent-wordmark:1-hit-0' in first
+# Add seven workspaces via the keyboard, then scroll back to the first one.
+setup=[key(.3+i*.2,'w',alt=True) for i in range(7)]+[key(1.7,'1',alt=True)]
+before=render('workspace-overflow-start',setup,size=narrow,at=3)
+assert len(workspaces(before))==9 and not revealed(before,'workspace-tab:',8)
+shifted=render('workspace-overflow',setup+[key(2.2,'9',alt=True)],size=narrow,at=3)
+assert revealed(shifted,'workspace-tab:',8) and 'timeline:mobile-preview' not in shifted
 print('PASS pointer reorder, outside drop, keyboard reorder, overflow reveal and workspace identity',flush=True)
 
-picker=render('mcp-picker','mcp-icons')
-actions=render('mcp-actions','mcp-icons',[key(.4,'Enter')])
-timeline=render('mcp-timeline','mcp-timeline')
+picker=fixture.indexed('mcp-picker','mcp-icons',scale=1)
+actions=fixture.indexed('mcp-actions','mcp-icons',[key(.4,'Enter')],scale=1)
+timeline=fixture.indexed('mcp-timeline','mcp-timeline',[{'t':.4,'type':'click','key':'work-line'}],scale=1)
 assert len([k for k in picker if k.startswith('picker-row-icon:')])==5
 assert 'mcp-header-icon' in actions
-assert 'mcp-tool-icon:custom-mcp-call' in timeline
+assert 'msg:custom-mcp-call' in timeline and 'tool-symbol' in timeline
 # Verify custom server pixels, not just an empty image slot or a brand fallback.
-for name,tree,keyname in [('mcp-picker',picker,'picker-row-icon:0'),('mcp-actions',actions,'mcp-header-icon'),('mcp-timeline',timeline,'mcp-tool-icon:custom-mcp-call')]:
-    x,y,w,h=tree[keyname]['bounds']; im=Image.open(out/f'{name}.png').convert('RGB')
-    sx=im.width/1252; sy=im.height/674
-    crop=im.crop((int(x*sx),int(y*sy),int((x+w)*sx),int((y+h)*sy)))
-    colors=list(crop.get_flattened_data())
+for name,tree,keyname in [('mcp-picker',picker,'picker-row-icon:0'),('mcp-actions',actions,'mcp-header-icon'),('mcp-timeline',timeline,'tool-symbol')]:
+    x,y,w,h=map(round,tree[keyname]['bounds'])
+    path=out/f'{name}.png'
+    try:
+        from PIL import Image
+    except ImportError:
+        pixels=subprocess.check_output(['ffmpeg','-v','error','-i',str(path),'-vf',f'format=rgb24,crop={w}:{h}:{x}:{y}','-f','rawvideo','-'])
+        colors=list(zip(*[iter(pixels)]*3))
+    else:
+        with Image.open(path) as image:
+            colors=list(image.crop((x,y,x+w,y+h)).convert('RGB').getdata())
     assert any(g>150 and b>100 and r<80 for r,g,b in colors), f'{name}: missing supplied teal pixels'
     assert any(r>180 and g<130 and b<100 for r,g,b in colors), f'{name}: missing supplied orange pixels'
 print('PASS supplied MCP artwork in picker, actions header and timeline',flush=True)

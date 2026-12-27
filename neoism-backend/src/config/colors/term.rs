@@ -61,7 +61,7 @@ impl List {
 
         // Foreground and background.
         self[NamedColor::Foreground] = colors.foreground;
-        self[NamedColor::Background] = colors.background.0;
+        self[NamedColor::Background] = colors.background;
 
         // Dims.
         if let Some(color) = colors.dim_foreground {

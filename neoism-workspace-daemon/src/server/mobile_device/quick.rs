@@ -147,7 +147,9 @@ mod tests {
         headers.insert(header::AUTHORIZATION, "Bearer local".parse().unwrap());
         assert!(!control.allowed(Some(ConnectInfo("192.0.2.1:443".parse().unwrap())), &headers));
         let host = AppState {
-            auth: AuthService::bootstrap(temp.path()).unwrap(),
+            // Auth hardens its data directory's ACL. Keep it out of the
+            // selected workspace's ancestor chain, as on a real host.
+            auth: AuthService::bootstrap(&temp.path().join("auth")).unwrap(),
             sessions: SessionRegistry::shared(),
             workspaces: WorkspaceManager::bootstrap_isolated(temp.path().into()),
             pairing_tokens: PairingTokenStore::in_memory(),

@@ -1,6 +1,6 @@
 # Neoism Rune frontend
 
-The native frontend is a single Rust app built on [Rune](https://github.com/anomalyco/rune). Both layouts are drawn with Rune elements; neither uses the GPUiX JavaScript renderer or the Sugarloaf display bridge. The old GPUiX frontend still lives in `neoism-frontend/gpuix` for compatibility and historical reference.
+Rune renders the same responsive chat-first shell on desktop and iOS.
 
 The backend does not change. The app is a client of the workspace daemon (`neoism-workspace-daemon`) and speaks the
 typed wire protocol in `neoism-protocol`. Daemon, agent server, PTYs, LSP, git and storage stay where they are.
@@ -15,18 +15,17 @@ rune/
   reference/       historical full-workspace visual baseline
   app/             the Rune app crate (`neoism-rune`), its own Cargo workspace
     src/
-      main.rs                 launch selection and shared runtime
+      main.rs                 native startup and shared runtime
       app.rs                  shared application state
       shells/chat_first/      responsive desktop and phone shell
-      shells/full_workspace.rs  IDE-style workspace shell
       ui/                     shared widgets, theme, and rendering helpers
-      agent/, editor/, tree/   features reused across shells
+      agent/, editor/, tree/   chat and desktop tools
       workspace.rs, daemon.rs workspace state and daemon transport, not a layout
 ```
 
 `rune/app` has its own Cargo workspace because Rune pins a separate Rust toolchain and dependency graph. The repository root builds the existing services.
 
-Set `NEOISM_CHAT_FIRST=1` to open chat-first or `NEOISM_WORKSPACE_UI=1` to open the full workspace in a chat-first build. `NEOISM_MOBILE` is still accepted as a compatibility alias for chat-first. iOS always uses chat-first. Do not rename legacy preference files, scene IDs, or element keys just to match the source layout.
+The old layout selectors no longer choose a shell. Preserve persisted preferences, scene IDs and element keys when changing the layout.
 
 ## Original migration plan
 
@@ -101,15 +100,15 @@ video so agents can read the motion without playing it. Extract any frame with
 
 ## Look
 
-- **Theme `pastel_dark`** (`neoism-frontend/gpuix/src/design/generated.ts`): bg `#000000`, fg `#e8e8e8`,
+- **Theme `pastel_dark`** (`rune/app/src/ui/palettes.rs`): bg `#000000`, fg `#e8e8e8`,
   surface `#1a1a1a`, hover `#1f1f1f`, border `#1c1c1c`, muted `#5a5a5a`, dim `#b0b0b0`, folder `#7ebae4`,
   red `#ef8891`, green `#9fe8c3`, yellow `#fbdf90`, blue `#99aee5`, magenta `#c2a2e3`, cyan `#b5c3ea`,
   white `#b5bcc9`. Syntax: comment `#7a7a7a`, string `#9fe8c3`, number `#eda685`, keyword/statement `#c2a2e3`,
   function/property `#99aee5`, type `#fbdf90`, constructor `#b5c3ea`, special `#ef8891`. Other themes live in the
   same file; port the whole table.
 - **Fonts**: UI and code in the configured family (`~/.config/neoism/config.json`, default Geist Mono 15);
-  icons from Cascadia Code NF (`neoism-paint/src/font/resources/CascadiaCode`); "Pinned", "Recent", "Crafting"
-  and the wordmark style use Press Start 2P (`neoism-paint/src/font/resources/PressStart2P`).
+  icons from Cascadia Code NF (`assets/fonts/native/CascadiaCode`); "Pinned", "Recent", "Crafting"
+  and the wordmark style use Press Start 2P (`assets/fonts/native/PressStart2P`).
   Chat prose, user bubbles and composer input deliberately use a proportional sans at regular weight, with bold Markdown headings/emphasis. Its default is the platform's own interface font, as t3code's is (`ui/fonts.rs` `CHAT`: San Francisco, named `System Font`, on macOS; Segoe UI on Windows), and every choice falls back to Geist Sans, which is also the default on Linux. The app embeds the repository's checked-in [Geist Sans variable font](../neoism-agent/sdk/typescript/packages/gui/scripts/assets/geist/README.md) (SIL OFL 1.1), without a runtime download. Chat-only styles live in `app/src/agent/typography.rs`; inline/fenced code, editor, terminals, tool grids, tables and composer chips retain their monospaced styles and metrics.
   Settings > Appearance separates **Chat font family** (`appearance.chat-font-family`, default the platform interface font; the daemon's schema still says `Geist` and Rune overrides it) from **Monospace font family** (`appearance.fonts.family`, default `Geist Mono` in Rune). Both offer bundled and installed families, apply without restarting, and persist through the daemon. Chat changes leave code and fixed-width UI alone; monospace changes update those surfaces and their editor/terminal cell widths. Icon and pixel-art fonts stay fixed.
 - **Chrome**: 55 px activity rail of drawn line icons (`ui/feather.rs`: files, notes, agent, servers with green
@@ -154,8 +153,7 @@ video so agents can read the motion without playing it. Extract any frame with
   show. The running turn's activity line names the step it is on after its timer. Every loaded turn folds, so
   an older turn's calls can be opened too. Settings > Agent > **Focused agent view**
   (`appearance.agent-focused-view`, default on, the app's own key) turns it off: every call is a card again.
-  Headless scenes and tests draw the full trace unless they ask (`--scene work-focused`,
-  `work-focused-settled`, `work-focused-open`).
+  Use `--scene mcp-timeline` and click `work-line` to inspect the expanded tool card.
 - **Settings** (departs from `27-settings.png`): the rail's top button is a gear that opens it; there is no app
   menu button. The sidebar holds the search, then General, Appearance, Themes, Keybindings and the grouped pages
   (Code: Editor, Markdown, Terminal; Agents: Agent, Presence; System: Interface, Platform, Developer), then
@@ -180,7 +178,7 @@ video so agents can read the motion without playing it. Extract any frame with
   green draw-in and out while compacting. A conversation that goes from working to idle while it is not on
   screen shows a still white diamond (finished, unread) until it is opened or works again. An idle Neo wake or successful Neo task clears only that completion mark. The latest turn decides, including after reconnect: a later human turn in the same chat gets normal unread treatment. Only changes seen
   while the app runs count, and the set is not saved (`App::finished`, `note_activity`). `poll` ticks the spinner while the open panel has a conversation at
-  work (`sidebar_working`). `NEOISM_RUNE_STATUS_MARKS=1 --scene projects-menu` shows them all.
+  work (`sidebar_working`).
 - **Add project** (`agent/project_add.rs`): the folder button between the filter and New chat opens a centred
   card: a search row with a back arrow, the sources (New project, Local folder, Git URL, GitHub repository) and a
   footer of key hints. Local folder opens the folder browser. The others ask for a name or address in the same
@@ -250,7 +248,7 @@ Shown on Welcome/Home (`splash` kind) and on new `Alt+A` agent tabs (`agent` kin
   31.25-unit pixel grid (`MASKS`), then settles back to the artwork. A startup animation plays once; reduced motion
   disables hover motion and effects.
 
-Wordmark clicks retain all fifteen original effects on both Home and agent wordmarks. Pixel flames are a persistent decoration, independent of the click rotation: `appearance.wordmark-fire` defaults to `true` and can be disabled using the "Wordmark flames" settings toggle. The first-party renderer builds seeded geometric plumes with tapered, moving colour cores; no third-party fire code or assets are used. Hover, shimmer, glow and original splash positioning remain unchanged. Reduced motion disables flames and click effects. Home shortcut hints use the active theme's accent colour. Render the flame layer without changing saved settings using `--scene welcome-fire --snap /tmp/neoism-splash-fire.png --at 1`.
+Wordmark clicks retain all fifteen original effects on both Home and agent wordmarks. Pixel flames are a persistent decoration, independent of the click rotation: `appearance.wordmark-fire` defaults to `true` and can be disabled using the "Wordmark flames" settings toggle. The first-party renderer builds seeded geometric plumes with tapered, moving colour cores; no third-party fire code or assets are used. Hover, shimmer, glow and original splash positioning remain unchanged. Reduced motion disables flames and click effects. Home shortcut hints use the active theme's accent colour. Render the flame layer without changing saved settings using `--scene splash-replay --snap /tmp/neoism-splash-fire.png --at 1`.
 
 The shared `ui::fire::PixelFire` effect accepts a top-edge outline (one optional row per pixel column), a stable seed, a five-colour palette and an animation rate. Construct it once, then call `paint` on any Rune `Shape` used by a `canvas`, with an origin, cell size, clock and opacity. A flat edge uses `[Some(0); N]`; shaped glyphs supply their top occupied rows. Callers own visibility, reduced motion, redraw scheduling and replay/fade duration, so idle or hidden effects do not keep the app rendering.
 
@@ -433,7 +431,7 @@ rune/app/build.sh build --release
 RUNE_TARGET="${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/neoism-rune-target}"
 "$RUNE_TARGET/release/neoism-rune"  # connects to the running local daemon
 NEOISM_RUNE_OFFLINE=1 "$RUNE_TARGET/release/neoism-rune" \
-  --scene editor-long --snap /tmp/editor.png --size 1252x674 --scale 2 --at 2
+  --scene editor-scroll --snap /tmp/editor.png --size 1252x674 --scale 2 --at 2
 ```
 
 The build helper selects Rune's pinned toolchain and keeps build output in `${XDG_CACHE_HOME:-$HOME/.cache}/neoism-rune-target`, not RAM-backed `/tmp`. Set `CARGO_TARGET_DIR` to override it; relative overrides resolve from `rune/app`.
@@ -449,15 +447,15 @@ The agent composer uses native blue atomic pills for selected skills, image/file
 
 Chat Markdown image previews (`![description](path)`) load local absolute paths, workspace-relative paths, `file://` URLs and inline image data URLs through Rune's image cache. On remote connections, file images use the authenticated daemon chat-image request, rooted in the conversation's recorded host directory, never the phone filesystem. Remote reads accept PNG/JPEG/GIF/WebP up to 4 MiB and 16 million pixels; canonical paths outside that workspace (including symlink escapes) and web URLs are denied. Paired connections separately include scoped read-only Explorer browsing as described above, not unrestricted file access. File reads and decoding run off the UI thread; completed decodes invalidate memoized Markdown so placeholders become pictures. Click a picture to open the existing image viewer. Use `--scene timeline-inline-image` to check the surface headlessly; this does not validate a live phone connection.
 
-Assistant replies reuse the user-photo stack and gallery on desktop and iOS. Two or more consecutive top-level image-only Markdown paragraphs (or several images in one such paragraph), separated only by whitespace, form one stack. Headings, caption paragraphs, lists, quotes, code and inline prose break the group and remain in place. The selected image's alt text and distinct title appear as its caption; all members remain reachable via the existing horizontal swipe, preview arrows and Left/Right keys. Attachment photos use the same stack. `--scene assistant-gallery` provides a three-image offline fixture in both shells.
+Assistant replies reuse the user-photo stack and gallery on desktop and iOS. Two or more consecutive top-level image-only Markdown paragraphs (or several images in one such paragraph), separated only by whitespace, form one stack. Headings, caption paragraphs, lists, quotes, code and inline prose break the group and remain in place. The selected image's alt text and distinct title appear as its caption; all members remain reachable via the existing horizontal swipe, preview arrows and Left/Right keys. Attachment photos use the same stack. `--scene assistant-gallery` provides a three-image offline fixture in the chat-first shell.
 
 PDF attachments in user and assistant messages show a first-page preview, filename and size. Use the desktop composer's `+` button to attach a PDF, or share a locally generated PDF with a Markdown file link in an assistant reply. Click the card to read it in one continuous scroll; pages render near the viewport, and × or Escape closes the reader. On desktop, drag across selectable PDF text, then choose **Comment** or **Highlight** in the popup next to the selection. Click the margin marker to edit or delete it. **Save** updates a writable local PDF in place with visible highlights and numbered comments; the comment text is included on notes pages. An inline chat attachment has no writable path, so its first save asks where to put the PDF. Neoism keeps a local record so its annotation controls can reopen and edit the saved marks. Saving does not resend the attachment or call the model; an agent with file access can read the updated path. On iOS, tapping a PDF attachment opens a reader sheet that slides up from the bottom; drag down on its handle or tap × to close it. Remote file paths and web links are not fetched for previews. Use `--scene timeline-pdf` to check both sender styles headlessly.
 
-Sent photos sit above and outside the text bubble. Multiple photos form a fanned stack; horizontal trackpad swipes (or Shift+wheel) cycle every photo without scrolling the transcript sideways. Click the stack to open the selected photo full-window, then use horizontal swipes, Left/Right, or the viewer arrows to browse the set. Escape, the close button, or the backdrop dismisses the viewer. On iOS the viewer has no filename header; tap outside the visible photo to dismiss, pinch to zoom, or drag a zoomed photo to pan. `--scene agent-attach` checks a single photo; set `NEOISM_RUNE_PHOTO_STACK=1` for four photos.
+Sent photos sit above and outside the text bubble. Multiple photos form a fanned stack; horizontal trackpad swipes (or Shift+wheel) cycle every photo without scrolling the transcript sideways. Click the stack to open the selected photo full-window, then use horizontal swipes, Left/Right, or the viewer arrows to browse the set. Escape, the close button, or the backdrop dismisses the viewer. On iOS the viewer has no filename header; tap outside the visible photo to dismiss, pinch to zoom, or drag a zoomed photo to pan. Use `--scene assistant-gallery` for stacked photos.
 
 Chat attachments have a 20 MiB combined raw limit per message and must also fit the WebSocket encoding budget. The composer reports rejected files and keeps the draft if it exceeds the send budget. The picture picker lists PNG, JPEG, GIF, WebP, and BMP; export HEIC and other unsupported pictures as PNG or JPEG. Model providers may set lower limits or accept fewer formats.
 
-Clicking a local image file in the file tree opens a read-only tab that fits the image to its pane without cropping. Reopening the file selects the existing tab. Use `--scene image-viewer` to check the file preview headlessly.
+Clicking a local image file in the file tree opens a read-only tab that fits the image to its pane without cropping. Reopening the file selects the existing tab.
 
 ## Validation and remaining migration work
 
@@ -482,13 +480,20 @@ MCP-supplied artwork is shared by /mcp, its actions header, and timeline tool ca
 the original plug as fallbacks. Dirty editor closes wait
 for a successful save acknowledgement or an explicit discard choice. See VALIDATION.md for completed checks and the remaining parity/cutover work.
 
-Run the checks from the repository root:
+Run the isolated chat-first checks from the repository root. Each capture uses a disposable home and checks the selected binary's `--list-scenes` registry. The MCP pixel checks use Pillow or ffmpeg.
 
 ```sh
-rune/app/build.sh test --release
-python3 rune/scripts/check-headless.py
+rune/app/build.sh build --release
+for suite in headless editor-input editor-scroll-kept hover-and-close presence tab-drop tab-motion tabs-and-mcp; do
+  python3 rune/scripts/check-$suite.py --binary "${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/neoism-rune-target}/release/neoism-rune" || exit 1
+done
+```
+
+The following native checks are separate from the headless suite and require a live window:
+
+```sh
 # Opens a bounded test window on workspace 5, then restores the prior focus.
-python3 rune/scripts/check-native.py --scene editor-long --wheel --natural --size 624x674
+python3 rune/scripts/check-native.py --scene editor-scroll --wheel --natural --size 624x674
 python3 rune/scripts/check-trace.py /tmp/neoism-rune-verify/native-editor.jsonl --require-scroll --require-cursor
 python3 rune/scripts/analyze-presentations.py /tmp/neoism-rune-verify/native-editor.wayland.log \
   --trim-seconds 2 --end-seconds 4.4

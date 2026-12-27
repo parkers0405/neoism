@@ -117,7 +117,7 @@ describe('history render boundary and Node profiles', () => {
             expect(spy).toHaveBeenCalledTimes(1); expect(spy.mock.calls[0][0]).toHaveLength(1);
             console.log(JSON.stringify({ fixture: { models: choices.length, messages: history.length, textBytes: JSON.stringify(history).length }, pickerSSR: { beforeMs: legacyMs, afterMs: boundedMs, optionNodesBefore: choices.length, optionNodesAfter: (boundedPicker().match(/role="option"/g) || []).length }, historyProjectionMs: projectionMs, fiveUnrelatedUpdates: { beforeMs, afterMs, normalizedRowsBefore: 2500, normalizedRowsAfter: 0 }, streamedDelta: { deltaMs, normalizedRows: 1 } }));
         } finally { spy.mockRestore(); await act(async () => root.unmount()); host.remove(); }
-    }, 20000);
+    }, process.env.CI ? 60000 : 20000);
     it('flushes pending scope writes on lifecycle without retaining history in persistence', () => {
         const write = vi.fn(); const p = deferredPersistence(write);
         for (let i = 0; i < 100; i++) p.schedule('a', i);

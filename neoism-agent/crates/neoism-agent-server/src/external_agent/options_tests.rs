@@ -610,7 +610,9 @@ while IFS= read -r line; do
   id=${{line#*\"id\":}}; id=${{id%%,*}}
   case "$line" in
     *'"method":"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}\n' "$id" ;;
-    *'"method":"session/new"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"provider-session","configOptions":{basic}}}}}\n' "$id"; printf '%s\n' '{commands}' ;;
+    *'"method":"session/new"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"provider-session","configOptions":{basic}}}}}\n' "$id";
+      if [ -f '{root}/delay-commands' ]; then sleep 0.08; fi
+      printf '%s\n' '{commands}' ;;
     *'"method":"session/load"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":{basic}}}}}\n' "$id"; printf '%s\n' '{commands}' ;;
     *'"method":"session/set_config_option"'*)
       case "$line" in *'"configId":"model","sessionId":"provider-session","value":"fast"'*|*'"configId":"model"'*'"value":"fast"'*)
@@ -676,6 +678,7 @@ async fn options_http_confirms_complete_state_and_reapplies_after_reload() {
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("agent.sqlite3");
         let (script, log) = fake(&root);
+        std::fs::write(root.join("delay-commands"), "").unwrap();
         let make_services = || {
             let mut services = crate::standard_services();
             services.executables = Arc::new(

@@ -13,7 +13,7 @@ struct Request {
 
 impl Request {
     fn into_state(self) -> App {
-        let mut app = App::new_at(self.directory.to_string_lossy().into_owned());
+        let mut app = crate::chat_first::init_at(self.directory.to_string_lossy().into_owned());
         app.launch_documents = Some(self.files);
         app
     }
@@ -60,7 +60,7 @@ pub(crate) fn initial_state() -> App {
     let mut requests = LAUNCH.with_borrow_mut(Option::take).unwrap_or_default().into_iter();
     let first = requests.next();
     open_windows(requests);
-    first.map_or_else(App::new, Request::into_state)
+    first.map_or_else(crate::chat_first::init, Request::into_state)
 }
 
 fn open_windows(requests: impl IntoIterator<Item = Request>) {
@@ -91,5 +91,12 @@ mod tests {
         assert_eq!(requests[0].files, [markdown, source]);
         assert_eq!(requests[1].directory, other);
         assert!(requests[1].files.is_empty());
+        for request in requests {
+            let directory = request.directory.clone();
+            let files = request.files.clone();
+            let app = request.into_state();
+            assert_eq!(PathBuf::from(&app.cwd), directory);
+            assert_eq!(app.launch_documents, Some(files));
+        }
     }
 }

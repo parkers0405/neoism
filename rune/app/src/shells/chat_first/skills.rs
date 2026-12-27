@@ -63,7 +63,8 @@ pub(crate) fn sidebar(app: &App) -> El {
 pub(super) fn view(app: &App, picker: &Picker, width: f32) -> El {
     if let Some(form) = &picker.skill_form { return form.view(app, width); }
     let (p, s) = (app.pal, app.ty.scale());
-    let query = rune::text_input(&picker.query, app.ty.chat_sized(14.0)).key("prompt-picker-query")
+    let field = app.pane_field(&picker.query);
+    let query = rune::text_input(&field, app.ty.chat_sized(14.0)).key("prompt-picker-query")
         .caret(rgb(p.fg), crate::ui::cursor::selection(app)).placeholder("Search skills", rgb(p.muted))
         .color(rgb(p.fg)).grow(1.0).shrink().min_w(0.0)
         .on_edit(|a: &mut App| match &mut a.composer.picker {
@@ -81,7 +82,7 @@ pub(super) fn view(app: &App, picker: &Picker, width: f32) -> El {
     for (i, skill) in picker.rows().iter().enumerate() {
         let item = row().key(format!("skills-row:{i}")).label(skill.title.clone()).w_full().min_w(0.0).px(10.0*s).py(12.0*s)
             .center_y().gap(11.0*s).radius(7.0*s)
-            .fill(if picker.selected == i && picker.query.focused { rgb(p.hover) } else { Color::TRANSPARENT })
+            .fill(if picker.selected == i && field.focused { rgb(p.hover) } else { Color::TRANSPARENT })
             .border_sides([1.0,0.0,0.0,0.0],rgb(p.border).alpha(0.55))
             .child(feather::view(app, Icon::Book, 16.0, p.dim))
             .child(col().grow(1.0).shrink().min_w(0.0).gap(3.0*s)

@@ -1,28 +1,29 @@
-use super::{App, root};
+use super::{App, chat_runtime};
 use neoism_protocol::agent::AgentServerMessage as M;
 
 #[test]
 fn sends_and_promotions_never_reverse_at_the_composer() {
-    for size in [(390., 844.), (1160., 760.)] {
-        for neo in [true, false] {
-            for long in [true, false] {
+    for long in [true, false] {
+        let rows: Vec<_> = (0..if long { 40 } else { 1 }).map(|i| serde_json::json!({
+            "id":format!("old{i}"), "kind":"Assistant", "role":"Assistant", "text":format!("Review note {i}")
+        })).collect();
+        let history = serde_json::to_string(&rows).unwrap();
+        for size in [(390., 844.), (1160., 760.)] {
+            for neo in [true, false] {
                 for multiline in [true, false] {
-                    check_send(size, neo, long, multiline);
+                    check_send(size, neo, long, multiline, &history);
                 }
             }
         }
     }
 }
 
-fn check_send(size: (f32, f32), neo: bool, long: bool, multiline: bool) {
-    let mut app = App::new_surface(String::new(), true);
+fn check_send(size: (f32, f32), neo: bool, long: bool, multiline: bool, history: &str) {
+    let mut app = App::new_surface(String::new());
     app.window = [size.0, size.1];
     app.ty.size = 17.;
     app.focused_view = true;
-    let rows: Vec<_> = (0..if long { 40 } else { 1 }).map(|i| serde_json::json!({
-        "id":format!("old{i}"), "kind":"Assistant", "role":"Assistant", "text":format!("Review note {i}")
-    })).collect();
-    app.load_fixture("s", "Test", &serde_json::to_string(&rows).unwrap());
+    app.load_fixture("s", "Test", history);
     if neo { app.sessions.get_mut("s").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into(); }
     app.daemon = Some(crate::daemon::Daemon::capture_requests().0);
     app.connection = crate::app::Connection::Connected;
@@ -31,8 +32,7 @@ fn check_send(size: (f32, f32), neo: bool, long: bool, multiline: bool) {
     app.tabs[app.active].draft.replace_text(if multiline { "Check\nthe timeline\nagain" } else { "Check" });
     let card = format!("composer-card:{}", app.active_tab().id);
     let old = format!("msg:{}", app.sessions["s"].messages.last().unwrap().id);
-    let mut rt = rune::Runtime::new(app, root, size, rune::Env::default());
-    rt.text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
+    let mut rt = chat_runtime(app, size);
     rt.poll = Some(|a, clock, tx| {
         a.turn_tick(tx);
         a.place_conversations(tx);

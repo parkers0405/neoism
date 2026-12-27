@@ -241,7 +241,7 @@ mod tests {
 
     #[test]
     fn desktop_copy_puts_a_claimable_link_on_the_clipboard_and_shows_toast() {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.device_invite = Some(PendingInvite {
             reply: std::sync::Arc::new(std::sync::Mutex::new(Some(Ok(InviteReply {
                 invite: "neoism://device?origin=https://desk.invalid&v=2&code=fixture".into(),
@@ -267,17 +267,19 @@ mod tests {
 
     #[tokio::test]
     async fn normal_pairing_requests_current_folder_and_opens_qr_directly() {
-        use axum::{Json, Router, http::HeaderMap, routing::post};
+        use axum::{Router, body::Bytes, http::{HeaderMap, header::CONTENT_TYPE}, routing::post};
         const INVITE: &str = "neoism://device?origin=https://desk.invalid&v=2&code=fixture";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mobile-device/quick-invite", listener.local_addr().unwrap()).parse().unwrap();
-        let service = Router::new().route("/mobile-device/quick-invite", post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+        let service = Router::new().route("/mobile-device/quick-invite", post(|headers: HeaderMap, bytes: Bytes| async move {
             assert_eq!(headers["authorization"], "Bearer local-test");
+            assert_eq!(headers[CONTENT_TYPE], "application/json");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body, serde_json::json!({"workspace":true,"file_scope":{"kind":"directory","path":std::env::temp_dir()}}));
-            Json(serde_json::json!({"invite": INVITE, "file_scope_granted": true, "workspace_granted": true}))
+            ([(CONTENT_TYPE, "application/json")], serde_json::json!({"invite": INVITE, "file_scope_granted": true, "workspace_granted": true}).to_string())
         }));
         let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.cwd = std::env::temp_dir().to_str().unwrap().into();
         app.local_name = "Párker + %".into();
         app.orbs = super::super::orb::Orbs::new(Some(app.local_name.clone()));
@@ -308,7 +310,7 @@ mod tests {
 
     #[test]
     fn normal_pairing_without_a_local_folder_does_not_grant_a_broader_scope() {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.cwd = "relative".into();
         open_default_with(&mut app, || panic!("must not request an unscoped or system invite"));
         assert_eq!(app.modal.unwrap().title, "Pairing unavailable");
@@ -318,7 +320,7 @@ mod tests {
     #[test]
     fn pairing_has_only_one_qr_and_copy_link_no_scope_chooser() {
         use super::super::modal::Action;
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.modal = Some(ready(&mut app, "neoism://device?origin=https://desk.invalid&v=2&code=fixture".into()));
         let modal = app.modal.as_ref().unwrap();
         assert_eq!(modal.title, QR_TITLE);
@@ -330,7 +332,7 @@ mod tests {
 
     #[test]
     fn scoped_pairing_requires_daemon_acknowledgment() {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.modal = Some(Modal::notice("Pair a phone", "Generating a one-time code…"));
         app.device_invite = Some(PendingInvite {
             reply: std::sync::Arc::new(std::sync::Mutex::new(Some(Ok(InviteReply {

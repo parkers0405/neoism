@@ -9,7 +9,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFESTS = {
-    'NATIVE': Path('target/gpuix-core-cargo/.neoism-source-times.json'),
+    'APP': Path('rune/app/target/.neoism-source-times.json'),
     'SERVICE': Path('target/release/.neoism-source-times.json'),
 }
 
@@ -73,6 +73,8 @@ def main():
         return
     snapshots = []
     for kind, relative in MANIFESTS.items():
+        if os.environ.get('NATIVE_COMPONENT') not in (None, {'APP': 'app', 'SERVICE': 'services'}[kind]):
+            continue
         key = os.environ.get(f'{kind}_CACHE_KEY')
         path = ROOT / relative
         if not key or not path.is_file():

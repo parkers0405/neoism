@@ -59,23 +59,4 @@ A real native App exercise uses an isolated protocol fixture, not provider accou
 
 Earlier no-tools live smoke prompts returned the expected Codex result and continued the same session; those were not sufficient proof of tool-transcript fidelity. The subsequent real tool-using Codex test successfully creates a fresh child and observes live assistant/tool activity, but its complete-output assertion remains failing as described above. Earlier Claude Code testing reached prompt execution but failed on expired OAuth; earlier OpenCode testing did not finish its tiny response and was cancelled. Neither of those live paths is newly certified by the automated fixtures. No manual credentials changes or sign-in flow were initiated.
 
-The native core was built with the `dev` profile, the display addon uses a current-pin verified debug artifact, and the daemon/agent/helper were built with the dev-derived `activation` profile. An isolated source-run debug app was launched without replacing the existing app or services. Self-contained packaging still deliberately rejects debug display bindings; no verification guard was bypassed and no release build was used.
-
-The repeatable native scenario is `neoism-frontend/gpuix/scripts/native-orchestration-check.tsx`. It requires the debug core/display and Hyprland with `grim` for screenshot capture; it captures only its own window and closes that test window afterward. It uses fixture-only terminal transport during ordinary app startup and asserts that it sends no model prompts or thread-creation requests.
-
 The additional daemon history-transport regression build did not finish within its verification bounds, including the warm-profile attempt. No passing daemon-test result is claimed; the production daemon build, shared mapping regression, native rendering tests, and real native UI exercise are separate successful checks.
-
-## Debug artifacts
-
-The verified dev core is preserved at `neoism-frontend/gpuix/artifacts/libneoism_gpuix_core.so`. The built daemon, agent CLI, and update helper are staged under `neoism-frontend/gpuix/artifacts/agent-orchestration-debug/`, outside disposable Cargo target directories. The source-run debug launcher accepts explicit core/daemon paths and creates a private profile without replacing the normal app or its services.
-
-From `neoism-frontend/gpuix`, the verified Linux debug launch is:
-
-```sh
-env -u LD_LIBRARY_PATH \
-  NEOISM_GPUIX_DISPLAY_DEBUG=1 \
-  NEOISM_GPUIX_CORE="$PWD/artifacts/libneoism_gpuix_core.so" \
-  NEOISM_GPUIX_WORKSPACE_DAEMON="$PWD/artifacts/agent-orchestration-debug/neoism-workspace-daemon" \
-  ./node_modules/@oven/bun-linux-x64-baseline/bin/bun \
-  scripts/launch-block-debug.ts /home/parkersettle/projects/neoism
-```

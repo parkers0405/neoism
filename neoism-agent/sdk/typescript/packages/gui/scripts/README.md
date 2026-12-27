@@ -108,7 +108,7 @@ Suggested manifest scripts for the GUI owner: `assets:generate`, `assets:check`,
   then all 97 bundled Base46 palettes in native order. IDs are exact Rust identifiers;
   names are readable labels mechanically derived from IDs, not lookup keys.
 - `src/generated/commands.ts`: `type SlashCommand = { name: string; description: string; aliases: string[] }`,
-  `commands: SlashCommand[]`. All **32** native picker entries and **52** accepted spellings.
+  `commands: SlashCommand[]`. All **33** picker entries and **54** accepted spellings.
   Both names and aliases include `/`. `/skills` is the picker name with `/skill` an alias;
   `/model` has `/models`. Even the native `/comapction` typo alias is preserved.
 - `src/generated/logo.ts`: `neoismLogoPath: string`, `neoismLogoViewBox: string`.
@@ -134,9 +134,7 @@ syn_func syn_type syn_property syn_constructor syn_special
 ```
 
 Two convenience keys bring the exported total to **29**: `background = bg`,
-`foreground = fg`. Every value is a six-digit CSS hex color. The generator reads the
-actual Rust struct fields and packed-index mapping (including Base46 `white = c[1]`),
-not an assumed positional label list. Builtin `white` remains its own native value.
+`foreground = fg`. Every value is a six-digit CSS hex color. The retained catalog includes the original Base46 mapping and builtin `white` values.
 
 Native runtime custom themes come from user-installed files/Mash Up Packs and cannot
 be discovered by a standalone browser. This catalog deliberately contains bundled
@@ -145,21 +143,16 @@ commands are dynamic and are not invented here as local commands.
 
 ## Source of truth and maintenance
 
-The generator extracts themes from `shared/src/primitives/ide_theme.rs` and
-`nvchad_themes.rs`, commands/descriptions from `slash_option_specs` and aliases from
-`plan_slash_command` in `command_controller.rs`, and the letterform from the web
-favicon SVG. Source-format/count mismatches fail loudly rather than silently dropping
-entries. Update count expectations deliberately if native catalogs grow.
+Maintain the bundled palettes directly in `src/generated/themes.ts`; the generator does not overwrite this file. Edit picker entries and aliases in `scripts/assets/commands.json`, then regenerate. The letterform comes from the shared favicon SVG. Update count expectations deliberately when catalogs grow.
 
-`avatar.template.ts` is a maintained port of `shared/src/editor/crdt/presence_avatar.rs`,
+`avatar.template.ts` is a maintained port of `rune/app/src/crdt/presence_avatar.rs`,
 not an automatic Rust transpilation. Generated `avatar.ts` embeds a hash of the native
 source so changes are detected by `--check`. When native avatar logic changes, review
 and update the template **before regenerating**, then run `test-parity-assets.mjs --native`.
 The port uses UTF-16 code-unit FNV-1a via `Math.imul`, unsigned xorshift32, and f32-rounded
 arithmetic. Native comparison checks grid/cell positions and RGB within one byte step
 (platform libm sine rounding), across ASCII, Unicode, astral characters and four phases.
-Native mode also runs all included Rust avatar/controller tests and compares every
-exported alias against its canonical native action with and without arguments.
+Native mode also runs the Rust avatar tests.
 
 The Node-only tests check counts, keys, uniqueness, alias coverage, avatar geometry
 and determinism, and actual drift failures in an isolated temporary copy of the inputs.

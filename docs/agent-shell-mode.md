@@ -12,14 +12,6 @@ This is the existing non-interactive Bash-tool execution path, not an interactiv
 
 ## Focused verification
 
-From `neoism-frontend/gpuix`:
-
-```sh
-./node_modules/bun/bin/bun.exe scripts/build-sdk.ts
-./node_modules/bun/bin/bun.exe test tests/shell-mode.test.ts tests/sdk.test.ts
-./node_modules/bun/bin/bun.exe x tsc --noEmit
-```
-
 From the repository root:
 
 ```sh

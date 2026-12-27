@@ -34,8 +34,7 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     // The image preview is modal over everything.
     if app.image_preview_key(event, tx) { return true; }
     if app.modal.is_some() { return crate::ui::modal::keys(app, event, tx); }
-    if app.workflows.is_some() && (!app.chat_first || app.focus == Focus::Content) {
-        if !app.chat_first { return shortcut(app, event, tx); }
+    if app.workflows.is_some() && app.focus == Focus::Content {
         if app.project_menu.is_none() && app.settings.is_none() && app.picker.is_none() && app.project_add.is_none()
             && !app.conv_query.focused && app.context.is_none() && app.prompt.is_none() {
             return app.workflows_key(event, tx) || shortcut(app, event, tx);
@@ -64,7 +63,7 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if app.settings.is_some() { return app.settings_key(event); }
     if app.git_panel_key(event, tx) { return true; }
     // A full-screen program or running command in the Home pane owns the keyboard.
-    if (!app.chat_first || app.focus == Focus::Content) && app.terminal_key(event) { return true; }
+    if app.focus == Focus::Content && app.terminal_key(event) { return true; }
     if app.focus == Focus::Content && matches!(app.active_tab().kind, TabKind::Editor { .. }) && app.editor_key(event, tx) {
         return true;
     }
@@ -88,8 +87,7 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         (Key::Enter, Focus::Buffers(index)) => {
             match app.tabs.get(index).map(|t| t.id) {
                 Some(tab) => app.select_tab(tab),
-                None if app.chat_first => crate::shells::chat_first::new_chat_tab(app),
-                None => { app.open_tab(TabKind::Home); }
+                None => crate::shells::chat_first::new_chat_tab(app),
             }
             true
         }
@@ -111,6 +109,11 @@ pub(crate) fn zoom_shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> boo
     };
     let base = if cfg!(target_os = "macos") && m.cmd && !m.ctrl { tx.key_base() } else { None };
     let Some(action) = zoom_action(ch, base) else { return false };
+    // Let the shell dispatch a configured shortcut before falling back to a zoom alias.
+    if let Some(bound) = crate::settings::rebind::chat_binding(&app.keybindings, event, tx)
+        && app.keybindings.as_array().is_some_and(|rows| rows.iter().any(|row| row["action"] == bound)) {
+        return false;
+    }
     app.run_action(action, tx);
     true
 }
@@ -132,98 +135,7 @@ fn zoom_action(logical: Option<char>, cmd_base: Option<char>) -> Option<crate::p
 /// use Alt on every platform. Option+arrows retain the app-wide focus ladder, and Option+Shift
 /// arrows reorder the active tab unless the workspace strip has focus.
 pub fn shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if app.chat_first { return zoom_shortcut(app, event, tx) || crate::shells::chat_first::desktop_shortcut(app, event, tx); }
-    if app.modal.is_some() { return crate::ui::modal::keys(app, event, tx); }
-    if app.workflows.is_some() {
-        app.workflows_key(event, tx);
-        return true;
-    }
-    if app.capture_binding(event, tx) { return true; }
-    if clipboard_shortcut(app, event, tx) { return true; }
-    let m = event.mods;
-    // An open menu owns its navigation keys before anything else.
-    if app.menu.is_some() && app.menu_key(event) { return true; }
-    if app.bound_shortcut(event, tx) { return true; }
-    // Keep the app-wide zoom aliases even when the saved font bindings use Super.
-    if zoom_shortcut(app, event, tx) { return true; }
-    if app.git_refresh_shortcut(event) { return true; }
-    let m = event.mods;
-    let mac = cfg!(target_os = "macos");
-    let alt_only = m.alt && !m.ctrl && !m.shift && !m.logo;
-    // Keep the original app-wide navigation on every platform. The macOS chord is
-    // an additional alias, not a replacement (independent of cursor material).
-    let focus_chord = alt_only || (mac && m.logo && m.ctrl && !m.alt && !m.shift);
-    let alt_move = m.alt && m.shift && !m.logo;
-    let move_chord = alt_move || (mac && m.logo && m.ctrl && m.shift && !m.alt);
-    if move_chord && matches!(event.key, Key::Left | Key::Right) {
-        app.move_chrome_tab(event.key == Key::Right, (alt_move && m.ctrl) || matches!(app.focus, Focus::Workspaces(_)), tx);
-        tx.animated();
-        return true;
-    }
-    if let Key::Escape = event.key {
-        if app.composer.picker.is_some() {
-            if !app.picker_back() { app.close_prompt_picker(); }
-            return true;
-        }
-        match app.focus {
-            Focus::Workspaces(_) => { app.focus = Focus::Buffers(app.active); return true; }
-            Focus::Buffers(_) => { app.focus = Focus::Content; return true; }
-            _ => {}
-        }
-    }
-    if m.ctrl && !m.alt && !m.logo {
-        let split = match &event.key {
-            Key::Tab => { app.step_tab(!m.shift); return true; }
-            Key::Left if m.shift => { app.step_tab(false); return true; }
-            Key::Right if m.shift => { app.step_tab(true); return true; }
-            // Ctrl chords arrive as `Command` keys.
-            Key::Command(c) if m.shift => match c.to_ascii_lowercase() {
-                'r' => Some(Axis::Horizontal),
-                'd' => Some(Axis::Vertical),
-                '[' | '{' => { app.focus_split(false); return true; }
-                ']' | '}' => { app.focus_split(true); return true; }
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(axis) = split { app.split(axis); return true; }
-    }
-    if m.ctrl && m.alt && !m.shift && !m.logo {
-        if let Some(direction) = arrow(&event.key) { app.nudge_split(direction); return true; }
-    }
-    let workspace_chord = alt_only || (mac && m.logo && !m.ctrl && !m.alt && !m.shift);
-    if workspace_chord {
-        // Option+digits produce symbols on macOS; workspace slots follow the number row.
-        use rune::PhysicalKeyCode as Code;
-        let physical = match tx.physical_key() {
-            Some(Code::Digit1) => Some(1), Some(Code::Digit2) => Some(2), Some(Code::Digit3) => Some(3),
-            Some(Code::Digit4) => Some(4), Some(Code::Digit5) => Some(5), Some(Code::Digit6) => Some(6),
-            Some(Code::Digit7) => Some(7), Some(Code::Digit8) => Some(8), Some(Code::Digit9) => Some(9),
-            _ => None,
-        };
-        let text = match &event.key { Key::Text(t) => t.clone(), Key::Command(c) => c.to_string(), _ => String::new() };
-        if let Some(n) = physical.or_else(|| text.parse::<usize>().ok()) { if (1..=9).contains(&n) { app.select_workspace(n - 1); return true; } }
-    }
-    if alt_only && !mac {
-        if let Key::Text(t) = &event.key {
-            // Preserve the extra terminal alias on other platforms. App letter chords
-            // otherwise belong to the configured catalogue, not Option on macOS.
-            if t.eq_ignore_ascii_case("t") {
-                app.open_tab(TabKind::Terminal);
-                return true;
-            }
-        }
-    }
-    if focus_chord {
-        match event.key {
-            Key::Up => { focus_up(app); return true; }
-            Key::Down => { focus_down(app); return true; }
-            Key::Left => { focus_step(app, true); return true; }
-            Key::Right => { focus_step(app, false); return true; }
-            _ => {}
-        }
-    }
-    false
+    zoom_shortcut(app, event, tx) || crate::shells::chat_first::desktop_shortcut(app, event, tx)
 }
 
 /// The letter of a Ctrl chord. Rune delivers Ctrl chords as `Command` keys; some layouts send
@@ -299,10 +211,10 @@ pub(crate) fn focus_up(app: &mut App) {
     let focus = app.focus;
     app.focus = match focus {
         Focus::Workspaces(i) => Focus::Workspaces(i),
-        Focus::Buffers(i) if app.chat_first && !app.chat_chrome.workspace_tabs => Focus::Buffers(i),
+        Focus::Buffers(i) if !app.chat_chrome.workspace_tabs => Focus::Buffers(i),
         Focus::Buffers(_) => Focus::Workspaces(app.workspace_active),
         Focus::Content if app.focus_split_toward(Direction::Up) => Focus::Content,
-        Focus::Content | Focus::Sidebar | Focus::Details if app.chat_first && !app.content_tabs_visible() => {
+        Focus::Content | Focus::Sidebar | Focus::Details if !app.content_tabs_visible() => {
             if app.chat_chrome.workspace_tabs { Focus::Workspaces(app.workspace_active) } else { focus }
         }
         Focus::Content | Focus::Sidebar | Focus::Details => Focus::Buffers(app.active),
@@ -311,7 +223,7 @@ pub(crate) fn focus_up(app: &mut App) {
 
 pub(crate) fn focus_down(app: &mut App) {
     app.focus = match app.focus {
-        Focus::Workspaces(_) if app.chat_first && !app.content_tabs_visible() => Focus::Content,
+        Focus::Workspaces(_) if !app.content_tabs_visible() => Focus::Content,
         Focus::Workspaces(_) => Focus::Buffers(app.active),
         Focus::Content => { app.focus_split_toward(Direction::Down); Focus::Content }
         _ => Focus::Content,
@@ -408,12 +320,12 @@ impl App {
             Focus::Buffers(i) => {
                 use crate::ui::tab_drag::Source;
                 let key = self.tabs.get(i).map_or_else(|| format!("pane-new:{}", self.layout.focus), |t| Source::Buffer(t.id).rect_key());
-                self.rects.get(&key).map(|r| tab_bar(*r, if self.chat_first { 7.0 } else { 16.0 }, scale, i >= self.tabs.len()))
+                self.rects.get(&key).map(|r| tab_bar(*r, 7.0, scale, i >= self.tabs.len()))
             }
             Focus::Workspaces(i) => {
                 use crate::ui::tab_drag::Source;
                 let key = self.workspaces.get(i).map_or_else(|| "workspace-new".to_owned(), |w| Source::Workspace(w.id.clone()).rect_key());
-                self.rects.get(&key).map(|r| tab_bar(*r, if self.chat_first { 6.0 } else { 14.0 }, scale, i >= self.workspaces.len()))
+                self.rects.get(&key).map(|r| tab_bar(*r, 6.0, scale, i >= self.workspaces.len()))
             }
             Focus::Content if matches!(self.active_tab().kind, TabKind::Editor { .. }) => self.active_buffer().and_then(|b| crate::editor::view::cursor_rect(self, b)),
             // Form inputs paint their own caret, including the projected Vi block. Never
@@ -422,7 +334,7 @@ impl App {
             Focus::Sidebar if self.active_tree().is_some_and(|tree| tree.query.focused) => None,
             Focus::Sidebar if self.active_tree().is_some() => self.rects.get("tree-row").map(|r| crate::tree::view::cursor_rect(self, *r)),
             Focus::Sidebar if self.sidebar == Some(crate::app::Sidebar::Conversations) && (self.conv_header.is_some() || !self.threads.is_empty()) => self.conversation_cursor(),
-            Focus::Content if self.chat_first && matches!(self.active_tab().kind, TabKind::Agent { .. }) => {
+            Focus::Content if matches!(self.active_tab().kind, TabKind::Agent { .. }) => {
                 if cfg!(target_os = "ios") || !self.active_tab().draft.focused { return None; }
                 self.cursor.caret_block()
             }
@@ -448,7 +360,7 @@ impl App {
             Focus::Buffers(_) => self.rects.get(&format!("pane-tab-strip:{}", self.layout.focus)).copied(),
             Focus::Workspaces(_) => self.rects.get("workspace-tabs").copied(),
             Focus::Content if matches!(self.active_tab().kind, TabKind::Editor { .. }) => self.active_buffer().and_then(|b| b.view_rect),
-            Focus::Content if self.chat_first && matches!(self.active_tab().kind, TabKind::Agent { .. }) && self.active_tab().draft.focused => {
+            Focus::Content if matches!(self.active_tab().kind, TabKind::Agent { .. }) && self.active_tab().draft.focused => {
                 let id = self.active_tab().id;
                 let [x, y, w, h] = self.rects.get(&format!("composer:{id}")).copied()?;
                 let pad = (self.ty.size * 0.25).max(6.0);
@@ -512,7 +424,7 @@ impl App {
         let covered = self.workflows.is_some() || self.project_add.is_some() || self.project_menu.is_some() || self.picker.is_some() || self.finder.is_some()
             || self.browser.is_some() || self.form.is_some() || self.modal.is_some() || self.menu.is_some() || self.settings.is_some()
             || self.context.is_some() || self.prompt.is_some()
-            || (self.chat_first && self.is_neo() && self.neo_lights.open
+            || (self.is_neo() && self.neo_lights.open
                 && (self.neo_lights.rename.is_some() || self.neo_lights.colour_edit.is_some()));
         let mut refocused = false;
         if picker_owns_focus && !covered && self.focus == Focus::Content && let Some(picker) = self.composer.picker.as_mut().filter(|p| !p.query.focused) {
@@ -555,7 +467,7 @@ mod tests {
             app.apply_opened_file("zoom.md", b"# Zoom heading\neditable text\n");
             app.buffers.get_mut("zoom.md").unwrap().doc.mode = crate::editor::Mode::Insert;
             app.buffers.get_mut("zoom.md").unwrap().doc.cursor_line = 1;
-            let mut runtime = rune::Runtime::new(app, crate::shells::full_workspace::root,
+            let mut runtime = rune::Runtime::new(app, crate::shells::chat_first::root,
                 (800.0, 500.0), rune::Env::new(true, 1.0));
             runtime.on_key = Some(crate::on_key);
             for _ in 0..3 { runtime.frame(1.0 / 60.0); }
@@ -631,6 +543,8 @@ mod tests {
         use crate::ui::tab_drag::Source;
         for glass in [false, true] {
             let mut app = App::new();
+            app.chat_chrome.content_tabs = true;
+            app.chat_chrome.workspace_tabs = true;
             app.keybindings = serde_json::json!([]);
             app.cursor.liquid_glass = glass;
             app.workspaces.push(crate::workspace::Entry { id: "test".into(), title: "Test".into(), server: None, state: None });
@@ -666,7 +580,7 @@ mod tests {
                 app.cursor.tick(Some(target), std::time::Instant::now());
                 assert!(app.cursor.placed());
                 #[cfg(target_os = "macos")]
-                assert!(crate::shells::full_workspace::glass_cursor_allowed(&app));
+                assert!(crate::ui::motion::glass_cursor_allowed(&app));
             }
         }
     }
@@ -695,6 +609,7 @@ mod tests {
     #[test]
     fn mac_focus_alias_is_preserved() {
         let mut app = App::new();
+        app.chat_chrome.content_tabs = true;
         app.keybindings = serde_json::json!([]);
         app.focus = Focus::Content;
         let alias = KeyEvent { key: Key::Up, mods: Mods { logo: true, ctrl: true, cmd: true, ..Default::default() } };
@@ -705,7 +620,6 @@ mod tests {
     #[test]
     fn chat_first_linux_shortcuts() {
         let mut app = App::new();
-        app.chat_first = true;
         let home = app.active_tab().id;
         app.open_file("shortcut.rs", None);
         let editor = app.active_tab().id;
@@ -747,14 +661,14 @@ mod tests {
     #[test]
     fn alt_shift_recovers_when_a_workspace_switch_interrupts_a_tab_drag() {
         use rune::{Env, Runtime};
-        let mut app = App::new();
+        let mut app = App::with_home_tab();
         app.window = [1000.0, 700.0];
         let home = app.active_tab().id;
         app.open_file("drag.rs", None);
         let editor = app.active_tab().id;
         app.new_workspace();
         app.select_workspace(0);
-        let mut rt = Runtime::new(app, crate::shells::full_workspace::root, (1000.0, 700.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(app, crate::shells::chat_first::root, (1000.0, 700.0), Env::new(true, 1.0));
         rt.on_key = Some(on_key);
         for _ in 0..30 { rt.frame(1.0 / 120.0); }
         let (x, y) = rt.find(&format!("pane-tab:{editor}")).unwrap();
@@ -805,7 +719,7 @@ mod tests {
             }
             let active = app.active_tab().id;
             app.sync_field_focus();
-            let mut rt = Runtime::new(app, crate::shells::full_workspace::root, (1000.0, 700.0), Env::new(true, 1.0));
+            let mut rt = Runtime::new(app, crate::shells::chat_first::root, (1000.0, 700.0), Env::new(true, 1.0));
             rt.on_key = Some(on_key);
             for _ in 0..30 { rt.frame(1.0 / 120.0); }
             if surface == "question" {

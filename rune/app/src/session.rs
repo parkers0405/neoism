@@ -323,54 +323,66 @@ impl App {
     fn restore_workspace(&mut self, saved: SavedWorkspace) {
         // A saved window may remember a launcher's folder (`/`, the app bundle, System32) from
         // before the app mapped those to home: it is not a project either (`recoveredStartupDirectory`).
-        if !saved.cwd.is_empty() && std::path::Path::new(&saved.cwd).is_dir() && !crate::startup::launcher_directory(std::path::Path::new(&saved.cwd)) {
-            self.cwd = saved.cwd;
+        let original = std::path::Path::new(&saved.cwd);
+        let project = original.is_absolute() && !crate::startup::launcher_directory(original);
+        let missing = project && !original.is_dir();
+        if project && !missing {
+            self.cwd = saved.cwd.clone();
             self.workspace_name = saved.name;
+        } else {
+            // new_workspace inherits the preceding project. Never reopen a missing
+            // project's relative paths or start its shells in that other project.
+            self.cwd = crate::startup::home();
+            self.workspace_name = "~".into();
         }
-        // Start from nothing: the opening Home tab and its shell are replaced.
+        // Replace the initial chat and any existing terminal tabs with the saved layout.
         for id in self.tabs.iter().map(|t| t.id).collect::<Vec<_>>() { self.terminals.remove(&id); }
         self.tabs.clear();
         self.chat_navigation = Default::default();
         self.layout = Layout::default();
         let mut ids = Vec::with_capacity(saved.tabs.len());
+        // Home is the new shell root, not the owner of a missing project's files.
+        let restored_path = |path: &str| if missing {
+            original.join(path).display().to_string()
+        } else { path.to_owned() };
         for tab in saved.tabs {
-            let pills = match &tab { SavedTab::Agent { pills, .. } => pills.clone(), _ => Vec::new() };
-            let (kind, draft) = match tab {
-                SavedTab::Home { draft } => (TabKind::Home, draft),
+            let (kind, draft, pills) = match tab {
+                SavedTab::Home { draft } => (TabKind::Home, draft, Vec::new()),
                 SavedTab::Skills | SavedTab::Automations => {
-                    if !self.chat_first || cfg!(target_os = "ios") { ids.push(None); continue; }
-                    (if matches!(tab, SavedTab::Skills) { TabKind::Skills } else { TabKind::Automations }, String::new())
+                    if cfg!(target_os = "ios") { ids.push(None); continue; }
+                    (if matches!(tab, SavedTab::Skills) { TabKind::Skills } else { TabKind::Automations }, String::new(), Vec::new())
                 }
-                SavedTab::Terminal { draft } => (TabKind::Terminal, draft),
-                SavedTab::Agent { session, draft, .. } => (TabKind::Agent { session }, draft),
+                SavedTab::Terminal { draft } => (TabKind::Terminal, draft, Vec::new()),
+                SavedTab::Agent { session, draft, pills } => (TabKind::Agent { session }, draft, pills),
                 SavedTab::Editor { path } => {
-                    self.open_file(&path, None);
-                    if let Some(text) = saved.unsaved.get(&path) {
-                        if let Some(buffer) = self.buffers.get_mut(&path) { buffer.recovered = Some(text.clone()); }
+                    self.open_file(&restored_path(&path), None);
+                    if let Some(text) = saved.unsaved.get(&path)
+                        && let TabKind::Editor { path } = &self.tabs[self.active].kind
+                        && let Some(buffer) = self.buffers.get_mut(path) {
+                        buffer.recovered = Some(text.clone());
                     }
-                    ids.push(self.tabs.last().map(|t| t.id));
+                    ids.push(Some(self.active_tab().id));
                     continue;
                 }
                 SavedTab::Database { path } => {
-                    self.open_database(&path);
-                    ids.push(self.tabs.last().map(|t| t.id));
+                    self.open_database(&restored_path(&path));
+                    ids.push(Some(self.active_tab().id));
                     continue;
                 }
                 SavedTab::GitDiff => {
                     self.open_tab(TabKind::GitDiff);
                     self.git_panel.open = true;
-                    ids.push(self.tabs.last().map(|t| t.id));
+                    ids.push(Some(self.active_tab().id));
                     continue;
                 }
             };
             let session = match &kind { TabKind::Agent { session: Some(id) } => Some(id.clone()), _ => None };
-            self.open_tab(kind);
+            let index = self.open_tab(kind);
             if let Some(session) = session { self.load_session_history(&session); }
-            if let Some(tab) = self.tabs.last_mut() {
-                tab.draft.replace_text(&draft);
-                tab.pastes = restore_pills(&mut tab.draft, pills);
-            }
-            ids.push(self.tabs.last().map(|t| t.id));
+            let tab = &mut self.tabs[index];
+            tab.draft.replace_text(&draft);
+            tab.pastes = restore_pills(&mut tab.draft, pills);
+            ids.push(Some(tab.id));
         }
         if self.tabs.is_empty() { self.open_starting_tab(); }
         if self.single_chat_view() && let Some(index) = saved.history_view {
@@ -392,6 +404,7 @@ impl App {
         self.park_management_tab();
         self.active = focused.and_then(|id| self.tabs.iter().position(|t| t.id == id))
             .unwrap_or(saved.active.min(self.tabs.len() - 1));
+        self.restore_composer_selection();
         self.restore_management_tab();
         self.sidebar = match saved.sidebar.as_deref() {
             Some("conversations") => Some(Sidebar::Conversations),
@@ -399,7 +412,7 @@ impl App {
             Some("notes") => Some(Sidebar::Notes),
             _ => None,
         };
-        self.tabs.iter_mut().enumerate().for_each(|(i, t)| t.draft.focused = i == self.active && !cfg!(target_os = "ios"));
+        self.focus_active_draft();
     }
 }
 
@@ -443,6 +456,142 @@ impl crate::workspace::State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, not(target_os = "ios")))]
+    #[test]
+    fn upgrade_5c68222b_mixed_window() {
+        let home = tempfile::tempdir().unwrap();
+        let sandbox = home.path().canonicalize().unwrap();
+        if std::env::var_os("NEOISM_UPGRADE_CHILD").is_none() {
+            let config = sandbox.join("config");
+            std::fs::create_dir(&config).unwrap();
+            std::fs::write(config.join("config.json"), r#"{"theme":"pastel_dark","appearance":{"fonts":{"size":17}},"agent":{"model":"fixture/model"}}"#).unwrap();
+            std::fs::write(config.join("desktop-zoom"), "19").unwrap();
+            std::fs::write(config.join("chat-chrome.json"), r#"{"workspace_tabs":true,"content_tabs":false,"chat_width_percent":75,"hide_composer_footer":true,"header":"black"}"#).unwrap();
+            let state = sandbox.join("session.json");
+            let fixture = serde_json::json!({"version":1,"active":0,"workspaces":[{
+                "name":"mixed", "cwd":sandbox, "active":2, "sidebar":"notes",
+                "tabs":[{"kind":"home","draft":"home draft"},{"kind":"terminal","draft":"terminal draft"},
+                    {"kind":"agent","session":null,"draft":"draft [paste]","pills":[{"start":6,"end":13,"id":"paste:1","payload":"private paste"}]},
+                    {"kind":"editor","path":"notes.txt"},{"kind":"git_diff"},{"kind":"skills"},{"kind":"automations"}],
+                "layout":{"kind":"split","horizontal":true,"ratios":[0.4],"children":[
+                    {"kind":"pane","tabs":[0,1,3],"active":1},
+                    {"kind":"pane","tabs":[2,4,5,6],"active":0,"focused":true}]},
+                "unsaved":{"notes.txt":"edited"},"chat_drafts":[{"kind":"agent","session":"old","draft":"parked"}]
+            }]});
+            std::fs::write(&state, fixture.to_string()).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "session::tests::upgrade_5c68222b_mixed_window", "--nocapture"])
+                .current_dir(&sandbox).env_clear().env("HOME", &sandbox).env("NEOISM_CONFIG_HOME", config)
+                .env("NEOISM_RUNE_STATE_PATH", state).env("NEOISM_RUNE_OFFLINE", "1")
+                .env("NEOISM_UPGRADE_CHILD", "1").env("RUST_MIN_STACK", "8388608")
+                .env("NEOISM_WORKSPACE_UI", "1").env("NEOISM_CHAT_FIRST", "0").env("NEOISM_MOBILE", "0")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let original = read(&path()).unwrap();
+        let mut app = crate::shells::chat_first::init();
+        app.recover_session(false);
+        assert!(app.daemon.is_none() && app.chat_chrome.workspace_tabs);
+        assert_eq!(app.chat_chrome.chat_width_percent, Some(75));
+        assert_eq!(app.ty.size, 19.0);
+        assert_eq!(crate::config::load().theme, "neoism_dark");
+        assert_eq!(app.expanded_composer_text(app.active), "draft private paste");
+        assert_eq!(app.capture_session(), original);
+    }
+
+    #[cfg(all(unix, not(target_os = "ios")))]
+    #[test]
+    fn offline_workspace_restart() {
+        // Only the test binary runs. Isolate HOME and startup globals without changing
+        // the environment of other tests, and release recovery locks by exiting.
+        const PHASE: &str = "NEOISM_TEST_WORKSPACE_RESTART";
+        let Ok(phase) = std::env::var(PHASE) else {
+            let sandbox = tempfile::tempdir().unwrap();
+            let home = sandbox.path().canonicalize().unwrap();
+            for project in ["alpha", "beta", "gone"] {
+                std::fs::create_dir(home.join(project)).unwrap();
+            }
+            for step in ["save", "restore"] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "session::tests::offline_workspace_restart", "--nocapture"])
+                    .current_dir(&home)
+                    .env_clear()
+                    .env("HOME", &home)
+                    .env("RUST_MIN_STACK", "8388608")
+                    .env("NEOISM_RUNE_OFFLINE", "1")
+                    .env("NEOISM_RUNE_STATE_PATH", home.join("state/session.json"))
+                    .env(PHASE, step)
+                    .status().unwrap();
+                assert!(status.success(), "{step} failed");
+                if step == "save" {
+                    assert!(home.join("state/session.windows").is_dir());
+                    std::fs::remove_dir(home.join("gone")).unwrap();
+                }
+            }
+            return;
+        };
+
+        let home = std::env::current_dir().unwrap();
+        assert_eq!(std::env::var("NEOISM_RUNE_OFFLINE").as_deref(), Ok("1"));
+        assert_eq!(path(), home.join("state/session.json"));
+        assert_eq!(Path::new(&crate::startup::home()), home.as_path());
+        let alpha = home.join("alpha").display().to_string();
+        let beta = home.join("beta").display().to_string();
+        let mut app = App::new();
+        app.recover_session(false);
+        assert!(app.daemon.is_none());
+        if phase == "save" {
+            app.change_project_directory(&alpha);
+            app.sidebar = Some(Sidebar::Files);
+            app.open_file("notes.txt", None);
+            app.apply_opened_file("notes.txt", b"original");
+            let buffer = app.buffers.get_mut("notes.txt").unwrap();
+            buffer.doc.lines[0] = "unsaved alpha".into();
+            buffer.doc.mark_edited();
+            app.new_workspace();
+            app.change_project_directory(&beta);
+            app.sidebar = Some(Sidebar::Conversations);
+            app.tabs[app.active].draft.replace_text("beta draft");
+            app.new_workspace();
+            app.change_project_directory(&home.join("gone").display().to_string());
+            app.open_file("notes.txt", None);
+            app.buffers.get_mut("notes.txt").unwrap().recovered = Some("missing draft".into());
+            app.open_tab(TabKind::Home);
+            app.select_workspace(1);
+            let _ = app.save_session(true);
+            return;
+        }
+
+        assert_eq!(phase, "restore");
+        assert_eq!(app.workspaces.len(), 3);
+        assert_eq!(app.workspace_active, 1);
+        assert_eq!(app.cwd, beta);
+        assert_eq!(app.sidebar, Some(Sidebar::Conversations));
+        assert_eq!(app.active_tab().draft.text, "beta draft");
+        assert!(app.buffers.is_empty());
+        app.select_workspace(0);
+        assert_eq!(app.cwd, alpha);
+        assert_eq!(app.sidebar, Some(Sidebar::Files));
+        assert_eq!(app.active_tab().kind, TabKind::Editor { path: "notes.txt".into() });
+        assert_eq!(app.layout.focused().active_tab(), Some(app.active_tab().id));
+        assert_eq!(app.buffers["notes.txt"].scope, alpha);
+        app.apply_opened_file("notes.txt", b"original");
+        let buffer = &app.buffers["notes.txt"];
+        assert_eq!(buffer.doc.lines[0], "unsaved alpha");
+        assert!(buffer.dirty());
+        app.select_workspace(2);
+        assert_eq!(app.cwd, crate::startup::home());
+        assert_eq!(app.workspace_name, "~");
+        let (path, buffer) = app.buffers.iter().next().unwrap();
+        assert_eq!(Path::new(&buffer.scope).join(path), home.join("gone/notes.txt"));
+        assert_eq!(buffer.recovered.as_deref(), Some("missing draft"));
+        let shell = &app.terminals[&app.active_tab().id].shell;
+        assert_eq!(shell.cwd, app.cwd);
+        assert!(shell.session.is_none());
+        assert!(app.daemon.is_none());
+    }
 
     #[test]
     fn live_windows_are_never_restored_or_overwritten_and_closed_windows_recover() {
@@ -566,6 +715,26 @@ mod tests {
     }
 
     #[test]
+    fn restored_editor_does_not_capture_paste_in_a_hidden_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new_surface(dir.path().display().to_string());
+        let chat = app.open_tab(TabKind::Agent { session: None });
+        let payload = "compact chat paste\n".repeat(20);
+        assert!(app.paste_composer_text(&payload));
+        app.open_file("notes.txt", None);
+        assert!(app.focused_field_mut().is_none());
+        let mut restored = App::new();
+        restored.restore_session(app.capture_session());
+        restored.apply_opened_file("notes.txt", b"");
+        assert!(restored.focused_field_mut().is_none());
+        restored.set_editor_vi(false);
+        restored.paste_window_content(&rune::ClipboardContent::new("first\n  second"));
+        assert_eq!(restored.active_buffer().unwrap().doc.lines, ["first", "  second"]);
+        assert!(restored.active_tab().draft.text.is_empty());
+        assert_eq!(restored.expanded_composer_text(chat), payload);
+    }
+
+    #[test]
     fn compact_paste_payload_and_skill_pills_survive_session_restore() {
         let mut app = App::new();
         app.open_tab(TabKind::Agent { session: None });
@@ -585,9 +754,10 @@ mod tests {
     #[test]
     fn restored_home_has_a_block_terminal_before_the_daemon_connects() {
         let mut app = App::new();
+        let index = app.open_tab(TabKind::Home);
+        let home = app.tabs[index].id;
         app.open_tab(TabKind::Agent { session: None });
         app.open_tab(TabKind::Agent { session: None });
-        let home = app.tabs[0].id;
         app.select_tab(home);
         let saved = app.capture_session();
         let mut fresh = App::new();

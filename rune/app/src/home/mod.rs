@@ -44,6 +44,10 @@ pub struct SplashState {
 
 impl App {
     pub(crate) fn open_harness_setup(&mut self, provider: &'static str, installing: bool, command: (&'static str, &'static [&'static str])) {
+        if self.waiting_for_remote_project() {
+            self.modal = Some(crate::ui::modal::Modal::notice("Remote folder not confirmed", "Select a folder and retry setup."));
+            return;
+        }
         let origin = self.active_tab().id;
         let index = self.open_tab_with_terminal_command(TabKind::Terminal, Some(command));
         if let Some(term) = self.terminals.get_mut(&self.tabs[index].id) {
@@ -57,7 +61,7 @@ impl App {
     }
 
     pub(crate) fn terminal_wordmark(&self, id: u64) -> bool {
-        self.chat_first && !cfg!(target_os = "ios") && self.terminals.get(&id).is_some_and(|term| {
+        !cfg!(target_os = "ios") && self.terminals.get(&id).is_some_and(|term| {
             !term.raw() && !term.direct()
         })
     }

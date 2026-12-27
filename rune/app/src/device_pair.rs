@@ -176,7 +176,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mobile-device/quick-invite", listener.local_addr().unwrap()).parse().unwrap();
         let service = Router::new().route("/mobile-device/quick-invite", post(|| async { Redirect::temporary("/untrusted") }))
-            .route("/untrusted", post(|| async { axum::Json(serde_json::json!({"unexpected": true})) }));
+            .route("/untrusted", post(|| async { ([(axum::http::header::CONTENT_TYPE, "application/json")], r#"{"unexpected":true}"#) }));
         let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
         let (done, mut ready) = tokio::sync::mpsc::unbounded_channel();
         let reply = request::<serde_json::Value>(url, serde_json::json!({}), Some("fixture".into()), None, Some(Arc::new(move || { let _ = done.send(()); })));

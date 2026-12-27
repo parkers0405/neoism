@@ -336,10 +336,10 @@ pub fn is_pdf(a: &HistoryAttachment) -> bool {
 
 /// The phone: its files are not this machine's, and the reader is a bottom sheet. The
 /// chat-first desktop reads local PDFs in the full-window reader, as the workspace does.
-fn phone(app: &App) -> bool { app.chat_first && cfg!(target_os = "ios") }
+fn phone() -> bool { cfg!(target_os = "ios") }
 
 fn local_path(app: &App, url: &str) -> Option<String> {
-    if phone(app) || app.server.link.current.as_ref().is_some_and(|s| !s.is_local()) { return None; }
+    if phone() || app.server.link.current.as_ref().is_some_and(|s| !s.is_local()) { return None; }
     let url = url.strip_prefix("sandbox:").unwrap_or(url);
     if url.starts_with("//") || url.starts_with(r"\\") { return None; }
     let path = super::attach::inline_path(url, &app.cwd)?;
@@ -753,11 +753,11 @@ fn page_row(app: &App, index: usize, width: f32, can_mark: bool, [left, top, rig
 
 pub fn preview(app: &App, [top, right, bottom, left]: [f32; 4], chrome_height: f32) -> El {
     let layer = || el().key("pdf-mobile-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).transition(rune::Transition::none());
-    let Some(reader) = &app.attach.pdf.reader else { return if phone(app) { layer() } else { el() } };
+    let Some(reader) = &app.attach.pdf.reader else { return if phone() { layer() } else { el() } };
     let p = app.pal;
     let [w, h] = app.window;
     let width = (w - left - right).max(1.0);
-    let can_mark = !phone(app) && !app.paired_chat_device() && !reader.ratios.is_empty()
+    let can_mark = !phone() && !app.paired_chat_device() && !reader.ratios.is_empty()
         && matches!(app.tabs[app.active].kind, crate::tabs::TabKind::Agent { .. });
     let sheet_top = (top + 12.0).max(h * 0.10);
     let button = |key, label: &'static str, enabled: bool| {
@@ -833,10 +833,10 @@ pub fn preview(app: &App, [top, right, bottom, left]: [f32; 4], chrome_height: f
             .child_if(can_mark, || if can_save { save_button.on_press_tx(save) } else { save_button }));
     }
     if let Some(note) = &reader.open_note {
-        let origin = if phone(app) { sheet_top + 26.0 + reader.sheet_offset } else { top + chrome_height.max(0.0) };
+        let origin = if phone() { sheet_top + 26.0 + reader.sheet_offset } else { top + chrome_height.max(0.0) };
         content = content.child(note_popup(app, reader, note, [left, origin, width, h - bottom - origin]));
     }
-    if !phone(app) {
+    if !phone() {
         let chrome = chrome_height.max(0.0);
         return col().key("pdf-reader").absolute(0.0, 0.0).w(w).h(h).fill(rgb(p.bg)).on_press(|_: &mut App| {})
             .modal(false, |a: &mut App| {

@@ -795,7 +795,7 @@ fn workspace_action_create_note_falls_back_to_default_vault() {
 }
 
 #[test]
-fn resolve_notes_vault_follows_directory_links_without_moving_workspace() {
+fn workspace_follows_directory_links_but_notes_opens_default_without_moving_workspace() {
     let td = TempDir::new().unwrap();
     let _notes_home = NotesHomeGuard::new(&td.path().join("vaults"));
     // Bootstrap Default before importing the separate linked vault.
@@ -824,6 +824,11 @@ fn resolve_notes_vault_follows_directory_links_without_moving_workspace() {
     );
     let before = mgr.list_host_workspaces(None);
     for (root, linked) in [(code.join("sub"), true), (unlinked, false), (code, true)] {
+        let expected = if linked { &vault_dir } else { &default_vault.path };
+        assert_eq!(
+            crate::path::canonicalize_lossy(&super::resolve_notes_vault_dir(&root)),
+            crate::path::canonicalize_lossy(expected)
+        );
         let replies = handle(
             &mgr,
             &mut conn,
@@ -834,16 +839,11 @@ fn resolve_notes_vault_follows_directory_links_without_moving_workspace() {
                 notes_vault_dir,
                 linked_vault_dir,
             }] => {
-                let expected = if linked {
-                    vault_dir.clone()
-                } else {
-                    default_vault.path.clone()
-                };
                 assert_eq!(
                     crate::path::canonicalize_lossy(notes_vault_dir),
-                    crate::path::canonicalize_lossy(&expected)
+                    crate::path::canonicalize_lossy(&default_vault.path)
                 );
-                assert_eq!(linked_vault_dir.is_some(), linked);
+                assert!(linked_vault_dir.is_none());
             }
             other => panic!("unexpected notes resolution: {other:?}"),
         }

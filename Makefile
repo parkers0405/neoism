@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := build
-GPUIX_TARGETS := gpuix-build gpuix-run gpuix-dev gpuix-check gpuix-test
-.PHONY: build run dev install check test docs docs-init docs-check $(GPUIX_TARGETS) gpuix-install
+PYTHON ?= python3
+.PHONY: build run dev install check test docs docs-init docs-check
 docs-init:
 	git submodule update --init --recursive vendor/neoism-docs
 docs:
@@ -18,9 +18,5 @@ check:
 test:
 	bash scripts/dev-neoism.sh test
 
-$(GPUIX_TARGETS): gpuix-%:
-	bash scripts/gpuix.sh $*
-
-# Compatibility: the source installer still installs the legacy Linux preview.
-install gpuix-install:
-	./install.sh
+install:
+	$(PYTHON) scripts/build-rune-release.py --install-linux

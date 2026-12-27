@@ -89,7 +89,7 @@ async fn all_project_catalog_authorizes_baseline_new_directories_and_pagination(
     ));
     assert_eq!(
         next_activity(&mut body).await,
-        json!({"sessionID": created.id, "activity": "idle"})
+        json!({"sessionID": created.id, "activity": "idle", "neoCompleted": false})
     );
 
     wait_index(&state).await;
@@ -613,7 +613,7 @@ async fn catalog_activity_outstanding_child_baseline_reconnect_and_stale_edges()
     let mut body = stream(&state).await.into_body().into_data_stream();
     assert_eq!(
         next_activity(&mut body).await,
-        json!({"sessionID": root.id, "activity": "idle"})
+        json!({"sessionID": root.id, "activity": "idle", "neoCompleted": false})
     );
     // Foreign trigger is excluded; cross-directory child's trigger belongs to root.
     for id in [&foreign.id, &child.id, &root.id] {
@@ -723,7 +723,7 @@ async fn catalog_activity_provider_segments_are_root_owned_across_http_and_sse()
     let mut body = stream(&state).await.into_body().into_data_stream();
     assert_eq!(
         next_activity(&mut body).await,
-        json!({"sessionID": root.id, "activity": "idle"})
+        json!({"sessionID": root.id, "activity": "idle", "neoCompleted": false})
     );
     drop(body);
     let mut body = stream(&state).await.into_body().into_data_stream();
@@ -1065,7 +1065,7 @@ async fn catalog_activity_clears_permission_when_waiting_handler_is_dropped() {
     assert!(handler.await.unwrap_err().is_cancelled());
     assert_eq!(
         next_activity(&mut body).await,
-        json!({"sessionID": root.id, "activity": "idle"})
+        json!({"sessionID": root.id, "activity": "idle", "neoCompleted": false})
     );
     assert!(state.inner.store.list_pending_permissions().await.unwrap().is_empty());
 
@@ -1114,7 +1114,7 @@ async fn catalog_activity_real_permission_reply_sessionless_fallback_reprojects(
     assert!(reply.properties.get("sessionID").is_none());
     assert_eq!(
         next_activity(&mut body).await,
-        json!({"sessionID": root.id, "activity": "idle"})
+        json!({"sessionID": root.id, "activity": "idle", "neoCompleted": false})
     );
     drop(body);
     state.shutdown().await.unwrap();
@@ -1176,7 +1176,7 @@ async fn catalog_activity_authorizes_owning_root_not_cross_directory_child() {
     let mut body = response.into_body().into_data_stream();
     assert_eq!(
         next_activity(&mut body).await,
-        json!({"sessionID": root.id, "activity": "idle"})
+        json!({"sessionID": root.id, "activity": "idle", "neoCompleted": false})
     );
     state
         .inner
@@ -1192,7 +1192,7 @@ async fn catalog_activity_authorizes_owning_root_not_cross_directory_child() {
     }
     assert_eq!(
         next_activity(&mut body).await,
-        json!({"sessionID": root.id, "activity": "idle"})
+        json!({"sessionID": root.id, "activity": "idle", "neoCompleted": false})
     );
     wait_index(&state).await;
     let page = crate::v2_routes::v2_session_list(

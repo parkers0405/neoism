@@ -50,12 +50,6 @@ pub fn transparency_allowed() -> bool {
     { false }
 }
 
-fn optical() -> bool {
-    cfg!(target_os = "macos") && transparency_allowed()
-        && std::env::var("RUNE_GPU_BACKEND").as_deref() != Ok("wgpu")
-        && !std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--tree"))
-}
-
 pub fn view(app: &App) -> El {
     let slot = active(app);
     let visible = app.liquid_glass_selection && slot.is_some();
@@ -81,10 +75,10 @@ pub fn view(app: &App) -> El {
 /// Accessibility queries stay on the UI thread, never inside the render callback.
 /// A policy change commits once; the periodic idle check does not request a frame.
 pub fn poll(app: &mut App, tx: &mut rune::Tx) -> bool {
-    let header = app.chat_first && header_supported() && app.cursor.liquid_glass;
-    let enabled = if app.chat_first { header && transparency_allowed() } else { app.liquid_glass_selection && optical() };
+    let header = header_supported() && app.cursor.liquid_glass;
+    let enabled = header && transparency_allowed();
     let policy = (enabled, crate::glass_cursor::reduce_motion());
-    if header || (!app.chat_first && app.liquid_glass_selection) { tx.wake_after(std::time::Duration::from_secs(1)); }
+    if header { tx.wake_after(std::time::Duration::from_secs(1)); }
     let changed = app.glass_selection_policy != policy;
     app.glass_selection_policy = policy;
     changed

@@ -265,7 +265,7 @@ impl Panel {
     }
 
     fn new(app: &App) -> Self {
-        Self { forward_detail: false, forward_draft: None, hover: None, edit_from_list: false, reopen: None, draft: None, last_runs: None, all: app.chat_first && app.conversations_dashboard(), inspecting: false,
+        Self { forward_detail: false, forward_draft: None, hover: None, edit_from_list: false, reopen: None, draft: None, last_runs: None, all: app.conversations_dashboard(), inspecting: false,
             workspace: app.workspace_id.clone(), root: app.cwd.clone(), query: TextEdit::default(),
             catalog: None, selected: 0, pending: None, mutation_pending: false, confirmation: None, history: None, notice: None, error: None }
     }
@@ -301,7 +301,7 @@ impl App {
     pub fn open_workflows(&mut self) {
         self.page_forward = Default::default();
         let mut panel = Panel::new(self);
-        if self.chat_first && !self.server.remote() && let Some(old) = self.automation_cache.take()
+        if !self.server.remote() && let Some(old) = self.automation_cache.take()
             && old.workspace == panel.workspace && old.root == panel.root && old.all == panel.all {
             panel.catalog = old.catalog;
         }
@@ -318,13 +318,17 @@ impl App {
     }
 
     fn workflow_submit(&mut self, command: Option<Command>, draft: Option<serde_json::Value>) {
-        let all = self.workflows.as_ref().is_some_and(|p| p.all) && command.is_none() && draft.is_none();
+        self.submit_to_panel(false, command, draft);
+    }
+
+    fn submit_to_panel(&mut self, parked: bool, command: Option<Command>, draft: Option<serde_json::Value>) {
+        let target = if parked { self.chat_navigation.automations.as_deref() } else { self.workflows.as_ref() };
+        let all = target.is_some_and(|p| p.all) && command.is_none() && draft.is_none();
         let roots = if all && !self.server.remote() {
             self.project_rows().into_iter().filter_map(|r| r.value.strip_prefix("project:").map(str::to_owned))
                 .filter(|path| path != &self.cwd).collect()
         } else { Vec::new() };
-        let desktop = self.chat_first;
-        let Some(panel) = &mut self.workflows else { return };
+        let Some(panel) = (if parked { self.chat_navigation.automations.as_deref_mut() } else { self.workflows.as_mut() }) else { return };
         if panel.pending.is_some() || panel.workspace != self.workspace_id || panel.root != self.cwd { return; }
         panel.error = None;
         panel.notice = None;
@@ -342,7 +346,7 @@ impl App {
         let mutation = draft.is_some() || command.as_ref().is_some_and(|command| matches!(command.operation, Operation::Activate | Operation::Pause | Operation::Run));
         let (mut send, receive) = oneshot::channel();
         let (mut summaries, last_runs) = oneshot::channel();
-        if desktop && command.is_none() && !mutation { panel.last_runs = Some(last_runs); }
+        if command.is_none() && !mutation { panel.last_runs = Some(last_runs); }
         match std::thread::Builder::new().name("rune-workflows".into()).spawn(move || {
             let mut history = None;
             let result = daemon::agent_http_endpoint(target.as_ref(), &workspace).and_then(|base| {
@@ -351,7 +355,7 @@ impl App {
                     if mutation { return request(base, command, draft).await; }
                     tokio::select! {
                         result = async {
-                            if !desktop || command.is_some() { return fetch(base, command).await; }
+                            if command.is_some() { return fetch(base, command).await; }
                             let mut catalog = match fetch_catalog(base.clone()).await {
                                 Ok(catalog) => catalog,
                                 Err(message) if !roots.is_empty() => Catalog {
@@ -387,7 +391,7 @@ impl App {
     }
 
     pub fn poll_workflows(&mut self) -> bool {
-        if self.chat_first && let Some(panel) = &self.workflows {
+        if let Some(panel) = &self.workflows {
             if !self.chat_chrome.show_automations && !panel.mutation_pending {
                 if self.active_tab().kind == crate::tabs::TabKind::Automations {
                     if panel.draft.is_some() || panel.forward_draft.is_some() { return false; }
@@ -403,8 +407,12 @@ impl App {
                 return true;
             }
         }
-        let Some(panel) = &mut self.workflows else { return false };
+        // A split can keep the catalog or a pending save visible while another
+        // tab owns input. Drain the same receiver without taking keyboard focus.
+        let parked = self.workflows.is_none();
+        let Some(panel) = self.workflows.as_mut().or(self.chat_navigation.automations.as_deref_mut()) else { return false };
         if panel.workspace != self.workspace_id || panel.root != self.cwd {
+            if parked { return false; }
             self.workflows = None;
             return true;
         }
@@ -441,8 +449,8 @@ impl App {
                     panel.inspecting = false;
                     panel.reopen = Some(id.clone());
                 }
-                self.workflow_request();
-                if let Some(panel) = &mut self.workflows { panel.notice = Some(if direct {
+                self.submit_to_panel(parked, None, None);
+                if let Some(panel) = self.workflows.as_mut().or(self.chat_navigation.automations.as_deref_mut()) { panel.notice = Some(if direct {
                     format!("Saved .neoism/workflows/{id}.md for operator review. Not active.")
                 } else { format!("Saved {id} as a paused automation.") }); }
             }
@@ -451,8 +459,16 @@ impl App {
                 panel.apply(Ok(catalog));
                 if let Some(id) = panel.reopen.take() && let Some(index) = panel.matching().iter()
                     .position(|w| w.project.is_none() && w.definition.id == id) {
-                    self.inspect_automation(index);
-                    if let Some(panel) = &mut self.workflows { panel.notice = Some("Changes saved. Automation paused.".into()); }
+                    if parked {
+                        panel.selected = index;
+                        panel.inspecting = true;
+                        if let Some(command) = panel.command(Operation::History) {
+                            self.submit_to_panel(true, Some(command), None);
+                        }
+                    } else { self.inspect_automation(index); }
+                    if let Some(panel) = self.workflows.as_mut().or(self.chat_navigation.automations.as_deref_mut()) {
+                        panel.notice = Some("Changes saved. Automation paused.".into());
+                    }
                 }
             }
             Ok(Reply::History(id, runs)) => panel.history = Some((id, runs)),
@@ -470,6 +486,10 @@ impl App {
             Ok(Reply::Accepted(id)) => panel.notice = Some(format!("Run accepted · {id}")),
             Ok(Reply::Source(path)) => {
                 if !path.is_empty() && std::path::Path::new(&path).components().all(|p| matches!(p, std::path::Component::Normal(_))) {
+                    if parked {
+                        panel.notice = Some(format!("Source: {path}"));
+                        return true;
+                    }
                     self.workflows = None;
                     self.open_file(&path, None);
                 } else { panel.error = Some("Invalid workspace source path".into()); }
@@ -481,7 +501,7 @@ impl App {
 
     fn close_workflows(&mut self) {
         if self.workflows.as_ref().is_some_and(|panel| panel.mutation_pending) { return; }
-        if let Some(mut panel) = self.workflows.take() && self.chat_first && panel.catalog.is_some() {
+        if let Some(mut panel) = self.workflows.take() && panel.catalog.is_some() {
             panel.pending = None;
             panel.last_runs = None;
             panel.history = None;
@@ -541,7 +561,7 @@ impl App {
         }
         match event.key {
             Key::Escape if panel.inspecting => { panel.step_inside(false); }
-            Key::Enter if self.chat_first && !panel.inspecting => { let index = panel.selected; self.open_automation_row(index); }
+            Key::Enter if !panel.inspecting => { let index = panel.selected; self.open_automation_row(index); }
             Key::Escape if self.tabs[self.active].kind == crate::tabs::TabKind::Automations => self.close_tab(self.active),
             Key::Escape => self.close_workflows(),
             Key::Up | Key::Down if !panel.inspecting => {
@@ -648,7 +668,7 @@ fn detail(app: &App, panel: &Panel) -> El {
     if let Some(w) = matching.get(panel.selected) {
         let d = &w.definition;
         let mut title = row().w_full().center_y().child(text(d.name.clone()).font(app.ty.sans(17.0, 600.0)).color(rgb(p.fg)).wrap().grow(1.0).shrink().min_w(0.0));
-        if app.chat_first && let Some(command) = panel.command(Operation::Source) {
+        if let Some(command) = panel.command(Operation::Source) {
             let mut actions = Vec::new();
             if w.editable() && !app.server.remote() { actions.push(Operation::Update); }
             actions.push(Operation::Source);
@@ -691,14 +711,6 @@ fn detail(app: &App, panel: &Panel) -> El {
             }
         }
         detail = detail.child(info);
-        if !app.chat_first && w.source_hash.is_some() {
-            let action = |operation: Operation, enabled| button(app, operation.label(), !busy && enabled, move |a| a.workflow_operation(operation));
-            detail = detail.child(row().gap(6.0 * s).mt(8.0 * s)
-                .child(action(Operation::History, true)).child(action(Operation::Source, true))
-                .child(if w.active && w.activation_id.is_some() { action(Operation::Pause, true) }
-                    else { action(Operation::Activate, w.can_activate && w.source_origin.is_some()) })
-                .child(action(Operation::Run, d.directory.is_none() && d.skill.is_none())));
-        }
     } else {
         detail = detail.child(caption(if panel.catalog.is_some() { "Select a workflow to inspect it." } else { "Workflow details will appear here." }.into()));
     }
@@ -715,17 +727,15 @@ const FIXTURE: &str = r#"{
 pub fn scene(app: &mut App) {
     let mut panel = Panel::new(app);
     panel.apply(Ok(serde_json::from_str(FIXTURE).expect("workflow scene")));
-    if app.chat_first {
-        let catalog = panel.catalog.as_mut().unwrap();
-        for (id, name, frequency, interval) in [("issue-triage", "Issue triage", "event", 1), ("build-check", "Build check", "hourly", 2)] {
-            catalog.workflows.push(serde_json::from_value(serde_json::json!({
-                "definition": {"id": id, "name": name, "prompt": "Review changes and summarize any issues.",
-                    "schedule": {"frequency": frequency, "interval": interval, "timezone": "UTC"}},
-                "sourcePath": format!(".neoism/workflows/{id}.md"), "active": false
-            })).unwrap());
-        }
+    let catalog = panel.catalog.as_mut().unwrap();
+    for (id, name, frequency, interval) in [("issue-triage", "Issue triage", "event", 1), ("build-check", "Build check", "hourly", 2)] {
+        catalog.workflows.push(serde_json::from_value(serde_json::json!({
+            "definition": {"id": id, "name": name, "prompt": "Review changes and summarize any issues.",
+                "schedule": {"frequency": frequency, "interval": interval, "timezone": "UTC"}},
+            "sourcePath": format!(".neoism/workflows/{id}.md"), "active": false
+        })).unwrap());
     }
-    if app.chat_first && !cfg!(target_os = "ios") {
+    if !cfg!(target_os = "ios") {
         app.chat_navigation.automations = Some(Box::new(panel));
         app.open_management_tab(crate::tabs::TabKind::Automations);
     } else { app.workflows = Some(panel); }
@@ -756,9 +766,29 @@ pub fn edit_scene(app: &mut App) {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    fn parked_automation_reply_preserves_skills_input() {
+        let mut app = App::new_surface(String::new());
+        scene(&mut app);
+        let (send, receive) = oneshot::channel();
+        let panel = app.workflows.as_mut().unwrap();
+        panel.pending = Some(receive);
+        panel.mutation_pending = true;
+        app.open_management_tab(crate::tabs::TabKind::Skills);
+        app.new_skill();
+        assert!(send.send(Ok(Reply::Paused("daily-summary".into()))).is_ok());
+        assert!(app.poll_workflows());
+        assert!(app.workflows.is_none());
+        assert!(app.skills_page().unwrap().skill_form.is_some());
+        let panel = app.chat_navigation.automations.as_deref().unwrap();
+        assert!(!panel.mutation_pending && panel.pending.is_none());
+        assert!(!panel.catalog.as_ref().unwrap().workflows[0].active);
+    }
+
     #[test]
     fn inspect_other_project_in_place() {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         scene(&mut app);
         let cwd = app.cwd.clone();
         let panel = app.workflows.as_mut().unwrap();
@@ -816,7 +846,7 @@ mod tests {
         app.window = [1000.0, 650.0];
         app.open_picker(crate::palette::Mode::Commands);
         let mut rt = Runtime::new(app, |a: &App, _: &mut Cx<App>| col().w_full().h_full()
-            .child(crate::palette::view(a)).child(view(a)).child(crate::ui::modal::view(a)), (1000.0, 650.0), Env::new(true, 1.0));
+            .child(crate::palette::view(a)).child(view(a)).child(crate::ui::context::menu_view(a)).child(crate::ui::modal::view(a)), (1000.0, 650.0), Env::new(true, 1.0));
         rt.on_key = Some(crate::keys::on_key);
         fn settle(rt: &mut Runtime<App>) { for _ in 0..30 { rt.frame(1.0 / 120.0); } }
         fn key(rt: &mut Runtime<App>, key: Key) {
@@ -833,14 +863,25 @@ mod tests {
         assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("workflow-detail:weekly-review") && !e.exiting));
         key(&mut rt, Key::Text("daily".into()));
         assert_eq!(rt.state.workflows.as_ref().unwrap().matching().len(), 1);
-        let [x, y, w, h] = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("workflow-button:Run now") && !e.exiting).unwrap().rect;
+        rt.update(|a, _| a.inspect_automation(0));
+        settle(&mut rt);
+        let (x, y) = rt.find("automation-more").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        assert!(rt.state.context.is_some());
+        let [x, y, w, h] = rt.elements().into_iter()
+            .find(|e| !e.exiting && e.text.as_deref() == Some("Run now")).unwrap().rect;
         rt.pointer_down(x + w * 0.5, y + h * 0.5);
         rt.pointer_up(x + w * 0.5, y + h * 0.5);
         settle(&mut rt);
+        assert!(rt.state.context.is_none());
         assert_eq!(rt.state.modal.as_ref().unwrap().selected, 0);
         assert_eq!(rt.state.workflows.as_ref().unwrap().confirmation.as_ref().unwrap().revision, "sha256:fixture-daily");
         key(&mut rt, Key::Escape);
         assert!(rt.state.workflows.as_ref().unwrap().pending.is_none());
+        key(&mut rt, Key::Escape);
+        assert!(!rt.state.workflows.as_ref().unwrap().inspecting);
         key(&mut rt, Key::Escape);
         assert!(rt.state.workflows.is_none());
     }

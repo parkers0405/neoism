@@ -1,6 +1,4 @@
-//! Prose and inline-code colouring for agent markdown, matching the GPUiX transcript
-//! (`neoism-frontend/shared/src/panels/agent_pane/view/markdown/inline_style.rs`; the word
-//! classifiers below are copied from it unchanged).
+//! Prose and inline-code colouring for agent markdown.
 
 use crate::ui::theme::{Palette, rgb};
 use rune_kit::markdown::Highlight;

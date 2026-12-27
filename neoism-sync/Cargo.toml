@@ -9,7 +9,7 @@ rust-version.workspace = true
 # CRDT-backed collaborative documents for Neoism. The sync *core*
 # (SyncDoc + transports + presence) is document-agnostic and reused for
 # any cross-device feature (notes today, live code editing later); only
-# the thin schema layer (NoteDoc) and the reMarkable bridge are specific.
+# the thin schema layer (NoteDoc) is note-specific.
 
 [features]
 # The "AirPods-fast" LAN auto-discovery. Off by default so the core stays

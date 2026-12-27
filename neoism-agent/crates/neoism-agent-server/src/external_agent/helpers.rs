@@ -105,6 +105,14 @@ pub(crate) async fn update_external_session_metadata(
     external["provider"] = json!(runtime.provider_id());
     external["agent"] = json!(runtime.agent_name());
     external["externalSessionId"] = json!(external_session_id);
+    // A fresh ACP root belongs to the local catalog only until its first binding.
+    // Preserve import/replay states on subsequent status updates.
+    if child.parent_id.is_none()
+        && !external_session_id.is_empty()
+        && external["historyState"] == "neoism_only"
+    {
+        external["historyState"] = json!("loaded");
+    }
     external["status"] = json!(status);
     if child.parent_id.is_none()
         && external["sourceHost"].is_null()

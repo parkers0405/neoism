@@ -801,7 +801,7 @@ mod tests {
 
     #[test]
     fn a_comment_goes_into_the_agent_draft_with_its_file_and_line() {
-        let mut app = App::new();
+        let mut app = App::with_home_tab();
         app.git_panel.review = two_files();
         app.git_panel.review.target = Some((0, 4));
         app.git_panel.review.comment = TextEdit::new("Use the helper here");

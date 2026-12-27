@@ -219,7 +219,7 @@ impl App {
             let point = d.window_point();
             let pressed = source.clone();
             let home = match &source { Source::Buffer(id) => self.layout.pane_of(*id).unwrap_or(self.layout.focus), _ => self.layout.focus };
-            let (inset, gap) = if self.chat_first { (12.0, 6.0) } else { (0.0, 0.0) };
+            let (inset, gap) = (12.0, 6.0);
             self.tab_drag = Some(TabDrag { source, point, grab: [(point[0]-x).clamp(0.0,w),point[1]-y], size: [w,h], label, icon, moving: false, slots, strip_key, viewport, inset, gap, dirty, drop: None, home: (home, self.layout.pane_count() > 1) });
             // The reference activates on press, so the content under a dragged tab
             // remains that tab throughout the gesture, including an outside drop.
@@ -235,7 +235,8 @@ impl App {
         drag.moving |= d.dx * d.dx + d.dy * d.dy >= threshold * threshold;
         if drag.moving && !d.cancelled() {
             let on_strip = self.reorder_drag(&mut drag);
-            if !self.chat_first { self.preview_drop(&mut drag, on_strip); }
+            #[cfg(not(target_os = "ios"))]
+            self.preview_drop(&mut drag, on_strip);
             tx.animated();
         }
         if d.phase == Phase::Up {
@@ -283,7 +284,6 @@ impl App {
 pub fn overlay(app: &App) -> El {
     let Some(drag) = app.tab_drag.as_ref().filter(|d| d.moving) else { return el() };
     let workspace = matches!(drag.source, Source::Workspace(_));
-    let s = app.ty.scale();
     let p = crate::shells::chat_first::header_palette(app);
     let agent = match &drag.source {
         Source::Buffer(id) => app.tabs.iter().find(|t| t.id == *id && matches!(t.kind, TabKind::Agent { .. })),
@@ -301,14 +301,13 @@ pub fn overlay(app: &App) -> El {
     };
     el().key("tab-drag-layer").w_full().h_full().absolute(0.0, 0.0).motion(Spring::NONE)
         .child(row().key("tab-drag-preview").w(drag.size[0]).h(drag.size[1])
-            .px(if app.chat_first { if workspace { 10.0 } else { 11.0 } } else if workspace { 14.0 } else { 16.0 })
-            .gap(if app.chat_first { 8.0 } else if workspace { 9.0 } else { 10.0 }).center_y()
-            .fill(rgb(if app.chat_first { p.surface } else { p.bg }))
-            .corners(if app.chat_first { [10.0; 4] } else { [3.0*s,3.0*s,0.0,0.0] }).clip_rounded(0.0)
+            .px(if workspace { 10.0 } else { 11.0 })
+            .gap(8.0).center_y().fill(rgb(p.surface))
+            .corners([10.0; 4]).clip_rounded(0.0)
             .child(icon)
             .child(text(drag.label.clone()).font(app.ty.tab()).color(rgb(p.fg)).truncate().shrink())
             .child(close)
-            .absolute(drag.point[0]-drag.grab[0],drag.point[1]-if app.chat_first { drag.grab[1] } else { drag.size[1]*0.5 }))
+            .absolute(drag.point[0]-drag.grab[0],drag.point[1]-drag.grab[1]))
 }
 
 #[cfg(test)]

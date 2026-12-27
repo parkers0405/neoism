@@ -54,13 +54,9 @@ Its driver handles installation, per-instance profiles, account checks, model/th
 
 Server paths in the table are relative to `neoism-agent/crates/neoism-agent-server/src/` unless otherwise qualified. These are inspected implementation paths, not live-provider certification.
 
-## The current desktop gap
+## Desktop execution selection
 
-The older shared agent-pane renderer already has external option UI in `neoism-frontend/shared/src/panels/agent_pane/state/external_options.rs`. That is not proof of current GPUIX support.
-
-The current GPUIX composer has agent, model, and thinking choices in `neoism-frontend/gpuix/src/ui/App.tsx:316-365`. The agent choice maps the native agent catalog; model choice maps configured API providers. In `neoism-frontend/gpuix/src/model.ts:1466-1468`, new-thread creation sends `directory`, `agent`, and `model`, but no `externalProvider` or `externalOptions`. Searches of this frontend found external ownership handling in session catalog presentation, but no corresponding composer execution selection or external-option client wiring.
-
-Consequently, choosing an Anthropic or OpenAI model is not equivalent to running Claude Code or Codex with the user's installed CLI/subscription. Completing the GPUIX path is the first useful increment; rebuilding the existing Rust ACP client is not.
+Choosing an Anthropic or OpenAI model is not equivalent to running Claude Code or Codex with the user’s installed CLI/subscription. Verify `externalProvider` and `externalOptions` on thread creation, not just the model label.
 
 ## Recommended product and execution model
 
@@ -83,7 +79,7 @@ The distinction between the second and third paths is ownership and completion r
 
 ## Proposed implementation order
 
-### 1. Complete GPUIX direct use for the existing three runtimes
+### 1. Enable direct desktop use of the existing three runtimes
 
 Add typed runtime selection to draft/session state and a composer picker, with Neoism first/default. Call existing option-preview operations before creation, pass `externalProvider` and `externalOptions` on create, and fetch/update session-scoped options after creation. Restore runtime ownership when reopening existing chats. Keep native provider/model/account state separate from external options. Surface missing executable, authentication, option-preview, and resume errors without silently falling back to Neoism.
 

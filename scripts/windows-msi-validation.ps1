@@ -21,7 +21,7 @@ Invoke-Msi "/i `"$fixture`" /qn /norestart"
 $fixtureHash = (Get-FileHash (Join-Path $installDir "neoism.exe") -Algorithm SHA256).Hash
 Invoke-Msi "/i `"$installer`" /qn /norestart"
 $upgraded = $true
-$packagingDir = Join-Path $PWD 'neoism-frontend/gpuix/dist'
+$packagingDir = if ($env:NEOISM_RELEASE_DIST) { $env:NEOISM_RELEASE_DIST } else { Join-Path $PSScriptRoot '../target/rune-dist' }
 foreach ($binary in @('neoism.exe', 'neoism-workspace-daemon.exe', 'neoism-agent.exe', 'neoism-agent-lua-runner.exe')) {
     $sourceHash = (Get-FileHash (Join-Path $packagingDir $binary) -Algorithm SHA256).Hash
     $installedHash = (Get-FileHash (Join-Path $installDir $binary) -Algorithm SHA256).Hash

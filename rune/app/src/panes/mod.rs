@@ -6,8 +6,8 @@
 mod actions;
 mod view;
 
-pub use view::{GAP, TAB_ROW_H, view};
-pub(crate) use view::tab_row;
+pub use view::{GAP, TAB_ROW_H};
+pub(crate) use view::{tab_row, view};
 
 /// `Horizontal` places children side by side (Split Right); `Vertical` stacks them (Split Down).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,6 +154,8 @@ impl Layout {
         walk(&self.root, &mut out);
         out
     }
+
+    pub fn is_split(&self) -> bool { matches!(self.root, Node::Split { .. }) }
 
     pub fn pane_count(&self) -> usize { self.panes().len() }
 

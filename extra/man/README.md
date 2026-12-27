@@ -1,6 +1,6 @@
 # Neoism Man Pages
 
-This directory contains manual pages for the Neoism terminal-first editor workspace in scdoc format.
+This directory contains manual pages for the Neoism workspace in scdoc format.
 
 ## Files
 

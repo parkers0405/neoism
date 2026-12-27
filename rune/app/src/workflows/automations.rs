@@ -29,7 +29,7 @@ impl App {
         self.park_management_tab();
         self.page_forward = Default::default();
         if self.skills_page().is_some() { self.close_prompt_picker(); }
-        if self.chat_first { self.close_workflows(); }
+        self.close_workflows();
     }
 
     fn toggle_automations(&mut self) {
@@ -101,8 +101,7 @@ pub(crate) fn sidebar(app: &App) -> El {
         .on_press(App::toggle_automations)
 }
 
-pub(crate) fn page(app: &App, width: f32) -> El {
-    let Some(panel) = &app.workflows else { return el() };
+pub(crate) fn page(app: &App, panel: &Panel, width: f32) -> El {
     if let Some(draft) = &panel.draft { return create::view(app, panel, draft, width); }
     let (p, s) = (app.pal, app.ty.scale());
     let busy = panel.pending.is_some();

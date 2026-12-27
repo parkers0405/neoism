@@ -7,48 +7,9 @@ use serde::Serialize;
 use serde::{de, Deserialize};
 use std::num::ParseIntError;
 
-// Phase 3b: the wire/data forms of `ColorRgb`, `AnsiColor`, and
-// `NamedColor` moved into `neoism-terminal-types` so the terminal
-// engine can reference them without depending on sugarloaf. Backend
-// code keeps the renderer-side helpers (theme deserialization, wgpu
-// conversion). Call sites that need the type directly import it from
-// `neoism_terminal_types::colors`; the `ColorRgbExt` trait below adds
-// the sugarloaf-flavoured `to_wgpu` / `to_composition` helpers.
-//
-// No compatibility re-export — call sites must say
-// `neoism_terminal_types::colors::ColorRgb` (or the relevant alias)
-// explicitly. The local `use` below brings the type into scope only
-// for the helpers defined in this file.
 use neoism_terminal_types::colors::ColorRgb;
 
-// `ColorWGPU` is the legacy name; `neoism_paint::Color` is the actual
-// type now (mirrors `wgpu::Color`'s shape, but doesn't drag wgpu
-// into the dep tree on Linux/macOS native builds).
-pub type ColorWGPU = neoism_paint::Color;
 pub type ColorArray = [f32; 4];
-pub type ColorComposition = (ColorArray, ColorWGPU);
-
-/// Sugarloaf-flavoured helpers on top of the core `ColorRgb`.
-///
-/// `to_arr` / `from_color_arr` already live on the core type; this
-/// trait extends it with the renderer-side conversions to
-/// `ColorWGPU` (the sugarloaf alias for `wgpu::Color`).
-pub trait ColorRgbExt {
-    fn to_wgpu(&self) -> ColorWGPU;
-    fn to_composition(&self) -> ColorComposition;
-}
-
-impl ColorRgbExt for ColorRgb {
-    fn to_wgpu(&self) -> ColorWGPU {
-        ColorBuilder::from_rgb(*self, Format::SRGB0_1).to_wgpu()
-    }
-
-    fn to_composition(&self) -> ColorComposition {
-        let arr = self.to_arr();
-        let wgpu = self.to_wgpu();
-        (arr, wgpu)
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub enum Format {
@@ -59,13 +20,10 @@ pub enum Format {
 #[derive(Debug, Copy, Deserialize, PartialEq, Clone)]
 pub struct Colors {
     #[serde(
-        deserialize_with = "deserialize_to_composition",
+        deserialize_with = "deserialize_background",
         default = "defaults::background"
     )]
-    /// Background is a special color type called ColorComposition
-    /// ColorComposition type is (ColorArray, ColorWGPU)
-    /// See more in colors definition
-    pub background: ColorComposition,
+    pub background: ColorArray,
     #[serde(
         deserialize_with = "deserialize_to_arr",
         default = "defaults::foreground"
@@ -334,12 +292,6 @@ pub fn hex_to_color_arr(s: &str) -> ColorArray {
         .to_arr()
 }
 
-pub fn hex_to_color_wgpu(s: &str) -> ColorWGPU {
-    ColorBuilder::from_hex(s.to_string(), Format::SRGB0_1)
-        .unwrap_or_default()
-        .to_wgpu()
-}
-
 #[derive(Debug, Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Hash)]
 pub enum NamedColor {
     /// Black.
@@ -549,15 +501,6 @@ impl ColorBuilder {
         }
     }
 
-    pub fn to_wgpu(&self) -> neoism_paint::Color {
-        neoism_paint::Color {
-            r: self.red,
-            g: self.green,
-            b: self.blue,
-            a: self.alpha,
-        }
-    }
-
     pub fn sub_alpha(&mut self, alpha: f64) -> &mut Self {
         self.alpha -= alpha;
         self
@@ -608,26 +551,13 @@ impl std::fmt::Display for ColorBuilder {
     }
 }
 
-pub fn deserialize_to_wgpu<'de, D>(deserializer: D) -> Result<ColorWGPU, D::Error>
+fn deserialize_background<'de, D>(deserializer: D) -> Result<ColorArray, D::Error>
 where
     D: de::Deserializer<'de>,
 {
     let s = String::deserialize(deserializer)?;
     match ColorBuilder::from_hex(s, Format::SRGB0_1) {
-        Ok(color) => Ok(color.to_wgpu()),
-        Err(e) => Err(serde::de::Error::custom(e)),
-    }
-}
-
-pub fn deserialize_to_composition<'de, D>(
-    deserializer: D,
-) -> Result<ColorComposition, D::Error>
-where
-    D: de::Deserializer<'de>,
-{
-    let s = String::deserialize(deserializer)?;
-    match ColorBuilder::from_hex(s, Format::SRGB0_1) {
-        Ok(color) => Ok((color.to_arr(), color.to_wgpu())),
+        Ok(color) => Ok(color.to_arr()),
         Err(e) => Err(serde::de::Error::custom(e)),
     }
 }
@@ -730,19 +660,10 @@ mod tests {
 
     #[test]
     fn test_conversion_from_hex_sgb_255() {
-        let color: neoism_paint::Color =
-            ColorBuilder::from_hex(String::from("#151515"), Format::SRGB0_1)
-                .unwrap()
-                .to_wgpu();
-        assert_eq!(
-            color,
-            ColorWGPU {
-                r: 0.08235294117647059,
-                g: 0.08235294117647059,
-                b: 0.08235294117647059,
-                a: 1.0
-            }
-        );
+        let color = ColorBuilder::from_hex(String::from("#151515"), Format::SRGB0_1)
+            .unwrap()
+            .to_arr();
+        assert_eq!(color, [21.0 / 255.0, 21.0 / 255.0, 21.0 / 255.0, 1.0]);
 
         let color =
             ColorBuilder::from_hex(String::from("#FFFFFF"), Format::SRGB0_1).unwrap();
@@ -759,19 +680,10 @@ mod tests {
 
     #[test]
     fn test_conversion_from_hex_sgb_1() {
-        let color: neoism_paint::Color =
-            ColorBuilder::from_hex(String::from("#151515"), Format::SRGB0_255)
-                .unwrap()
-                .to_wgpu();
-        assert_eq!(
-            color,
-            ColorWGPU {
-                r: 21.0,
-                g: 21.0,
-                b: 21.0,
-                a: 1.0
-            }
-        );
+        let color = ColorBuilder::from_hex(String::from("#151515"), Format::SRGB0_255)
+            .unwrap()
+            .to_arr();
+        assert_eq!(color, [21.0, 21.0, 21.0, 1.0]);
 
         let color =
             ColorBuilder::from_hex(String::from("#FFFFFF"), Format::SRGB0_255).unwrap();

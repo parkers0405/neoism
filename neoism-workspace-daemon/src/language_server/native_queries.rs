@@ -293,7 +293,7 @@ pub(crate) fn prepare_structured_edit(
                 }
                 let raw = engine::formatting(runtime, root, &target);
                 let raw =
-                    neoism_ui::editor::code::lsp_session::formatting_text_edits(&raw);
+                    neoism_workspace_domain::lsp::formatting_text_edits(&raw);
                 let edits = strict_typed_edits(&raw)?;
                 let files = prepare_typed_files(
                     runtime,
@@ -1377,7 +1377,7 @@ pub(crate) fn query_at(
         EditorLspAction::Format => {
             let edits = engine::formatting(runtime, root, &file);
             let edits =
-                neoism_ui::editor::code::lsp_session::formatting_text_edits(&edits);
+                neoism_workspace_domain::lsp::formatting_text_edits(&edits);
             let typed = typed_edits(&edits);
             query_result(
                 surface_id,

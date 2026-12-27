@@ -1,6 +1,6 @@
 # Source-built workspace services. The Rune desktop is distributed as a bundle
 # and runs on NixOS through the flake's neoism-runtime launcher.
-{ rust-toolchain, makeRustPlatform, lib, stdenv, cmake, pkg-config, perl, cacert, util-linux, nodejs, gitMinimal, openssl,
+{ rust-toolchain, makeRustPlatform, lib, stdenv, cmake, pkg-config, perl, cacert, util-linux, nodejs, gitMinimal, openssl, bashInteractive,
   gcc-unwrapped, fontconfig, libGL, libgbm, dbus, zlib, vulkan-loader,
   libxkbcommon, libX11, libXcursor, libXi, libXrandr, libxcb, wayland, ... }:
 let
@@ -25,6 +25,13 @@ in rustPlatform.buildRustPackage {
     ] ++ map (member: ./. + "/${member}") cargoToml.workspace.members);
   };
   cargoLock.lockFile = ./Cargo.lock;
+  postPatch = ''
+    # PTY completion tests need interactive Bash, not the sandbox's /bin/sh.
+    for test in remote_pty_io terminal_completion terminal_directory_change; do
+      substituteInPlace "neoism-workspace-daemon/tests/$test.rs" \
+        --replace-fail /bin/bash ${bashInteractive}/bin/bash
+    done
+  '';
   cargoBuildFlags = [ "-p" "neoism-workspace-daemon" "-p" "neoism-agent" ];
   cargoTestFlags = [ "-p" "neoism-workspace-daemon" "-p" "neoism-agent" ];
   nativeBuildInputs = [ cmake pkg-config perl util-linux nodejs rustPlatform.bindgenHook ];

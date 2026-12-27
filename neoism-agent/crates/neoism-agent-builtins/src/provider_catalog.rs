@@ -182,16 +182,16 @@ impl ProviderCatalog {
             let existing = providers
                 .iter()
                 .position(|provider| provider.id == *provider_id);
-            let is_custom = existing.is_none();
-            let auth = config.auth.unwrap_or(if is_custom {
-                ProviderAuthMode::None
-            } else {
-                ProviderAuthMode::Required
-            });
-            let base_url = config
+            let xai = provider_id == "xai";
+            let auth = configured_auth(provider_id, config, existing.is_some());
+            let configured_url = config
                 .options
                 .base_url
-                .clone()
+                .as_deref()
+                .map(|url| if xai { url.trim() } else { url })
+                .filter(|url| !xai || !url.is_empty());
+            let base_url = configured_url
+                .map(str::to_owned)
                 .or_else(|| {
                     existing.and_then(|index| {
                         providers[index]
@@ -201,13 +201,12 @@ impl ProviderCatalog {
                             .map(|model| model.api.url.clone())
                     })
                 })
+                .or_else(|| xai.then(xai_base_url))
                 .unwrap_or_default()
                 .trim_end_matches('/')
                 .to_string();
-            let npm = config
-                .npm
-                .clone()
-                .unwrap_or_else(|| "@ai-sdk/openai-compatible".to_string());
+            let default_npm = if xai { "@ai-sdk/xai" } else { "@ai-sdk/openai-compatible" };
+            let npm = config.npm.clone().unwrap_or_else(|| default_npm.into());
             let mut provider = existing
                 .map(|index| providers.remove(index))
                 .unwrap_or_else(|| ProviderInfo {
@@ -224,6 +223,8 @@ impl ProviderCatalog {
             }
             if !config.env.is_empty() {
                 provider.env = config.env.clone();
+            } else if xai && provider.env.is_empty() {
+                provider.env.push("XAI_API_KEY".into());
             }
 
             if config.discover_models && !base_url.is_empty() {
@@ -266,12 +267,23 @@ impl ProviderCatalog {
                             Some(model_config),
                         )
                     });
+                // A limit/name override must not change an existing xAI model's route.
+                let model_url = if xai && configured_url.is_none() {
+                    model.api.url.clone()
+                } else {
+                    base_url.clone()
+                };
+                let model_npm = if xai && config.npm.is_none() {
+                    model.api.npm.clone()
+                } else {
+                    npm.clone()
+                };
                 apply_model_config(
                     model,
                     provider_id,
                     model_id,
-                    &base_url,
-                    &npm,
+                    &model_url,
+                    &model_npm,
                     auth,
                     config.compatibility.stream_usage,
                     config.compatibility.reasoning_effort,
@@ -279,7 +291,7 @@ impl ProviderCatalog {
                 );
             }
             for model in provider.models.values_mut() {
-                if !base_url.is_empty() {
+                if !base_url.is_empty() && (!xai || configured_url.is_some()) {
                     model.api.url = base_url.clone();
                 }
                 if config.npm.is_some() {
@@ -309,11 +321,7 @@ impl ProviderCatalog {
                     continue;
                 }
                 let existing = providers.iter().find(|provider| provider.id == *id);
-                let auth = config.auth.unwrap_or(if existing.is_some() {
-                    ProviderAuthMode::Required
-                } else {
-                    ProviderAuthMode::None
-                });
+                let auth = configured_auth(id, config, existing.is_some());
                 let url = config.options.base_url.clone().or_else(|| {
                     existing
                         .and_then(|provider| provider.models.values().next())
@@ -549,7 +557,7 @@ impl ProviderCatalog {
         let raw = self.cached.read().await;
         for (id, config) in self.configured.iter().filter(|(_, c)| c.discover_models) {
             let existing = raw.as_ref().and_then(|p| p.iter().find(|p| p.id == *id));
-            let auth = config.auth.unwrap_or(if existing.is_some() { ProviderAuthMode::Required } else { ProviderAuthMode::None });
+            let auth = configured_auth(id, config, existing.is_some());
             // Authenticated discovery is deliberately unsupported, not pending.
             if auth == ProviderAuthMode::Required { continue; }
             let url = config.options.base_url.as_deref().or_else(|| existing.and_then(|p| p.models.values().next()).map(|m| m.api.url.as_str()));
@@ -722,13 +730,32 @@ fn claude_code_provider() -> ProviderInfo {
     }
 }
 
+fn configured_auth(id: &str, config: &ProviderConfig, in_catalog: bool) -> ProviderAuthMode {
+    config.auth.unwrap_or(if in_catalog || id == "xai" {
+        ProviderAuthMode::Required
+    } else {
+        ProviderAuthMode::None
+    })
+}
+
 fn from_models_dev_provider(provider: ModelsDevProvider) -> ProviderInfo {
+    let override_url = std::env::var(provider_base_url_env_key(&provider.id)).ok();
+    catalog_provider(provider, override_url.as_deref())
+}
+
+fn catalog_provider(mut provider: ModelsDevProvider, override_url: Option<&str>) -> ProviderInfo {
+    if provider.id == "xai" {
+        provider.npm.get_or_insert_with(|| "@ai-sdk/xai".into());
+        if provider.env.is_empty() {
+            provider.env.push("XAI_API_KEY".into());
+        }
+    }
     let models = provider
         .models
         .iter()
         .flat_map(|(key, model)| {
             let mut entries =
-                vec![(key.clone(), from_models_dev_model(&provider, model, None))];
+                vec![(key.clone(), from_models_dev_model(&provider, model, None, override_url))];
             if let Some(modes) = model
                 .experimental
                 .as_ref()
@@ -736,7 +763,7 @@ fn from_models_dev_provider(provider: ModelsDevProvider) -> ProviderInfo {
             {
                 entries.extend(modes.iter().map(|(mode, options)| {
                     let id = format!("{}-{mode}", model.id);
-                    let mut variant = from_models_dev_model(&provider, model, Some(mode));
+                    let mut variant = from_models_dev_model(&provider, model, Some(mode), override_url);
                     variant.id = id.clone();
                     variant.name = format!("{} {}", model.name, title_case(mode));
                     if let Some(cost) = &options.cost {
@@ -787,11 +814,21 @@ fn provider_base_url_env_key(provider_id: &str) -> String {
     format!("NEOISM_AGENT_BASE_URL_{suffix}")
 }
 
+const XAI_BASE_URL: &str = "https://api.x.ai/v1";
+
+fn xai_base_url() -> String {
+    std::env::var(provider_base_url_env_key("xai"))
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .map(|url| url.trim().to_owned())
+        .unwrap_or_else(|| XAI_BASE_URL.into())
+}
+
 fn default_base_url_for_npm(npm: &str) -> Option<&'static str> {
     Some(match npm {
         "@ai-sdk/openai" => "https://api.openai.com/v1",
         "@ai-sdk/anthropic" => "https://api.anthropic.com/v1",
-        "@ai-sdk/xai" => "https://api.x.ai/v1",
+        "@ai-sdk/xai" => XAI_BASE_URL,
         "@ai-sdk/groq" => "https://api.groq.com/openai/v1",
         "@ai-sdk/mistral" => "https://api.mistral.ai/v1",
         "@ai-sdk/cerebras" => "https://api.cerebras.ai/v1",
@@ -806,6 +843,7 @@ fn from_models_dev_model(
     provider: &ModelsDevProvider,
     model: &ModelsDevModel,
     mode: Option<&str>,
+    override_url: Option<&str>,
 ) -> ModelInfo {
     let npm = model
         .provider
@@ -825,7 +863,9 @@ fn from_models_dev_model(
     // provider's well-known endpoint — otherwise the whole provider is dropped
     // from `/connect` and `/model` for having an "unsupported" (empty-URL) API.
     if api.trim().is_empty() {
-        if let Some(default_url) = default_base_url_for_npm(&npm) {
+        if provider.id == "xai" {
+            api = XAI_BASE_URL.into();
+        } else if let Some(default_url) = default_base_url_for_npm(&npm) {
             api = default_url.to_string();
         }
     }
@@ -834,7 +874,7 @@ fn from_models_dev_model(
     // through a gateway/proxy (LiteLLM, Cloudflare AI Gateway) or a self-hosted
     // OpenAI-compatible server without editing the catalog. Wins over both the
     // catalog URL and the built-in default.
-    if let Ok(override_url) = std::env::var(provider_base_url_env_key(&provider.id)) {
+    if let Some(override_url) = override_url {
         let override_url = override_url.trim();
         if !override_url.is_empty() {
             api = override_url.to_string();
@@ -1214,6 +1254,11 @@ fn model_supports_conversation(model: &ModelInfo) -> bool {
     // endpoints that the conversation stream does not implement. Some also
     // advertise text output, so modalities alone cannot identify them.
     let id = wire_id.rsplit('/').next().unwrap_or(&wire_id);
+    if model.provider_id == "xai" && ["grok-imagine", "grok-voice", "grok-2-image"]
+        .iter().any(|prefix| id == *prefix || id.strip_prefix(prefix).is_some_and(|s| s.starts_with('-')))
+    {
+        return false;
+    }
     if ["gpt-image", "chatgpt-image", "dall-e", "tts", "whisper", "sora", "gpt-realtime", "gpt-audio"]
         .iter().any(|prefix| id.strip_prefix(prefix).is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('-')))
         || id.split('-').any(|part| matches!(part, "realtime" | "transcribe" | "transcription"))
@@ -1397,6 +1442,9 @@ fn apply_default_headers(api: &ProviderApiInfo, headers: &mut BTreeMap<String, S
 
 fn sorted_models(provider: &ProviderInfo) -> Vec<&ModelInfo> {
     let mut models = provider.models.values().collect::<Vec<_>>();
+    if provider.id == "xai" {
+        models.retain(|model| model_available_in_picker(model) && provider_api_supported(&model.api));
+    }
     models.sort_by(|left, right| {
         model_rank(right)
             .cmp(&model_rank(left))
@@ -1406,6 +1454,10 @@ fn sorted_models(provider: &ProviderInfo) -> Vec<&ModelInfo> {
 }
 
 fn model_rank(model: &ModelInfo) -> i32 {
+    // Prefer xAI's recommended chat/code model only when the catalog offers it.
+    if model.provider_id == "xai" && model.api.id == "grok-4.7" {
+        return if model.id == model.api.id { 102 } else { 101 };
+    }
     const PRIORITY: &[&str] = &["gpt-5", "claude-sonnet-4", "big-pickle", "gemini-3-pro"];
     PRIORITY
         .iter()
@@ -1552,6 +1604,74 @@ mod hydration_tests;
 
 #[cfg(test)]
 mod tests {
+    fn xai_fixture(override_url: Option<&str>) -> ProviderInfo {
+        let raw = serde_json::json!({
+            "id": "xai", "name": "xAI", "npm": "@ai-sdk/xai",
+            "models": {
+                "grok-4.7": {"id":"grok-4.7", "name":"Grok", "release_date":"2026-01-01",
+                    "limit":{"context":1000,"output":100}, "tool_call":true},
+                "grok-code-fast-1": {"id":"grok-code-fast-1", "name":"Code", "release_date":"2026-01-01",
+                    "limit":{"context":500,"output":50}, "provider":{"api":"https://code.invalid/v1"}},
+                "grok-imagine-video": {"id":"grok-imagine-video", "name":"Video", "release_date":"2026-01-01",
+                    "limit":{"context":100,"output":10}}
+            }
+        });
+        catalog_provider(serde_json::from_value(raw).unwrap(), override_url)
+    }
+
+    #[test]
+    fn xai_catalog_defaults_and_selection_keep_media_out_of_chat() {
+        let raw = [xai_fixture(None)];
+        let access = OpenAiModelAccess::Api;
+        assert_eq!(raw[0].models.len(), 3);
+        assert!(usable_provider_catalog(&raw, &[], &access).is_empty());
+        for catalog in [
+            connect_provider_catalog(&raw, &[], &access),
+            usable_provider_catalog(&raw, &["xai".into()], &access),
+        ] {
+            assert_eq!(default_model_ids(&catalog)["xai"], "grok-4.7");
+            assert!(!catalog[0].models.contains_key("grok-imagine-video"));
+            assert_eq!(catalog[0].models["grok-4.7"].api.url, "https://api.x.ai/v1");
+            let metadata = generation_metadata(&catalog, &UserModel {
+                provider_id: "xai".into(), model_id: "grok-code-fast-1".into(),
+                connection_id: Some("selected".into()), variant: None,
+            });
+            assert_eq!(metadata.auth_env, ["XAI_API_KEY"]);
+            assert_eq!(metadata.api.unwrap().url, "https://code.invalid/v1");
+        }
+    }
+
+    #[tokio::test]
+    async fn xai_config_overrides_environment_and_preserves_wire_alias() {
+        let provider = xai_fixture(Some(" https://env.invalid/v1 "));
+        assert_eq!(provider.models["grok-code-fast-1"].api.url, "https://env.invalid/v1");
+        let config = ProviderConfig {
+            env: vec!["GATEWAY_KEY".into()],
+            options: neoism_agent_core::ProviderConfigOptions {
+                base_url: Some("https://config.invalid/v1/".into()),
+            },
+            models: BTreeMap::from([("alias".into(), ProviderModelConfig {
+                id: Some("grok-4.7".into()), ..Default::default()
+            })]),
+            discover_models: false,
+            ..Default::default()
+        };
+        let catalog = ProviderCatalog::from_env_with_config(BTreeMap::from([("xai".into(), config)]));
+        for raw in [vec![provider], vec![]] {
+            let providers = catalog.apply_configured(raw).await.unwrap();
+            let metadata = generation_metadata(&providers, &UserModel {
+                provider_id: "xai".into(), model_id: "alias".into(),
+                connection_id: None, variant: None,
+            });
+            assert_eq!(metadata.auth_env, ["GATEWAY_KEY"]);
+            let api = metadata.api.unwrap();
+            assert_eq!(api.id, "grok-4.7");
+            assert_eq!(api.url, "https://config.invalid/v1");
+            assert_eq!(api.auth, ProviderAuthMode::Required);
+            assert_eq!(api.npm, "@ai-sdk/xai");
+        }
+    }
+
     fn metadata_for_auth(
         providers: &[ProviderInfo],
         model: &UserModel,

@@ -382,63 +382,81 @@ impl ProviderRuntime for OpenAiRuntime {
             yield ProviderStreamEvent::Start;
             yield ProviderStreamEvent::StartStep;
 
-            let messages = chat_completion_messages(&request.messages);
-            let mut body = json!({
-                "model": request.api.as_ref().map(|api| api.id.as_str()).unwrap_or(&request.model_id),
-                "messages": messages,
-                "stream": true,
-            });
-            if request.api.as_ref().and_then(|api| api.stream_usage).unwrap_or(true) {
-                body["stream_options"] = json!({ "include_usage": true });
-            }
-            let tools = if request.api.as_ref().and_then(|api| api.tool_call) == Some(false) {
-                Vec::new()
+            let xai = matches!(provider_id.as_str(), "xai" | "x-ai")
+                || request.api.as_ref().is_some_and(|api| api.npm == "@ai-sdk/xai");
+            let wire_model = request.api.as_ref().map_or(request.model_id.as_str(), |api| &api.id);
+            let xai_responses = provider_id == "xai"
+                && request.api.as_ref().is_some_and(|api| api.npm == "@ai-sdk/xai")
+                && (matches!(auth, Some(AuthInfo::OAuth { .. })) || wire_model.starts_with("grok-4.20-multi-agent"));
+            let (body, thinking) = if xai_responses {
+                xai_responses_body(&request, wire_model)
             } else {
-                chat_completion_tools(&request.model_id, &request.tools)
-            };
-            if !tools.is_empty() {
-                body["tools"] = Value::Array(tools);
-                body["tool_choice"] = Value::String("auto".to_string());
-            }
-            if request.api.as_ref().and_then(|api| api.reasoning_effort) != Some(false)
-                && request
-                .api
-                .as_ref()
-                .is_none_or(|api| api.npm != "@openrouter/ai-sdk-provider")
-            {
-                if let Some(effort) = reasoning_effort(request.variant.as_deref())
-                    .and_then(|effort| super::provider_chat_completion::provider_reasoning_effort(&request.provider_id, &request.model_id, effort))
-                {
-                    body["reasoning_effort"] = Value::String(effort.to_string());
+                let mut body = json!({
+                    "model": wire_model,
+                    "messages": chat_completion_messages(&request.messages),
+                    "stream": true,
+                });
+                if request.api.as_ref().and_then(|api| api.stream_usage).unwrap_or(true) {
+                    body["stream_options"] = json!({ "include_usage": true });
                 }
-            }
-            if let Some(temperature) = crate::provider_transform::model_temperature(&request.model_id) {
-                body["temperature"] = json!(temperature);
-            }
-            if let Some(top_p) = crate::provider_transform::model_top_p(&request.model_id) {
-                body["top_p"] = json!(top_p);
-            }
-            apply_chat_text_verbosity(
-                &request.provider_id,
-                request.api.as_ref().map(|api| api.id.as_str()).unwrap_or(&request.model_id),
-                request.text_verbosity,
-                &mut body,
-            );
-            crate::provider_transform::apply_openai_compatible_request_quirks(&request, &mut body);
-            merge_provider_options(&mut body, &request.options);
+                let tools = if request.api.as_ref().and_then(|api| api.tool_call) == Some(false) {
+                    Vec::new()
+                } else {
+                    chat_completion_tools(&request.model_id, &request.tools)
+                };
+                if !tools.is_empty() {
+                    body["tools"] = Value::Array(tools);
+                    body["tool_choice"] = Value::String("auto".to_string());
+                }
+                if !xai && request.api.as_ref().and_then(|api| api.reasoning_effort) != Some(false)
+                    && request
+                    .api
+                    .as_ref()
+                    .is_none_or(|api| api.npm != "@openrouter/ai-sdk-provider")
+                {
+                    if let Some(effort) = reasoning_effort(request.variant.as_deref())
+                        .and_then(|effort| super::provider_chat_completion::provider_reasoning_effort(&request.provider_id, &request.model_id, effort))
+                    {
+                        body["reasoning_effort"] = Value::String(effort.to_string());
+                    }
+                }
+                if let Some(temperature) = crate::provider_transform::model_temperature(&request.model_id) {
+                    body["temperature"] = json!(temperature);
+                }
+                if let Some(top_p) = crate::provider_transform::model_top_p(&request.model_id) {
+                    body["top_p"] = json!(top_p);
+                }
+                apply_chat_text_verbosity(
+                    &request.provider_id,
+                    request.api.as_ref().map(|api| api.id.as_str()).unwrap_or(&request.model_id),
+                    request.text_verbosity,
+                    &mut body,
+                );
+                crate::provider_transform::apply_openai_compatible_request_quirks(&request, &mut body);
+                merge_provider_options(&mut body, &request.options);
+                let thinking = xai && configure_xai_chat(&request, &mut body);
+                (body, thinking)
+            };
 
-            let mut http = client.client.post(format!("{}/chat/completions", client.base_url));
+            let route = if xai_responses { "responses" } else { "chat/completions" };
+            let mut http = client.client.post(format!("{}/{route}", client.base_url));
+            if xai {
+                http = http.header("accept", "text/event-stream").header("user-agent", neoism_user_agent());
+            }
             if let Some(api_key) = api_key.filter(|_| auth_mode != ProviderAuthMode::None) {
                 http = http.bearer_auth(api_key);
             }
             for (name, value) in &request.headers {
+                if xai && name.eq_ignore_ascii_case("authorization") && auth_mode == ProviderAuthMode::Required {
+                    continue;
+                }
                 http = http.header(name, value);
             }
             let response = http
                 .json(&body)
                 .send()
                 .await
-                .context("failed to send OpenAI-compatible streaming chat completion request")?;
+                .context(if xai { "failed to send xAI streaming request" } else { "failed to send OpenAI-compatible streaming chat completion request" })?;
 
             let status = response.status();
             let mut response = if status.is_success() {
@@ -446,10 +464,22 @@ impl ProviderRuntime for OpenAiRuntime {
             } else {
                 let headers = response.headers().clone();
                 let body = response.text().await.unwrap_or_default();
-                Err::<reqwest::Response, anyhow::Error>(
-                    ProviderError::from_response("OpenAI-compatible", status, &headers, body)
-                        .into(),
-                )?
+                let mut error = ProviderError::from_response(
+                    if xai { "xAI" } else { "OpenAI-compatible" }, status, &headers, body);
+                if xai {
+                    error.body = None;
+                    error.message = match status.as_u16() {
+                        _ if error.context_overflow => "Context length exceeded",
+                        401 if matches!(auth, Some(AuthInfo::OAuth { .. })) => "OAuth token rejected; reconnect xAI or use an xAI API key",
+                        401 => "Check the selected xAI API key",
+                        402 | 403 => "Check xAI access, billing and model permissions for this connection",
+                        404 => "Check the xAI model ID and access for this connection",
+                        429 => "xAI rate limit or quota exceeded",
+                        400 | 422 => "xAI rejected the request; check model, tools and parameters",
+                        _ => "xAI request failed",
+                    }.into();
+                }
+                Err::<reqwest::Response, anyhow::Error>(error.into())?
             };
 
             let mut finish = None;
@@ -462,18 +492,73 @@ impl ProviderRuntime for OpenAiRuntime {
             let mut line = Vec::new();
             let mut done = false;
             let mut text_started = false;
-            let mut reasoning_started = false;
+            let mut reasoning_started = thinking;
+            if thinking {
+                yield ProviderStreamEvent::ReasoningStart { id: "reasoning".into() };
+            }
             let mut output_text = String::new();
             let mut tool_calls = BTreeMap::new();
+            let mut responses = ResponsesSseParser::default();
+            let mut has_output = false;
 
-            while let Some(chunk) = response.chunk().await? {
-                for byte in chunk {
+            loop {
+                let chunk = response.chunk().await?;
+                let eof = chunk.is_none();
+                // Flush a final unterminated SSE line through the same decoder.
+                let bytes = chunk.as_deref().unwrap_or(b"\n");
+                for &byte in bytes {
                     if byte == b'\n' {
-                        let parsed = parse_stream_line(&line)?;
+                        if xai_responses {
+                            let events = responses.push_line(std::str::from_utf8(&line)?)
+                                .map_err(|_| anyhow::anyhow!("Malformed xAI Responses event"))?;
+                            line.clear();
+                            for mut event in events {
+                                use ProviderStreamEvent::*;
+                                match &mut event {
+                                    ReasoningStart { .. } | ReasoningEnd { .. } | ReasoningDelta { .. }
+                                    | ReasoningMetadata { .. } | ReplayItem { .. } => continue,
+                                    Error { .. } => Err::<(), anyhow::Error>(anyhow::anyhow!("xAI reported an error during generation"))?,
+                                    TextDelta { delta, .. } if !delta.is_empty() => has_output = true,
+                                    ToolCall { .. } => has_output = true,
+                                    FinishStep { total_tokens, input_tokens, output_tokens, reasoning_tokens, .. }
+                                    | Finish { total_tokens, input_tokens, output_tokens, reasoning_tokens, .. } => {
+                                        if !has_output {
+                                            Err::<(), anyhow::Error>(anyhow::anyhow!("xAI completed without text or tool calls"))?;
+                                        }
+                                        *output_tokens = xai_output_tokens(*total_tokens, *input_tokens, *output_tokens, *reasoning_tokens);
+                                    }
+                                    _ => {}
+                                }
+                                if reasoning_started && matches!(event, TextStart {..} | ToolInputStart {..} | ToolCall {..}) {
+                                    yield ReasoningEnd { id: "reasoning".into() };
+                                    reasoning_started = false;
+                                }
+                                let terminal = matches!(event, Finish {..});
+                                yield event;
+                                if terminal { return; }
+                            }
+                            continue;
+                        }
+                        let mut parsed = if xai {
+                            super::provider_openai_stream::parse_chat_line(&line, true)?
+                        } else {
+                            parse_stream_line(&line)?
+                        };
                         line.clear();
                         if parsed.done {
                             done = true;
                             break;
+                        }
+                        if xai {
+                            if !parsed.reasoning_deltas.is_empty() && !reasoning_started && !text_started {
+                                yield ProviderStreamEvent::ReasoningStart { id: "reasoning".into() };
+                                reasoning_started = true;
+                            }
+                            parsed.reasoning_deltas.clear();
+                            if reasoning_started && (!parsed.deltas.is_empty() || !parsed.tool_calls.is_empty()) {
+                                yield ProviderStreamEvent::ReasoningEnd { id: "reasoning".into() };
+                                reasoning_started = false;
+                            }
                         }
                         for delta in parsed.deltas {
                             if !text_started {
@@ -524,60 +609,17 @@ impl ProviderRuntime for OpenAiRuntime {
                         line.push(byte);
                     }
                 }
-                if done {
+                if done || eof {
                     break;
                 }
             }
 
-            if !line.is_empty() && !done {
-                let parsed = parse_stream_line(&line)?;
-                for delta in parsed.deltas {
-                    if !text_started {
-                        yield ProviderStreamEvent::TextStart { id: "text".to_string() };
-                        text_started = true;
-                    }
-                    output_text.push_str(&delta);
-                    yield ProviderStreamEvent::TextDelta {
-                        id: "text".to_string(),
-                        delta,
-                    };
-                }
-                for delta in parsed.reasoning_deltas {
-                    if !reasoning_started {
-                        yield ProviderStreamEvent::ReasoningStart { id: "reasoning".to_string() };
-                        reasoning_started = true;
-                    }
-                    yield ProviderStreamEvent::ReasoningDelta {
-                        id: "reasoning".to_string(),
-                        delta,
-                    };
-                }
-                for event in handle_tool_call_deltas(&mut tool_calls, parsed.tool_calls)? {
-                    yield event;
-                }
-                if let Some(value) = parsed.finish {
-                    finish = Some(value);
-                }
-                if let Some(value) = parsed.total_tokens {
-                    total_tokens = Some(value);
-                }
-                if let Some(value) = parsed.input_tokens {
-                    input_tokens = Some(value);
-                }
-                if let Some(value) = parsed.output_tokens {
-                    output_tokens = Some(value);
-                }
-                if let Some(value) = parsed.reasoning_tokens {
-                    reasoning_tokens = Some(value);
-                }
-                if let Some(value) = parsed.cache_read_tokens {
-                    cache_read_tokens = Some(value);
-                }
-                if let Some(value) = parsed.cache_write_tokens {
-                    cache_write_tokens = Some(value);
-                }
+            if xai_responses {
+                Err::<(), anyhow::Error>(anyhow::anyhow!("xAI Responses stream ended before completion"))?;
             }
-
+            if xai && ((!done && finish.is_none()) || (!text_started && tool_calls.is_empty())) {
+                Err::<(), anyhow::Error>(anyhow::anyhow!("Incomplete xAI stream: missing completion or output"))?;
+            }
             if text_started {
                 yield ProviderStreamEvent::TextEnd { id: "text".to_string() };
             }
@@ -595,8 +637,13 @@ impl ProviderRuntime for OpenAiRuntime {
                     .map(|message| estimate_tokens(&message.content))
                     .sum()
             });
-            let output_tokens = output_tokens.unwrap_or_else(|| estimate_tokens(&output_text));
             let reasoning_tokens = reasoning_tokens.unwrap_or(0);
+            let mut output_tokens = output_tokens.unwrap_or_else(|| estimate_tokens(&output_text));
+            // The server subtracts reasoning from inclusive output. xAI can
+            // report it separately; reconcile with total without double counting.
+            if xai {
+                output_tokens = xai_output_tokens(total_tokens, input_tokens, output_tokens, reasoning_tokens);
+            }
             let cache_read_tokens = cache_read_tokens.unwrap_or(0);
             let cache_write_tokens = cache_write_tokens.unwrap_or(0);
             yield ProviderStreamEvent::FinishStep {
@@ -619,6 +666,68 @@ impl ProviderRuntime for OpenAiRuntime {
             };
         })
     }
+}
+
+fn xai_output_tokens(total: Option<u64>, input: u64, output: u64, reasoning: u64) -> u64 {
+    if total == Some(input.saturating_add(output).saturating_add(reasoning)) {
+        output.saturating_add(reasoning)
+    } else {
+        output
+    }
+}
+
+fn xai_responses_body(request: &ProviderGenerationRequest, model: &str) -> (Value, bool) {
+    // Reuse Responses message/tool encoding, not Codex's authentication,
+    // replay items, summaries or GPT-specific generation parameters.
+    let mut messages = request.messages.clone();
+    for message in &mut messages {
+        message.provider_replay = None;
+        message.reasoning.clear();
+    }
+    let tools = if request.api.as_ref().is_some_and(|a| a.tool_call == Some(false)) {
+        &[][..]
+    } else {
+        request.tools.as_slice()
+    };
+    let mut body = responses_request_body_with_text_verbosity(model, None, &messages, tools, None);
+    merge_provider_options(&mut body, &request.options);
+    let thinking = configure_xai_chat(request, &mut body);
+    let fields = body.as_object_mut().unwrap();
+    fields.insert("store".into(), json!(false));
+    if let Some(effort) = fields.remove("reasoning_effort") {
+        fields.insert("reasoning".into(), json!({"effort": effort}));
+    }
+    if let Some(limit) = fields.remove("max_completion_tokens").or_else(|| fields.remove("max_tokens")) {
+        fields.entry("max_output_tokens").or_insert(limit);
+    }
+    (body, thinking)
+}
+
+fn configure_xai_chat(request: &ProviderGenerationRequest, body: &mut Value) -> bool {
+    use super::provider_chat_completion::provider_reasoning_effort;
+    let api = request.api.as_ref();
+    let model = api.map_or(request.model_id.as_str(), |api| api.id.as_str());
+    let effort = reasoning_effort(request.variant.as_deref())
+        .or_else(|| reasoning_effort(body["reasoning_effort"].as_str()))
+        .or_else(|| reasoning_effort(body["reasoning"]["effort"].as_str()));
+    let object = body.as_object_mut().unwrap();
+    // Apply after merging provider/plugin options so inherited OpenAI fields
+    // cannot bypass the model's wire capabilities.
+    for key in ["reasoning", "reasoning_effort", "reasoningEffort", "thinking", "enable_thinking",
+        "include", "store", "verbosity", "logit_bias", "frequency_penalty", "presence_penalty", "stop"] {
+        object.remove(key);
+    }
+    if api.is_some_and(|a| a.reasoning == Some(false)) || model.contains("non-reasoning") {
+        return false;
+    }
+    if api.is_none_or(|a| a.reasoning_effort != Some(false)) {
+        if let Some(level) = effort.and_then(|e| provider_reasoning_effort("xai", model, e)) {
+            object.insert("reasoning_effort".into(), json!(level));
+            return level != "none";
+        }
+    }
+    api.is_some_and(|a| a.reasoning == Some(true))
+        || provider_reasoning_effort("xai", model, "low").is_some()
 }
 
 fn apply_chat_text_verbosity(
@@ -775,6 +884,10 @@ fn api_key_responses_endpoint(client: &OpenAiClient, request: &ProviderGeneratio
     std::env::var("NEOISM_AGENT_OPENAI_RESPONSES_URL")
         .unwrap_or_else(|_| "https://api.openai.com/v1/responses".to_string())
 }
+
+#[cfg(test)]
+#[path = "provider_xai_tests.rs"]
+mod xai_tests;
 
 #[cfg(test)]
 mod tests {

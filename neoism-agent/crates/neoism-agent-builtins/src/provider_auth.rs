@@ -197,9 +197,8 @@ pub async fn callback(
 
 /// Refresh an about-to-expire OAuth access token for providers that need it in
 /// the OpenAI-compatible streaming path (currently xAI Grok). Returns the auth
-/// unchanged for everything else, or when the token is still valid. On refresh
-/// failure the original (expired) token is returned so the request surfaces a
-/// real auth error rather than silently doing nothing.
+/// unchanged for everything else. Never send a known-expired token or silently
+/// switch an OAuth account to an environment API key.
 pub async fn refresh_oauth_if_needed(
     provider_id: &str,
     auth: Option<AuthInfo>,
@@ -210,23 +209,58 @@ pub async fn refresh_oauth_if_needed(
         return Ok(auth);
     }
     let Some(AuthInfo::OAuth {
-        refresh, expires, ..
+        access, refresh, expires, ..
     }) = &auth
     else {
         return Ok(auth);
     };
-    // `expires == 0` means "unknown" (e.g. a pasted token) — leave it alone.
-    if *expires == 0 || *expires > crate::now_millis().saturating_add(60_000) {
+    if !xai_needs_refresh(access, refresh, *expires, crate::now_millis())? {
         return Ok(auth);
     }
-    let refresh = refresh.clone();
-    match provider_auth_xai::refresh_xai_oauth(client, &refresh).await {
-        Ok(refreshed) => {
-            let _ = auth_store.set("xai", refreshed.clone()).await;
-            Ok(Some(refreshed))
-        }
-        Err(_) => Ok(auth),
+    // Pin the connection before network I/O. The default may change mid-refresh.
+    let Some((connection, neoism_agent_service_api::ProviderCredential::OAuth {
+        refresh: current, ..
+    })) = auth_store.service().resolve("xai", auth_store.connection_id(), auth_store.scope())
+        .await.map_err(|_| anyhow::anyhow!("could not resolve xAI connection"))?
+    else {
+        anyhow::bail!("xAI connection changed; retry the request")
+    };
+    if current != *refresh {
+        anyhow::bail!("xAI credential changed; retry the request")
     }
+    let pinned = auth_store.scoped(auth_store.scope().clone(), Some(connection.connection_id));
+    let refreshed = match provider_auth_xai::refresh_xai_oauth(client, refresh).await {
+        Ok(value) => value,
+        Err(_) if !access.trim().is_empty() && *expires > crate::now_millis() => return Ok(auth),
+        Err(_) => anyhow::bail!("xAI OAuth refresh failed; reconnect xAI"),
+    };
+    if !matches!(pinned.get("xai").await?, Some(AuthInfo::OAuth { refresh: saved, .. }) if saved == current) {
+        anyhow::bail!("xAI credential changed; retry the request")
+    }
+    pinned.set("xai", refreshed.clone()).await?;
+    Ok(Some(refreshed))
+}
+
+fn xai_needs_refresh(access: &str, refresh: &str, expires: u64, now: u64) -> anyhow::Result<bool> {
+    // Zero is an unknown expiry (e.g. a pasted access token).
+    let usable = !access.trim().is_empty() && (expires == 0 || expires > now);
+    if refresh.trim().is_empty() {
+        if !usable {
+            anyhow::bail!("xAI OAuth token is missing or expired; reconnect xAI")
+        }
+        return Ok(false);
+    }
+    Ok(!usable || (expires != 0 && expires <= now.saturating_add(60_000)))
+}
+
+#[test]
+fn xai_refresh_respects_unknown_expiry_and_nonrenewable_tokens() {
+    assert!(!xai_needs_refresh("a", "", 0, 100).unwrap());
+    assert!(!xai_needs_refresh("a", "", 101, 100).unwrap());
+    assert!(xai_needs_refresh("a", "", 100, 100).is_err());
+    assert!(xai_needs_refresh("", "", 0, 100).is_err());
+    assert!(xai_needs_refresh("a", "r", 60_100, 100).unwrap());
+    assert!(!xai_needs_refresh("a", "r", 60_101, 100).unwrap());
 }
 
 #[cfg(test)]

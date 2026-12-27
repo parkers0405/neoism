@@ -403,8 +403,8 @@ impl App {
         let count = self.tabs.len();
         match action {
             Action::NewWorkspace => self.new_workspace(),
-            Action::NewTab if !cfg!(target_os = "ios") => crate::shells::chat_first::new_chat_tab(self),
-            Action::NewTab => { self.open_tab(TabKind::Home); }
+            Action::NewTab if self.show_home() => { self.open_tab(TabKind::Home); }
+            Action::NewTab => crate::shells::chat_first::new_chat_tab(self),
             Action::CloseTab => self.close_tab(self.active),
             Action::CloseWorkspace => self.close_workspace(self.workspace_active),
             Action::CloseOtherTabs => {

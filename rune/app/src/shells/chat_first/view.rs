@@ -200,6 +200,12 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(!pairing, || nav)
         .child(chat)
         .child_if(desktop_chrome && app.chat_chrome.status_bar, || crate::ui::status::view(app))
+        .child_if(desktop_chrome && !app.chat_chrome.status_bar && app.chat_chrome.show_fps && app.fps.is_some(), || {
+            row().key("bottom-fps").pin(None, None, Some(8.0), Some(6.0)).center_y().px(6.0).h(20.0)
+                .radius(6.0).fill(rgb(app.pal.surface))
+                .child(text(if app.fps_presented { "FPS" } else { "SUB" }).font(app.ty.small()).color(rgb(app.pal.dim)))
+                .child(text(crate::ui::status::fps_label(app.fps.unwrap_or(0))).font(app.ty.small()).color(rgb(app.pal.cyan)).live_text(&app.fps_live))
+        })
         .child_if(desktop_chrome && app.tab_drag.is_some(), || crate::ui::tab_drag::overlay(app))
         .child_if(desktop_chrome && app.picker.is_none() && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::window_cursor::cursor_quad(app))
         .child_if(tool && !pairing, || crate::editor::lsp_view::overlay(app))

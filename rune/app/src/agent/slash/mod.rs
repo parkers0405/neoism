@@ -131,12 +131,14 @@ impl Composer {
     }
 
     pub fn new(model: Option<&str>, thinking: Option<&str>) -> Composer {
-        let selection = Selection {
+        let mut selection = Selection {
             connection_id: None,
             model: model.unwrap_or_default().to_owned(), agent: "build".into(),
             thinking: thinking.unwrap_or("medium").to_owned(),
         };
-        Composer { configured_default: model.filter(|m| !m.is_empty()).map(str::to_owned), defaults: selection.clone(), selection, ..Composer::default() }
+        let defaults = selection.clone();
+        catalog::normalize_thinking(&selection.model, &mut selection.thinking);
+        Composer { configured_default: model.filter(|m| !m.is_empty()).map(str::to_owned), defaults, selection, ..Composer::default() }
     }
 
     fn usable_model(&self, model: &str) -> bool {

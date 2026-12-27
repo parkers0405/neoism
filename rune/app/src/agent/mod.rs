@@ -214,6 +214,8 @@ pub struct Session {
     pub loading_older: bool,
     pub older_limit: u32,
     pub streaming: bool,
+    /// A live provider phase, independent of whether there is a visible reasoning part.
+    pub thinking_phase: bool,
     /// Cached work may have completed while this paired socket was down.
     pub(super) awaiting_turn_status: bool,
     /// When the running turn began: the server's time when it reports one (`QueueUpdate`),
@@ -960,6 +962,7 @@ impl App {
         session.crafting_wait = None;
         session.neo_join_prompt = None;
         if !streaming {
+            session.thinking_phase = false;
             session.neo_work_after = None;
             if ending_neo && session.streaming {
                 session.neo_final_layout.set(true);
@@ -1571,6 +1574,10 @@ impl App {
                 {
                     return false;
                 }
+                if (message.kind == HistoryMessageKind::Assistant && !message.text.is_empty())
+                    || (message.kind == HistoryMessageKind::Tool && matches!(message.status.as_str(), "running" | "pending")) {
+                    session.thinking_phase = false;
+                }
                 // Some hosts echo before dequeue. Only the first insertion owns the lift;
                 // immediate sends and subsequent acknowledgements don't.
                 session.preserve_sender(&mut message);
@@ -1622,6 +1629,7 @@ impl App {
                 } else { None };
                 let paired = neo.is_some() && self.paired_neo_stream(&session_id);
                 let session = self.sessions.entry(session_id).or_default();
+                if matches!(kind, ContentKind::Text) && !text.is_empty() { session.thinking_phase = false; }
                 if paired && !session.loaded { session.first_history.live_fragment = true; }
                 let part = message_id.clone();
                 *session.message_versions.entry(message_id.clone()).or_default() += 1;
@@ -1689,7 +1697,10 @@ impl App {
                 }
                 // Compaction can run without a model turn. Preserve the underlying state.
                 if !matches!(state, StreamingState::Compacting) { self.set_streaming(&session_id, streaming); }
-                if let Some(session) = self.sessions.get_mut(&session_id) { session.status = label; }
+                if let Some(session) = self.sessions.get_mut(&session_id) {
+                    session.thinking_phase = streaming && matches!(state, StreamingState::Thinking);
+                    session.status = label;
+                }
             }
             // The daemon reports a conversation's turn as catalog activity (`running` / `idle`).
             AgentServerMessage::CatalogActivity { session_id, activity, neo_completed } => {

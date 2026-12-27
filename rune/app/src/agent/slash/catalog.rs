@@ -101,14 +101,55 @@ pub fn provider_models(catalog: &[Row], provider: &str, current: &str) -> Vec<Ro
     }).collect()
 }
 
-/// What `/think` offers for `model` (`provider/model-id`): each family's own levels, as the
-/// agent server sends them. OpenAI takes an effort (with `ultra` on GPT-5.6); Claude an
-/// extended-thinking budget, off by default; Grok only lets `grok-3-mini` be set, low or
-/// high; Gemini low to high.
+// Distinct settings from docs.x.ai/developers/model-capabilities/text/reasoning.
+// Empty means omit, not the literal `none` which disables reasoning on 4.3.
+fn grok_levels(model: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    let lower = model.to_ascii_lowercase();
+    let id = lower.rsplit('/').next()?;
+    if !id.starts_with("grok-") && !matches!(lower.split('/').next(), Some("xai" | "x-ai" | "grok")) { return None; }
+    const LOW: (&str, &str) = ("low", "Quick reasoning");
+    const MEDIUM: (&str, &str) = ("medium", "Balanced reasoning");
+    const HIGH: (&str, &str) = ("high", "Deep reasoning");
+    Some(match id.strip_suffix("-latest").unwrap_or(id) {
+        "grok-4.3" => &[("", "Model default (low)"), ("none", "Disable reasoning"), LOW, MEDIUM],
+        "grok-4.5" | "grok-build" => &[("", "Model default (high)"), LOW, MEDIUM, HIGH],
+        "grok-4.6" | "grok-4.7" => &[("", "Model default (high)"), LOW, MEDIUM, HIGH, ("xhigh", "Maximum reasoning")],
+        "grok-4.20-multi-agent" | "grok-4.20-multi-agent-0309" | "grok-4.20-multi-agent-beta"
+        | "grok-4.20-multi-agent-beta-0309" | "grok-4.20-multi-agent-experimental-beta"
+        | "grok-4.20-multi-agent-experimental-beta-0304" => &[
+            ("", "Model default agent count"), ("low", "4 agents"), ("medium", "4 agents"),
+            ("high", "16 agents"), ("xhigh", "16 agents"),
+        ],
+        "grok-3-mini" | "grok-3-mini-fast" | "grok-3-mini-beta" | "grok-3-mini-fast-beta" => &[("", "Model default"), LOW, HIGH],
+        _ => &[("", "Model-managed reasoning")],
+    })
+}
+
+pub(super) fn supports_off(model: &str) -> bool {
+    grok_levels(model).is_some_and(|levels| levels.iter().any(|(value, _)| *value == "none"))
+}
+
+pub(super) fn normalize_thinking(model: &str, thinking: &mut String) {
+    let Some(levels) = grok_levels(model) else { return };
+    if !levels.iter().any(|(value, _)| *value == thinking.as_str()) { thinking.clear(); }
+}
+
+/// What `/think` and the model slider offer for `provider/model-id`.
 pub fn thinking(model: &str, current: &str) -> Vec<Row> {
     let lower = model.to_lowercase();
     let (provider, id) = lower.split_once('/').unwrap_or(("", lower.as_str()));
     let default = |detail: &'static str| Row::new("default", detail, "default", "");
+    if let Some(levels) = grok_levels(model) {
+        let current = if levels.iter().any(|(v, _)| *v == current) { current } else { "" };
+        return levels.iter().map(|&(value, detail)| {
+            let row = match value {
+                "" => default(detail),
+                "none" => Row::new("off", detail, "think", value),
+                _ => Row::new(value, detail, "think", value),
+            };
+            row.current(value == current)
+        }).collect();
+    }
     let rows = if id.contains("claude") || provider == "anthropic" || provider == "claude-code" {
         vec![
             Row::new("off", "Answer without extended thinking", "default", ""),
@@ -117,12 +158,6 @@ pub fn thinking(model: &str, current: &str) -> Vec<Row> {
             Row::new("high", "Think hard (about 4k tokens)", "thinking", "high"),
             Row::new("max", "Think longest (about 8k tokens)", "thinking", "xhigh"),
         ]
-    } else if id.contains("grok") || provider == "xai" || provider == "x-ai" {
-        if id.contains("grok-3-mini") {
-            vec![default("Let the model decide"), Row::new("low", "Quick reasoning", "think", "low"), Row::new("high", "Deeper reasoning", "think", "high")]
-        } else {
-            vec![default("This Grok model sets its own reasoning; pick a reasoning or fast model in /model")]
-        }
     } else if id.contains("gemini") || provider.starts_with("google") || provider == "vertex-ai" {
         vec![
             default("Let the model decide"),
@@ -301,6 +336,25 @@ pub fn connect_methods(provider: &ConnectProvider, methods: &[AuthMethod]) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xai_effort_matrix_distinguishes_default_off_and_agent_count() {
+        let values = |model: &str| thinking(model, "").into_iter().map(|r| r.value).collect::<Vec<_>>();
+        assert_eq!(values("xai/grok-4.3-latest"), ["", "none", "low", "medium"]);
+        for name in ["x-ai/grok-4.5", "xai/grok-build-latest"] {
+            assert_eq!(values(name), ["", "low", "medium", "high"]);
+        }
+        for name in ["grok-4.6", "xai/grok-4.7-latest", "xai/grok-4.20-multi-agent-0309"] {
+            assert_eq!(values(name), ["", "low", "medium", "high", "xhigh"]);
+        }
+        for name in ["xai/grok-4.20", "xai/grok-4.30", "xai/grok-4.7-unknown"] {
+            assert_eq!(values(name), [""]);
+        }
+        let selected = |model: &str, value: &str| thinking(model, value).into_iter().find(|r| r.current).unwrap();
+        assert_eq!(selected("grok-4.3", "none").title, "off");
+        assert_eq!(selected("grok-4.6", "none").title, "default");
+        assert_eq!(selected("grok-4.20-multi-agent", "high").description, "16 agents");
+    }
 
     #[test]
     fn think_offers_each_model_familys_own_levels() {

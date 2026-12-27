@@ -7,6 +7,8 @@ pub(crate) const DEFAULT_FONT_SIZE: f32 = if cfg!(target_os = "ios") { 17.0 } el
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub(crate) struct DesktopChrome {
+    pub show_home: bool,
+    pub show_fps: bool,
     pub content_tabs: bool,
     pub workspace_tabs: bool,
     pub status_bar: bool,
@@ -24,6 +26,8 @@ pub(crate) struct DesktopChrome {
 impl Default for DesktopChrome {
     fn default() -> Self {
         Self {
+            show_home: false,
+            show_fps: false,
             content_tabs: false,
             workspace_tabs: false,
             status_bar: false,

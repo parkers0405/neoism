@@ -490,10 +490,12 @@ mod tests {
             assert!(status.success());
             return;
         }
-        let original = read(&path()).unwrap();
+        let mut original = read(&path()).unwrap();
+        original.workspaces[0].tabs[0] = SavedTab::Agent { session: None, draft: "home draft".into(), pills: Vec::new() };
         let mut app = crate::shells::chat_first::init();
         app.recover_session(false);
         assert!(app.daemon.is_none() && app.chat_chrome.workspace_tabs);
+        assert!(!app.show_home() && !app.chat_chrome.show_fps);
         assert_eq!(app.chat_chrome.chat_width_percent, Some(75));
         assert_eq!(app.ty.size, 19.0);
         assert_eq!(crate::config::load().theme, "neoism_dark");
@@ -558,7 +560,7 @@ mod tests {
             app.change_project_directory(&home.join("gone").display().to_string());
             app.open_file("notes.txt", None);
             app.buffers.get_mut("notes.txt").unwrap().recovered = Some("missing draft".into());
-            app.open_tab(TabKind::Home);
+            app.open_tab(TabKind::Terminal);
             app.select_workspace(1);
             let _ = app.save_session(true);
             return;
@@ -754,13 +756,20 @@ mod tests {
     #[test]
     fn restored_home_has_a_block_terminal_before_the_daemon_connects() {
         let mut app = App::new();
+        app.set_show_home(true);
         let index = app.open_tab(TabKind::Home);
         let home = app.tabs[index].id;
         app.open_tab(TabKind::Agent { session: None });
         app.open_tab(TabKind::Agent { session: None });
         app.select_tab(home);
         let saved = app.capture_session();
+        let mut upgraded = App::new();
+        upgraded.restore_session(app.capture_session());
+        assert_eq!(upgraded.active_tab().kind, TabKind::Agent { session: None });
+        assert_eq!(upgraded.active, index);
+        assert!(upgraded.terminals.is_empty());
         let mut fresh = App::new();
+        fresh.set_show_home(true);
         fresh.restore_session(saved);
         assert!(fresh.daemon.is_none());
         assert_eq!(fresh.active_tab().kind, TabKind::Home);

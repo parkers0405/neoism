@@ -41,13 +41,32 @@ pub(crate) fn reasoning_effort(value: Option<&str>) -> Option<&'static str> {
 }
 
 /// The `reasoning_effort` a chat-completions provider accepts for `effort`, or `None` to
-/// leave it out. xAI takes it only on `grok-3-mini`, as low or high, and rejects the
-/// request on its other models; Gemini's levels stop at high and have no minimal.
+/// leave it out. Use the intersection of xAI's reasoning guide and model cards;
+/// fixed-thinking and non-reasoning siblings don't take an effort at all.
 pub(crate) fn provider_reasoning_effort(provider_id: &str, model_id: &str, effort: &'static str) -> Option<&'static str> {
     let (provider, model) = (provider_id.to_ascii_lowercase(), model_id.to_ascii_lowercase());
     if provider == "xai" || provider == "x-ai" || model.contains("grok") {
-        if !model.contains("grok-3-mini") { return None; }
-        return Some(if matches!(effort, "none" | "minimal" | "low") { "low" } else { "high" });
+        let model = model.rsplit('/').next()?;
+        return match model.strip_suffix("-latest").unwrap_or(model) {
+            "grok-4.3" => Some(match effort {
+                "none" => "none",
+                "minimal" | "low" => "low",
+                _ => "medium",
+            }),
+            "grok-4.5" | "grok-build" | "grok-4.6" | "grok-4.7"
+            | "grok-4.20-multi-agent" | "grok-4.20-multi-agent-0309"
+            | "grok-4.20-multi-agent-beta" | "grok-4.20-multi-agent-beta-0309"
+            | "grok-4.20-multi-agent-experimental-beta"
+            | "grok-4.20-multi-agent-experimental-beta-0304" => Some(match effort {
+                "none" | "minimal" => "low",
+                "xhigh" if model.starts_with("grok-4.5") || model.starts_with("grok-build") => "high",
+                other => other,
+            }),
+            "grok-3-mini" | "grok-3-mini-fast" | "grok-3-mini-beta" | "grok-3-mini-fast-beta" => {
+                Some(if matches!(effort, "none" | "minimal" | "low") { "low" } else { "high" })
+            }
+            _ => None,
+        };
     }
     if provider.starts_with("google") || provider == "vertex-ai" || model.contains("gemini") {
         return Some(match effort { "minimal" => "low", "xhigh" => "high", other => other });

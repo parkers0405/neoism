@@ -120,6 +120,75 @@ fn desktop_splash_click_opens_neo_and_waits_for_empty_history() {
 }
 
 #[test]
+fn show_home_system_toggles_persist_and_keep_shells() {
+    use crate::tabs::TabKind;
+    if std::env::var_os("NEOISM_HOME_TOGGLE_CHILD").is_none() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .current_dir(sandbox.path()).env_clear().env("HOME", sandbox.path())
+            .env("NEOISM_CONFIG_HOME", sandbox.path()).env("NEOISM_RUNE_OFFLINE", "1")
+            .env("NEOISM_HOME_TOGGLE_CHILD", "1").env("RUST_MIN_STACK", "16777216")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut app = super::init();
+    assert!(!app.chat_chrome.show_fps);
+    let chat = TabKind::Agent { session: None };
+    assert_eq!(app.active_tab().kind, chat);
+    app.close_tab_now(0);
+    assert_eq!(app.active_tab().kind, chat);
+    for enabled in [true, false] {
+        app.window = [1120.0, 740.0];
+        app.fps = Some(120);
+        app.fps_presented = true;
+        app.fps_live.set(crate::ui::status::fps_label(120));
+        super::navigation::open_settings(&mut app);
+        let mut rt = chat_runtime(app, (1120.0, 740.0));
+        for key in ["mobile-settings-system", "show-fps", "show-home"] {
+            for _ in 0..12 { rt.frame(1.0/60.0); }
+            if key == "show-home" {
+                assert_eq!(rt.state.show_home(), !enabled);
+                assert_eq!(super::init().chat_chrome.show_fps, enabled);
+                assert_eq!(rt.find("bottom-fps").is_some(), enabled);
+            } else { assert_eq!(rt.find("bottom-fps").is_some(), !enabled); }
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        }
+        rt.frame(1.0/60.0);
+        assert_eq!(rt.state.show_home(), enabled);
+        assert_eq!(rt.state.chat_chrome.show_fps, enabled);
+        rt.update(|a, _| a.chat_chrome.status_bar = true);
+        rt.frame(1.0/60.0);
+        assert!(rt.presented("original-statusline").is_some());
+        assert_eq!(rt.find("bottom-fps").is_some(), enabled);
+        app = super::init();
+        assert_eq!(app.chat_chrome.show_fps, enabled);
+        assert_eq!(app.show_home(), enabled);
+        if enabled {
+            assert_eq!(app.active_tab().kind, TabKind::Home);
+            app.tabs[0].draft.replace_text("keep command");
+            app.new_workspace();
+            assert_eq!(app.active_tab().kind, TabKind::Home);
+        } else {
+            assert_eq!(app.active_tab().kind, chat);
+            rt.update(|a, _| a.settings = None);
+            for _ in 0..12 { rt.frame(1.0/60.0); }
+            assert!(rt.presented("agent-composer-shell").is_some());
+            rt.update(|a, _| a.select_workspace(0));
+            assert_eq!(rt.state.active_tab().kind, chat);
+            assert_eq!(rt.state.tabs[0].kind, TabKind::Terminal);
+            assert_eq!(rt.state.tabs[0].draft.text, "keep command");
+            assert!(rt.state.terminals.contains_key(&rt.state.tabs[0].id));
+            app.new_workspace();
+            assert_eq!(app.active_tab().kind, chat);
+        }
+    }
+}
+
+#[test]
 fn desktop_splash_settings_aligns_and_opens_preferences() {
     for (width, font_size) in [(1120.0, 14.0), (320.0, 14.0), (260.0, 17.0)] {
         let mut app = App::new_surface(String::new());

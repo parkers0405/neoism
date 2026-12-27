@@ -178,14 +178,19 @@ impl App {
     pub(crate) fn with_home_tab() -> Self {
         let mut app = Self::new();
         app.chat_chrome.content_tabs = true;
+        app.chat_chrome.show_home = true;
         app.open_tab(TabKind::Home);
         app.close_tab_now(0);
         app
     }
 
+    pub(crate) fn show_home(&self) -> bool {
+        !cfg!(target_os = "ios") && self.chat_chrome.show_home
+    }
+
     pub(crate) fn open_starting_tab(&mut self) {
-        let index = self.open_tab(TabKind::Agent { session: None });
-        if self.single_chat_view() { self.chat_navigation.view = Some(self.tabs[index].id); }
+        let index = self.open_tab(TabKind::Home);
+        if !self.show_home() && self.single_chat_view() { self.chat_navigation.view = Some(self.tabs[index].id); }
     }
 
     pub(crate) fn open_chat_with_draft(&mut self, session: Option<String>) {
@@ -235,6 +240,8 @@ impl App {
     }
 
     pub(crate) fn open_tab_with_terminal_command(&mut self, kind: TabKind, command: Option<(&'static str, &'static [&'static str])>) -> usize {
+        // Includes pre-chat-first saved tabs. Keep the slot and draft, but don't start a PTY.
+        let kind = if kind == TabKind::Home && !self.show_home() { TabKind::Agent { session: None } } else { kind };
         if cfg!(target_os = "ios") && !matches!(kind, TabKind::Agent { .. }) { return self.active; }
         self.close_automations();
         let id = self.next_tab;
@@ -258,7 +265,7 @@ impl App {
         }
     }
 
-    /// Close a tab; its pane closes with its last tab, and the last tab anywhere leaves a new chat.
+    /// Close a tab; its pane closes with its last tab, and the last tab reopens the starting view.
     pub fn close_tab(&mut self, index: usize) {
         let Some(tab) = self.tabs.get(index) else { return };
         let (dirty, can_save) = match &tab.kind {

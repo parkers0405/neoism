@@ -111,6 +111,21 @@ fn assistant_images(messages: &[serde_json::Value]) -> Vec<String> {
 }
 
 fn image_path(root: &Path, source: &str) -> Option<PathBuf> {
+    // A Windows drive letter looks like a URL scheme to join(). Only accept
+    // absolute disk paths here, never UNC, device or drive-relative names.
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let path = Path::new(source);
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            if !path.is_absolute() || !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
+                return None;
+            }
+            let path = source.split('#').next()?;
+            if path[prefix.as_os_str().len()..].contains(':') { return None; }
+            return Path::new(path).canonicalize().ok();
+        }
+    }
     let base = url::Url::from_directory_path(root).ok()?;
     let url = base.join(source).ok()?;
     // This runs on the serving host, including remote Linux hosts. No network
@@ -201,6 +216,14 @@ mod tests {
         let mut png = Vec::new();
         image_rs::codecs::png::PngEncoder::new(&mut png).write_image(&[1, 2, 3, 255], 1, 1, image_rs::ExtendedColorType::Rgba8).unwrap();
         std::fs::write(&path, &png).unwrap();
+        #[cfg(windows)]
+        {
+            let canonical = path.canonicalize().unwrap();
+            assert_eq!(read_image(&root, canonical.to_str().unwrap()), Some(png.clone()));
+            for invalid in [r"C:relative.png", r"\\server\share\private.png", r"\\.\C:\private.png", r"\\?\UNC\server\share\private.png"] {
+                assert!(image_path(&root, invalid).is_none());
+            }
+        }
         for source in ["evidence/latest-walkthrough/town%20view.png".to_owned(), path.to_string_lossy().into_owned(), url::Url::from_file_path(&path).unwrap().to_string()] {
             assert_eq!(read_image(&root, &source), Some(png.clone()), "{source}");
             assert_eq!(read_image(&root, &format!("{source}#neoism-message=next")), Some(png.clone()));

@@ -463,14 +463,17 @@ async fn upgrade(State(state): State<MobileState>, uri: Uri, headers: HeaderMap,
     let file_scope = tokio::task::spawn_blocking(move || {
         file_scope.or_else(|| FileScope::workspace_default(&root))
     }).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(ws.max_frame_size(MOBILE_CHAT_MAX_MESSAGE_BYTES).max_message_size(MOBILE_CHAT_MAX_MESSAGE_BYTES).on_upgrade(move |socket| async move {
+    Ok(ws.max_frame_size(MOBILE_CHAT_MAX_MESSAGE_BYTES).max_message_size(MOBILE_CHAT_MAX_MESSAGE_BYTES).on_upgrade(move |mut socket| async move {
         let _permit = permit;
         let session_alive = alive.clone();
         tokio::select! {
             biased;
             _ = alive.changed() => tracing::debug!("mobile chat ended: credential invalidated"),
-            _ = session(socket, state.agent_endpoint, label, file_scope, state.avatar_path, session_alive) => {},
+            _ = session(&mut socket, state.agent_endpoint, label, file_scope, state.avatar_path, session_alive) => return,
         }
+        // The session is cancelled before notifying the peer. Don't rely on
+        // TCP teardown for notification or let a stalled peer retain a slot.
+        let _ = timeout(Duration::from_millis(500), socket.send(Message::Close(None))).await;
     }))
 }
 
@@ -537,15 +540,15 @@ async fn hello(socket: &mut WebSocket) -> Option<(u64, bool, bool, bool)> {
     None
 }
 
-async fn session(mut socket: WebSocket, endpoint: String, label: String, file_scope: Option<FileScope>, avatar_path: PathBuf, alive: watch::Receiver<()>) {
-    let Ok(Some((request_id, neo_appearance, neo_profile, mobile_prompt))) = timeout(Duration::from_secs(5), hello(&mut socket)).await else { return; };
-    if !send(&mut socket, workspace_reply(request_id, WorkspaceServerMessage::HelloAck {
+async fn session(socket: &mut WebSocket, endpoint: String, label: String, file_scope: Option<FileScope>, avatar_path: PathBuf, alive: watch::Receiver<()>) {
+    let Ok(Some((request_id, neo_appearance, neo_profile, mobile_prompt))) = timeout(Duration::from_secs(5), hello(socket)).await else { return; };
+    if !send(socket, workspace_reply(request_id, WorkspaceServerMessage::HelloAck {
         accepted: true, reason: Some("mobile device bearer".into()), peer_identity: None,
         connected_host_id: Some(crate::workspace::machine_host_id()), workspace_lifecycle: false,
     })).await { return; }
-    if mobile_prompt && !send(&mut socket, agent_reply(request_id, AgentServerMessage::MobilePromptReady)).await { return; }
+    if mobile_prompt && !send(socket, agent_reply(request_id, AgentServerMessage::MobilePromptReady)).await { return; }
     if let Some(scope) = &file_scope {
-        if !send(&mut socket, files_reply(0, scope.locations())).await { return; }
+        if !send(socket, files_reply(0, scope.locations())).await { return; }
     }
     let (tx, mut rx) = agent::reply_queue::channel();
     let mut agent = MobileAgent::new(endpoint, label, tx);
@@ -639,7 +642,7 @@ async fn session(mut socket: WebSocket, endpoint: String, label: String, file_sc
                 }
             },
         };
-        if !send(&mut socket, reply).await { return; }
+        if !send(socket, reply).await { return; }
     }
 }
 

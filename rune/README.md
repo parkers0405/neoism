@@ -420,7 +420,7 @@ with, row for row, against the same conversation opened fresh.
 
 ## Running
 
-Set `presence.avatar-palette` to `"obsidian-gold"` in `config.json` and relaunch Rune to give your own animated presence orb a black, bronze, gold and champagne palette. Omit the setting to use the name-generated colours. The override is local to this app and does not change collaborators' avatars.
+Set `presence.avatar-palette` to `"obsidian-gold"` in `config.json` and relaunch Rune to give your own animated presence orb a black, bronze, gold and champagne palette. Omit the setting to use colours generated from this device's chat seed. Updated clients and workspace daemons carry the same display name, seed and palette in live presence. Legacy peers without a snapshot use a name-based orb with no palette override.
 
 For legacy paired messages without a sender snapshot, `presence.avatar-path` optionally names a local photo (absolute or relative to the configuration directory). Rune displays it only for messages recorded as yours on this computer. It never sends the file or path. Messages with snapshots use their shared orb on every viewer. The local `paired-sender-ids` file stores hashes for legacy attribution; it cannot identify older messages sent before tracking began.
 

@@ -134,7 +134,7 @@ pub(crate) fn window() -> rune::App<App> {
                     let file = if name == "Grace" { "other.rs" } else { "shared.rs" };
                     CrdtPeerPresence {
                         buffer_id: App::buffer_id(&format!("{}/{file}", app.cwd.trim_end_matches('/'))),
-                        peer_id: format!("{name}@scene"), display_name: name.into(), client_os: None,
+                        peer_id: format!("{name}@scene"), display_name: name.into(), sender: None, client_os: None,
                         color: CrdtPresenceColor { r: 97, g: 175, b: 239 },
                         cursor: pos(2 + i as u32 * 2), insert: name != "Cy",
                         selection: (i == 0).then(|| CrdtSelectionRange { anchor: pos(1), head: pos(2) }),
@@ -151,7 +151,7 @@ pub(crate) fn window() -> rune::App<App> {
                 app.apply_opened_file("shared.rs", b"fn main() {\n    let shared = true;\n}\n");
                 app.collab.stage(vec![CrdtPeerPresence {
                     buffer_id: App::buffer_id(&format!("{}/shared.rs", app.cwd.trim_end_matches('/'))),
-                    peer_id: "ada@scene".into(), display_name: "Ada".into(), client_os: None,
+                    peer_id: "ada@scene".into(), display_name: "Ada".into(), sender: None, client_os: None,
                     color: CrdtPresenceColor { r: 97, g: 175, b: 239 },
                     cursor: CrdtCursorPosition { line: 1, column: 8, offset: None }, selection: None,
                     insert: true, rainbow: false, updated_at_ms: 0,
@@ -172,7 +172,7 @@ pub(crate) fn window() -> rune::App<App> {
                 app.apply_opened_file("shared.rs", b"fn main() {\n\n    let width = 640;\n\n    let height = 480;\n}\n");
                 let peer = |name: &str, line, insert, [r, g, b]: [u8; 3]| CrdtPeerPresence {
                     buffer_id: App::buffer_id(&format!("{}/shared.rs", app.cwd.trim_end_matches('/'))),
-                    peer_id: format!("{name}@scene"), display_name: name.into(), client_os: None,
+                    peer_id: format!("{name}@scene"), display_name: name.into(), sender: None, client_os: None,
                     color: CrdtPresenceColor { r, g, b }, cursor: CrdtCursorPosition { line, column: 8, offset: None },
                     selection: None, insert, rainbow: false, updated_at_ms: 0,
                 };

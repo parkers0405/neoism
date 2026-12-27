@@ -119,6 +119,9 @@ pub struct CrdtPeerPresence {
     pub buffer_id: CrdtBufferId,
     pub peer_id: CrdtPresencePeerId,
     pub display_name: String,
+    /// Optional chat appearance only. Never used for peer routing or ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<crate::agent::SenderProfile>,
     /// Client operating system, supplied by the client rather than the relay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_os: Option<String>,
@@ -404,6 +407,7 @@ mod tests {
             peer_id: "peer-a".into(),
             display_name: "Ada".into(),
             client_os: Some("macos".into()),
+            sender: None,
             color: CrdtPresenceColor {
                 r: 10,
                 g: 20,

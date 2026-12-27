@@ -92,7 +92,7 @@ mod tests {
         let mut app = App::new();
         app.collab.stage(vec![PeerPresence {
             buffer_id: "file:///note.md".into(), peer_id: "other@host".into(), display_name: "Ada".into(),
-            client_os: None, color: PresenceColor { r: 10, g: 20, b: 30 },
+            sender: None, client_os: None, color: PresenceColor { r: 10, g: 20, b: 30 },
             cursor: PeerCursor { line: 0, column: source[..byte].encode_utf16().count() as u32, offset: None },
             selection: None, insert: true, rainbow: false, updated_at_ms: 0,
         }]);
@@ -164,7 +164,7 @@ mod tests {
         app.apply_opened_file("/notes/presence.md", "# Shared **hé😀llo**\n\nSome prose\n".as_bytes());
         let id = app.active_buffer().unwrap().shared.as_ref().unwrap().buffer_id.clone();
         let peer = |column, insert| PeerPresence {
-            buffer_id: id.clone(), peer_id: "other@host".into(), display_name: "Ada".into(), client_os: None,
+            buffer_id: id.clone(), peer_id: "other@host".into(), display_name: "Ada".into(), sender: None, client_os: None,
             color: PresenceColor { r: 10, g: 200, b: 100 },
             cursor: PeerCursor { line: 0, column, offset: None },
             selection: Some(CrdtSelectionRange { anchor: PeerCursor { line: 0, column: 2, offset: None },
@@ -177,11 +177,11 @@ mod tests {
         }, (620.0, 380.0), rune::Env::new(true, 1.0));
         for _ in 0..4 { rt.frame(1.0 / 60.0); }
         let caret = |rt: &rune::Runtime<App>| rt.elements().into_iter()
-            .find(|e| e.key.as_deref() == Some("peer-caret:Ada")).unwrap().rect;
+            .find(|e| e.key.as_deref() == Some("peer-caret:other@host")).unwrap().rect;
         let before = caret(&rt);
         assert_eq!(before[2], 2.0, "insert peer is a beam");
-        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("peer-selection:Ada")));
-        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("peer-flag:Ada")));
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("peer-selection:other@host")));
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("peer-flag:other@host")));
         rt.update(|app, _| app.collab.stage(vec![peer(15, false)]));
         for _ in 0..4 { rt.frame(1.0 / 60.0); }
         let after = caret(&rt);

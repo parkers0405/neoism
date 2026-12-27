@@ -203,6 +203,75 @@ fn sender_fixture(root: &std::path::Path, device: &str) -> (App, impl Fn() -> Ve
 }
 
 #[test]
+fn titlebar_matches_chat_for_same_name_devices() {
+    use neoism_protocol::crdt::CrdtClientMessage;
+    let home = tempfile::tempdir().unwrap();
+    let mut peers = Vec::new();
+    let mut expected = Vec::new();
+    let seeds = ["31".repeat(16), "ce".repeat(16)];
+    for (index, source) in ["desktop", "mac"].into_iter().enumerate() {
+        let (mut app, requests) = sender_fixture(home.path(), source);
+        app.senders.seed = seeds[index].clone();
+        app.local_name = "Alex".into();
+        app.orbs.set_gold_seed((source == "mac").then(|| app.local_name.clone()));
+        app.submit_prompt(SID, "Test".into());
+        let chat = app.sessions[SID].messages[0].sender.clone().unwrap();
+        expected.push((chat.seed.clone(), chat.gold));
+        for reconnect in [false, true] {
+            if reconnect { app.collab_reconnect(); }
+            app.presence_tick();
+            let mut peer = requests().into_iter().find_map(|(_, value)| match serde_json::from_value(value) {
+                Ok(CrdtClientMessage::PublishPresence { presence }) => Some(presence),
+                _ => None,
+            }).unwrap();
+            assert_eq!(peer.sender.as_ref(), Some(&chat));
+            assert_eq!(peer.display_name, chat.name);
+            peer.peer_id = source.into(); // Both fixtures run on the same host.
+            if reconnect { peers.push(peer); }
+        }
+    }
+    assert_ne!(expected[0].0, expected[1].0);
+    assert_ne!(expected[0].1, expected[1].1);
+    let mut samples = Vec::new();
+    for (i, viewer) in ["desktop", "mac"].into_iter().enumerate() {
+        let (mut app, _) = sender_fixture(home.path(), viewer);
+        app.senders.seed = seeds[i].clone();
+        app.local_name = "Alex".into();
+        app.orbs.set_gold_seed((viewer == "mac").then(|| app.local_name.clone()));
+        app.orbs.fixture_time = Some(8.0);
+        app.collab.stage(vec![peers[1-i].clone()]);
+        assert!(crate::collab::view::titlebar_peers(&app).is_some());
+        let rendered = app.orbs.rendered_at(19.0);
+        assert_eq!(rendered.len(), 2);
+        assert!(expected.iter().all(|p| rendered.contains(p)));
+        if let Some(dir) = std::env::var_os("NEOISM_TITLEBAR_FIXTURE") {
+            app.submit_prompt(SID, "Alex".into());
+            let id = app.sessions[SID].messages[0].id.clone();
+            let mut rt = rune::Runtime::new(app, super::super::view::root, (1100., 740.), rune::Env::default());
+            for _ in 0..36 { rt.frame(1./60.); }
+            let (chat, _) = rt.presented(&format!("sender:{id}")).unwrap();
+            let ([x,y,width,d], _) = rt.presented("titlebar-orbs").unwrap();
+            let frame = sender_frame(&rune::render::Gpu::headless(), &mut rt);
+            frame.save(std::path::Path::new(&dir).join(format!("{viewer}.png"))).unwrap();
+            // Compare the same interior region, avoiding the ring and overlap.
+            let sample = |[x,y,w,h]: [f32;4]| {
+                let region = image::imageops::crop_imm(&frame, (x+w*0.25).round() as u32, (y+h*0.25).round() as u32,
+                    (w*0.5).round() as u32, (h*0.5).round() as u32);
+                image::imageops::resize(&*region, 8, 8, image::imageops::FilterType::Triangle)
+            };
+            samples.push((sample(chat), sample([x,y,d,d]), sample([x+width-d,y,d,d])));
+        }
+    }
+    // The smaller orbs quantize cell edges differently. Each must be closer
+    // to the corresponding chat portrait than to its namesake's portrait.
+    for (i, (chat, local, remote)) in samples.iter().enumerate() {
+        let error = |orb: &image::RgbaImage| chat.iter().zip(orb.iter()).map(|(a,b)| a.abs_diff(*b) as u32).sum::<u32>();
+        assert!(error(local) < error(remote));
+        assert!(error(&samples[1-i].2) < error(&samples[1-i].1));
+    }
+}
+
+#[test]
 fn three_sender_submissions() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = std::env::var_os("NEOISM_SENDER_FIXTURE").map(std::path::PathBuf::from);
@@ -225,11 +294,24 @@ fn three_sender_submissions() {
     }
 }
 
+fn sender_frame(gpu: &rune::render::Gpu, rt: &mut rune::Runtime<App>) -> image::RgbaImage {
+    use rune::render::{Offscreen, Renderer, OFFSCREEN_FORMAT};
+    let (w,h) = (rt.state.window[0] as u32, rt.state.window[1] as u32);
+    let target = Offscreen::with_format(&gpu.device,w,h,OFFSCREEN_FORMAT);
+    let mut renderer = Renderer::new(&gpu.device,OFFSCREEN_FORMAT);
+    renderer.prepare(&gpu.device,&gpu.queue,&mut rt.text.atlas,&rt.instances,(w,h));
+    renderer.upload_images(&gpu.device,&gpu.queue,&mut rt.images);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc,&target.view,[0.,0.,0.,1.]);
+    target.copy(&mut enc); renderer.submit(&gpu.queue,enc);
+    image::RgbaImage::from_raw(w,h,target.read(&gpu.device)).unwrap()
+}
+
 #[test]
 #[ignore = "native GPU; set NEOISM_SENDER_FIXTURE for daemon/server exchange"]
 fn three_sender_replay() {
     use neoism_protocol::agent::{AgentServerMessage as M, HistoryMessage};
-    use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};
+    use rune::render::Gpu;
     let temp = tempfile::tempdir().unwrap();
     let exchange = std::env::var_os("NEOISM_SENDER_FIXTURE");
     let dir = exchange.as_ref().map(std::path::PathBuf::from).unwrap_or_else(|| temp.path().into());
@@ -266,21 +348,13 @@ fn three_sender_replay() {
                 rune::Runtime::new(app,super::super::view::root,window,rune::Env::default())
             };
             let mut rt = setup();
-            let (w,h) = (rt.state.window[0] as u32, rt.state.window[1] as u32);
             let mut capture = |rt: &mut rune::Runtime<App>, stage: &str| {
                 for _ in 0..36 { rt.frame(1./60.); }
                 let ([x,y,width,height],_) = rt.presented(&format!("sender:{}",row.id)).unwrap();
                 assert!(rt.accessibility_json().to_string().contains(&format!("\"{}\"",profile.name)),"{viewer} {stage}");
                 rt.pointer_move(x+width/2.,y+height/2.);
                 for _ in 0..16 { rt.frame(1./60.); }
-                let target = Offscreen::with_format(&gpu.device,w,h,OFFSCREEN_FORMAT);
-                let mut renderer = Renderer::new(&gpu.device,OFFSCREEN_FORMAT);
-                renderer.prepare(&gpu.device,&gpu.queue,&mut rt.text.atlas,&rt.instances,(w,h));
-                renderer.upload_images(&gpu.device,&gpu.queue,&mut rt.images);
-                let mut enc = gpu.device.create_command_encoder(&Default::default());
-                renderer.draw(&mut enc,&target.view,[0.,0.,0.,1.]);
-                target.copy(&mut enc); renderer.submit(&gpu.queue,enc);
-                let frame = image::RgbaImage::from_raw(w,h,target.read(&gpu.device)).unwrap();
+                let frame = sender_frame(&gpu, rt);
                 frame.save(dir.join(format!("{source}-on-{viewer}-{stage}.png"))).unwrap();
                 let orb = image::imageops::crop_imm(&frame,x.round() as u32,y.round() as u32,width.round() as u32,height.round() as u32).to_image();
                 assert!(orb.pixels().filter(|p| p[0].max(p[1]).max(p[2])>100).count()>40);

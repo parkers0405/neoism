@@ -176,6 +176,9 @@ fn presence(buffer_id: &str, peer_id: &str, line: u32, column: u32) -> CrdtPeerP
         peer_id: peer_id.into(),
         display_name: format!("{peer_id}-laptop"),
         client_os: Some("windows".into()),
+        sender: Some(neoism_protocol::agent::SenderProfile {
+            v: 1, name: format!("{peer_id}-laptop"), seed: "ab".repeat(16), gold: true,
+        }),
         color: CrdtPresenceColor {
             r: 0x2f,
             g: 0x80,
@@ -368,6 +371,65 @@ fn hub_disconnect_cleanup_removes_peer_from_every_buffer() {
 // ---------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_name_peers_keep_distinct_profiles_across_updates_and_late_join() {
+    let _g = EnvGuard::new(&[
+        ("NEOISM_REQUIRE_AUTH", None),
+        ("NEOISM_DAEMON_TOKEN", None),
+        ("NEOISM_PRESENCE_TTL_MS", None),
+    ]);
+    let daemon = Daemon::spawn().await;
+    let mut a = connect_client(daemon.addr).await;
+    let mut b = connect_client(daemon.addr).await;
+    await_mutual_subscription(&mut a, &mut b).await;
+
+    let mut alice = presence(DOC, "peer-a", 12, 4);
+    alice.display_name = "Alex".into();
+    alice.sender.as_mut().unwrap().name = alice.display_name.clone();
+    let mut bob = alice.clone();
+    bob.peer_id = "peer-b".into();
+    let profile = bob.sender.as_mut().unwrap();
+    profile.seed = "cd".repeat(16);
+    profile.gold = false;
+
+    async fn forward(from: &mut WsClient, to: &mut WsClient, id: u64, expected: &CrdtPeerPresence) {
+        send_crdt(from, id, &CrdtClientMessage::PublishPresence { presence: expected.clone() }).await;
+        let update = recv_presence_until(to, Duration::from_secs(3), |update| {
+            matches!(update, CrdtPresenceUpdate::Upsert(p) if p.peer_id == expected.peer_id)
+        }).await;
+        let Some(CrdtPresenceUpdate::Upsert(received)) = update else {
+            panic!("missing upsert for {}", expected.peer_id);
+        };
+        assert_eq!(received.display_name, expected.display_name);
+        assert_eq!(received.sender, expected.sender);
+        assert_eq!(received.cursor, expected.cursor);
+    }
+
+    forward(&mut a, &mut b, 1, &alice).await;
+    forward(&mut b, &mut a, 2, &bob).await;
+    // Change only the profile, without moving either cursor.
+    alice.sender.as_mut().unwrap().gold = false;
+    forward(&mut a, &mut b, 3, &alice).await;
+
+    let mut late = connect_client(daemon.addr).await;
+    send_crdt(&mut late, 4, &CrdtClientMessage::RequestPresenceSnapshot {
+        buffer_id: DOC.into(), exclude_peer_id: None,
+    }).await;
+    let Some(CrdtServerMessage::PresenceSnapshot { buffer_id, peers }) =
+        recv_crdt_timeout(&mut late, Duration::from_secs(3)).await
+    else { panic!("missing late-join snapshot") };
+    assert_eq!(buffer_id, DOC);
+    assert_eq!(peers.len(), 2);
+    for expected in [alice, bob] {
+        let peer = peers.iter().find(|p| p.peer_id == expected.peer_id).unwrap();
+        assert_eq!(peer.display_name, expected.display_name);
+        assert_eq!(peer.sender, expected.sender);
+    }
+    close(late).await;
+    close(a).await;
+    close(b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn presence_publish_reaches_other_client_without_echoing_to_sender() {
     let _g = EnvGuard::new(&[
         ("NEOISM_REQUIRE_AUTH", None),
@@ -405,6 +467,7 @@ async fn presence_publish_reaches_other_client_without_echoing_to_sender() {
     assert_eq!(received.cursor.line, 12);
     assert_eq!(received.cursor.column, 4);
     assert_eq!(received.display_name, "peer-a-laptop");
+    assert_eq!(received.sender, presence(DOC, "peer-a", 12, 4).sender);
     assert_eq!(received.client_os.as_deref(), Some("windows"));
     assert!(
         received.updated_at_ms > 0,
@@ -474,6 +537,7 @@ async fn presence_publish_reaches_other_client_without_echoing_to_sender() {
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].peer_id, "peer-a");
     assert_eq!(peers[0].client_os.as_deref(), Some("windows"));
+    assert_eq!(peers[0].sender, presence(DOC, &peers[0].peer_id, 0, 0).sender);
 
     close(client_a).await;
     close(client_b).await;

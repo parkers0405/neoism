@@ -619,7 +619,7 @@ impl App {
         }
     }
 
-    /// Event-handler tests consume their fixture synchronously; native polling uses `drain`.
+    /// Event-handler tests consume their fixture synchronously; native polling uses `drain_budgeted`.
     #[cfg(test)]
     pub fn drain_current(&mut self) -> bool {
         let Some(inbox) = &self.inbox else { return false };
@@ -672,7 +672,7 @@ impl App {
             }
             // The lid opened on a connection that survived it: nothing was lost on the way
             // here, but the agent behind the daemon may have moved on meanwhile.
-            Inbound::Woke => self.agent_resync(false),
+            Inbound::Woke => self.socket_woke(),
             Inbound::PairedRecovered => self.server.link.verifying_reconnect = false,
             Inbound::LocalNeo(started, avatar) => {
                 if self.neo_profile.local_edit.is_none_or(|edit| started > edit) { self.neo_lights.set_local(avatar); }

@@ -129,7 +129,7 @@ mod tests {
         let mut app = super::super::tests::app(raw);
         let id = app.active_buffer().unwrap().shared.as_ref().unwrap().buffer_id.clone();
         app.collab.stage(raw.lines().enumerate().map(|(line, text)| CrdtPeerPresence {
-            buffer_id: id.clone(), peer_id: format!("image-peer-{line}"), display_name: format!("ImagePeer{line}"), client_os: None,
+            buffer_id: id.clone(), peer_id: format!("image-peer-{line}"), display_name: format!("ImagePeer{line}"), sender: None, client_os: None,
             color: CrdtPresenceColor { r: 10, g: 200, b: 100 },
             cursor: CrdtCursorPosition { line: line as u32, column: text.encode_utf16().count() as u32, offset: None },
             selection: None, insert: true, rainbow: false, updated_at_ms: 1,
@@ -141,7 +141,7 @@ mod tests {
             rt.state.active_buffer_mut().unwrap().doc.mode = mode;
             for _ in 0..4 { rt.frame(1.0 / 60.0); }
             for line in 0..2 {
-                let key = format!("peer-caret:ImagePeer{line}");
+                let key = format!("peer-caret:image-peer-{line}");
                 let carets: Vec<_> = rt.elements().into_iter().filter(|e| e.key.as_deref() == Some(key.as_str())).collect();
                 assert_eq!(carets.len(), 1, "exactly one peer caret per source line in {mode:?}");
                 assert!(carets[0].rect.iter().all(|n| n.is_finite()));

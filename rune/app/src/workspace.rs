@@ -1037,11 +1037,7 @@ impl App {
 
     /// Reserve the rest of the frame for input, animation and rendering. One event may
     /// exceed this soft deadline; queued events are never dropped to meet it.
-    pub fn drain(&mut self) -> (bool, bool) {
-        self.drain_budgeted(std::time::Instant::now() + std::time::Duration::from_millis(1), 256)
-    }
-
-    fn drain_budgeted(&mut self, deadline: std::time::Instant, limit: usize) -> (bool, bool) {
+    pub(crate) fn drain_budgeted(&mut self, deadline: std::time::Instant, limit: usize) -> (bool, bool) {
         static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("NEOISM_RUNE_TRACE_POLL").is_some());
         let started = std::time::Instant::now();
         let ids: Vec<String> = self
@@ -1072,6 +1068,12 @@ impl App {
                 empty += 1;
                 continue;
             };
+            // Personal chat has its own worker. Drain existing parked sockets too,
+            // without opening new ones or running foreground navigation hooks.
+            if i != self.workspace_active && let Some(state) = &self.workspaces[i].state
+                && state.neo.personal_backlog() != 0 && std::time::Instant::now() < deadline {
+                self.with_workspace(id, |app| changed |= app.poll_personal_until(deadline));
+            }
             let inbox = if i == self.workspace_active {
                 self.inbox.as_ref()
             } else {
@@ -1103,7 +1105,8 @@ impl App {
         }
         let remaining: usize = self.workspaces.iter().enumerate().map(|(i, entry)| {
             let inbox = if i == self.workspace_active { self.inbox.as_ref() } else { entry.state.as_ref().and_then(|state| state.inbox.as_ref()) };
-            inbox.map_or(0, |inbox| inbox.lock().unwrap().len())
+            let personal = entry.state.as_ref().map_or(0, |s| s.neo.personal_backlog());
+            personal + inbox.map_or(0, |inbox| inbox.lock().unwrap().len())
         }).sum();
         if *TRACE && (applied > 0 || remaining > 0) {
             eprintln!("[inbox] events={applied} remaining={remaining} elapsed_us={}", started.elapsed().as_micros());
@@ -1495,6 +1498,146 @@ mod tests {
     fn confirm_folder(app: &mut App, root: &str) {
         let Some(DirectoryChange::Workspace { request_id, .. }) = app.pending_cd else { panic!("expected root request") };
         app.workspace_reply(request_id, &json!({"HostWorkspaceUpserted":{"workspace":{"id":app.workspace_id,"root_dir":root}}}));
+    }
+
+    #[test]
+    fn paired_pending_submission_cannot_follow_a_replacement_target_or_folder() {
+        use crate::daemon::{Inbound, Target};
+        for change_host in [true, false] {
+            let mut app = App::new_surface("/local".into());
+            let requests = remote_tab(&mut app, "a");
+            let mut target = Target { url: app.server.link.current.as_ref().unwrap().endpoint.clone(),
+                auth_token: Some("fixture".into()), ..Default::default() };
+            app.server.link.current.as_mut().unwrap().auth_token = target.auth_token.clone();
+            app.daemon.as_ref().unwrap().retarget(target.clone());
+            app.conv_all = false;
+            app.load_fixture("thread", "chat", "[]");
+            app.workspace_ready = true;
+            app.apply_inbound(Inbound::Disconnected("offline".into()));
+            app.submit_prompt("thread", "bound to original".into());
+            assert_eq!(app.composer.outbox.len(), 1);
+            if change_host {
+                target.url = "wss://other.invalid/mobile-device/workspace".into();
+                app.server.link.current.as_mut().unwrap().endpoint = target.url.clone();
+                app.daemon.as_ref().unwrap().retarget(target);
+            }
+            app.apply_inbound(Inbound::Connected { again: true });
+            app.workspace_reply(0, &json!({"HostWorkspaceChanged":{"workspace_id":"a"}}));
+            confirm_folder(&mut app, if change_host { "/host/projects/neo" } else { "/other" });
+            assert!(app.modal.is_some());
+            assert!(!requests().iter().any(|(_, m)| m.get("SubmitPrompt").is_some()));
+        }
+    }
+
+    #[test]
+    #[ignore = "pinned loopback TLS, real recovery deadlines; requires OpenSSL 3+"]
+    fn paired_parked_workspace_recovers_and_sends_on_its_own_root() {
+        use std::time::{Duration, Instant};
+        use tungstenite::{Message, handshake::server::{Request, Response}};
+        let (listener, mut target, config) = crate::daemon::cleanup_tests::paired_tls_fixture();
+        target.url = target.url.replace("/session#", "/workspace#");
+        let (release, wait) = std::sync::mpsc::channel();
+        let (sent, received) = std::sync::mpsc::channel();
+        let host = std::thread::spawn(move || {
+            for pass in 0..3 {
+                let tcp = listener.accept().unwrap().0;
+                tcp.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
+                let tls = rustls::StreamOwned::new(rustls::ServerConnection::new(config.clone()).unwrap(), tcp);
+                let mut ws = tungstenite::accept_hdr(tls, |req: &Request, res: Response| {
+                    assert_eq!(req.uri().to_string(), "/mobile-device/workspace");
+                    assert_eq!(req.headers()["authorization"], "Bearer fixture");
+                    Ok(res)
+                }).unwrap();
+                let reply = |id, msg: serde_json::Value| Message::text(json!({"WorkspaceReply":{"request_id":id,"message":msg}}).to_string());
+                assert!(ws.read().unwrap().to_text().unwrap().contains("Hello"));
+                ws.send(reply(0, json!({"HelloAck":{"accepted":true}}))).unwrap();
+                if pass == 1 {
+                    // This socket reads but never answers the verification nonce.
+                    for _ in 0..2 {
+                        assert!(ws.read().unwrap().to_text().unwrap().contains("rune-0"));
+                        ws.send(reply(0, json!({"Pong":{"nonce":"rune-77"}}))).unwrap();
+                    }
+                    assert!(ws.read().is_err());
+                    continue;
+                }
+                let mut verified = pass == 0;
+                let mut registered = false;
+                let mut ready = false;
+                let mut prompts = Vec::new();
+                loop {
+                    let frame = ws.read().unwrap();
+                    let v: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    let msg = &v["Workspace"]["message"];
+                    if let Some(nonce) = msg["Ping"].get("nonce") {
+                        ws.send(reply(0, json!({"Pong":{"nonce":nonce}}))).unwrap();
+                        verified = true;
+                        continue;
+                    }
+                    assert!(verified);
+                    let id = v["Workspace"]["request_id"].as_u64().unwrap_or_default();
+                    if let Some(create) = msg.get("CreateWorkspace") {
+                        assert_eq!(create["workspace_id"], "a");
+                        registered = true;
+                    } else if let Some(switch) = msg.get("SwitchHostWorkspace") {
+                        assert!(registered);
+                        ws.send(reply(id, json!({"HostWorkspaceChanged":switch}))).unwrap();
+                    } else if let Some(root) = msg.get("SetWorkspaceRoot") {
+                        assert_eq!(root, &json!({"workspace_id":"a","root_dir":"/host/projects/neo"}));
+                        ws.send(reply(id, json!({"HostWorkspaceUpserted":{"workspace":{"id":"a","root_dir":root["root_dir"]}}}))).unwrap();
+                        ready = true;
+                        if pass == 0 { wait.recv_timeout(Duration::from_secs(5)).unwrap(); break; }
+                    } else if let Some(prompt) = v["Agent"]["message"].get("SubmitPrompt") {
+                        assert!(ready && pass == 2);
+                        assert_eq!(prompt["session_id"], "thread-a");
+                        prompts.push(prompt["text"].clone());
+                        sent.send(prompts.clone()).unwrap();
+                        if prompts.len() == 2 { wait.recv_timeout(Duration::from_secs(5)).unwrap(); break; }
+                    }
+                }
+            }
+        });
+        let mut app = App::new_surface("/local".into());
+        let _ = remote_tab(&mut app, "a");
+        app.conv_all = false;
+        app.load_fixture("thread-a", "chat", "[]");
+        app.composer.selection.model = "local/one".into();
+        let selection = app.server.link.current.as_mut().unwrap();
+        selection.endpoint = target.url.clone();
+        selection.auth_token = target.auth_token.clone();
+        let sibling = selection.clone();
+        let (daemon, inbox) = Daemon::start_to(Some(target), || {});
+        app.daemon = Some(daemon);
+        app.inbox = Some(inbox);
+        let deadline = Instant::now() + Duration::from_secs(34);
+        let pump = |app: &mut App| {
+            assert!(Instant::now() < deadline, "tab did not recover");
+            app.drain_budgeted(deadline, 64);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        while !app.workspace_ready { pump(&mut app); }
+        release.send(()).unwrap();
+        while app.workspace_ready { pump(&mut app); }
+        app.tabs[app.active].draft.replace_text("queued");
+        app.submit();
+        assert_eq!(app.composer.outbox.len(), 1);
+        app.tabs[app.active].draft.replace_text("after");
+        let b = remote_tab(&mut app, "b");
+        app.server.link.current = Some(sibling);
+        app.cwd = "/other".into();
+        app.tabs[app.active].draft.replace_text("unsent b");
+        loop {
+            pump(&mut app);
+            assert_eq!(app.workspace_id, "b");
+            if let Ok(messages) = received.try_recv() { assert_eq!(messages, ["queued"]); break; }
+        }
+        assert_eq!(app.active_tab().draft.text, "unsent b");
+        assert!(!b().iter().any(|(_, m)| m.get("SubmitPrompt").is_some()));
+        app.select_workspace(1);
+        assert_eq!(app.active_tab().draft.text, "after");
+        app.submit();
+        assert_eq!(received.recv_timeout(Duration::from_secs(3)).unwrap(), ["queued", "after"]);
+        release.send(()).unwrap();
+        host.join().unwrap();
     }
 
     #[test]

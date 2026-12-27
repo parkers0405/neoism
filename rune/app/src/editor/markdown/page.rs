@@ -303,13 +303,13 @@ mod tests {
         let id = b.shared.as_ref().unwrap().buffer_id.clone();
         let column = b.doc.lines[1][..value].encode_utf16().count() as u32;
         rt.update(|a, _| a.collab.stage(vec![neoism_protocol::crdt::CrdtPeerPresence {
-            buffer_id: id, peer_id: "page-peer".into(), display_name: "Reader".into(), client_os: None,
+            buffer_id: id, peer_id: "page-peer".into(), display_name: "Reader".into(), sender: None, client_os: None,
             color: neoism_protocol::crdt::CrdtPresenceColor { r: 50, g: 180, b: 100 },
             cursor: neoism_protocol::crdt::CrdtCursorPosition { line: 1, column, offset: None },
             selection: None, insert: true, rainbow: false, updated_at_ms: 1,
         }]));
         for _ in 0..4 { rt.frame(1.0 / 60.0); }
-        let peer = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("peer-caret:Reader")).unwrap().rect;
+        let peer = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("peer-caret:page-peer")).unwrap().rect;
         assert!((peer[0] - expected_x).abs() < 0.2);
         rt.wheel_event(WheelEvent::new(0.0, -1200.0).precise(true).at(500.0, 500.0));
         for frame in 0..180 {

@@ -39,6 +39,12 @@ struct PersonalChat {
     connected: bool,
 }
 
+impl State {
+    pub(crate) fn personal_backlog(&self) -> usize {
+        self.chat.as_ref().map_or(0, |chat| chat.inbox.lock().unwrap().len())
+    }
+}
+
 impl PersonalChat {
     fn start(target: Target, wake: Option<rune::Waker>) -> Self {
         let (client, inbox) = daemon::Daemon::start_to(Some(target), move || if let Some(w) = &wake { w(); });
@@ -331,8 +337,16 @@ impl App {
         });
     }
 
+    #[cfg(test)]
     pub(crate) fn poll_neo(&mut self, tx: &mut rune::Tx) -> bool {
-        let personal = self.sync_workspace_profile() | self.poll_personal_chat();
+        self.poll_neo_until(tx, Instant::now() + Duration::from_millis(1))
+    }
+
+    pub(crate) fn poll_neo_until(&mut self, tx: &mut rune::Tx, deadline: Instant) -> bool {
+        let personal = self.sync_workspace_profile() | self.poll_personal_until(deadline);
+        if self.neo.personal_backlog() != 0 {
+            tx.wake_after(Duration::ZERO);
+        }
         self.poll_neo_tasks(tx);
         if self.neo.paired_pending.is_some() {
             let changed = self.advance_paired_neo();
@@ -388,6 +402,7 @@ impl App {
 
     fn personal_current(&self) -> bool {
         self.workspace_id == self.neo.workspace && self.daemon.as_ref().and_then(|d| d.http_target()) == self.neo.target
+            && self.server.link.current.as_ref().is_none_or(|s| self.neo.target.as_ref().is_some_and(|t| s.endpoint == t.url && s.auth_token == t.auth_token))
     }
 
     pub(super) fn paired_neo_stream(&self, id: &str) -> bool {
@@ -432,21 +447,30 @@ impl App {
         true
     }
 
+    #[cfg(test)]
     fn poll_personal_chat(&mut self) -> bool {
+        self.poll_personal_until(Instant::now() + Duration::from_secs(1))
+    }
+
+    pub(crate) fn poll_personal_until(&mut self, deadline: Instant) -> bool {
         use daemon::Inbound;
         let Some(chat) = &self.neo.chat else { return false };
-        if !self.personal_current() || self.server.link.current.as_ref().is_some_and(|s|
-            !self.neo.target.as_ref().is_some_and(|t| s.endpoint == t.url && s.auth_token == t.auth_token)) {
+        if !self.personal_current() {
             self.neo = State::default();
             self.neo_profile = Default::default();
             self.neo_lights.rename = None;
             self.neo_lights.set_paired(self.workspace_profile_device().then(Default::default));
             return true;
         }
-        let events = std::mem::take(&mut *chat.inbox.lock().unwrap());
+        // A separate socket can accumulate a full backlog while UIKit is suspended.
+        // Leave the tail in FIFO order and never hold its lock across a handler.
+        let inbox = chat.inbox.clone();
         let mut changed = false;
-        for event in events {
+        for i in 0..16 {
+            if i > 0 && Instant::now() >= deadline { break; }
             let Some(chat) = &mut self.neo.chat else { break };
+            if !std::sync::Arc::ptr_eq(&inbox, &chat.inbox) { break; }
+            let Some(event) = inbox.lock().unwrap().pop_front() else { break };
             match event {
                 Inbound::Disconnected(_) => {
                     self.neo_profile.disconnect();
@@ -467,6 +491,7 @@ impl App {
                         self.send_agent(Request::ResumeStream { session_id: id.clone() });
                         self.refresh_transcript(&id);
                     }
+                    self.flush_chat_prompts();
                 }
                 Inbound::Agent(reply) if chat.connected => match *reply {
                     Reply::NeoProfile { session, avatar, request_id, error } => {
@@ -654,9 +679,13 @@ mod tests {
                     let frame = ws.read().unwrap();
                     if !frame.is_text() { continue; }
                     let v: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    if let Some(nonce) = v["Workspace"]["message"]["Ping"].get("nonce") {
+                        ws.send(Message::text(json!({"WorkspaceReply":{"request_id":0,"message":{"Pong":{"nonce":nonce}}}}).to_string())).unwrap();
+                        continue;
+                    }
                     let msg = &v["Agent"]["message"];
                     if let Some(send) = msg.get("SubmitPrompt") {
-                        assert_eq!(pass, 0);
+                        assert_eq!(send["text"], if pass == 0 { "fixture" } else { "after drop" });
                         assert_eq!(send["author"], "Mac sender");
                         assert_eq!(send["session_id"], "personal");
                         assert_eq!(send["sender"]["name"], "Mac sender");
@@ -683,10 +712,6 @@ mod tests {
                         }
                     } else { continue };
                     ws.send(Message::text(json!({"AgentReply":{"request_id":0,"message":reply}}).to_string())).unwrap();
-                    if pass == 1 && reply.get("HistoryChunk").is_some() {
-                        wait.recv_timeout(Duration::from_secs(8)).unwrap();
-                        break;
-                    }
                 }
             }
         });
@@ -714,8 +739,8 @@ mod tests {
                 assert!(start.elapsed() < Duration::from_secs(12), "pass {pass}, retry {retried}");
                 std::thread::sleep(Duration::from_millis(10));
             }
-            if pass == 0 {
-                app.submit_prompt("personal", "fixture".into());
+            {
+                if pass == 0 { app.submit_prompt("personal", "fixture".into()); }
                 loop {
                     app.poll_personal_chat();
                     if let Some(row) = app.sessions["personal"].messages.iter().find(|m| m.text == "wire echo") {
@@ -729,6 +754,15 @@ mod tests {
                 }
             }
             advance.send(()).unwrap();
+            if pass == 0 {
+                while app.personal_client().is_some() {
+                    app.poll_personal_chat();
+                    assert!(start.elapsed() < Duration::from_secs(12));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                app.submit_prompt("personal", "after drop".into());
+                assert_eq!(app.composer.outbox.len(), 1);
+            }
         }
         host.join().unwrap();
         assert!(retried && app.is_neo());
@@ -767,6 +801,19 @@ mod tests {
         assert_eq!(app.workspace_id, workspace);
         assert!(app.sessions.contains_key("build"));
         assert!(daemon.http_target() == Some(target));
+        // A suspended window may have many unrelated events ahead of its next reply.
+        let backlog = app.neo.chat.as_ref().unwrap().inbox.clone();
+        backlog.lock().unwrap().extend((0..4096).map(|_| Inbound::Agent(Box::new(
+            Reply::SessionIdle { session_id: "unrelated".into() }))));
+        app.poll_personal_until(Instant::now());
+        let mut remaining = backlog.lock().unwrap().len();
+        assert_eq!(remaining, 4095);
+        while remaining > 0 {
+            app.poll_personal_chat();
+            let next = backlog.lock().unwrap().len();
+            assert!(next < remaining && remaining - next <= 16);
+            remaining = next;
+        }
         app.submit_prompt("personal", "Hello".into());
         assert!(requests().iter().all(|(_, m)| !m.to_string().contains("personal")));
         let sent = personal();

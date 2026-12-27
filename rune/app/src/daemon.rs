@@ -75,7 +75,7 @@ pub type Inbox = Arc<Mutex<VecDeque<Inbound>>>;
 
 /// A request: its family, message, and the workspace it is scoped to (if any).
 enum Outbound {
-    Prompt(u64, Family, Target, Box<AgentClientMessage>),
+    Prompt(u64, Family, Target, Box<AgentClientMessage>, Option<(String, String)>),
     Request(u64, Family, Value, Option<String>),
     Close(u64, String, Sender<()>),
 }
@@ -121,7 +121,7 @@ impl Daemon {
         let daemon = Self { link_number: 0, outbound, sequence: Arc::new(1.into()), target: Default::default(), local_auth: Default::default(), _lifetime: Arc::new(()) };
         (daemon, move || requests.try_iter().filter_map(|message| match message {
             Outbound::Request(id, family, value, scope) => Some((id, family, value, scope)),
-            Outbound::Prompt(id, family, _, prompt) => Some((id, family, serde_json::to_value(prompt).unwrap(), None)),
+            Outbound::Prompt(id, family, _, prompt, scope) => Some((id, family, serde_json::to_value(prompt).unwrap(), scope.map(|s| s.1))),
             Outbound::Close(..) => None,
         }).collect())
     }
@@ -207,7 +207,12 @@ impl Daemon {
 
     pub(crate) fn paired_prompt(&self, family: Family, target: Target, prompt: AgentClientMessage) {
         let id = self.sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.outbound.send(Outbound::Prompt(id, family, target, Box::new(prompt)));
+        let _ = self.outbound.send(Outbound::Prompt(id, family, target, Box::new(prompt), None));
+    }
+
+    pub(crate) fn workspace_prompt(&self, target: Target, workspace: String, root: String, prompt: AgentClientMessage) {
+        let id = self.sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.outbound.send(Outbound::Prompt(id, Family::Agent, target, Box::new(prompt), Some((workspace, root))));
     }
 }
 
@@ -495,6 +500,8 @@ struct Liveness {
     waking: bool,
     wall: SystemTime,
     paired_turn: Option<Instant>,
+    /// Even a busy subscription can be half-open in the sending direction.
+    verify_by: Option<Instant>,
     nonce: u64,
 }
 
@@ -504,6 +511,7 @@ enum Beat { Quiet, Ping(u64), Dead }
 impl Liveness {
     /// Nothing heard for this long: ask.
     const QUIET: Duration = Duration::from_secs(10);
+    const VERIFY: Duration = Duration::from_secs(60);
     /// How long an answer may take over a slow link.
     const ANSWER: Duration = Duration::from_secs(8);
     /// The wall clock moved this far between two turns of the loop: the machine slept.
@@ -513,7 +521,7 @@ impl Liveness {
     const WAKE_ANSWER: Duration = Duration::from_secs(4);
 
     fn new(now: Instant, wall: SystemTime, paired: bool) -> Self {
-        Liveness { heard: now, asked: None, confirming: false, waking: false, wall, paired_turn: paired.then_some(now), nonce: 0 }
+        Liveness { heard: now, asked: None, confirming: false, waking: false, wall, paired_turn: paired.then_some(now), verify_by: paired.then_some(now + Self::VERIFY), nonce: 0 }
     }
 
     fn tick(&mut self, now: Instant, wall: SystemTime) -> Beat {
@@ -522,10 +530,6 @@ impl Liveness {
         // On Apple platforms Instant excludes system sleep. Time spent moving a
         // large frame advances both clocks and must not trigger a wake resync.
         if let Some(previous) = &mut self.paired_turn {
-            #[cfg(test)]
-            if gap >= Duration::from_secs(1) {
-                eprintln!("paired turn wall={gap:?} uptime={:?}", now.saturating_duration_since(*previous));
-            }
             gap = gap.saturating_sub(now.saturating_duration_since(*previous));
             *previous = now;
         }
@@ -548,7 +552,7 @@ impl Liveness {
             }
             Some((_, deadline)) if now >= deadline => Beat::Dead,
             Some(_) => Beat::Quiet,
-            None if now.saturating_duration_since(self.heard) >= Self::QUIET => {
+            None if self.verify_by.is_some_and(|at| now >= at) || now.saturating_duration_since(self.heard) >= Self::QUIET => {
                 self.nonce += 1;
                 self.asked = Some((self.nonce, now + Self::ANSWER));
                 Beat::Ping(self.nonce)
@@ -565,7 +569,7 @@ impl Liveness {
     // aren't proof of life: still require the matching wake nonce.
     fn paired_event(&mut self, now: Instant) {
         self.heard(now);
-        if !self.waking {
+        if !self.waking && self.verify_by.is_none_or(|at| now < at) {
             self.asked = None;
             self.confirming = false;
         }
@@ -575,6 +579,7 @@ impl Liveness {
     fn answered(&mut self, nonce: u64, now: Instant) -> bool {
         self.heard = now;
         if self.asked.is_none_or(|(asked, _)| asked != nonce) { return false; }
+        if let Some(at) = &mut self.verify_by { *at = now + Self::VERIFY; }
         self.asked = None;
         self.confirming = false;
         std::mem::take(&mut self.waking)
@@ -643,6 +648,7 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
     let mut connected_before = false;
     let mut failures = 0;
     let mut held_prompt = None;
+    let mut waiting = VecDeque::new();
     while alive.strong_count() > 0 {
         push(&inbox, &wake, Inbound::Connecting);
         let target = target.lock().unwrap().clone();
@@ -680,7 +686,7 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                 trace("dial-failed");
                 push(&inbox, &wake, Inbound::Disconnected(error));
                 let delay = Duration::from_secs(2);
-                std::thread::sleep(if mobile_chat { paired_retry(&mut failures, delay) } else { delay });
+                std::thread::sleep(if paired { paired_retry(&mut failures, delay) } else { delay });
                 continue;
             }
         };
@@ -692,18 +698,20 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
         }
         if socket.send(Message::text(hello.to_string())).is_err() {
             trace("hello-write");
-            if mobile_chat {
+            if paired {
                 drop(socket);
                 push(&inbox, &wake, Inbound::Disconnected("Daemon handshake write failed".into()));
                 std::thread::sleep(paired_retry(&mut failures, Duration::ZERO));
             }
             continue;
         }
-        let mut live = Liveness::new(Instant::now(), SystemTime::now(), mobile_chat);
+        let mut live = Liveness::new(Instant::now(), SystemTime::now(), paired);
         // Until the daemon acknowledges the handshake nothing is asked of it: one still
         // starting (minutes, on a first Windows run) answers when it is ready, or not at all.
         let greeted = Instant::now();
         let mut acknowledged = false;
+        let mut registration = None;
+        let mut confirmed_root = None;
         let mut recovery_probe = None;
         let mut drain_until = None;
         let mut profile_session = None;
@@ -718,11 +726,15 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
         let reason = 'session: loop {
             // Don't spend queued requests on an unaccepted socket. Bound each
             // batch so queued writes cannot starve HelloAck or heartbeat replies.
-            if (!acknowledged || held_prompt.is_some()) && alive.strong_count() == 0 { trace("owner-dropped"); return; }
-            let write_budget = if acknowledged && upload.is_none() { 16 } else { 0 };
+            let verifying_workspace = paired && !mobile_chat && recovery_probe.is_some();
+            if (!acknowledged || held_prompt.is_some() || verifying_workspace) && alive.strong_count() == 0 { trace("owner-dropped"); return; }
+            let write_budget = if acknowledged && !verifying_workspace && upload.is_none() { 16 } else { 0 };
             for _ in 0..write_budget {
                 if held_prompt.is_some() && recovery_probe.is_some() { break; }
-                match held_prompt.take().map_or_else(|| rx.try_recv(), Ok) {
+                // A send can race the disconnect before the UI sees it. Only
+                // unwritten prompts wait; registration must be able to pass them.
+                let pending = if confirmed_root.is_some() { waiting.pop_front() } else { None };
+                match pending.or_else(|| held_prompt.take()).map_or_else(|| rx.try_recv(), Ok) {
                     Ok(Outbound::Close(id, workspace, done)) => {
                         trace("local-close");
                         *local_auth.lock().unwrap() = None;
@@ -736,8 +748,12 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                         held_prompt = Some(prompt);
                         break;
                     }
-                    Ok(Outbound::Prompt(request_id, family, destination, message)) => {
+                    Ok(prompt @ Outbound::Prompt(_, _, _, _, Some(_))) if confirmed_root.is_none() => {
+                        waiting.push_back(prompt);
+                    }
+                    Ok(Outbound::Prompt(request_id, family, destination, message, scope)) => {
                         if target.as_ref() != Some(&destination) || alive.strong_count() == 0
+                            || (scope.is_some() && scope != confirmed_root)
                             || (family == Family::MobilePrompt && !mobile_prompt) { continue; }
                         // Avoid a Value per attachment byte (and a second copy) on the UI thread.
                         #[derive(serde::Serialize)]
@@ -751,6 +767,13 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                         if let Err(e) = socket.send(Message::text(frame)) { break 'session format!("Daemon write failed: {e}"); }
                     }
                     Ok(Outbound::Request(request_id, family, message, workspace_root)) => {
+                        if paired && !mobile_chat && family == Family::Workspace {
+                            let root = message.get("SetWorkspaceRoot");
+                            if root.is_some() || message.get("SwitchHostWorkspace").is_some() {
+                                confirmed_root = None;
+                                registration = Some((request_id, root.and_then(|r| r["workspace_id"].as_str()).map(str::to_owned), Instant::now() + HANDSHAKE));
+                            }
+                        }
                         // The request queue survives reconnects; profile edits must not.
                         if family == Family::NeoProfile && (profile_session.is_none() || message["session"].as_str() != profile_session.as_deref()) { continue; }
                         let mut envelope = json!({"request_id": request_id, "message": message});
@@ -783,6 +806,15 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                 Ok(Message::Text(text)) => {
                     live.heard(Instant::now());
                     if let Some(event) = parse(text.as_str()) {
+                        if let Inbound::Reply { family, request_id, message } = &event && family == "Workspace"
+                            && let Some((_, workspace, _)) = registration.take_if(|(id, ..)| id == request_id)
+                            && let Some(workspace) = workspace {
+                            let record = &message["HostWorkspaceUpserted"]["workspace"];
+                            if record["id"].as_str() == Some(&workspace) && let Some(root) = record["root_dir"].as_str()
+                                && crate::startup::absolute(root) && !root.chars().any(char::is_control) {
+                                confirmed_root = Some((workspace, crate::workspace::normalize_root(root)));
+                            }
+                        }
                         if paired && acknowledged && matches!(&event, Inbound::Agent(_)) {
                             events = events.saturating_add(1);
                             live.paired_event(Instant::now());
@@ -800,11 +832,12 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                             // A quiet probe starts ten seconds into this socket, after
                             // verification started. Its matching reply proves the same
                             // round trip. Unsolicited traffic and wake probes do not.
-                            let quiet_reply = mobile_chat && !live.waking && live.asked.is_some_and(|(id, _)| id == nonce);
+                            let quiet_reply = paired && !live.waking && live.asked.is_some_and(|(id, _)| id == nonce);
                             if (nonce == 0 || quiet_reply) && recovery_probe.is_some_and(|(_, attempts)| attempts > 0) {
                                 if quiet_reply { live.answered(nonce, Instant::now()); }
                                 recovery_probe = None;
                                 trace(if quiet_reply { "recovered-heartbeat" } else { "recovered" });
+                                if !mobile_chat { push(&inbox, &wake, Inbound::Connected { again: true }); }
                                 push(&inbox, &wake, Inbound::PairedRecovered);
                                 continue;
                             }
@@ -828,8 +861,13 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                             acknowledged = true;
                             if candidate.is_some() { *local_auth.lock().unwrap() = candidate.take(); }
                             if target.is_none() { crate::startup::daemon_answered(); }
-                            live = Liveness::new(Instant::now(), SystemTime::now(), mobile_chat);
-                            push(&inbox, &wake, Inbound::Connected { again: std::mem::replace(&mut connected_before, true) });
+                            live = Liveness::new(Instant::now(), SystemTime::now(), paired);
+                            // A workspace re-registers and releases queued work on Connected.
+                            // Unlike mobile chat it has no separate receipt-backed send gate.
+                            let again = std::mem::replace(&mut connected_before, true);
+                            if mobile_chat || recovery_probe.is_none() {
+                                push(&inbox, &wake, Inbound::Connected { again });
+                            }
                         }
                         push(&inbox, &wake, event);
                     }
@@ -876,7 +914,10 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
             // Drain only immediately available frames, with a fixed budget so a
             // one-way stream cannot keep a failed verification alive.
             let now = Instant::now();
-            if mobile_chat && received && (recovery_probe.is_some_and(|(at, attempts)| attempts >= 2 && now >= at)
+            if registration.as_ref().is_some_and(|(_, _, deadline)| now >= *deadline) {
+                break 'session "Workspace registration timed out".into();
+            }
+            if paired && received && (recovery_probe.is_some_and(|(at, attempts)| attempts >= 2 && now >= at)
                 || (live.confirming && live.asked.is_some_and(|(_, at)| now >= at))) {
                 if now < *drain_until.get_or_insert(now + Duration::from_millis(100)) { continue; }
             } else {
@@ -887,7 +928,7 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
             if upload.is_none() && let Some((at, attempts)) = recovery_probe && Instant::now() >= at {
                 // Inbound events can keep normal liveness satisfied forever even
                 // when none of our requests reach the host. Confirm once, then redial.
-                if mobile_chat && attempts >= 2 { break 'session "Daemon did not verify recovery".into(); }
+                if attempts >= 2 { break 'session "Daemon did not verify recovery".into(); }
                 trace(if attempts == 0 { "verify" } else { "verify-retry" });
                 let ping = json!({"Workspace":{"request_id":0,"message":{"Ping":{"nonce":"rune-0"}}}});
                 if let Err(e) = socket.send(Message::text(ping.to_string())) { break 'session format!("Daemon write failed: {e}"); }
@@ -923,7 +964,7 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
         *local_auth.lock().unwrap() = None;
         push(&inbox, &wake, Inbound::Disconnected(reason));
         let delay = Duration::from_millis(500);
-        if mobile_chat {
+        if paired {
             drop(socket);
             if acknowledged && recovery_probe.is_none() && greeted.elapsed() >= Liveness::QUIET { failures = 0; }
             std::thread::sleep(paired_retry(&mut failures, delay));
@@ -1656,6 +1697,28 @@ pub(crate) mod cleanup_tests {
     }
 
     #[test]
+    fn paired_four_hours_then_one_way_stream_requires_a_round_trip() {
+        let start = Instant::now();
+        let wall = SystemTime::now();
+        for busy in [false, true] {
+            let mut live = Liveness::new(start, wall, true);
+            let mut dead = false;
+            for second in 1..=14500 {
+                let elapsed = Duration::from_secs(second);
+                let now = start + elapsed;
+                if busy || second > 14400 { live.paired_event(now); }
+                match live.tick(now, wall + elapsed) {
+                    Beat::Ping(nonce) if second <= 14400 => { live.answered(nonce, now); }
+                    Beat::Ping(nonce) => { live.answered(nonce + 1, now); }
+                    Beat::Dead => { assert!(second > 14400); dead = true; break; }
+                    Beat::Quiet => {}
+                }
+            }
+            assert!(dead, "one-way stream masked lost outbound traffic (busy={busy})");
+        }
+    }
+
+    #[test]
     fn paired_foreground_traffic_during_delayed_pong_keeps_the_connection() {
         let start = Instant::now();
         let wall = SystemTime::now();
@@ -1690,6 +1753,23 @@ pub(crate) mod cleanup_tests {
             let elapsed = Duration::from_secs(sec);
             live.paired_event(start + elapsed);
             assert_eq!(live.tick(start + elapsed, wall + elapsed), Beat::Quiet);
+        }
+    }
+
+    #[test]
+    fn paired_repeated_long_suspensions_verify_once_per_return() {
+        let start = Instant::now();
+        let wall = SystemTime::now();
+        let mut live = Liveness::new(start, wall, true);
+        for n in 1..=32 {
+            let now = start + Duration::from_secs(n);
+            let resumed = wall + Duration::from_secs(n * 7200);
+            assert_eq!(live.tick(now, resumed), Beat::Ping(n));
+            live.paired_event(now);
+            assert!(!live.answered(n - 1, now));
+            assert_eq!(live.tick(now, resumed), Beat::Quiet);
+            assert!(live.answered(n, now));
+            assert!(!live.answered(n, now));
         }
     }
 

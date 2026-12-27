@@ -151,6 +151,13 @@ impl App {
             && self.sender_key(sid, &message.id).is_some_and(|key| self.senders.sent.contains(&key))
     }
 
+    pub(crate) fn local_sender_profile(&self) -> Option<neoism_protocol::agent::SenderProfile> {
+        Some(neoism_protocol::agent::SenderProfile {
+            v: 1, name: self.local_name.trim().chars().take(32).collect(), seed: self.senders.seed.clone(),
+            gold: self.orbs.uses_gold(&self.local_name),
+        }).filter(|p| p.valid())
+    }
+
     pub(super) fn restore_senders(&self, sid: &str, messages: &mut [HistoryMessage]) {
         // Mobile ownership is presentation-only. Keep the echoed author intact
         // for when the active credential no longer matches the recorded sender.

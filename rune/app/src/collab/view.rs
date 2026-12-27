@@ -3,6 +3,7 @@
 use super::byte_col;
 use crate::app::App;
 use crate::crdt::{PeerPresence, PresenceAvatarPeer};
+use neoism_protocol::agent::SenderProfile;
 use crate::ui::theme::rgb;
 use rune::{Color, El, el, row, text};
 
@@ -26,10 +27,10 @@ fn rainbow(t: f32) -> Color {
 }
 
 /// An orb on the backdrop disc that separates it from what it overlaps.
-fn ringed(app: &App, name: &str, size: f32) -> El {
+fn ringed(app: &App, name: &str, sender: Option<&SenderProfile>, size: f32) -> El {
     let pad = app.ty.scale().max(1.0);
     el().w(size + 2.0 * pad).h(size + 2.0 * pad).radius(size / 2.0 + pad).fill(rgb(app.pal.bg)).center()
-        .child(app.profile_orb(Some(name), size))
+        .child(app.profile_orb(name, sender, size))
 }
 
 fn tooltip_text(peer: &PresenceAvatarPeer) -> String {
@@ -37,7 +38,7 @@ fn tooltip_text(peer: &PresenceAvatarPeer) -> String {
 }
 
 pub(crate) fn titlebar_peers(app: &App) -> Option<El> {
-    let peers = app.collab.rail_peers(app.presence_color());
+    let peers = app.collab.rail_peers(app.presence_color(), app.local_sender_profile());
     if peers.is_empty() { return None; }
     let size = 19.0;
     let diameter = size + 2.0 * app.ty.scale().max(1.0);
@@ -56,7 +57,7 @@ pub(crate) fn titlebar_peers(app: &App) -> Option<El> {
     for (i, peer) in peers.iter().take(shown).enumerate().rev() {
         let name = tooltip_text(peer);
         let id = peer.peer_id.clone();
-        stack = stack.child(ringed(app, &peer.display_name, size).absolute(i as f32 * step, 0.0)
+        stack = stack.child(ringed(app, &peer.display_name, peer.sender.as_ref(), size).absolute(i as f32 * step, 0.0)
             .key(format!("titlebar-presence:{id}")).label(name)
             .on_hover_change(move |a: &mut App, inside, _| {
                 if inside { a.collab.hovered_peer = Some(id.clone()); }
@@ -86,7 +87,7 @@ pub fn tree_row(app: &App, host_path: &str) -> Option<El> {
     let mut group = el().w(width).h(d + 2.0 * pad);
     // Right to left, so the leftmost orb is drawn last and lies on top.
     for (i, peer) in peers.iter().take(shown).enumerate().rev() {
-        group = group.child(ringed(app, &peer.display_name, d).absolute(i as f32 * ROW_STEP * d, 0.0));
+        group = group.child(ringed(app, &peer.display_name, peer.sender.as_ref(), d).absolute(i as f32 * ROW_STEP * d, 0.0));
     }
     let mut cluster = row().key("tree-presence").center_y().gap(4.0).ml(8.0 * s);
     if peers.len() > shown {
@@ -98,6 +99,8 @@ pub fn tree_row(app: &App, host_path: &str) -> Option<El> {
 /// What one person's cursor puts on one line of a file. Rows cache on it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Mark {
+    peer_id: String,
+    sender: Option<SenderProfile>,
     name: String,
     color: [u8; 3],
     /// The rainbow preset's step, so its rows repaint as the hue turns.
@@ -132,6 +135,7 @@ fn mark_on(peer: &PeerPresence, index: usize, line: &str) -> Mark {
         (from < to || runs_on).then_some((from, to, runs_on))
     });
     Mark {
+        peer_id: peer.peer_id.clone(), sender: peer.sender.clone(),
         name: peer.display_name.clone(), color: [peer.color.r, peer.color.g, peer.color.b],
         rainbow: peer.rainbow.then(|| (crate::cursor_style::rainbow_now_seconds() * 12.0) as u32), caret, band,
     }
@@ -165,7 +169,7 @@ pub fn decorate(app: &App, mut visual: El, mark: &Mark, g: &RowGeometry) -> El {
             else if runs_on && g.last && a >= g.line_len { Some(((g.x_of)(g.line_len), g.adv * 0.5)) } else { None };
         if let Some((x, w)) = band {
             let w = if runs_on && g.last && to >= g.line_len { w + g.adv * 0.5 } else { w };
-            visual = visual.child(el().key(format!("peer-selection:{}", mark.name)).w(w).h(g.line_h).absolute(x, 0.0).fill(color.alpha(0.2)));
+            visual = visual.child(el().key(format!("peer-selection:{}", mark.peer_id)).w(w).h(g.line_h).absolute(x, 0.0).fill(color.alpha(0.2)));
         }
     }
     let Some((byte, insert)) = mark.caret else { return visual };
@@ -175,13 +179,13 @@ pub fn decorate(app: &App, mut visual: El, mark: &Mark, g: &RowGeometry) -> El {
     let caret_h = (g.font * 1.2).min(g.line_h).round();
     let y = (g.line_h - caret_h) / 2.0;
     let (w, alpha) = if insert { (2.0, 1.0) } else { (g.adv, 0.55) };
-    visual = visual.child(el().key(format!("peer-caret:{}", mark.name)).w(w).h(caret_h).absolute(x, y).fill(color.alpha(alpha)).live_opacity(&app.peer_blink));
+    visual = visual.child(el().key(format!("peer-caret:{}", mark.peer_id)).w(w).h(caret_h).absolute(x, y).fill(color.alpha(alpha)).live_opacity(&app.peer_blink));
     if mark.name.is_empty() { return visual; }
     // The flag: the person's orb and their name on their colour, directly above the caret.
     let size = (g.font * 0.58).max(8.0);
     let tall = size + 4.0;
-    let flag = row().key(format!("peer-flag:{}", mark.name)).h(tall).gap(2.0).center_y()
-        .child(app.profile_orb(Some(&mark.name), tall))
+    let flag = row().key(format!("peer-flag:{}", mark.peer_id)).h(tall).gap(2.0).center_y()
+        .child(app.profile_orb(&mark.name, mark.sender.as_ref(), tall))
         .child(row().h(tall).px(4.0).center_y().radius(3.0).fill(color.alpha(0.9))
             .child(text(mark.name.clone()).font(rune::TextStyle::new(size, app.ty.weight).mono()).color(rgb(app.pal.bg))))
         .absolute(x, if g.top { 0.0 } else { y - tall });
@@ -196,7 +200,7 @@ mod tests {
     fn peer(cursor: (u32, u32), selection: Option<((u32, u32), (u32, u32))>, insert: bool) -> PeerPresence {
         let at = |(line, column)| PeerCursor { line, column, offset: None };
         PeerPresence {
-            buffer_id: "file:///w/a.rs".into(), peer_id: "ada@host".into(), display_name: "Ada".into(), client_os: None, color: PresenceColor { r: 1, g: 2, b: 3 },
+            buffer_id: "file:///w/a.rs".into(), peer_id: "ada@host".into(), display_name: "Ada".into(), sender: None, client_os: None, color: PresenceColor { r: 1, g: 2, b: 3 },
             cursor: at(cursor), selection: selection.map(|(a, b)| PeerSelection { anchor: at(a), head: at(b) }), insert, rainbow: false, updated_at_ms: 0,
         }
     }

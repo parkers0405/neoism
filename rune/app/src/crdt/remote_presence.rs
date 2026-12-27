@@ -23,6 +23,7 @@
 //! an ephemeral channel BESIDE document sync.
 
 use std::collections::HashMap;
+use neoism_protocol::agent::SenderProfile;
 
 use neoism_protocol::crdt::{
     CrdtClientMessage, CrdtCursorPosition, CrdtPeerPresence, CrdtPresenceColor,
@@ -79,6 +80,7 @@ pub fn peer_presence_from_wire(presence: CrdtPeerPresence) -> PeerPresence {
     PeerPresence {
         buffer_id: presence.buffer_id,
         peer_id: presence.peer_id,
+        sender: presence.sender.filter(|p| p.valid() && p.name == presence.display_name),
         display_name: presence.display_name,
         client_os: presence.client_os,
         color: PresenceColor {
@@ -99,6 +101,7 @@ pub fn peer_presence_to_wire(presence: PeerPresence) -> CrdtPeerPresence {
         buffer_id: presence.buffer_id,
         peer_id: presence.peer_id,
         display_name: presence.display_name,
+        sender: presence.sender,
         client_os: presence.client_os,
         color: CrdtPresenceColor {
             r: presence.color.r,
@@ -339,12 +342,13 @@ impl RemotePresenceStore {
 }
 
 /// A distinct connected peer reduced to just what a presence avatar
-/// needs: the seed (the peer's stable `display_name`) plus the fallback
+/// needs: the sender snapshot, legacy display name and fallback
 /// caret color and the rainbow flag. Deduped by `peer_id` upstream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresenceAvatarPeer {
     pub peer_id: String,
     pub display_name: String,
+    pub sender: Option<SenderProfile>,
     pub client_os: Option<String>,
     pub color: [u8; 3],
     pub rainbow: bool,
@@ -354,6 +358,7 @@ fn avatar_peer_from(presence: &PeerPresence) -> PresenceAvatarPeer {
     PresenceAvatarPeer {
         peer_id: presence.peer_id.clone(),
         display_name: presence.display_name.clone(),
+        sender: presence.sender.clone(),
         client_os: presence.client_os.clone(),
         color: [presence.color.r, presence.color.g, presence.color.b],
         rainbow: presence.rainbow,
@@ -379,6 +384,8 @@ pub const WORKSPACE_PRESENCE_BUFFER_ID: &str = "workspace://presence";
 
 #[derive(Debug, Clone, PartialEq)]
 struct PublishedState {
+    display_name: String,
+    sender: Option<SenderProfile>,
     buffer_id: PresenceBufferId,
     color: PresenceColor,
     rainbow: bool,
@@ -396,6 +403,7 @@ struct PublishedState {
 pub struct PresencePublisher {
     peer_id: PresencePeerId,
     display_name: String,
+    sender: Option<SenderProfile>,
     client_os: Option<String>,
     color: PresenceColor,
     rainbow: bool,
@@ -419,6 +427,7 @@ impl PresencePublisher {
             color: stable_presence_color(&peer_id),
             peer_id,
             display_name: display_name.into(),
+            sender: None,
             client_os: None,
             rainbow: false,
             min_interval_ms: PRESENCE_PUBLISH_MIN_INTERVAL_MS,
@@ -472,6 +481,11 @@ impl PresencePublisher {
         &self.display_name
     }
 
+    pub fn set_profile(&mut self, name: &str, sender: Option<SenderProfile>) {
+        name.clone_into(&mut self.display_name);
+        self.sender = sender;
+    }
+
     pub fn color(&self) -> PresenceColor {
         self.color
     }
@@ -508,6 +522,8 @@ impl PresencePublisher {
                 }
 
                 let next = PublishedState {
+                    display_name: self.display_name.clone(),
+                    sender: self.sender.clone(),
                     buffer_id: buffer_id.to_string(),
                     color: self.color,
                     rainbow: self.rainbow,
@@ -531,6 +547,7 @@ impl PresencePublisher {
                             buffer_id: next.buffer_id.clone(),
                             peer_id: self.peer_id.clone(),
                             display_name: self.display_name.clone(),
+                            sender: self.sender.clone(),
                             client_os: self.client_os.clone(),
                             color: self.color,
                             cursor: next.cursor,
@@ -564,6 +581,7 @@ mod tests {
             peer_id: peer_id.into(),
             display_name: peer_id.to_uppercase(),
             client_os: None,
+            sender: None,
             color: CrdtPresenceColor { r: 1, g: 2, b: 3 },
             cursor: CrdtCursorPosition {
                 line,
@@ -581,6 +599,34 @@ mod tests {
         CrdtServerMessage::Presence {
             update: CrdtPresenceUpdate::Upsert(presence),
         }
+    }
+
+    #[test]
+    fn idle_profile_changes_republish_without_resetting_the_cursor() {
+        let mut publisher = PresencePublisher::new("peer", "Alex");
+        let mut store = RemotePresenceStore::new();
+        let mut profile = SenderProfile { v: 1, name: "Alex".into(), seed: "ba".repeat(16), gold: false };
+        let active = Some(("doc", PeerCursor { line: 2, column: 4, offset: None }, None, true));
+        for (step, (name, gold)) in [("Alex", false), ("Alex", true), ("River", true)].into_iter().enumerate() {
+            profile.name = name.into();
+            profile.gold = gold;
+            publisher.set_profile(name, Some(profile.clone()));
+            let now = step as u64 * PRESENCE_PUBLISH_MIN_INTERVAL_MS;
+            let messages = publisher.tick(active, now);
+            let [CrdtClientMessage::PublishPresence { presence }] = messages.as_slice() else { panic!("{messages:?}") };
+            assert!(store.apply_server_message(&upsert(presence.clone())));
+            let peer = &store.avatar_peers()[0];
+            assert_eq!(peer.display_name, name);
+            assert_eq!(peer.sender.as_ref(), Some(&profile));
+            assert!(publisher.tick(active, now + 1).is_empty());
+        }
+        let mut legacy = wire_presence("doc", "peer", 2, 500);
+        legacy.display_name = profile.name.clone();
+        assert!(peer_presence_from_wire(legacy.clone()).sender.is_none());
+        profile.seed = "invalid".into();
+        legacy.sender = Some(profile);
+        assert!(store.apply_server_message(&upsert(legacy)));
+        assert!(store.avatar_peers()[0].sender.is_none());
     }
 
     #[test]

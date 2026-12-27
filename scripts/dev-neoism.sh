@@ -3,13 +3,10 @@ set -euo pipefail
 
 # Build and run the Rune workspace without reusing an installed app's daemon.
 usage() {
-  echo 'Usage: scripts/dev-neoism.sh [--gpuix] [dev|release|build|check|test] [-- app arguments]'
-  echo 'Rune is the default; --gpuix selects the legacy launcher.'
+  echo 'Usage: scripts/dev-neoism.sh [dev|release|build|check|test] [-- app arguments]'
 }
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-frontend=rune
-if [[ "${1:-}" == --gpuix ]]; then frontend=gpuix; shift; fi
 profile=dev
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
@@ -27,37 +24,51 @@ esac
 if [[ "${1:-}" == -- ]]; then shift; fi
 
 cd "$repo_root"
-dev_dir=dev-neoism
-if [[ "$frontend" == rune ]]; then dev_dir=dev-neoism-rune; fi
+dev_dir=dev-neoism-rune
 state_root="${NEOISM_DEV_STATE_ROOT:-${repo_root}/.tmp/${dev_dir}}"
 runtime_dir="${NEOISM_DEV_RUNTIME_DIR:-${state_root}/runtime}"
 target_dir="${NEOISM_DEV_TARGET_DIR:-${repo_root}/target/${dev_dir}}"
 [[ "$target_dir" == /* ]] || target_dir="${repo_root}/${target_dir}"
 export CARGO_TARGET_DIR="$target_dir"
 
-if [[ "$frontend" == rune ]]; then
-  # Services are in the root Cargo workspace; the app has its own pinned
-  # toolchain and build helper. Keep their compiler output separate.
-  services=(-p neoism-workspace-daemon -p neoism-agent)
-  case "$frontend_command" in
-    check|test)
-      CARGO_TARGET_DIR="$target_dir/services" cargo "$frontend_command" --locked "${services[@]}"
-      if [[ "$frontend_command" == test ]]; then
-        exec bash rune/app/build.sh test --locked -- --test-threads=1
-      fi
-      exec bash rune/app/build.sh check --locked
-      ;;
-  esac
-  build_profile=debug
-  build_args=(--locked)
-  if [[ "$frontend_command" == run ]]; then
-    build_profile=release
-    build_args+=(--release)
+# Services are in the root Cargo workspace; the app has its own pinned
+# toolchain and build helper. Keep their compiler output separate.
+services=(-p neoism-workspace-daemon -p neoism-agent)
+for input in manifest.json bundle/content.json reference/openapi.json; do
+  if [[ ! -f "vendor/neoism-docs/$input" ]]; then
+    echo "Missing vendor/neoism-docs/$input; run make docs-init first." >&2
+    exit 1
   fi
-  CARGO_TARGET_DIR="$target_dir/services" cargo build "${build_args[@]}" "${services[@]}"
-  bash rune/app/build.sh build "${build_args[@]}"
-  if [[ "$frontend_command" == build ]]; then exit 0; fi
+done
+if [[ "$frontend_command" != check && -z "${NEOISM_GHOSTTY_VT:-}" && -z "${NEOISM_GPUIX_GHOSTTY:-}" ]]; then
+  # Pin the engine even when a stale library sits beside the dev binary.
+  NEOISM_GHOSTTY_VT="$("${PYTHON:-python3}" scripts/build-rune-release.py --ghostty-only --print-ghostty-path)"
+  export NEOISM_GHOSTTY_VT
 fi
+case "$frontend_command" in
+  check|test)
+    if [[ "$frontend_command" == test ]]; then
+      # Unqualified cargo test also links standalone examples. Keep doctests explicit.
+      CARGO_TARGET_DIR="$target_dir/services" cargo test --locked "${services[@]}" --tests
+      CARGO_TARGET_DIR="$target_dir/services" cargo test --locked "${services[@]}" --doc
+      unset RUSTUP_TOOLCHAIN
+      exec bash rune/app/build.sh test --locked -- --test-threads=1
+    fi
+    CARGO_TARGET_DIR="$target_dir/services" cargo check --locked "${services[@]}"
+    unset RUSTUP_TOOLCHAIN
+    exec bash rune/app/build.sh check --locked
+    ;;
+esac
+build_profile=debug
+build_args=(--locked)
+if [[ "$frontend_command" == run ]]; then
+  build_profile=release
+  build_args+=(--release)
+fi
+CARGO_TARGET_DIR="$target_dir/services" cargo build "${build_args[@]}" "${services[@]}"
+unset RUSTUP_TOOLCHAIN
+bash rune/app/build.sh build "${build_args[@]}"
+if [[ "$frontend_command" == build ]]; then exit 0; fi
 
 if [[ "${NEOISM_DEV_FULL_ISOLATION:-0}" == 1 ]]; then
   config_home="${NEOISM_DEV_CONFIG_HOME:-${state_root}/config-home}"
@@ -87,13 +98,6 @@ export NEOISM_DAEMON_DATA_DIR="${NEOISM_DEV_DAEMON_DATA_DIR:-${state_root}/daemo
 export NEOISM_IPC_SOCKET="${NEOISM_DEV_IPC_SOCKET:-${runtime_dir}/command.sock}"
 export NEOISM_STATE_DIR="${NEOISM_DEV_STATE_DIR:-${state_root}/state}"
 
-if [[ "$frontend" == gpuix ]]; then
-  export NEOISM_DAEMON_SOCKET="${NEOISM_DEV_DAEMON_SOCKET:-${runtime_dir}/neoism.sock}"
-  export NEOISM_DAEMON_ADDR="${NEOISM_DEV_DAEMON_ADDR:-127.0.0.1:0}"
-  export NEOISM_GPUIX_STATE_PATH="${NEOISM_DEV_SESSION_PATH:-${state_root}/session.json}"
-  exec bash scripts/gpuix.sh "$frontend_command" "$@"
-fi
-
 # Rune and the daemon discover the endpoint/token via XDG_RUNTIME_DIR on Unix.
 # Preserve access to the real Wayland compositor before redirecting that path.
 if [[ -n "${XDG_RUNTIME_DIR:-}" && "${WAYLAND_DISPLAY:-wayland-0}" != /* && -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-0}" ]]; then
@@ -119,5 +123,5 @@ export XDG_STATE_HOME="${NEOISM_DEV_STATE_HOME:-${state_root}/state-home}"
 export NEOISM_WORKSPACE_REGISTRY="${NEOISM_WORKSPACE_REGISTRY:-${state_root}/workspaces.json}"
 # Rune's existing daemon override uses the legacy prefix even for native launches.
 export NEOISM_GPUIX_WORKSPACE_DAEMON="$target_dir/services/$build_profile/neoism-workspace-daemon"
-if [[ "${NEOISM_CHAT_FIRST:-}" != 1 ]]; then export NEOISM_WORKSPACE_UI=1; fi
+if [[ "${NEOISM_WORKSPACE_UI:-}" != 1 ]]; then export NEOISM_CHAT_FIRST="${NEOISM_CHAT_FIRST:-1}"; fi
 exec "$target_dir/$build_profile/neoism-rune" "$@"

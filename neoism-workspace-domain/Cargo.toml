@@ -1,0 +1,39 @@
+[package]
+name = "neoism-workspace-domain"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+neoism-customization = { workspace = true }
+tracing = { workspace = true }
+neoism-protocol = { workspace = true }
+neoism-agent-core = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+neoism-crdt = { path = "../neoism-crdt" }
+image_rs = { workspace = true }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tree-sitter = "0.26"
+tree-sitter-highlight = "0.26.9"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-language = "0.1.5"
+tree-sitter-rust = "0.24.2"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-python = "0.25"
+tree-sitter-go = "0.25"
+tree-sitter-lua = "0.4"
+tree-sitter-toml-ng = "0.7"
+tree-sitter-json = "0.24"
+tree-sitter-nix = "0.3.0"
+tree-sitter-bash = "0.25.1"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-yaml = "0.7.2"
+tree-sitter-css = "0.25.0"
+tree-sitter-html = "0.23.2"
+tree-sitter-make = "1.1.1"
+tree-sitter-sequel = "0.3.11"

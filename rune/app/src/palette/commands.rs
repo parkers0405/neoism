@@ -1,6 +1,4 @@
-//! The `Alt+P` command catalog. Titles, shortcut hints, order and namespaces are the original's
-//! (`neoism-frontend/shared/src/panels/command_palette/commands.rs`); like the GPUiX host, only
-//! commands this app can run are listed.
+//! The `Alt+P` command catalog lists commands available in Rune.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {

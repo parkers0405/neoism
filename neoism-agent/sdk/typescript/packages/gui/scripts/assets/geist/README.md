@@ -20,13 +20,7 @@ installation, Synapse checkout, conversion or font tooling is required.
 
 ## Exact native pixel heading font
 
-The generator copies Neoism's existing
-`neoism-paint/src/font/resources/PressStart2P/PressStart2P-Regular.ttf` unchanged.
-This is the face loaded by `FONT_PRESS_START_2P` in
-`neoism-paint/src/font/constants.rs`, resolved by
-`neoism-frontend/shared/src/primitives/pixel_font.rs`, and used for headings in
-`neoism-frontend/shared/src/panels/agent_pane/view/side_panel/sections.rs` and
-`draw.rs`. It is **Press Start 2P**, not Geist Pixel or a Synapse font.
+The generator copies `assets/fonts/native/PressStart2P/PressStart2P-Regular.ttf` unchanged for pixel headings. It is **Press Start 2P**, not Geist Pixel or a Synapse font.
 
 - SHA-256: `034c77f1f05ec89421e4a63f0e3a4ca1ecf852cc6d2bf611f126f275728e017d`
 - Size: 118,204 bytes; upright regular 400, not variable.

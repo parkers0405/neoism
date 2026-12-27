@@ -85,15 +85,17 @@ pub struct Link {
     pub(crate) verifying_reconnect: bool,
     /// `None` is Local Server.
     pub current: Option<Selection>,
-    tunnel: Option<crate::ssh_hosts::DaemonAttach>,
+    tunnel: Option<super::Tunnel>,
     pub adopt: Option<Adopt>,
     /// The tunnel being dialed again after it was lost (`App::tunnel_lost`).
+    #[cfg(not(target_os = "ios"))]
     redial: Option<Redial>,
 }
 
 /// A lost SSH tunnel on its way back: how often the daemon behind it failed to answer, the
 /// dial in progress, and when the next may start.
 #[derive(Default)]
+#[cfg(not(target_os = "ios"))]
 struct Redial {
     failures: u32,
     attempts: u32,
@@ -103,7 +105,10 @@ struct Redial {
 
 impl Link {
     /// The daemon answered on this link: whatever was being recovered has been.
-    pub(crate) fn answered(&mut self) { self.redial = None; }
+    pub(crate) fn answered(&mut self) {
+        #[cfg(not(target_os = "ios"))]
+        { self.redial = None; }
+    }
 }
 
 #[derive(Default)]
@@ -129,6 +134,9 @@ impl ServerState {
         self.progress.as_ref().filter(|_| !self.progress_hidden).map(|(title, body)| (title.as_str(), body.as_str()))
     }
     /// The system the active workspace is connected to over SSH, while its tunnel is up.
+    #[cfg(target_os = "ios")]
+    pub fn system(&mut self) -> Option<String> { None }
+    #[cfg(not(target_os = "ios"))]
     pub fn system(&mut self) -> Option<String> {
         let id = self.link.current.as_ref()?.system.clone()?;
         let tunnel = self.link.tunnel.as_mut()?;
@@ -139,7 +147,7 @@ impl ServerState {
 impl App {
     /// Paired-device selection is navigation, unlike desktop Systems/Servers selection.
     fn reuse_device_workspace(&self, selection: &Selection) -> bool {
-        self.chat_first && (selection.id.starts_with("mobile:") || crate::device_pair::is_session(&selection.endpoint))
+        selection.id.starts_with("mobile:") || crate::device_pair::is_session(&selection.endpoint)
     }
 
     fn start_job(&mut self, id: String, title: &str, body: &str, job: impl FnOnce() -> Result<Outcome, String> + Send + 'static) {
@@ -162,6 +170,12 @@ impl App {
     /// pointed at the new tunnel; the remote daemon and everything it runs were never down.
     pub(crate) fn tunnel_lost(&mut self) {
         self.connection_celebration.cancel();
+        #[cfg(not(target_os = "ios"))]
+        self.redial_tunnel();
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    fn redial_tunnel(&mut self) {
         let link = &mut self.server.link;
         let Some(tunnel) = link.tunnel.as_mut() else { return };
         let redial = link.redial.get_or_insert_with(Redial::default);
@@ -182,6 +196,9 @@ impl App {
 
     /// A tunnel dialed again is up: the daemon connection dials through it from its next
     /// attempt, and the old `ssh` goes with the old tunnel.
+    #[cfg(target_os = "ios")]
+    fn poll_tunnel(&mut self) {}
+    #[cfg(not(target_os = "ios"))]
     fn poll_tunnel(&mut self) {
         let link = &mut self.server.link;
         let Some(redial) = link.redial.as_mut() else { return };
@@ -213,7 +230,7 @@ impl App {
     pub fn connect_server(&mut self, selection: Selection) {
         if selection.id == self.server.current_id() && selection.system.is_none()
             && (selection.is_local() || self.reuse_device_workspace(&selection))
-            && !(self.chat_first && crate::device_pair::is_session(&selection.endpoint)
+            && !(crate::device_pair::is_session(&selection.endpoint)
                 && self.server.link.current.as_ref().is_some_and(|current| current.auth_token != selection.auth_token))
         { return; }
         let id = selection.system.as_ref().map_or_else(|| selection.id.clone(), |s| format!("system:{s}"));
@@ -321,7 +338,7 @@ impl App {
         };
         if self.reuse_device_workspace(&selection) && let Some(index) = self.workspace_on(Some(&selection.id)) {
             self.select_workspace(index);
-            if self.chat_first && self.workspace_active == index && crate::device_pair::is_session(&selection.endpoint)
+            if self.workspace_active == index && crate::device_pair::is_session(&selection.endpoint)
                 && self.server.link.current.as_ref().is_some_and(|current| current.auth_token != selection.auth_token)
             {
                 // Renew the socket without throwing away this Mac's open chats and drafts.
@@ -392,7 +409,7 @@ impl App {
     /// `+ Add Server`: host this project, or join (`beginServer`).
     pub fn open_server_form(&mut self) {
         let directory = if self.server.remote() { crate::startup::home() } else { self.cwd.clone() };
-        self.form = Some(Form::server(Draft { host: !self.chat_first, directory, ..Draft::default() }));
+        self.form = Some(Form::server(Draft { host: false, directory, ..Draft::default() }));
     }
 
     pub fn open_edit_server(&mut self, id: &str) {
@@ -541,37 +558,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repeated_remote_selection_preserves_tabs_and_unique_ids_in_both_desktop_shells() {
-        for chat_first in [false, true] {
-            for ssh in [false, true] {
-                let mut app = App::new_surface(String::new(), chat_first);
-                let selection = Selection { id: "remote".into(), system: ssh.then(|| "box".into()), ..Default::default() };
-                let connect = || Connected { selection: selection.clone(), target: Some(Default::default()),
-                    workspace: ssh.then(|| ("ssh-home".into(), "Box home".into())), tunnel: None };
-                app.switch_connection(connect());
-                app.adopt_workspace(&serde_json::json!({"id": "host-home", "root_dir": "/home/remote"}));
-                let first = app.workspace_id.clone();
-                app.tabs[0].draft.replace_text("first remote draft");
-                // Select the computer while its existing cloud tab is active.
-                app.switch_connection(connect());
-                app.adopt_workspace(&serde_json::json!({"id": "host-home", "root_dir": "/home/remote"}));
-                let second = app.workspace_id.clone();
-                assert_eq!((app.workspaces.len(), app.workspace_active), (3, 2));
-                assert_ne!(first, second);
-                assert!(app.active_tab().draft.text.is_empty());
-                assert!(app.reorder_workspace_tab(&second, &first, false));
-                let index = app.workspaces.iter().position(|entry| entry.id == first).unwrap();
-                app.select_workspace(index);
-                assert_eq!(app.active_tab().draft.text, "first remote draft");
-                assert_eq!(app.workspaces.iter().filter(|entry| entry.server.as_deref() == Some("remote")).count(), 2);
-            }
+    fn repeated_remote_selection_preserves_tabs_and_unique_ids() {
+        for ssh in [false, true] {
+            let mut app = App::new_surface(String::new());
+            let selection = Selection { id: "remote".into(), system: ssh.then(|| "box".into()), ..Default::default() };
+            let connect = || Connected { selection: selection.clone(), target: Some(Default::default()),
+                workspace: ssh.then(|| ("ssh-home".into(), "Box home".into())), tunnel: None };
+            app.switch_connection(connect());
+            app.adopt_workspace(&serde_json::json!({"id": "host-home", "root_dir": "/home/remote"}));
+            let first = app.workspace_id.clone();
+            app.tabs[0].draft.replace_text("first remote draft");
+            // Select the computer while its existing cloud tab is active.
+            app.switch_connection(connect());
+            app.adopt_workspace(&serde_json::json!({"id": "host-home", "root_dir": "/home/remote"}));
+            let second = app.workspace_id.clone();
+            assert_eq!((app.workspaces.len(), app.workspace_active), (3, 2));
+            assert_ne!(first, second);
+            assert!(app.active_tab().draft.text.is_empty());
+            assert!(app.reorder_workspace_tab(&second, &first, false));
+            let index = app.workspaces.iter().position(|entry| entry.id == first).unwrap();
+            app.select_workspace(index);
+            assert_eq!(app.active_tab().draft.text, "first remote draft");
+            assert_eq!(app.workspaces.iter().filter(|entry| entry.server.as_deref() == Some("remote")).count(), 2);
         }
     }
 
     #[test]
     fn paired_device_connections_reuse_the_existing_tab() {
         for endpoint in ["wss://mac.example/mobile-device/session", "wss://fast.example/session"] {
-            let mut app = App::new_surface(String::new(), true);
+            let mut app = App::new_surface(String::new());
             let selection = Selection { id: format!("mobile:{endpoint}"), endpoint: endpoint.into(), ..Default::default() };
             let connect = || Connected { selection: selection.clone(), target: Some(Default::default()), workspace: None, tunnel: None };
             app.switch_connection(connect());
@@ -589,7 +604,7 @@ mod tests {
 
     #[test]
     fn re_pairing_replaces_the_selected_mac_credential_without_losing_its_draft() {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         let mut selection = Selection { id: "mac".into(), endpoint: "wss://mac.example/mobile-device/session".into(), auth_token: Some("old".into()), ..Default::default() };
         app.server.link.current = Some(selection.clone());
         app.workspace_ready = true;

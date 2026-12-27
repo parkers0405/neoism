@@ -147,7 +147,7 @@ impl App {
 
     /// QR guests join the desktop host's CRDT hub without changing workspace visibility.
     fn collaborative(&self) -> bool {
-        !self.paired_chat_device() && ((self.chat_first && !cfg!(target_os = "ios"))
+        !self.paired_chat_device() && ((!cfg!(target_os = "ios"))
             || self.server.remote() || self.collab.shared || std::env::var_os("NEOISM_RUNE_COLLABORATIVE").is_some())
     }
 
@@ -353,7 +353,7 @@ mod tests {
     fn desktop_host_and_qr_guest_exchange_active_file_presence() {
         use neoism_protocol::crdt::CrdtPresenceUpdate;
         for remote in [false, true] {
-            let mut app = App::new_surface("/project".into(), true);
+            let mut app = App::new_surface("/project".into());
             if remote {
                 app.server.link.current = Some(crate::servers::Selection {
                     endpoint: "wss://host.invalid/mobile-device/workspace".into(), ..Default::default()

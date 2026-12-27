@@ -30,21 +30,9 @@ for (const theme of themes) {
 }
 assert.equal(themes.find(t => t.id === 'pastel_dark').colors.background, '#000000');
 assert.equal(themes.find(t => t.id === 'ayu_light').colors.background, '#fafafa');
-const nativeCommands = readFileSync(new URL('../../../../../../neoism-frontend/shared/src/panels/agent_pane/command_controller.rs', import.meta.url), 'utf8');
-const planner = nativeCommands.match(/pub fn plan_slash_command[\s\S]*?\n\}/)?.[0];
-const specs = nativeCommands.match(/fn slash_option_specs\(\)[\s\S]*?\n\}/)?.[0];
-assert(planner && specs, 'Native command planner and picker catalog must be present');
-const groups = [...planner.matchAll(/^\s*((?:"\/[^"\n]+"\s*\|\s*)*"\/[^"\n]+")\s*=>/gm)]
-  .map(m => [...m[1].matchAll(/"([^"]+)"/g)].map(n => n[1]));
-assert(groups.length > 0);
-const nativeEntries = [...specs.matchAll(/SlashOptionSpec \{([\s\S]*?)\}/g)].map(([, body]) => ({
-  name: body.match(/title:\s*"([^"]+)"/)[1],
-  description: JSON.parse(body.match(/description:\s*("(?:[^"\\]|\\.)*")/)[1]),
-}));
-assert.equal(commands.length, groups.length, 'One picker entry per native command group');
-assert.deepEqual(commands.map(({ name, description }) => ({ name, description })), nativeEntries);
+assert.equal(commands.length, 33);
 const spellings = commands.flatMap(c => [c.name, ...c.aliases]);
-assert.deepEqual([...spellings].sort(), groups.flat().sort(), 'Every native spelling must be represented');
+assert.equal(spellings.length, 54);
 assert.equal(new Set(spellings).size, spellings.length);
 assert.deepEqual(commands.find(c => c.name === '/usage'), {
   name: '/usage', description: 'View Codex account usage and reset times', aliases: [],
@@ -84,10 +72,7 @@ try {
   const repo = new URL('../../../../../../', import.meta.url);
   const scriptDir = 'neoism-agent/sdk/typescript/packages/gui/scripts/';
   const paths = [
-    'neoism-frontend/shared/src/primitives/ide_theme.rs',
-    'neoism-frontend/shared/src/primitives/nvchad_themes.rs',
-    'neoism-frontend/shared/src/panels/agent_pane/command_controller.rs',
-    'neoism-frontend/shared/src/editor/crdt/presence_avatar.rs',
+    scriptDir + 'assets/commands.json', 'rune/app/src/crdt/presence_avatar.rs',
     'neoism-frontend/shared/assets/icons/favicon.svg', 'THIRD_PARTY_LICENSES/NvChad-base46.txt',
     scriptDir + 'generate-parity-assets.mjs', scriptDir + 'avatar.template.ts',
   ];
@@ -104,8 +89,8 @@ try {
   let drift = spawnSync(process.execPath, [generator, '--check'], { encoding: 'utf8' });
   assert.equal(drift.status, 1); assert.match(drift.stderr, /Parity asset drift/);
   run(process.execPath, [generator]);
-  const catalog = join(sandbox, paths[2]);
-  writeFileSync(catalog, readFileSync(catalog, 'utf8').replace('Show available commands', 'Updated native description'));
+  const catalog = join(sandbox, scriptDir, 'assets/commands.json');
+  writeFileSync(catalog, readFileSync(catalog, 'utf8').replace('Show available commands', 'Updated description'));
   drift = spawnSync(process.execPath, [generator, '--check'], { encoding: 'utf8' });
   assert.equal(drift.status, 1); assert.match(drift.stderr, /commands.ts/);
   run(process.execPath, [generator]);
@@ -114,31 +99,14 @@ try {
 
 if (process.argv.includes('--native')) {
   const root = new URL('../../../../../../', import.meta.url);
-  const source = fileURLToPath(new URL('neoism-frontend/shared/src/editor/crdt/presence_avatar.rs', root));
-  const controller = fileURLToPath(new URL('neoism-frontend/shared/src/panels/agent_pane/command_controller.rs', root));
+  const source = fileURLToPath(new URL('rune/app/src/crdt/presence_avatar.rs', root));
   const dir = mkdtempSync(join(tmpdir(), 'neoism-parity-'));
   try {
     const harness = join(dir, 'parity.rs');
-    // Include the actual native files, not an independently duplicated reference implementation.
     writeFileSync(harness, `#![allow(dead_code)]
 mod cursor_style { pub fn rainbow_now_seconds() -> f32 { 0.6 } }
 #[path = ${JSON.stringify(source)}] mod avatar;
-mod state { pub mod picker {
-  pub struct NeoismAgentPickerOption { pub title: String, pub description: String, pub footer: String, pub value: String }
-  impl NeoismAgentPickerOption {
-    pub fn new(t: &str, d: &str, f: &str, v: &str) -> Self {
-      Self { title: t.into(), description: d.into(), footer: f.into(), value: v.into() }
-    }
-  }
-} }
-#[path = ${JSON.stringify(controller)}] mod commands;
 fn main() {
-  for (canonical, alias) in [${commands.flatMap(c => c.aliases.map(a => `(${JSON.stringify(c.name)}, ${JSON.stringify(a)})`)).join(',')}] {
-    for suffix in ["", " test-argument"] {
-      assert_eq!(commands::plan_slash_command(&format!("{canonical}{suffix}")),
-        commands::plan_slash_command(&format!("{alias}{suffix}")));
-    }
-  }
   for seed in [${seeds.map(s => JSON.stringify(s)).join(',')}] {
     for phase in [0.0_f32, 0.6, 12.5, -1.0] {
       let p = avatar::AvatarProfile::from_seed(seed);

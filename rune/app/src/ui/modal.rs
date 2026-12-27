@@ -191,9 +191,8 @@ pub fn view(app: &App) -> El {
     let p = app.pal;
     let s = app.ty.scale();
     let can_copy_invite = modal.buttons.iter().any(|b| b.action == Action::CopyServerInvite);
-    let desktop_qr = !app.chat_first && can_copy_invite;
     let device_qr = modal.title == super::phone_share::QR_TITLE && app.device_qr.is_some();
-    let qr_card = desktop_qr || device_qr;
+    let qr_card = device_qr;
     let mut body = col().w_full().mt(10.0 * s);
     if device_qr && let Some(invite) = &app.device_qr {
         body = body.child(super::phone_share::qr_view(app, invite));
@@ -205,12 +204,8 @@ pub fn view(app: &App) -> El {
             .child(text(modal.body.clone()).font(app.ty.sized(BODY).lh(LINE_H * s)).color(rgb(p.fg)).w_full().wrap()));
     }
     for line in modal.body.lines().filter(|_| !paired_file) {
-        let line = if desktop_qr && line == FAST_INVITE_PROMPT {
-            "Scan with your phone’s camera, then enter the Fast Server password."
-        } else { line };
         let invite = can_copy_invite && app.server.ready_invite.as_deref() == Some(line);
         if invite {
-            if desktop_qr { body = body.child(super::phone_share::qr_view(app, line)); }
             body = body.child(el().w_full().min_h(LINE_H * s).center_y()
                 .child(text(line.to_owned()).font(app.ty.sized(BODY).lh(LINE_H * s)).color(rgb(p.accent)).wrap().w_full())
                 .on_press_tx(|a: &mut App, tx: &mut Tx| a.activate_modal_action(Action::CopyServerInvite, tx)));
@@ -236,7 +231,7 @@ pub fn view(app: &App) -> El {
         .fill(rgb(p.bg)).border(1.0, rgb(p.border))
         .on_press(|_: &mut App| {})
         .child(row().w_full().center_y().justify_between()
-            .child(text(if desktop_qr { "Open on phone".into() } else { modal.title.clone() }).font(app.ty.sized_bold(TITLE)).color(rgb(p.fg)))
+            .child(text(modal.title.clone()).font(app.ty.sized_bold(TITLE)).color(rgb(p.fg)))
             .child(el().w(24.0 * s).h(24.0 * s).center()
                 .child(text("\u{00d7}").font(app.ty.sized(18.0)).color(rgb(p.muted)))
                 .on_press(|a: &mut App| a.dismiss_modal())))

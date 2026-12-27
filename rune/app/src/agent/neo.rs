@@ -59,7 +59,7 @@ impl App {
     }
 
     pub(super) fn sidebar_neo(&self, id: &str) -> bool {
-        self.chat_first && self.neo_sidebar_id() == Some(id)
+        self.neo_sidebar_id() == Some(id)
     }
 
     pub(super) fn note_neo_reply(&mut self, id: &str) {
@@ -70,7 +70,7 @@ impl App {
 
     // Neo isn't a regular list row, but its catalog status still matters before first open.
     pub(super) fn note_neo_summary(&mut self, id: &str, activity: Option<&str>) {
-        if !self.chat_first || self.families.is_child(id) { return; }
+        if self.families.is_child(id) { return; }
         self.neo.catalog_id = Some(id.to_owned());
         if let Some(activity) = activity {
             self.set_streaming(id, activity == "running");
@@ -92,7 +92,7 @@ impl App {
     }
 
     pub(crate) fn read_neo_reply(&mut self) -> bool {
-        if !self.chat_first || (self.finished.is_empty() && self.neo.attention.is_none()) { return false; }
+        if self.finished.is_empty() && self.neo.attention.is_none() { return false; }
         let Some(id) = self.neo_sidebar_id() else { return false };
         let error = self.neo.attention.as_deref() == Some(id);
         if (!error && !self.finished.contains(id)) || !self.neo_seen(id) { return false; }
@@ -122,7 +122,7 @@ impl App {
         } else if !self.paired_open_current() {
             self.open_neo();
         }
-        if self.chat_first && !self.neo_lights.reduced {
+        if !self.neo_lights.reduced {
             self.neo.greeting.press(clock, poke && !drawer, drawer);
         }
     }
@@ -543,7 +543,6 @@ mod tests {
         daemon.retarget(Target { url: endpoint.clone(), ..Default::default() });
         app.server.link.current = Some(crate::servers::Selection { endpoint, ..Default::default() });
         app.daemon = Some(daemon);
-        app.chat_first = true;
         app.connection = Connection::Reconnecting { since: Instant::now(), visible: false };
         app.sidebar = Some(crate::app::Sidebar::Conversations);
         (app, move || requests().into_iter().filter_map(|(_, v)| v["OpenNeo"]["request_id"].as_u64()).collect())
@@ -696,7 +695,6 @@ mod tests {
         app.server.link.current = Some(crate::servers::Selection { endpoint: target.url.clone(), auth_token: target.auth_token.clone(), ..Default::default() });
         workspace.retarget(target);
         app.daemon = Some(workspace);
-        app.chat_first = true;
         app.connection = Connection::Connected;
         app.workspace_ready = true;
         app.open_conversation("build");
@@ -747,7 +745,6 @@ mod tests {
         app.server.link.current = Some(crate::servers::Selection { endpoint: target.url.clone(), auth_token: target.auth_token.clone(), ..Default::default() });
         daemon.retarget(target.clone());
         app.daemon = Some(daemon.clone());
-        app.chat_first = true;
         app.open_conversation("build");
         app.tabs[app.active].draft.text = "unfinished".into();
         let workspace = app.workspace_id.clone();
@@ -897,7 +894,6 @@ mod tests {
         app.daemon = Some(daemon);
         app.connection = crate::app::Connection::Connected;
         app.workspace_ready = true;
-        app.chat_first = true;
         app.open_neo();
         let request_id = requests()[0].1["OpenNeo"]["request_id"].as_u64().unwrap();
         app.apply_agent(M::NeoOpened { request_id, session_id: Some("personal".into()) });
@@ -956,7 +952,6 @@ mod tests {
         use crate::agent::slash::Kind;
         use neoism_protocol::agent::AgentClientMessage as Client;
         let mut app = App::new();
-        app.chat_first = true;
         app.open_neo_session("root-neo");
         for (command, kind) in [("/connect", Kind::Connect), ("/mcp", Kind::Mcp)] {
             app.agent_sent.borrow_mut().clear();

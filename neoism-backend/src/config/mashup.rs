@@ -233,7 +233,7 @@ pub struct MashupPack {
     /// machinery): path resolved pack-relative, opacity pre-baked at
     /// upload. A user-set `[window] background-image` in config.toml
     /// wins over the pack's.
-    pub wallpaper: Option<neoism_paint::ImageProperties>,
+    pub wallpaper: Option<super::background::ImageProperties>,
     /// Scrollbar / markdown / icon slots from the manifest's top-level
     /// `[scrollbar]` / `[markdown]` / `[icons]` sections.
     pub look: LookConfig,
@@ -515,7 +515,7 @@ fn load_mashup_pack_dirs(dirs: Vec<PathBuf>) -> Vec<MashupPack> {
                 wallpaper: section
                     .wallpaper
                     .filter(|value| !value.trim().is_empty())
-                    .map(|value| neoism_paint::ImageProperties {
+                    .map(|value| super::background::ImageProperties {
                         path: resolve_asset(&dir, &value),
                         opacity: section.wallpaper_opacity.unwrap_or(1.0).clamp(0.0, 1.0),
                         blur: 0.0,

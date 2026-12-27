@@ -243,7 +243,7 @@ mod tests {
         let mut app = App::new();
         app.open_file(SOURCE, None);
         app.apply_opened_file(SOURCE, text.as_bytes());
-        let mut rt = rune::Runtime::new(app, crate::shells::full_workspace::root, (900.0, 600.0), rune::Env::new(true, 1.0));
+        let mut rt = rune::Runtime::new(app, crate::shells::chat_first::root, (900.0, 600.0), rune::Env::new(true, 1.0));
         rt.on_key = Some(crate::on_key);
         for _ in 0..4 { rt.frame(1.0 / 60.0); }
         rt

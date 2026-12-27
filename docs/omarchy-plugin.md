@@ -86,20 +86,18 @@ activated plugin and an existing Neoism-only hidden array; it writes that same
 array and checks the entire configuration remains unchanged:
 
 ```sh
-bash scripts/blaze.sh test --manifest-path tools/omarchy-installer/Cargo.toml host_verify_array_transport -- --ignored --nocapture
+cargo test --manifest-path tools/omarchy-installer/Cargo.toml host_verify_array_transport -- --ignored --nocapture
 ```
 
 ## Isolated checks (no host shell changes)
 
 ```sh
-bash scripts/blaze.sh test --manifest-path tools/omarchy-installer/Cargo.toml
-bash scripts/blaze.sh check --manifest-path tools/omarchy-installer/Cargo.toml
+cargo test --manifest-path tools/omarchy-installer/Cargo.toml
+cargo check --manifest-path tools/omarchy-installer/Cargo.toml
 omarchy-plugin-validate assets/omarchy/dev.neoism.agent-status
 ```
 
-The standalone harness compiles the **same**
-`neoism-frontend/desktop/src/bootstrap_omarchy.rs`, not a second installer, and
-avoids a full application/release build. Tests use temporary HOME directories
+The standalone harness tests `tools/omarchy-installer/src/installer.rs` without a full application build. Tests use temporary HOME directories
 and mock IPC: preservation, polling, retry, idempotence, ownership/hash guards,
 symlinks, atomic upgrades, and user removal are covered.
 
@@ -108,7 +106,7 @@ symlinks, atomic upgrades, and user removal are covered.
 **This mutates the host plugin/config and must be run only after review.**
 
 ```sh
-bash scripts/blaze.sh run --manifest-path tools/omarchy-installer/Cargo.toml -- --install-host
+cargo run --manifest-path tools/omarchy-installer/Cargo.toml -- --install-host
 ```
 
 Without the exact flag the harness refuses to act. No environment opt-in can

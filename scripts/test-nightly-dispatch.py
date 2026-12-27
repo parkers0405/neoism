@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-import importlib.util
-from pathlib import Path
 import subprocess
 import unittest
 from unittest.mock import patch
 
-spec = importlib.util.spec_from_file_location('dispatcher', Path(__file__).with_name('dispatch-nightly-release.py'))
-dispatcher = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(dispatcher)
+from release_test_fixture import load_script
+
+dispatcher = load_script('dispatch-nightly-release.py')
 
 
 class NightlyDispatchTests(unittest.TestCase):

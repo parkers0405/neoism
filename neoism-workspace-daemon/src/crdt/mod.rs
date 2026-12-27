@@ -12,7 +12,7 @@ use neoism_protocol::crdt::{
     CrdtBufferEdit, CrdtBufferId, CrdtBufferUpdate, CrdtClientId, CrdtServerMessage,
     CRDT_DAEMON_CLIENT_ID,
 };
-use neoism_ui::editor::crdt::{CrdtTextBuffer, CrdtTextBufferError, CrdtTextEdit};
+use neoism_workspace_domain::crdt::{CrdtTextBuffer, CrdtTextBufferError, CrdtTextEdit};
 use parking_lot::Mutex;
 use thiserror::Error;
 
@@ -333,7 +333,7 @@ pub enum CrdtDaemonError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neoism_ui::editor::crdt::{CrdtTextBuffer, CrdtTextEdit};
+    use neoism_workspace_domain::crdt::{CrdtTextBuffer, CrdtTextEdit};
 
     fn client_update(
         buffer_id: &str,

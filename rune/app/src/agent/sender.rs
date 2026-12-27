@@ -198,7 +198,7 @@ mod tests {
             let home = dir.path().join("sandbox");
             Senders::load(&home, None).save_phone_profile(&ChatProfile { author: "Phone".into(), gold: true }).unwrap();
             let fixture = || {
-                let mut app = App::surface_with_senders(String::new(), true, Senders::load(&home, None), true);
+                let mut app = App::surface_with_senders(String::new(), Senders::load(&home, None), true);
                 let (daemon, requests) = Daemon::capture_requests();
                 let target = Target { url: "wss://fixture.invalid/mobile-device/session#pin".into(), auth_token: Some("grant".into()), ..Default::default() };
                 app.server.link.current = Some(crate::servers::Selection { endpoint: target.url.clone(), auth_token: target.auth_token.clone(), ..Default::default() });

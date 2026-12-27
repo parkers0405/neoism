@@ -1,5 +1,5 @@
 use crate::config::defaults::*;
-use neoism_paint::ImageProperties;
+use super::background::ImageProperties;
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Clone, Serialize, Deserialize, Copy, Debug, PartialEq)]
@@ -144,16 +144,6 @@ impl Default for Window {
             colorspace: Colorspace::default(),
             columns: None,
             rows: None,
-        }
-    }
-}
-
-impl Colorspace {
-    pub fn to_paint_colorspace(&self) -> neoism_paint::Colorspace {
-        match self {
-            Colorspace::Srgb => neoism_paint::Colorspace::Srgb,
-            Colorspace::DisplayP3 => neoism_paint::Colorspace::DisplayP3,
-            Colorspace::Rec2020 => neoism_paint::Colorspace::Rec2020,
         }
     }
 }

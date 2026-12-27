@@ -1516,7 +1516,7 @@ mod tests {
     use neoism_protocol::crdt::{
         CrdtCursorPosition, CrdtPresenceColor, CrdtSelectionRange,
     };
-    use neoism_ui::editor::crdt::{CrdtTextBuffer, CrdtTextEdit};
+    use neoism_workspace_domain::crdt::{CrdtTextBuffer, CrdtTextEdit};
 
     fn snapshot_bytes(reply: CrdtServerMessage) -> (CrdtBufferId, Vec<u8>, Vec<u8>) {
         match reply {

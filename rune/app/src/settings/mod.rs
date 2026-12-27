@@ -8,7 +8,6 @@ pub mod view;
 pub(crate) mod system_theme;
 mod fonts;
 
-pub use view::view;
 pub(crate) use view::{mobile_back, mobile_view};
 pub(crate) mod mobile_backgrounds;
 pub(crate) mod phone_sender;
@@ -524,7 +523,7 @@ fn set_value(root: &mut Value, path: &str, value: Value) {
 
 impl App {
     /// The mobile-shaped desktop preview is a second view of desktop preferences, not an iOS client.
-    pub(crate) fn uses_shared_desktop_settings(&self) -> bool { !self.chat_first || !cfg!(target_os = "ios") }
+    pub(crate) fn uses_shared_desktop_settings(&self) -> bool { !cfg!(target_os = "ios") }
 
     /// Change the rendered theme without writing it (config replies must never write it back).
     pub(crate) fn show_theme(&mut self, name: &str) -> bool {
@@ -549,7 +548,7 @@ impl App {
     pub(crate) fn poll_config_reload(&mut self, tx: &mut rune::Tx) {
         // The paired chat socket has no Config service. Don't keep waking an idle
         // phone to request desktop preferences the host will reject.
-        if self.daemon.is_none() || (self.chat_first && self.server.remote()
+        if self.daemon.is_none() || (self.server.remote()
             && (self.uses_shared_desktop_settings() || self.paired_chat_device())) { return; }
         let interval = std::time::Duration::from_secs(1);
         let now = std::time::Instant::now();
@@ -584,15 +583,14 @@ impl App {
             let path = settings.values["ui"]["window"]["background-image"]["path"].as_str();
             settings.backgrounds = crate::palette::backgrounds::catalog(&crate::config::dir(), path);
             // The compact preview only uses the local galleries, which need no schema to render.
-            if self.chat_first { settings.loading = false; }
+            settings.loading = false;
         }
         let chat_only = self.paired_chat_device();
         if chat_only { settings.loading = false; }
         self.settings = Some(settings);
         if let Some(daemon) = &self.daemon {
-            if !chat_only && !(self.chat_first && self.uses_shared_desktop_settings() && self.server.remote()) {
+            if !chat_only && !(self.uses_shared_desktop_settings() && self.server.remote()) {
                 daemon.send(Family::Config, json!("GetConfig"));
-                if !self.chat_first { daemon.send(Family::Config, json!("GetConfigSchema")); }
             }
         }
     }
@@ -611,7 +609,7 @@ impl App {
             if !value.is_object() { return false; }
             let shared = self.uses_shared_desktop_settings();
             let remote = self.server.remote();
-            if self.chat_first && shared && remote { return false; }
+            if shared && remote { return false; }
             if let Some(size) = self.desktop_zoom { set_value(&mut value, "appearance.fonts.size", json!(size)); }
             let dragging = self.settings.as_ref().filter(|settings| settings.background_dragging);
             if let Some(source) = dragging.map(|s| &s.values)
@@ -671,7 +669,7 @@ impl App {
             return;
         }
         let shared = self.uses_shared_desktop_settings();
-        if shared && self.chat_first && !self.desktop_config_available() { return; }
+        if shared && !self.desktop_config_available() { return; }
         if shared && path == "appearance.theme" {
             let Some(name) = value.as_str() else { return };
             if self.server.remote() && !self.desktop_config_available() { return; }
@@ -736,7 +734,7 @@ impl App {
     /// The Backgrounds gallery: pick a picture, the pack's, or none.
     pub fn choose_background(&mut self, choice: crate::palette::backgrounds::Choice) {
         if !self.uses_shared_desktop_settings() { self.choose_mobile_background(choice); return; }
-        if self.chat_first && !self.desktop_config_available() { return; }
+        if !self.desktop_config_available() { return; }
         let image = self.apply_background(&choice);
         if let Some(settings) = &mut self.settings {
             settings.set_local("ui.window.background-image", image);
@@ -748,7 +746,7 @@ impl App {
     /// once; `commit` writes it (a slider commits when it is let go).
     pub fn set_background_field(&mut self, field: &str, value: Value, commit: bool) {
         if !self.uses_shared_desktop_settings() { self.set_mobile_background_field(field, value, commit); return; }
-        if self.chat_first && !self.desktop_config_available() { return; }
+        if !self.desktop_config_available() { return; }
         let Some(settings) = &mut self.settings else { return };
         let mut image = settings.values["ui"]["window"]["background-image"].clone();
         settings.background_dragging = !commit;
@@ -848,7 +846,7 @@ mod tests {
     #[test]
     fn desktop_zoom_survives_workspace_switch_and_config_refresh() {
         if cfg!(target_os = "ios") { return; }
-        let mut app = crate::app::App::new_surface("/test".into(), true);
+        let mut app = crate::app::App::new_surface("/test".into());
         app.desktop_zoom = Some(32.0);
         app.ty.size = 32.0;
         app.new_workspace();
@@ -925,28 +923,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "ios"))]
     fn desktop_presentation_reloads_without_an_open_settings_page() {
-        for mobile in [false, true] {
-            if mobile && cfg!(target_os = "ios") { continue; }
-            let mut app = App::new();
-            // Exercise the config fallback independently of this machine's saved zoom.
-            app.desktop_zoom = None;
-            app.chat_first = mobile;
-            app.pal = crate::ui::theme::palette("neoism_dark");
-            let configured = json!({"Config": {"value": {
-                "appearance": {"theme": "neoism_light", "fonts": {"size": 18, "weight": 550}},
-                "ui": {"window": {"background-image": {"path": "/tmp/example.png", "opacity": 0.5}}}
-            }}});
-            assert!(app.apply_config_reply(0, &configured));
-            assert_eq!(app.pal.name, "neoism_light");
-            assert_eq!((app.ty.size, app.ty.weight), (18.0, 550.0));
-            assert!(app.wallpaper.active());
-            assert!(!app.apply_config_reply(0, &configured));
-            assert!(app.apply_config_reply(0, &json!({"Config": {"value": {}}})));
-            assert_eq!(app.pal.name, "neoism_dark");
-            assert_eq!(app.ty.size, crate::config::DEFAULT_FONT_SIZE);
-            assert!(!app.wallpaper.active());
-        }
+        let mut app = App::new();
+        // Exercise the config fallback independently of this machine's saved zoom.
+        app.desktop_zoom = None;
+        app.pal = crate::ui::theme::palette("neoism_dark");
+        let configured = json!({"Config": {"value": {
+            "appearance": {"theme": "neoism_light", "fonts": {"size": 18, "weight": 550}},
+            "ui": {"window": {"background-image": {"path": "/tmp/example.png", "opacity": 0.5}}}
+        }}});
+        assert!(app.apply_config_reply(0, &configured));
+        assert_eq!(app.pal.name, "neoism_light");
+        assert_eq!((app.ty.size, app.ty.weight), (18.0, 550.0));
+        assert!(app.wallpaper.active());
+        assert!(!app.apply_config_reply(0, &configured));
+        assert!(app.apply_config_reply(0, &json!({"Config": {"value": {}}})));
+        assert_eq!(app.pal.name, "neoism_dark");
+        assert_eq!(app.ty.size, crate::config::DEFAULT_FONT_SIZE);
+        assert!(!app.wallpaper.active());
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod fps;
 pub mod follow;
 pub mod fonts;
 pub mod icons;
+pub(crate) mod motion;
 pub mod marquee;
 pub mod context;
 pub mod menu;

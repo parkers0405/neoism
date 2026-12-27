@@ -38,23 +38,10 @@
                 self'.packages.neoism-services.nativeBuildInputs ++ self'.packages.neoism-services.buildInputs ++ [ rust-toolchain ];
             in
             pkgs.mkShell {
-              packages = [ self'.formatter pkgs.nodejs_22 pkgs.rustup pkgs.git pkgs.clang
-                blazeCompiler ] ++ tools;
-              NEOISM_BLAZE_BIN = "${blazeCompiler}/bin/blaze";
-              shellHook = ''
-                export RUSTUP_HOME="$PWD/target/blaze-rustup"
-                mkdir -p "$RUSTUP_HOME/toolchains"
-                ln -sfn ${blazeToolchain} "$RUSTUP_HOME/toolchains/${blazePin.toolchain}-${pkgs.stdenv.hostPlatform.rust.rustcTarget}"
-              '';
+              # Rune's separate workspace resolves its pinned compiler via rustup.
+              packages = [ self'.formatter pkgs.nodejs_22 pkgs.rustup pkgs.git pkgs.clang ] ++ tools;
               LD_LIBRARY_PATH = "${lib.makeLibraryPath runtimeDeps}";
             };
-          blazePin = builtins.fromJSON (builtins.readFile ./neoism-frontend/gpuix/native/blaze-pin.json);
-          blazeCompiler = pkgs.callPackage ./pkgBlaze.nix { };
-          blazeToolchain = pkgs.rust-bin.nightly.${lib.removePrefix "nightly-" blazePin.toolchain}.default.override {
-            # Blaze links most proc macros as WASI modules, including during
-            # offline Nix builds where rustup cannot download missing targets.
-            targets = [ "wasm32-wasip1" ];
-          };
           toolchains = rec {
             msrv = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
             stable = pkgs.rust-bin.stable.latest.minimal;

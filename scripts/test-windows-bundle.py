@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-import importlib.util
 from pathlib import Path
 import struct
 import tempfile
 import unittest
 
-spec = importlib.util.spec_from_file_location('windows_bundle', Path(__file__).with_name('windows-bundle.py'))
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
+from release_test_fixture import load_script
+
+module = load_script('windows-bundle.py')
 
 
 class WindowsBundleTests(unittest.TestCase):

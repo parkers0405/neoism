@@ -11,7 +11,7 @@ trace=out.with_suffix('.jsonl'); trace.unlink(missing_ok=True)
 def active(): return json.loads(subprocess.check_output(['hyprctl','-j','activewindow']))
 def dispatch(value): subprocess.run(['hyprctl','dispatch',value],check=True,capture_output=True)
 previous=active(); window=None; fd=None
-command=shlex.join(['env','NEOISM_RUNE_OFFLINE=1','NEOISM_REDUCED_MOTION=0','timeout','30',a.binary,'--scene','tab-reorder','--native','--trace',str(trace)])+' > '+shlex.quote(str(out.with_suffix('.log')))+' 2>&1'
+command=shlex.join(['env','NEOISM_RUNE_OFFLINE=1','NEOISM_REDUCED_MOTION=0','timeout','30',a.binary,'--scene','chat-tab-reorder','--native','--trace',str(trace)])+' > '+shlex.quote(str(out.with_suffix('.log')))+' 2>&1'
 dispatch(f'hl.dsp.exec_cmd({json.dumps(command)}, {{ workspace = "5" }})')
 def guard():
     if active().get('pid')!=window['pid']: raise RuntimeError('Focus changed; input stopped')

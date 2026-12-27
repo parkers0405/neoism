@@ -1022,7 +1022,7 @@ mod tests {
 
 /// The `icon:` value from a markdown file's YAML frontmatter, or `None`.
 ///
-/// Mirrors `neoism_ui::panels::notes_sidebar::note_frontmatter_icon`,
+/// Mirrors `notes_sidebar::note_frontmatter_icon`,
 /// which reads the file directly — fine on the desktop, a silent `None`
 /// in a wasm client with no filesystem. Serving it from here is what lets
 /// web notes rows and tabs show the same emoji the desktop does.

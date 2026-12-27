@@ -15,7 +15,10 @@ use neoism_protocol::pty::ClientMessage as PtyClient;
 pub(crate) enum DirectoryChange {
     Starting { path: String, project_filter: Option<bool> },
     Shell { request_id: String, session_id: String },
-    Workspace { request_id: u64, project_filter: Option<bool> },
+    // Only explicit choices are replayed. Revalidation uses the tab's committed root.
+    Workspace { request_id: u64, choice: Option<String>, project_filter: Option<bool> },
+    // No confirmed root on this connection. Wait for an explicit choice.
+    Unavailable,
 }
 
 /// Keep an SSH tunnel alive until its close request has reached the server.
@@ -124,7 +127,7 @@ impl App {
     }
 
     pub(crate) fn change_project_directory(&mut self, path: &str) {
-        self.change_directory_inner(path, self.chat_first.then_some(false));
+        self.change_directory_inner(path, Some(false));
     }
 
     pub(crate) fn reset_project_directory(&mut self) {
@@ -136,7 +139,7 @@ impl App {
     }
 
     pub(crate) fn remote_project_workspace(&self) -> bool {
-        self.chat_first && !cfg!(target_os = "ios") && self.server.remote() && !self.paired_chat_device()
+        !cfg!(target_os = "ios") && self.server.remote() && !self.paired_chat_device()
     }
 
     pub(crate) fn waiting_for_remote_project(&self) -> bool {
@@ -148,6 +151,10 @@ impl App {
         let host_home = project_filter == Some(true) && path == "~" && self.remote_project_workspace();
         if (!host_home && !crate::startup::absolute(path)) || path.chars().any(char::is_control) {
             return self.directory_error("Choose an absolute directory without control characters.");
+        }
+        if matches!(self.pending_cd, Some(DirectoryChange::Unavailable)) {
+            self.request_workspace_root(path, project_filter);
+            return;
         }
         if self.pending_cd.is_some() {
             return self.directory_error("Still waiting for the previous directory change.");
@@ -223,7 +230,19 @@ impl App {
     pub(crate) fn directory_disconnected(&mut self) {
         self.root_probe = None;
         self.root_refused = None;
-        if self.remote_project_workspace() { self.workspace_ready = false; }
+        if self.remote_project_workspace() {
+            self.workspace_ready = false;
+            // A folder choice is tab state; only the request id belongs to the socket.
+            match self.pending_cd.take() {
+                Some(DirectoryChange::Starting { path, project_filter }
+                    | DirectoryChange::Workspace { choice: Some(path), project_filter, .. }) => {
+                    self.pending_cd = Some(DirectoryChange::Starting { path, project_filter });
+                }
+                Some(DirectoryChange::Shell { .. }) => self.directory_error("Disconnected before the shell confirmed its directory."),
+                _ => {}
+            }
+            return;
+        }
         if self.pending_cd.take().is_some() {
             self.directory_error("The connection closed before confirming the directory change. Try again after reconnecting.");
         }
@@ -234,11 +253,18 @@ impl App {
     }
 
     fn request_workspace_root(&mut self, root: &str, project_filter: Option<bool>) {
+        if self.daemon.is_none() {
+            self.apply_explicit_root(root, project_filter);
+        } else {
+            self.confirm_workspace_root(Some(root), project_filter);
+        }
+    }
+
+    fn confirm_workspace_root(&mut self, choice: Option<&str>, project_filter: Option<bool>) {
+        let root = choice.unwrap_or_else(|| if self.conv_all { "~" } else { &self.cwd });
         if let Some(daemon) = &self.daemon {
             let request_id = daemon.request(Family::Workspace, json!({"SetWorkspaceRoot":{"workspace_id":self.workspace_id,"root_dir":root}}), None);
-            self.pending_cd = Some(DirectoryChange::Workspace { request_id, project_filter });
-        } else {
-            self.apply_explicit_root(root, project_filter);
+            self.pending_cd = Some(DirectoryChange::Workspace { request_id, choice: choice.map(str::to_owned), project_filter });
         }
     }
 
@@ -266,14 +292,16 @@ impl App {
                 }
             }
         }
-        let filter_changed = std::mem::replace(&mut self.conv_all, project_filter.unwrap_or(false)) != self.conv_all;
+        let all = project_filter.unwrap_or(false);
+        let filter_changed = self.conv_all != all;
+        self.conv_all = all;
         let normalized = normalize_root(root);
         if !same_directory(&normalized, &self.cwd) {
             self.view_workspace_root(&normalized);
         } else if filter_changed {
             self.refresh_threads();
         }
-        if self.chat_first && project_filter.is_none() && !self.paired_chat_device() {
+        if project_filter.is_none() && !self.paired_chat_device() {
             self.remember_project(&normalized);
         }
     }
@@ -384,7 +412,7 @@ pub struct Entry {
 
 impl Entry {
     pub(crate) fn tab_title(&self, app: &App, active: bool) -> String {
-        if app.chat_first && self.server.is_some() {
+        if self.server.is_some() {
             let (all, root, link) = if active {
                 (app.conv_all, &app.cwd, &app.server.link)
             } else if let Some(state) = &self.state {
@@ -721,9 +749,9 @@ impl App {
             return;
         }
         let Opening { id, title, cwd, target, link } = opening;
-        if self.chat_first && cfg!(target_os = "ios") && target.is_none() { return; }
+        if cfg!(target_os = "ios") && target.is_none() { return; }
         let server = link.current.as_ref().map(|s| s.id.clone());
-        let mut fresh = if self.chat_first { App::new_surface(cwd.clone(), true) } else { App::new() };
+        let mut fresh = App::new_surface(cwd.clone());
         fresh.workspace_id = id;
         fresh.cwd = cwd;
         fresh.workspace_name = title;
@@ -736,10 +764,8 @@ impl App {
         fresh.layout = Default::default();
         fresh.terminals.clear();
         fresh.open_starting_tab();
-        if self.chat_first {
-            fresh.conv_all = true;
-            fresh.tabs[0].draft.focused = false;
-        }
+        fresh.conv_all = true;
+        fresh.tabs[0].draft.focused = false;
         self.next_tab = fresh.next_tab;
         if let Some(wake) = self
             .waker
@@ -789,6 +815,12 @@ impl App {
         self.workspace_ready = true;
         self.workspace_chat_ready();
         if !cfg!(target_os = "ios") && !self.paired_chat_device() {
+            if self.remote_project_workspace() {
+                self.git_connected();
+                if let Some(sidebar @ (crate::app::Sidebar::Files | crate::app::Sidebar::Notes)) = self.sidebar {
+                    self.list_dir(sidebar, "");
+                }
+            }
             self.terminals_connected();
             self.watch_git();
             self.lsp_reconnect();
@@ -800,24 +832,28 @@ impl App {
         request_id: u64,
         message: &serde_json::Value,
     ) {
-        if let Some(DirectoryChange::Workspace { project_filter, .. }) = self.pending_cd.take_if(|pending| matches!(pending,
+        let upsert = &message["HostWorkspaceUpserted"]["workspace"];
+        if upsert["id"].as_str().is_some_and(|id| id != self.workspace_id) { return; }
+        if let Some(DirectoryChange::Workspace { choice, project_filter, .. }) = self.pending_cd.take_if(|pending| matches!(pending,
             DirectoryChange::Workspace { request_id: id, .. } if *id == request_id)) {
-            let workspace = &message["HostWorkspaceUpserted"]["workspace"];
-            if workspace["id"].as_str() == Some(&self.workspace_id)
-                && let Some(root) = workspace["root_dir"].as_str().filter(|root| crate::startup::absolute(root) && !root.chars().any(char::is_control))
+            if upsert["id"].as_str() == Some(&self.workspace_id)
+                && let Some(root) = upsert["root_dir"].as_str().filter(|root| crate::startup::absolute(root) && !root.chars().any(char::is_control))
             {
                 self.apply_explicit_root(root, project_filter);
             } else {
                 let reason = message["Error"]["message"].as_str().unwrap_or("The host did not confirm the selected directory.");
                 self.directory_error(reason);
                 if self.remote_project_workspace() {
-                    if !self.workspace_ready { self.conv_all = false; }
-                    self.modal = Some(crate::ui::modal::Modal::notice("Remote folder unavailable", reason));
+                    let title = if choice.is_some() { "Project switch rejected" } else { "Saved remote folder unavailable" };
+                    self.modal = Some(crate::ui::modal::Modal::notice(title, reason));
+                    if !self.workspace_ready { self.pending_cd = Some(DirectoryChange::Unavailable); }
+                    // A rejection is not consent to start queued work in another root.
+                    return;
                 }
             }
             if self.remote_project_workspace() {
                 if !self.workspace_ready {
-                    if crate::startup::absolute(&self.cwd) { self.finish_workspace_registration(); }
+                    self.finish_workspace_registration();
                 } else {
                     self.start_waiting_terminals();
                 }
@@ -831,25 +867,26 @@ impl App {
             }
         }
         // A remote home workspace (`~`) reports where that is.
-        if self.server.remote() && self.cwd == "~"
+        if self.server.remote() && !self.remote_project_workspace() && self.cwd == "~"
             && let Some(workspace) = message.get("HostWorkspaceUpserted").map(|m| &m["workspace"]).filter(|w| w["id"].as_str() == Some(&self.workspace_id))
             && let Some(root) = workspace["root_dir"].as_str() { let root = root.to_owned(); self.resolve_root(&root); }
         if message["HostWorkspaceChanged"]["workspace_id"].as_str()
             == Some(&self.workspace_id)
-            && !self.workspace_ready && !matches!(self.pending_cd, Some(DirectoryChange::Workspace { .. }))
+            && !self.workspace_ready && !matches!(self.pending_cd, Some(DirectoryChange::Workspace { .. } | DirectoryChange::Unavailable))
         {
             // A QR grant/adopted root is a starting folder, not evidence of home. Resolve
             // this tab's dashboard on each connection before starting shells or chats.
             if self.remote_project_workspace() && self.daemon.is_some() {
                 self.pending_pty.clear();
-                if let Some(DirectoryChange::Starting { path, project_filter: Some(all) }) = &self.pending_cd {
-                    self.request_workspace_root(&path.clone(), Some(*all));
-                    return;
+                if let Some(DirectoryChange::Starting { path, project_filter }) = self.pending_cd.take() {
+                    self.request_workspace_root(&path, project_filter);
+                } else if self.conv_all || crate::startup::absolute(&self.cwd) {
+                    self.confirm_workspace_root(None, Some(self.conv_all));
+                } else {
+                    self.pending_cd = Some(DirectoryChange::Unavailable);
+                    self.modal = Some(crate::ui::modal::Modal::notice("Saved remote folder unavailable", "Select a project or All projects to continue."));
                 }
-                if self.conv_all && self.pending_cd.is_none() {
-                    self.request_workspace_root("~", Some(true));
-                    return;
-                }
+                return;
             }
             if let Some(DirectoryChange::Starting { path, project_filter }) = self.pending_cd.take_if(|pending| matches!(pending, DirectoryChange::Starting { .. })) {
                 self.workspace_ready = true;
@@ -1300,17 +1337,17 @@ mod tests {
         assert!(app.quit_requested);
     }
     #[test]
-    fn agent_q_and_qall_have_distinct_scopes() {
+    fn agent_close_words_are_chat_text_not_palette_commands() {
         let mut app = App::new();
         app.open_tab(TabKind::Agent { session: None });
-        app.tabs[app.active].draft = rune::TextEdit::new("q");
-        app.submit();
-        assert_eq!(app.tabs.len(), 1);
-        assert!(!app.quit_requested);
-        app.open_tab(TabKind::Agent { session: None });
-        app.tabs[app.active].draft = rune::TextEdit::new("qall");
-        app.submit();
-        assert!(app.quit_requested);
+        for word in ["q", "qall"] {
+            app.tabs[app.active].draft = rune::TextEdit::new(word);
+            app.submit();
+            assert_eq!(app.tabs.len(), 2);
+            assert_eq!(app.active_tab().draft.text, word);
+            assert!(!app.quit_requested);
+            app.modal = None;
+        }
     }
     #[test]
     fn workspace_close_never_blocks_on_drafts() {
@@ -1382,11 +1419,11 @@ mod tests {
 
     #[test]
     fn added_project_reaches_open_filter_and_survives_without_chats() {
-        let mut app = App::new_surface("/old".into(), true);
-        app.pending_cd = Some(DirectoryChange::Workspace { request_id: 7, project_filter: None });
+        let mut app = App::new_surface("/old".into());
+        let path = r"C:\Work\Empty";
+        app.pending_cd = Some(DirectoryChange::Workspace { request_id: 7, choice: Some(path.into()), project_filter: None });
         app.open_project_menu();
         app.project_menu.as_mut().unwrap().query.text = "empty".into();
-        let path = r"C:\Work\Empty";
         app.workspace_reply(7, &json!({"HostWorkspaceUpserted":{"workspace":{"id":app.workspace_id,"root_dir":path}}}));
         let menu = app.project_menu.as_ref().unwrap();
         assert_eq!(menu.visible().len(), 1);
@@ -1396,7 +1433,7 @@ mod tests {
         app.activate_project("project:/other");
         app.refresh_threads();
         let snapshot = serde_json::to_string(&app.capture_session()).unwrap();
-        let mut restored = App::new_surface("/old".into(), true);
+        let mut restored = App::new_surface("/old".into());
         restored.restore_session(serde_json::from_str(&snapshot).unwrap());
         restored.server.link.current = Some(crate::servers::Selection { id: "different".into(), ..Default::default() });
         assert!(!restored.project_rows().iter().any(|r| r.title.eq_ignore_ascii_case("empty")));
@@ -1429,7 +1466,7 @@ mod tests {
 
     #[test]
     fn remote_projects_same_host_tabs_restore_independently() {
-        let mut app = App::new_surface("/local".into(), true);
+        let mut app = App::new_surface("/local".into());
         let a = remote_tab(&mut app, "a");
         let ready = json!({"HostWorkspaceChanged":{"workspace_id":"a"}});
         app.workspace_reply(0, &ready);
@@ -1445,6 +1482,7 @@ mod tests {
         app.conv_all = false;
         let specific = json!({"HostWorkspaceChanged":{"workspace_id":"b"}});
         app.workspace_reply(0, &specific);
+        confirm_folder(&mut app, "/host/projects/neo");
         app.update_git_summary(Some("neo"), &[]);
         app.apply_dir_listing("", &json!([{"name":"neo.rs","is_dir":false}]));
         app.select_workspace(1);
@@ -1466,8 +1504,10 @@ mod tests {
         app.workspace_reply(0, &specific);
         app.open_tab(TabKind::Terminal);
         let sent = b();
-        assert!(!sent.iter().any(|(_, m)| m.get("SetWorkspaceRoot").is_some()));
-        assert!(sent.iter().any(|(_, m)| m["CreatePty"]["cwd"] == "/host/projects/neo"));
+        assert!(sent.iter().any(|(_, m)| m["SetWorkspaceRoot"]["root_dir"] == "/host/projects/neo"));
+        assert!(!sent.iter().any(|(_, m)| m.get("CreatePty").is_some()));
+        confirm_folder(&mut app, "/host/projects/neo");
+        assert!(b().iter().any(|(_, m)| m["CreatePty"]["cwd"] == "/host/projects/neo"));
         app.activate_project("project:/other");
         confirm_folder(&mut app, "/other");
         let same_as_mac = crate::startup::home();
@@ -1480,8 +1520,110 @@ mod tests {
     }
 
     #[test]
+    fn remote_projects_delayed_replies_never_release_a_draft_into_a_missing_root() {
+        let mut app = App::new_surface("/local".into());
+        let a = remote_tab(&mut app, "a");
+        app.conv_all = false;
+        app.workspace_ready = true;
+        app.tabs[0].draft.replace_text("draft a");
+        app.activate_project("all-projects");
+        let pending = |app: &App| match app.pending_cd {
+            Some(DirectoryChange::Workspace { request_id, .. }) => request_id,
+            _ => panic!("expected a root confirmation"),
+        };
+        let old = pending(&app);
+        app.directory_disconnected();
+        let b = remote_tab(&mut app, "b");
+        app.conv_all = false;
+        app.tabs[0].draft.replace_text("draft b");
+        app.workspace_reply(0, &json!({"HostWorkspaceChanged":{"workspace_id":"b"}}));
+        let missing = pending(&app);
+        assert_eq!(missing, old);
+        let stale = json!({"HostWorkspaceUpserted":{"workspace":{"id":"a","root_dir":"/other-tab"}}});
+        app.workspace_reply(old, &stale);
+        assert_eq!(pending(&app), missing);
+        app.workspace_reply(missing, &json!({"Error":{"message":"directory disappeared"}}));
+        assert!(app.modal.is_some());
+        assert!(!b().iter().any(|(_, m)| m["SetWorkspaceRoot"]["root_dir"] == "~"));
+        app.workspace_reply(missing, &json!({"HostWorkspaceUpserted":{"workspace":{"id":"b","root_dir":"/home"}}}));
+        app.modal = None;
+        app.submit();
+        app.create_thread(0, "follow-up".into());
+        assert!(app.tabs[0].pending_prompt.is_none());
+        let count = app.tabs.len();
+        app.open_harness_setup("fixture", false, ("fixture", &[]));
+        assert_eq!(app.tabs.len(), count);
+        assert_eq!(app.tabs[0].draft.text, "draft b");
+        app.open_tab(TabKind::Terminal);
+        assert!(!b().iter().any(|(_, m)| m.get("CreatePty").is_some() || m.get("CreateThread").is_some()));
+        app.select_workspace(1);
+        app.workspace_reply(0, &json!({"HostWorkspaceChanged":{"workspace_id":"a"}}));
+        assert!(a().iter().any(|(_, m)| m["SetWorkspaceRoot"]["root_dir"] == "~"));
+        app.workspace_reply(old, &stale);
+        assert!(!app.workspace_ready);
+        confirm_folder(&mut app, "/host/a-home");
+        assert_eq!(app.tabs[0].draft.text, "draft a");
+        assert!(app.conv_all);
+        app.select_workspace(2);
+        assert!(!app.workspace_ready);
+        app.activate_project("project:/host/recovered");
+        confirm_folder(&mut app, "/host/recovered");
+        assert!(b().iter().any(|(_, m)| m["CreatePty"]["cwd"] == "/host/recovered"));
+        assert_eq!(app.new_chat_directory().as_deref(), Some("/host/recovered"));
+        assert_eq!(app.tabs[0].draft.text, "draft b");
+    }
+
+    #[test]
+    fn remote_projects_rejection_keeps_scopes_and_does_not_retarget_waiting_work() {
+        let mut app = App::new_surface("/local".into());
+        let _ = remote_tab(&mut app, "first");
+        let (daemon, sent) = Daemon::capture_scoped_requests();
+        app.daemon = Some(daemon);
+        app.conv_all = false;
+        app.workspace_ready = true;
+        app.sidebar = Some(crate::app::Sidebar::Files);
+        app.update_git_summary(Some("project-branch"), &[]);
+        app.apply_dir_listing("", &json!([{"name":"original.rs","is_dir":false}]));
+        app.tabs[0].draft.replace_text("not for home");
+        app.activate_project("project:/denied");
+        let terminal = app.open_tab(TabKind::Terminal);
+        app.run_command(terminal, "do not execute".into());
+        let Some(DirectoryChange::Workspace { request_id, .. }) = app.pending_cd else { panic!() };
+        app.workspace_reply(request_id, &json!({"Error":{"message":"denied"}}));
+        assert!(app.modal.take().is_some());
+        assert!(app.workspace_ready && !app.conv_all && app.git.is_some() && app.tree.loaded());
+        assert_eq!(app.cwd, "/host/projects/neo");
+        app.watch_git();
+        app.list_dir(crate::app::Sidebar::Files, "");
+        let messages = sent();
+        for family in [Family::Files, Family::Git] {
+            assert!(messages.iter().any(|(_, f, _, scope)| *f == family && scope.as_deref() == Some("/host/projects/neo")));
+        }
+        assert!(!messages.iter().any(|(_, _, m, _)| m.get("CreatePty").is_some()));
+        app.directory_disconnected();
+        app.activate_project("project:/denied");
+        app.workspace_reply(0, &json!({"HostWorkspaceChanged":{"workspace_id":"first"}}));
+        let Some(DirectoryChange::Workspace { request_id, .. }) = app.pending_cd else { panic!() };
+        app.workspace_reply(request_id, &json!({"Error":{"message":"denied"}}));
+        assert!(app.modal.take().is_some() && !app.workspace_ready && !app.conv_all);
+        assert_eq!(app.cwd, "/host/projects/neo");
+        assert!(!sent().iter().any(|(_, _, m, _)| m["SetWorkspaceRoot"]["root_dir"] == "~" || m.get("CreatePty").is_some()));
+        app.activate_project("all-projects");
+        assert!(sent().iter().any(|(_, _, m, _)| m["SetWorkspaceRoot"]["root_dir"] == "~"));
+        confirm_folder(&mut app, "/host/home");
+        assert!(app.workspace_ready && app.conv_all);
+        assert_eq!(app.tabs[0].draft.text, "not for home");
+        assert_eq!(app.tabs[terminal].draft.text, "do not execute");
+        let messages = sent();
+        for family in [Family::Files, Family::Git] {
+            assert!(messages.iter().any(|(_, f, _, scope)| *f == family && scope.as_deref() == Some("/host/home")));
+        }
+        assert!(!messages.iter().any(|(_, _, m, _)| m.get("PtyInput").is_some() || m.get("CreateThread").is_some()));
+    }
+
+    #[test]
     fn remote_projects_explicit_home_waits_for_confirmation_and_keeps_live_shell() {
-        let mut app = App::new_surface("/local".into(), true);
+        let mut app = App::new_surface("/local".into());
         let requests = remote_tab(&mut app, "a");
         app.conv_all = false;
         app.workspace_ready = true;
@@ -1516,7 +1658,7 @@ mod tests {
 
     #[test]
     fn desktop_project_filter_refreshes_the_open_tree_without_waiting_for_a_terminal() {
-        let mut app = App::new_surface("/old".into(), true);
+        let mut app = App::new_surface("/old".into());
         app.sidebar = Some(crate::app::Sidebar::Files);
         app.apply_dir_listing("", &json!([{"name":"old.rs","is_dir":false}]));
         let terminal = app.open_tab(TabKind::Terminal);

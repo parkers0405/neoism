@@ -772,7 +772,7 @@ pub(super) fn photo_stack(app: &App, message_id: &str, gallery: Vec<Preview>, de
 
 /// The full-window preview. The phone keeps just the photo and controls over the backdrop.
 pub fn preview(app: &App, [top, right, bottom, left]: [f32; 4]) -> El {
-    let phone_fixture = app.chat_first && rune::tooling::headless_run().is_some()
+    let phone_fixture = rune::tooling::headless_run().is_some()
         && std::env::var_os("NEOISM_RUNE_PREVIEW").is_some();
     preview_for_platform(app, [top, right, bottom, left], cfg!(target_os = "ios") || phone_fixture)
 }
@@ -946,7 +946,6 @@ mod tests {
     #[cfg(not(target_os = "ios"))]
     fn paired_photo_fits_four_slots_and_distinguishes_rejections() {
         let mut app = App::new();
-        app.chat_first = true;
         app.server.link.current = Some(crate::servers::Selection {
             endpoint: "wss://desk.example.ts.net/mobile-device/session".into(),
             ..Default::default()
@@ -981,7 +980,6 @@ mod tests {
         use neoism_protocol::agent::{AgentClientMessage, AgentServerMessage};
 
         let mut app = App::new();
-        app.chat_first = true;
         app.server.link.current = Some(crate::servers::Selection {
             endpoint: "wss://desk.example.ts.net/mobile-device/session".into(),
             ..Default::default()

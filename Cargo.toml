@@ -4,8 +4,6 @@ default-members = ["neoism-workspace-daemon", "neoism-agent/crates/neoism-agent-
 members = [
     "neoism-frontend/launcher",
     "neoism-frontend/updater",
-    "neoui",
-    "neoism-paint",
     "teletypewriter",
     "corcovado",
     "neoism-backend",
@@ -14,11 +12,13 @@ members = [
     "neoism-protocol",
     "neoism-product-docs",
     "neoism-workspace-index",
+    "neoism-workspace-domain",
+    "neoism-crdt",
+    "neoism-workspace-client-tests",
     "neoism-workspace-daemon",
     "neoism-cloud-runtime",
     "neoism-cloud-host",
     "neoism-terminal-pty",
-    "neoism-frontend/shared",
     "neoism-agent/crates/neoism-agent-core",
     "neoism-agent/crates/neoism-agent-service-api",
     "neoism-agent/crates/neoism-agent-workspace-search-fff",
@@ -31,8 +31,7 @@ members = [
     "neoism-agent/crates/neoism-agent-cli",
     "neoism-extensions",
     "neoism-sync",
-    "neoism-rm-agent",
-    "neoism-remarkable",
+    "neoism-drawing",
     "neoism-neoworld-core",
     "neoism-neoworld",
     "neoism-customization",
@@ -52,7 +51,7 @@ version = "0.20261029.5"
 native-proc-macros = ["sqlx-macros", "enum-as-inner"]
 
 [workspace.package]
-version = "0.7.195"
+version = "0.7.196-nightly.chat-first.20261227.1"
 authors = ["Parker Settle", "Neoism contributors"]
 edition = "2021"
 license = "MIT"
@@ -66,41 +65,35 @@ readme = "README.md"
 
 [workspace.dependencies]
 # Note: https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#multiple-locations
-teletypewriter = { path = "teletypewriter", version = "0.7.195" }
-neoism-backend = { path = "neoism-backend", version = "0.7.195" }
-neoism-terminal-types = { path = "neoism-terminal-types", version = "0.7.195" }
-neoism-terminal-pty = { path = "neoism-terminal-pty", version = "0.7.195" }
-neoui = { path = "neoui", version = "0.7.195" }
-neoism-ui = { path = "neoism-frontend/shared", version = "0.7.195" }
-neoism-grapheme-width = { path = "neoism-grapheme-width", version = "0.7.195" }
-neoism-paint = { path = "neoism-paint", version = "0.7.195" }
-neoism-agent-core = { path = "neoism-agent/crates/neoism-agent-core", version = "0.7.195" }
-neoism-agent-service-api = { path = "neoism-agent/crates/neoism-agent-service-api", version = "0.7.195" }
-neoism-agent-workspace-search-fff = { path = "neoism-agent/crates/neoism-agent-workspace-search-fff", version = "0.7.195" }
-neoism-agent-neoism-adapter = { path = "neoism-agent/crates/neoism-agent-neoism-adapter", version = "0.7.195" }
-neoism-agent-plugin-api = { path = "neoism-agent/crates/neoism-agent-plugin-api", version = "0.7.195" }
-neoism-agent-builtins = { path = "neoism-agent/crates/neoism-agent-builtins", version = "0.7.195" }
-neoism-agent-composition = { path = "neoism-agent/crates/neoism-agent-composition", version = "0.7.195" }
-neoism-agent-server = { path = "neoism-agent/crates/neoism-agent-server", version = "0.7.195" }
-neoism-extensions = { path = "neoism-extensions", version = "0.7.195" }
-neoism-product-docs = { path = "neoism-product-docs", version = "0.7.195" }
-neoism-sync = { path = "neoism-sync", version = "0.7.195" }
-neoism-remarkable = { path = "neoism-remarkable", version = "0.7.195" }
-neoism-neoworld-core = { path = "neoism-neoworld-core", version = "0.7.195" }
-neoism-neoworld = { path = "neoism-neoworld", version = "0.7.195" }
-neoism-customization = { path = "neoism-customization", version = "0.7.195" }
+teletypewriter = { path = "teletypewriter", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-backend = { path = "neoism-backend", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-terminal-types = { path = "neoism-terminal-types", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-terminal-pty = { path = "neoism-terminal-pty", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-workspace-domain = { path = "neoism-workspace-domain", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-grapheme-width = { path = "neoism-grapheme-width", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-agent-core = { path = "neoism-agent/crates/neoism-agent-core", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-agent-service-api = { path = "neoism-agent/crates/neoism-agent-service-api", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-agent-workspace-search-fff = { path = "neoism-agent/crates/neoism-agent-workspace-search-fff", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-agent-neoism-adapter = { path = "neoism-agent/crates/neoism-agent-neoism-adapter", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-agent-plugin-api = { path = "neoism-agent/crates/neoism-agent-plugin-api", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-agent-builtins = { path = "neoism-agent/crates/neoism-agent-builtins", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-agent-composition = { path = "neoism-agent/crates/neoism-agent-composition", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-agent-server = { path = "neoism-agent/crates/neoism-agent-server", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-extensions = { path = "neoism-extensions", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-product-docs = { path = "neoism-product-docs", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-neoworld-core = { path = "neoism-neoworld-core", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-neoworld = { path = "neoism-neoworld", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-customization = { path = "neoism-customization", version = "0.7.196-nightly.chat-first.20261227.1" }
 
 # Own dependencies
 anyhow = "1.0"
 async-stream = "0.3"
-corcovado = { path = "corcovado", version = "0.7.195" }
-raw-window-handle = { version = "0.6.2", features = ["std"] }
+corcovado = { path = "corcovado", version = "0.7.196-nightly.chat-first.20261227.1" }
 parking_lot = { version = "0.12.5", features = [
     "nightly",
     "hardware-lock-elision",
 ] }
 rustc-hash = "2.1.2"
-smallvec = "1.15.1"
 
 # unicode-width = "0.2.0"
 unicode-width = { package = "unicode-width-16", version = "0.1.0" }
@@ -118,13 +111,8 @@ dunce = "1.0.5"
 globset = "0.4.19"
 ignore = "0.4.29"
 futures-core = "0.3"
-# Keep libgit2's HTTPS + SSH transports, but compile its C stack and OpenSSL
-# into release binaries. Without the vendored features, openssl-sys discovers
-# Homebrew on macOS and bakes /opt/homebrew dylib paths into the executable.
-git2 = { version = "0.20.2", features = [
-    "vendored-libgit2",
-    "vendored-openssl",
-] }
+# Local status, diffs and search use libgit2. Remote operations use the Git CLI.
+git2 = { version = "0.20.2", default-features = false, features = ["vendored-libgit2"] }
 image_rs = { package = "image", version = "0.25.10", default-features = false, features = [
     "gif",
     "jpeg",
@@ -135,37 +123,28 @@ image_rs = { package = "image", version = "0.25.10", default-features = false, f
     "bmp",
 ] }
 regex = "1.12.3"
-bytemuck = { version = "1.25.0", features = ["derive"] }
 serde = { version = "1.0.228", features = ["derive"] }
 libc = "0.2.185"
-smol_str = "0.3.2"
 futures = "0.3.31"
 wasm-bindgen = "0.2.87"
-wasm-bindgen-futures = "0.4.34"
-wasm-bindgen-test = "0.3.42"
 env_logger = "0.11.8"
-console_log = "0.2.2"
 bitflags = "2.9.0"
 iovec = "0.1.4"
-console_error_panic_hook = "0.1.7"
 tracing = "0.1.41"
-objc = { package = "objc-rs", version = "0.3.1" }
-memmap2 = "0.9.5"
 url = "2.5.4"
 criterion = { version = "0.6.0", features = ["html_reports"] }
 dashmap = "6.1.0"
 flate2 = "1.0"
-lazy_static = "1.5"
 rand = "0.8"
 serde_yaml = "0.9"
 sha2 = "0.10"
 
 # Workspace daemon stack
-neoism-protocol = { path = "neoism-protocol", version = "0.7.195" }
-neoism-workspace-index = { path = "neoism-workspace-index", version = "0.7.195" }
-neoism-cloud-runtime = { path = "neoism-cloud-runtime", version = "0.7.195" }
-neoism-cloud-host = { path = "neoism-cloud-host", version = "0.7.195" }
-neoism-workspace-daemon = { path = "neoism-workspace-daemon", version = "0.7.195" }
+neoism-protocol = { path = "neoism-protocol", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-workspace-index = { path = "neoism-workspace-index", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-cloud-runtime = { path = "neoism-cloud-runtime", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-cloud-host = { path = "neoism-cloud-host", version = "0.7.196-nightly.chat-first.20261227.1" }
+neoism-workspace-daemon = { path = "neoism-workspace-daemon", version = "0.7.196-nightly.chat-first.20261227.1" }
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.7", features = ["ws"] }
 tower = { version = "0.5", features = ["util"] }
@@ -179,7 +158,8 @@ reqwest = { version = "0.12", default-features = false, features = [
     "stream",
     "json",
 ] }
-sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "sqlite"] }
+# Only runtime queries against local SQLite files. Query macros also build a host database stack.
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 turso = "=0.8.3"
 
@@ -193,6 +173,11 @@ lto = true                 # reduces binary size by ~14%
 # Preserve normal Rust error unwinding across service/task boundaries.
 panic = "unwind"
 
+# Host proc macros must remain loadable by rustc. Stripping sqlx-macros can
+# produce a misaligned Mach-O LINKEDIT pool. Shipped binaries stay stripped.
+[profile.release.build-override]
+strip = "none"
+
 [profile.dev]
 split-debuginfo = "unpacked"
 lto = false
@@ -204,8 +189,16 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 2
 
+# Level 0 stalls interactive searches; level 2 makes LLVM spend minutes on
+# the upstream rlib/staticlib/cdylib build. Keep release and activation separate.
+[profile.dev.package.fff-search]
+opt-level = 1
+
 # Production service paths without a release/LTO build or debug-instance isolation.
 [profile.activation]
 inherits = "dev"
 debug-assertions = false
 debug = 1
+
+[profile.activation.package.fff-search]
+opt-level = 2

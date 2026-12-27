@@ -24,7 +24,6 @@ mod cli_commands;
 mod cli_direct_commands;
 mod cli_http;
 mod model_ref;
-mod tui_launcher;
 mod web_launcher;
 mod worker;
 
@@ -194,22 +193,6 @@ enum Command {
         variant: Option<String>,
     },
     Chat {
-        #[arg(long, default_value = DEFAULT_SERVER)]
-        server: String,
-        #[arg(long)]
-        session: Option<String>,
-        #[arg(long)]
-        dir: Option<String>,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long)]
-        provider: Option<String>,
-        #[arg(long)]
-        agent: Option<String>,
-        #[arg(long)]
-        variant: Option<String>,
-    },
-    Tui {
         #[arg(long, default_value = DEFAULT_SERVER)]
         server: String,
         #[arg(long)]
@@ -539,29 +522,6 @@ async fn main() -> anyhow::Result<()> {
             agent,
             variant,
         } => chat::chat(server, session, dir, provider, model, agent, variant).await?,
-        Command::Tui {
-            server,
-            session,
-            dir,
-            model,
-            provider,
-            agent,
-            variant,
-        } => {
-            tui_launcher::run(
-                tui_launcher::TuiOptions {
-                    server,
-                    session,
-                    dir,
-                    model,
-                    provider,
-                    agent,
-                    variant,
-                },
-                &standalone_services(),
-            )
-            .await?
-        }
         Command::Doctor { server, dir } => {
             cli_direct_commands::doctor(server, dir).await?
         }

@@ -1,12 +1,9 @@
-# GPUIX nightly platform builds
+# Rune platform builds
 
-`Release Neoism GPUIX` runs Linux x86_64, macOS ARM64, and Windows x86_64
-as independent jobs in one workflow run. Each job builds the GPUIX frontend,
-native engines, workspace daemon, Agent service, and standalone Agent GUI from
-its checkout, runs checks, and uploads its archive and SHA-256 checksum directly
-to the same release. The first successful platform publishes the draft release;
-other successful platforms attach their downloads as they finish. A platform
-failure does not cancel or hold back the others.
+`Release Neoism` runs Linux x86_64, macOS ARM64, and Windows x86_64
+as independent jobs. Each builds Rune, Ghostty, the workspace daemon, Agent
+and update helper. Staging defaults to `target/rune-dist`; the ZIP and MSI
+use the same runtime tree. Validation-only runs do not publish.
 
 `neoism update --nightly` (also `neoism --update nightly`) uses the published
 nightly for the current platform. Windows updates through MSI. Runtime libraries
@@ -30,7 +27,7 @@ tag.
 
 Downloads are a Linux tarball with its bundle installer, a macOS `.app` in a
 DMG and tarball, and a Windows MSI plus portable ZIP. Install `Neoism-x86_64.msi` on Windows; the ZIP is an optional portable bundle.
-Both include the complete GPUIX runtime. macOS builds are ad-hoc signed, not Developer ID notarized.
+Both include the complete Rune runtime. macOS signing and notarization depend on release credentials.
 
 The release checks verify native engine loading, frontend tests, and executable
 startup from the extracted archive. These checks do not establish interactive

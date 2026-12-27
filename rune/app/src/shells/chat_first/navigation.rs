@@ -167,7 +167,6 @@ pub(crate) fn select_chat_from_history(app: &mut App) {
     app.neo_lights.open = false;
     app.neo_lights.rename = None;
     app.cancel_paired_neo();
-    if !app.chat_first { return; }
     if compact_width(app.window[0]) { close_history(app); }
     else {
         app.conv_query.focused = false;

@@ -320,15 +320,8 @@ impl App {
 
     /// `Alt+C`, the rail button and the splash "Agent panel" entry.
     pub fn toggle_conversations(&mut self) {
-        if self.chat_first {
-            if self.sidebar == Some(crate::app::Sidebar::Conversations) { crate::shells::chat_first::close_history(self); }
-            else { crate::shells::chat_first::open_history(self); }
-            return;
-        }
-        // From the file or notes tree it switches to the agent panel; only the agent panel
-        // itself toggles closed.
-        self.sidebar = if self.sidebar == Some(crate::app::Sidebar::Conversations) { None } else { Some(crate::app::Sidebar::Conversations) };
-        if self.sidebar.is_some() { self.refresh_threads(); }
+        if self.sidebar == Some(crate::app::Sidebar::Conversations) { crate::shells::chat_first::close_history(self); }
+        else { crate::shells::chat_first::open_history(self); }
     }
 }
 
@@ -358,8 +351,6 @@ pub fn conversations(app: &App) -> El {
     let s = app.ty.scale();
     let meta = app.ty.chat_sized(12.0);
     let title_font = TextStyle::new(14.0 * s, 600.0);
-    // Mobile focuses the drawer for input routing, not desktop keyboard-row selection.
-    let focused = !app.chat_first && app.focus == crate::app::Focus::Sidebar && !app.conv_query.focused;
     let keyboard_row = |index: usize, item: El| {
         // Each row's place in the scrolled content (window y plus the scroll at layout time), so
         // the follow stays exact while the list glides between layouts.
@@ -371,9 +362,8 @@ pub fn conversations(app: &App) -> El {
     // A dashboard project folder: chevron, folder and name on one quiet line.
     let project_row = |index: usize, directory: &str, label: &str, open: bool| {
         let directory_owned = directory.to_owned();
-        let keyboard = focused && app.conv_header.is_none() && index == app.conv_selected;
         keyboard_row(index, row().key(format!("project:{directory}")).w_full().h(30.0 * s).px(12.0 * s).mt(6.0 * s).center_y().gap(8.0 * s).radius(8.0 * s)
-            .fill(if keyboard { rgb(p.hover) } else { Color::TRANSPARENT }).hover(rgb(p.hover))
+            .hover(rgb(p.hover))
             .child(text(if open { crate::ui::icons::FOLDER_OPEN } else { crate::ui::icons::FOLDER_CLOSED }).font(app.ty.icon_sized(13.0)).color(rgb(p.folder)))
             .child(text(label.to_owned()).font(TextStyle::new(12.5 * s, 500.0)).color(rgb(p.dim)).truncate().shrink().grow(1.0))
             .child(text(if open { "\u{f078}" } else { "\u{f054}" }).font(TextStyle::new(8.0 * s, 400.0).family(NERD)).color(rgb(p.muted)))
@@ -383,9 +373,8 @@ pub fn conversations(app: &App) -> El {
         let id = t.session_id.clone();
         // A title cut short slides to show the rest while the pointer is on its row.
         let (title_key, title_w) = (format!("thread:{}", t.session_id), crate::ui::marquee::natural(&t.title, title_font) * 0.86);
-        let open = !(app.chat_first && (app.workflows.is_some() || app.skills_page().is_some())) && matches!(&app.active_tab().kind, TabKind::Agent { session: Some(s) }
-            if *s == t.session_id || (app.chat_first && app.families.root_of(s) == t.session_id));
-        let keyboard = focused && app.conv_header.is_none() && index == app.conv_selected;
+        let open = app.workflows.is_none() && app.skills_page().is_none() && matches!(&app.active_tab().kind, TabKind::Agent { session: Some(s) }
+            if *s == t.session_id || app.families.root_of(s) == t.session_id);
         let directory = t.directory.as_deref().unwrap_or_default().trim_end_matches('/');
         let home = crate::startup::home();
         let project = if directory.is_empty() { None } else if directory == home.trim_end_matches('/') { Some("~".to_owned()) } else { Some(project_name(directory)) };
@@ -394,9 +383,8 @@ pub fn conversations(app: &App) -> El {
         let item = keyboard_row(index, item);
         // A conversation at work turns the loader beside its age: the theme's ink while it
         // runs, red for background work, yellow while it waits on a permission.
-        let status = if app.chat_first { Status::for_conversation(app, &t.session_id, Some(app.activity_of(t))) }
-            else { Status::for_session(app, &t.session_id, app.activity_of(t)) };
-        let item = item.fill(if open { rgb(p.surface).alpha(0.45) } else if keyboard { rgb(p.hover) } else { Color::TRANSPARENT })
+        let status = Status::for_conversation(app, &t.session_id, Some(app.activity_of(t)));
+        let item = item.fill(if open { rgb(p.surface).alpha(0.45) } else { Color::TRANSPARENT })
             .hover(if open { rgb(p.surface).alpha(0.45) } else { rgb(p.hover).alpha(0.7) })
             .child(row().w_full().center_y().gap(6.0 * s)
                 .child(text(project.unwrap_or_else(|| "No project".into())).font(meta).color(rgb(p.muted)).truncate().shrink().grow(1.0))
@@ -410,14 +398,13 @@ pub fn conversations(app: &App) -> El {
             .on_press({ let id = id.clone(); move |s: &mut App| s.open_conversation(&id) })
             // Right-click or a mobile long press: pin, rename or delete the chat.
             .on_secondary_press(move |a: &mut App, at: rune::PointerPress, _: &mut rune::Tx| a.open_chat_context(&id, [at.x, at.y]));
-        if app.chat_first { item.touch_context_menu() } else { item }
+        item.touch_context_menu()
     };
     // A sub-agent under its conversation (`render_subagent_row`): one 24 pt step in per level,
     // joined to the row above by a line that turns in to its title; the last one ends the line.
     let child_row = |index: usize, m: &super::family::Member, root: &str, last: bool, through: &[usize]| {
         let (root, id) = (root.to_owned(), m.id.clone());
         let viewed = matches!(&app.active_tab().kind, TabKind::Agent { session: Some(session) } if *session == m.id);
-        let keyboard = focused && app.conv_header.is_none() && index == app.conv_selected;
         let base = 12.0 * s;
         let indent = base + 24.0 * s * m.depth as f32;
         // The connector: down from the row above to this row's elbow, then across to the
@@ -453,7 +440,7 @@ pub fn conversations(app: &App) -> El {
         };
         let item = col().key(format!("child:{}", m.id)).w_full().pl(indent).pr(12.0 * s).py(8.0 * s).gap(4.0 * s).radius(9.0 * s);
         keyboard_row(index, item)
-            .fill(if viewed { rgb(p.surface).alpha(0.45) } else if keyboard { rgb(p.hover) } else { Color::TRANSPARENT })
+            .fill(if viewed { rgb(p.surface).alpha(0.45) } else { Color::TRANSPARENT })
             .hover(if viewed { rgb(p.surface).alpha(0.45) } else { rgb(p.hover).alpha(0.7) })
             .children(lines)
             .child(row().w_full().center_y().gap(6.0 * s)
@@ -468,9 +455,8 @@ pub fn conversations(app: &App) -> El {
     };
     // "Load more": a quiet line under a project's chats.
     let more_row = |index: usize, key: String, label: String, directory: String| {
-        let keyboard = focused && app.conv_header.is_none() && index == app.conv_selected;
         keyboard_row(index, row().key(key).w_full().h(28.0 * s).px(12.0 * s).gap(6.0 * s).center_y().radius(8.0 * s)
-            .fill(if keyboard { rgb(p.hover) } else { Color::TRANSPARENT }).hover(rgb(p.hover).alpha(0.7))
+            .hover(rgb(p.hover).alpha(0.7))
             .child(text(label).font(TextStyle::new(12.0 * s, 500.0)).color(rgb(p.dim)))
             .child(text("\u{f078}").font(TextStyle::new(7.0 * s, 400.0).family(NERD)).color(rgb(p.muted)))
             .on_press(move |a: &mut App| a.load_more_chats(&directory)))
@@ -503,12 +489,12 @@ pub fn conversations(app: &App) -> El {
         .on_input_change(|a: &mut App, _: &mut rune::Tx| { a.conv_selected = 0; })
         .on_input_key(|a: &mut App, e: &rune::KeyEvent, tx: &mut rune::Tx| {
             if crate::keys::shortcut(a, e, tx) { return true; }
-            if a.chat_first && !cfg!(target_os = "ios") && matches!(e.key, rune::Key::Down | rune::Key::Tab) {
+            if !cfg!(target_os = "ios") && matches!(e.key, rune::Key::Down | rune::Key::Tab) {
                 a.focus = crate::app::Focus::Sidebar;
             }
             a.conversation_search_key(e)
         });
-    let header = row().key("sidebar-heading").w_full().h(if app.chat_first { 48.0 } else { 46.0 * s }).pl(16.0 * s).pr(10.0 * s).center_y().gap(2.0 * s)
+    let header = row().key("sidebar-heading").w_full().h(48.0).pl(16.0 * s).pr(10.0 * s).center_y().gap(2.0 * s)
         .child(text(glyph::SEARCH_LINE).font(app.ty.icon_sized(13.0)).color(rgb(p.muted)).mr(8.0 * s))
         .child(search);
     let header = header
@@ -523,16 +509,15 @@ pub fn conversations(app: &App) -> El {
         .child(header_button(app, ConvHeader::NewChat, glyph::COMPOSE, 12.5, false).key("new-chat")
             .on_press(|s: &mut App| {
                 s.conv_query.focused = false;
-                if s.chat_first { crate::shells::chat_first::new_chat(s); }
-                else { s.open_tab(TabKind::Agent { session: None }); s.focus = crate::app::Focus::Content; }
+                crate::shells::chat_first::new_chat(s);
             }));
     let sidebar = col().key("sidebar");
-    let sidebar = if app.chat_first { sidebar.min_h(0.0) } else { sidebar.h_full().fill(rgb(p.bg)).border_sides([0.0, 1.0, 0.0, 0.0], rgb(p.border)) };
+    let sidebar = sidebar.min_h(0.0);
     sidebar
-        .children(app.chat_first.then(|| crate::shells::chat_first::device_trigger(app)))
+        .child(crate::shells::chat_first::device_trigger(app))
         .child(header)
-        .children((app.chat_first && !cfg!(target_os = "ios") && app.chat_chrome.show_skills).then(|| crate::shells::chat_first::skills::sidebar(app)))
-        .children((app.chat_first && !cfg!(target_os = "ios") && app.chat_chrome.show_automations).then(|| crate::workflows::sidebar(app)))
+        .children((!cfg!(target_os = "ios") && app.chat_chrome.show_skills).then(|| crate::shells::chat_first::skills::sidebar(app)))
+        .children((!cfg!(target_os = "ios") && app.chat_chrome.show_automations).then(|| crate::workflows::sidebar(app)))
         .child(col().key(list_key.clone()).w_full().grow(1.0).shrink().scroll(ScrollSpec { stick_bottom: false })
             .children(show_neo.then(|| col().w_full().px(8.0 * s).py(4.0 * s).child(
             crate::shells::chat_first::neo_sidebar_entry(

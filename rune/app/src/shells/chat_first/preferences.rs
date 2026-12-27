@@ -52,7 +52,7 @@ pub(crate) enum NeoPlacement { Above, Below, #[default] Footer }
 pub(crate) enum InputBarStyle { #[default] SingleLine, Unified, Outlined, BelowInput, UnifiedSendBelow, OutlinedSendBelow }
 
 pub(crate) fn header_palette(app: &App) -> &'static crate::ui::theme::Palette {
-    if app.chat_first && app.chat_chrome.header == HeaderStyle::Black { crate::ui::theme::palette("pastel_dark") } else { app.pal }
+    if app.chat_chrome.header == HeaderStyle::Black { crate::ui::theme::palette("pastel_dark") } else { app.pal }
 }
 
 impl DesktopChrome {

@@ -95,4 +95,4 @@ say "log level    : ${LOG_LEVEL}"
 # operator-set value is respected.
 export RUST_LOG="${RUST_LOG:-$LOG_LEVEL}"
 say "starting neoism-workspace-daemon …"
-exec bash "$repo_root/scripts/blaze.sh" run -p neoism-workspace-daemon -- --addr "${ADDR}"
+exec cargo run -p neoism-workspace-daemon -- --addr "${ADDR}"

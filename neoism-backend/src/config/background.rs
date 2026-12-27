@@ -1,7 +1,53 @@
 //! Background selection, catalog discovery and durable JSONC persistence.
 use super::Config;
-use std::path::{Path, PathBuf};
-use neoism_paint::ImageProperties;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundImageFit {
+    #[default]
+    Cover,
+    Contain,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct ImageProperties {
+    pub path: String,
+    pub opacity: f32,
+    #[serde(deserialize_with = "deserialize_image_blur")]
+    pub blur: f32,
+    pub fit: BackgroundImageFit,
+    pub position_x: f32,
+    pub position_y: f32,
+}
+
+impl Default for ImageProperties {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            opacity: 1.0,
+            blur: 0.0,
+            fit: BackgroundImageFit::default(),
+            position_x: 0.5,
+            position_y: 0.5,
+        }
+    }
+}
+
+fn deserialize_image_blur<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<f32, D::Error> {
+    let blur = f32::deserialize(deserializer)?;
+    if (0.0..=100.0).contains(&blur) {
+        Ok(blur)
+    } else {
+        Err(serde::de::Error::custom(
+            "image blur must be between 0 and 100 pixels",
+        ))
+    }
+}
 
 /// Pack assets have already been resolved by the backend pack loader.
 pub type ResolvedMashUpPack = super::mashup::MashupPack;
@@ -101,6 +147,7 @@ pub fn write_background_selection(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use super::*;
     use serde_json::json;
 
@@ -154,7 +201,7 @@ mod tests {
         .unwrap();
         assert_eq!(legacy.blur, 0.0);
         assert_eq!(ImageProperties::default().blur, 0.0);
-        assert_eq!(legacy.fit, neoism_paint::BackgroundImageFit::Cover);
+        assert_eq!(legacy.fit, BackgroundImageFit::Cover);
         assert_eq!(legacy.position_x, 0.5);
         assert_eq!(legacy.position_y, 0.5);
     }
@@ -164,7 +211,7 @@ mod tests {
         let dir = TempDir::new();
         let selected = ImageProperties {
             blur: 3.0,
-            fit: neoism_paint::BackgroundImageFit::Contain,
+            fit: BackgroundImageFit::Contain,
             position_x: 0.2,
             position_y: 0.85,
             ..image("chosen.png", 0.6)
@@ -217,7 +264,7 @@ mod tests {
         let pack = pack(image("pack.png", 0.4));
         config.ui.window.background_image = Some(ImageProperties {
             blur: 3.0,
-            fit: neoism_paint::BackgroundImageFit::Contain,
+            fit: BackgroundImageFit::Contain,
             position_x: 0.2,
             position_y: 1.0,
             ..Default::default()
@@ -226,7 +273,7 @@ mod tests {
         assert!(resolved.path.ends_with("pack.png"));
         assert_eq!(resolved.opacity, 0.4);
         assert_eq!(resolved.blur, 3.0);
-        assert_eq!(resolved.fit, neoism_paint::BackgroundImageFit::Contain);
+        assert_eq!(resolved.fit, BackgroundImageFit::Contain);
         assert_eq!(resolved.position_x, 0.2);
         assert_eq!(resolved.position_y, 1.0);
         assert!(resolve_background(&config, None).is_none());

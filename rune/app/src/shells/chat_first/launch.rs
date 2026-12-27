@@ -6,7 +6,7 @@ use super::{
     navigation::{new_chat, on_key, open_history, open_settings},
     pairing::preview_system,
     preferences::{DEFAULT_FONT_SIZE, DesktopChrome, theme_path, zoom_path},
-    view::root,
+    root,
 };
 use crate::app::{App, Sidebar};
 use rune::AppSpec;
@@ -16,11 +16,7 @@ mod motion;
 
 const WINDOW_SIZE: (f32, f32) = if cfg!(target_os = "ios") { (390.0, 844.0) } else { (1252.0, 674.0) };
 
-pub fn run() {
-    if cfg!(target_os = "ios") { rune::set_app_id("ai.neoism.mobile"); } else {
-        let app_id = std::env::var("NEOISM_RUNE_APP_ID").unwrap_or_else(|_| "ai.neoism.rune".into());
-        rune::set_app_id(Box::leak(app_id.into_boxed_str()));
-    }
+pub(crate) fn window() -> rune::App<App> {
     let spec = AppSpec {
         min_size: Some((300.0, 360.0)),
         fonts: crate::FONTS,
@@ -41,6 +37,8 @@ pub fn run() {
         scenes: &[
             #[cfg(debug_assertions)]
             ("neo-desktop-motion", motion::start),
+            ("connected", crate::connection_celebration::fixture),
+            ("goal-celebration", crate::goal_celebration::fixture),
             ("welcome", |_| {}),
             ("composer-zoom", |app| { app.ty.size = 32.0; app.tabs[0].draft.focused = true; }),
             ("composer-zoom-chat", |app| { fixture(app); app.ty.size = 40.0; app.tabs[app.active].draft.focused = true; }),
@@ -93,6 +91,13 @@ pub fn run() {
             ("skill-edit", super::skills::edit_scene),
             ("tabs-skills", |a| management_tabs(a, true)),
             ("tabs-automations", |a| management_tabs(a, false)),
+            ("split-management", |app| {
+                management_tabs(app, false);
+                let automations = app.active_tab().id;
+                app.layout.remove(automations);
+                app.layout.split(crate::panes::Axis::Horizontal, automations);
+                app.show_focused_pane();
+            }),
             ("automation-detail", |app| { automations(app); crate::workflows::detail_scene(app); }),
             ("automation-edit", |app| { automations(app); crate::workflows::edit_scene(app); }),
             ("automation-new", |app| { automations(app); app.draft_automation(); }),
@@ -116,6 +121,26 @@ pub fn run() {
                 open_history(app);
                 app.chat_chrome.status_bar = true;
                 crate::git::fixture(app, true);
+            }),
+            ("desktop-presence-group", |app| {
+                use neoism_protocol::crdt::{CrdtCursorPosition, CrdtPeerPresence, CrdtPresenceColor, CrdtSelectionRange};
+                fixture(app);
+                app.sidebar = Some(Sidebar::Files);
+                app.apply_dir_listing("", &serde_json::json!([{"name":"shared.rs"},{"name":"other.rs"}]));
+                app.open_file("shared.rs", None);
+                app.apply_opened_file("shared.rs", "let number = 42;\n".repeat(16).as_bytes());
+                let pos = |line| CrdtCursorPosition { line, column: 6, offset: None };
+                app.collab.stage(["Ada", "Bob", "Cy", "Dee", "Eli", "Grace"].into_iter().enumerate().map(|(i, name)| {
+                    let file = if name == "Grace" { "other.rs" } else { "shared.rs" };
+                    CrdtPeerPresence {
+                        buffer_id: App::buffer_id(&format!("{}/{file}", app.cwd.trim_end_matches('/'))),
+                        peer_id: format!("{name}@scene"), display_name: name.into(), client_os: None,
+                        color: CrdtPresenceColor { r: 97, g: 175, b: 239 },
+                        cursor: pos(2 + i as u32 * 2), insert: name != "Cy",
+                        selection: (i == 0).then(|| CrdtSelectionRange { anchor: pos(1), head: pos(2) }),
+                        rainbow: false, updated_at_ms: 0,
+                    }
+                }).collect());
             }),
             ("desktop-presence", |app| {
                 use neoism_protocol::crdt::{CrdtCursorPosition, CrdtPeerPresence, CrdtPresenceColor};
@@ -171,6 +196,16 @@ pub fn run() {
                 app.chat_chrome.workspace_tabs = true;
                 app.chat_chrome.content_tabs = true;
             }),
+            ("drawing-tab", |app| {
+                app.chat_chrome.content_tabs = true;
+                app.open_file("sketch.neodraw", None);
+                let scene = neoism_drawing::DrawPane::new("sketch.neodraw".into());
+                app.apply_opened_file("sketch.neodraw", scene.to_source().as_bytes());
+            }),
+            ("terminal-tab", |app| {
+                app.chat_chrome.content_tabs = true;
+                app.open_tab(crate::tabs::TabKind::Terminal);
+            }),
             ("tab-design-preview", |app| {
                 app.open_workspace(crate::workspace::Opening { id: "preview-second".into(), title: "Design notes".into(), cwd: "/projects/design-notes".into(), target: None, link: Default::default() });
                 app.select_workspace(0);
@@ -221,10 +256,32 @@ pub fn run() {
                 app.pal = crate::ui::theme::palette("neoism_light");
                 app.chat_chrome.content_tabs = true;
                 open_history(app);
-                let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../neoism-frontend/shared/assets/illuminated/public-domain/reusable-art/A.jpeg");
+                let path = "chat-wallpaper/A.jpeg";
                 app.reload_wallpaper_from(Some(serde_json::json!({"ui": {"window": {"background-image": {"path": path, "opacity": 0.6}}}})));
+                // A snap can finish before the first background worker is polled. Prime only
+                // this scene, before the runtime installs its window image cache.
+                let bytes = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../neoism-frontend/shared/assets/illuminated/public-domain/reusable-art/A.jpeg"));
+                let image = rune::ImageCache::new(std::sync::Arc::new(|| {})).load(bytes.as_slice());
+                image.wait().expect("chat-wallpaper fixture");
+                app.background_previews.get_mut().entries.insert((path.into(), app.wallpaper.effects), Some(image));
             }),
-            ("lsp-complete", crate::lsp_completion_fixture),
+            ("desktop-keybindings", |app| {
+                app.daemon = Some(crate::daemon::Daemon::capture_scoped_requests().0);
+                open_settings(app);
+                app.settings.as_mut().unwrap().category = crate::settings::Category::Keybinds;
+            }),
+            ("desktop-database", crate::database::fixture),
+            ("desktop-editor", |app| {
+                app.chat_chrome.workspace_tabs = true;
+                app.chat_chrome.content_tabs = true;
+                app.set_editor_vi(true);
+                app.open_file("main.rs", None);
+                app.apply_opened_file("main.rs", b"fn main() {\n}\n");
+            }),
+            ("editor-input", super::editor_scenes::input),
+            ("editor-splits", super::editor_scenes::splits),
+            ("lsp-complete-plain", |app| { app.set_editor_vi(false); lsp_completion_fixture(app); }),
+            ("lsp-complete", lsp_completion_fixture),
             ("editor-scroll", |app| {
                 if cfg!(target_os = "ios") { return; }
                 fixture(app);
@@ -397,6 +454,17 @@ pub fn run() {
                 app.settings.as_mut().unwrap().category = crate::settings::Category::Agent;
                 app.update_default_model(Some("openai/gpt-6.1-sol"));
             }),
+            ("mcp-icons", |app| {
+                fixture(app);
+                app.open_mcp();
+                app.apply_agent(neoism_protocol::agent::AgentServerMessage::McpCatalog {
+                    directory: None,
+                    status: serde_json::from_str(include_str!("../../../fixtures/mcp-catalog.json")).unwrap(),
+                });
+            }),
+            ("mcp-timeline", |app| {
+                app.load_fixture("mcp-art", "MCP", include_str!("../../../fixtures/mcp-timeline.json"));
+            }),
             ("mcp-loading", |app| { fixture(app); app.open_mcp(); }),
             ("mcp-oauth-init", |app| {
                 fixture(app);
@@ -485,30 +553,18 @@ pub fn run() {
             .menu_item(MenuItem::new("Reset Zoom", |a: &mut App, tx| a.run_action(Action::ResetFontSize, tx))
                 .menu("View").key_equivalent("cmd+0".parse().unwrap()))
     };
-    let mut last = None;
-    let app = if std::env::var("NEOISM_RUNE_FRAME_TRACE").as_deref() == Ok("1") {
-        app.on_frame_encoded(move |frame| {
-            if let Some(feedback) = frame.presentation_feedback() {
-                let times = feedback.timestamps();
-                for at in times.iter().copied() {
-                    if last.is_none_or(|t| at > t) {
-                        eprintln!("[rune-present] mono_us={}", crate::ui::fps::monotonic_us(at));
-                        last = Some(at);
-                    }
-                }
-            }
-        })
-    } else { app };
     app
         .on_close(|app, _| app.close_window_resources())
         .on_quit(|app, _| app.close_window_resources())
-        .run();
-    crate::workspace::finish_window_cleanup();
 }
 
-fn init() -> App {
+pub(crate) fn init() -> App {
     let directory = std::env::current_dir().map(|path| path.display().to_string()).unwrap_or_default();
-    let mut app = App::new_surface(directory, true);
+    init_at(directory)
+}
+
+pub(crate) fn init_at(directory: String) -> App {
+    let mut app = App::new_surface(directory);
     app.chat_chrome = DesktopChrome::load();
     app.glass_selection_policy.0 = crate::glass_selection::header_supported()
         && app.cursor.liquid_glass && crate::glass_selection::transparency_allowed();
@@ -532,6 +588,31 @@ fn init() -> App {
     app.conv_all = true;
     app.tabs[0].draft.focused = false;
     app
+}
+
+fn lsp_completion_fixture(app: &mut App) {
+    use crate::editor;
+    app.open_file("src/demo.rs", None);
+    app.apply_opened_file("src/demo.rs", b"fn main() {\n    let mut items = Vec::new();\n    items.pu\n    println!(\"{}\", items.len());\n}\n");
+    app.apply_editor_reply(serde_json::json!({"LspSnapshot": {"surface_id": "rune-editor:src/demo.rs", "filetype": "rust",
+        "servers": [{"name": "rust-analyzer", "binary": "rust-analyzer", "filetype": "rust", "state": "active"}]}}));
+    let diag = |severity: &str, line: u32, col: u32, end: u32, message: &str| serde_json::json!({
+        "severity": severity, "message": message, "source": "rust-analyzer", "line": line, "col": col, "end_line": line, "end_col": end, "lnum": line + 1});
+    app.apply_editor_reply(serde_json::json!({"Diagnostics": {"surface_id": "rune-editor:src/demo.rs", "items": [
+        diag("Warn", 1, 12, 17, "variable does not need to be mutable"),
+        diag("Error", 2, 10, 12, "no field `pu` on type `Vec<_>`"),
+    ]}}));
+    if let Some(b) = app.active_buffer_mut() {
+        b.doc.mode = editor::document::Mode::Insert;
+        b.doc.set_cursor(editor::vim::Pos { line: 2, col: 12 });
+        b.lsp.completion = Some(editor::lsp::Completion { seq: 9, line: 2, start: 10, items: Vec::new(), selected: 0 });
+    }
+    let item = |label: &str, kind: &str, detail: &str| serde_json::json!({"label": label, "kind": kind, "detail": detail, "insert_text": label});
+    app.apply_editor_reply(serde_json::json!({"LspCompletions": {"surface_id": "rune-editor:src/demo.rs", "seq": 9, "items": [
+        item("push", "method", "fn(&mut self, T)"), item("push_within_capacity", "method", "fn(&mut self, T) -> Result"),
+        item("pop", "method", "fn(&mut self) -> Option<T>"), item("capacity", "method", "fn(&self) -> usize"),
+        item("PUBLIC", "constant", "usize"),
+    ]}}));
 }
 
 fn context_fixture(app: &mut App) {

@@ -1,2 +1,2 @@
-Write-Error "This branch ships the GPUIX frontend for Linux x86_64. The retired desktop MSI is no longer built. See neoism-frontend/gpuix/README.md for current platform support."
+Write-Error "Use the Neoism Windows MSI or native bundle described in README.md. This script does not install software."
 exit 1

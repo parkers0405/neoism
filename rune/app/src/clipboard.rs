@@ -31,12 +31,11 @@ impl App {
         if self.workflows.as_ref().is_some_and(|panel| panel.editing_draft()) {
             return self.workflows.as_mut()?.draft_field();
         }
-        if !self.chat_first && self.workflows.is_some() { return self.workflows.as_mut().map(|panel| &mut panel.query); }
         if self.git_panel.open && self.focus == crate::app::Focus::Details && self.git_panel.message.focused {
             return Some(&mut self.git_panel.message);
         }
         if self.project_add.is_some() { return self.project_add.as_mut().map(|add| &mut add.query); }
-        if self.chat_first && self.is_neo() && self.neo_lights.open
+        if self.is_neo() && self.neo_lights.open
             && self.neo_lights.rename.as_ref().is_some_and(|edit| edit.focused) {
             return self.neo_lights.rename.as_mut();
         }
@@ -112,7 +111,7 @@ mod tests {
             .write_to(&mut png, image::ImageFormat::Png).unwrap();
         let image = rune::ClipboardImage::from_png(png.into_inner()).unwrap();
         let content = rune::ClipboardContent::default().with_image(image.clone());
-        let mut rt = rune::Runtime::new(app, crate::shells::full_workspace::root, (900.0, 600.0), rune::Env::new(true, 1.0));
+        let mut rt = rune::Runtime::new(app, crate::shells::chat_first::root, (900.0, 600.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);
         assert!(!rt.has_focus());
         rt.paste_content(content);

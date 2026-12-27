@@ -5,6 +5,7 @@
 //! clean buffers reload when the daemon reports their file changed on disk.
 
 pub mod document;
+mod drawing;
 pub mod input;
 mod mouse;
 mod rename;
@@ -62,6 +63,7 @@ pub struct Buffer {
     pub mouse: mouse::Mouse,
     pub code_cache: view::CodeCache,
     pub markdown_cache: markdown::Cache,
+    drawing: std::cell::RefCell<Option<Box<drawing::State>>>,
     pub view_rect: Option<[f32; 4]>,
     pub cursor_rect: Option<[f32; 4]>,
     pub scroll: std::rc::Rc<std::cell::Cell<(f32, f32, f32)>>,
@@ -109,6 +111,7 @@ impl Buffer {
             mouse: mouse::Mouse::default(),
             code_cache: Default::default(),
             markdown_cache: Default::default(),
+            drawing: Default::default(),
             external_edit: None,
             git: Default::default(),
             view_rect: None, cursor_rect: None, scroll: Default::default(), wheel_target: None, jump_spring: None, kept_scroll: 0.0, shown: false, restoring: 0, search_origin: None, search_highlight: None, shared: None,
@@ -231,6 +234,14 @@ impl App {
     pub(crate) fn apply_opened_file(&mut self, path: &str, bytes: &[u8]) {
         let visible = self.active_buffer().is_some_and(|b| b.path == path);
         let Some(buffer) = self.buffers.get_mut(path) else { return };
+        if drawing::enabled(buffer) {
+            if buffer.dirty() || buffer.saving.is_some() { return; }
+            if std::str::from_utf8(bytes).is_err() || bytes.contains(&0) {
+                buffer.error = Some("Cannot open drawing: expected UTF-8 JSON".into());
+                return;
+            }
+            buffer.error = None;
+        }
         if bytes.iter().take(8192).any(|b| *b == 0) {
             buffer.error = Some("Binary file".into());
             buffer.loaded = true;
@@ -386,6 +397,9 @@ impl App {
 
     /// A key in the focused editor. Returns whether the editor took it.
     pub fn editor_key(&mut self, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+        if self.active_buffer().is_some_and(drawing::enabled) {
+            return drawing::key(self, event);
+        }
         let vi = self.editor_vi;
         if vi && self.editor_leader_key(event) { return true; }
         let Some(key) = editor_key(event) else { return false };
@@ -538,6 +552,7 @@ impl App {
         };
         let Some(buffer) = self.active_buffer_mut() else { return };
         if !buffer.loaded || buffer.error.is_some() || buffer.saving.is_some() || buffer.renaming { return; }
+        if drawing::enabled(buffer) && !drawing::can_save(buffer) { return; }
         let text = buffer.doc.text_for_disk();
         if let Some(config) = &buffer.config {
             if !config.writable {
@@ -579,6 +594,7 @@ impl App {
     /// The character under the focused editor's block cursor, which the cursor redraws in the
     /// background colour so the block reads as inverted text (the beam and prompt leave it).
     pub fn editor_cursor_glyph(&self) -> Option<String> {
+        if self.active_buffer().is_some_and(drawing::enabled) { return None; }
         if self.focus != crate::app::Focus::Content { return None; }
         // Only while the cursor sits on the editor cell: an overlay (palette, finder, menu,
         // settings, modal) parks it on its own row, where the letter must not ride along.
@@ -710,6 +726,7 @@ impl App {
     pub fn editor_follow_cursor(&mut self, tx: &mut rune::Tx) {
         use crate::ui::follow::{Reveal, reveal_top};
         if !self.editor_follow { return; }
+        if self.active_buffer().is_some_and(drawing::enabled) { self.editor_follow = false; return; }
         // Until the view has laid out once there is no height to aim within; try next frame.
         let Some(view) = self.active_buffer().and_then(|b| b.view_rect) else { return };
         let Some(buffer) = self.active_buffer().filter(|b| b.loaded) else { return };
@@ -759,6 +776,7 @@ impl App {
     pub fn paste_content(&mut self, text: &str) {
         if let Some(b) = self.active_buffer_mut() {
             if !b.loaded || b.error.is_some() { return; }
+            if drawing::enabled(b) { drawing::paste(b, text); return; }
             b.lsp.dismiss();
             if b.doc.mode == Mode::Insert {
                 b.doc.begin_insert_group();

@@ -338,7 +338,7 @@ impl Activity {
             text(warning.to_owned()).key("activity-retry-warning").font(app.ty.sans(13.0, 400.0)).color(rgb(p.red))
                 .w_full().h(LINE_H * s).pl(3.3 * s).truncate()
         });
-        let neo_typing = !self.state.composer_status() && app.chat_first && app.is_neo_session(&self.session);
+        let neo_typing = !self.state.composer_status() && app.is_neo_session(&self.session);
         let queued = (self.queued > 0).then(|| {
             let label = if self.queued == 1 { "Queued".into() } else { format!("Queued x{}", self.queued) };
             let branch = if self.has_background_line() { "\u{251c}\u{2500}" } else { "\u{2570}\u{2500}" };
@@ -559,7 +559,7 @@ impl App {
                 self.neo_lights.finish_send();
             }
         }
-        let lights = self.chat_first && self.is_neo() && self.tick_neo_lights(clock, self.neo_typing());
+        let lights = self.is_neo() && self.tick_neo_lights(clock, self.neo_typing());
         let (greeting, redraw) = self.neo.greeting.tick(clock, self.neo_lights.look, self.neo_lights.reduced);
         let wait = if busy { Some(std::time::Duration::ZERO) }
             else if lights || greeting { Some(std::time::Duration::from_millis(16)) } else { None };
@@ -567,7 +567,7 @@ impl App {
     }
 
     pub(super) fn phone_crafting(&self) -> bool {
-        cfg!(any(target_os = "ios", test)) && self.chat_first && self.paired_chat_device()
+        cfg!(any(target_os = "ios", test)) && self.paired_chat_device()
     }
 
     /// Move glyphs every frame; the flame textures have their own 16 Hz cache.
@@ -659,7 +659,7 @@ impl App {
         }
         // Following the end of an overflowing transcript, the line pins above the composer.
         let pinned = self.activity.is_some() && (self.activity_follows_end(id)
-            || (self.neo_typing() && self.chat_first && self.is_neo_session(id)
+            || (self.neo_typing() && self.is_neo_session(id)
                 && self.sessions.get(id).is_some_and(|s| s.scroll.get().1 <= 1.0)));
         let flipped = pinned != self.activity_pinned;
         self.activity_pinned = pinned;
@@ -1100,7 +1100,6 @@ mod tests {
 
     fn working_turn(reply: &str, reduced: bool, neo: bool) -> App {
         let mut app = App::new();
-        app.chat_first = true;
         app.focused_view = true;
         app.neo_lights.reduced = reduced;
         app.load_fixture("work", "Work", "[]");

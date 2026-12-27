@@ -1,10 +1,10 @@
 # Neoism plugin authoring
 
-On the GPUIX branch, Agent extensions use native Rust plugins or supervised process plugins. MCP servers and managed LSP/Tree-sitter/kernel packages remain separate daemon features. The editor Lua host, Agent Lua runner, `init.lua`, and Lua plugin installation/approval UI are removed.
+Agent extensions use native Rust plugins or supervised process plugins. MCP servers and managed LSP/Tree-sitter/kernel packages remain separate daemon features. The editor Lua host, Agent Lua runner, `init.lua`, and Lua plugin installation/approval UI are removed.
 
 ## Boundaries
 
-The daemon owns workspace services and Agent execution. GPUIX owns the window and paints client UI. `neoism-customization` contains retained style/contribution types, not an executable editor plugin API. A package cannot install code into the frontend render or input path.
+The daemon owns workspace services and Agent execution. Rune owns the window and paints client UI. `neoism-customization` contains retained style/contribution types, not an executable editor plugin API. A package cannot install code into the frontend render or input path.
 
 Native Agent plugins implement the `neoism-agent-plugin-api` contracts and are composed into the server. Process plugins speak `neoism-plugin/2` over newline-delimited JSON on standard input/output. The TypeScript `@neoism/plugin` package implements that protocol. Process failures are isolated from the workspace generation.
 
@@ -40,4 +40,4 @@ Native and process plugins keep the existing lifecycle, service registry, tools,
 - `neoism-agent/crates/neoism-agent-server/src/plugin_package.rs`: discovery, revision, compatibility, scope, and approval checks.
 - `neoism-agent/sdk/typescript/packages/plugin`: TypeScript process host SDK.
 
-Use `bash scripts/blaze.sh test -p neoism-agent-plugin-api` and the relevant server/SDK tests when changing these contracts. `bash scripts/check-frontend-deps.sh` prevents reintroducing retired Lua or renderer dependencies into the frontend or daemon.
+Use `cargo test -p neoism-agent-plugin-api` and the relevant server/SDK tests when changing these contracts. `bash scripts/check-frontend-deps.sh` prevents reintroducing retired Lua or renderer dependencies into the frontend or daemon.

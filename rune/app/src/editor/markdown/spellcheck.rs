@@ -1,7 +1,7 @@
 //! Markdown spelling on one bounded worker: Rune's native checker on macOS,
 //! shared dictionary checking elsewhere (Rune's Linux checker is a noop).
 
-#[path = "../../../../../neoism-frontend/shared/src/editor/markdown/spellcheck.rs"]
+#[path = "dictionary.rs"]
 mod dictionary;
 
 use std::{

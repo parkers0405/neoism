@@ -643,7 +643,7 @@ pub(crate) fn forward_agent_server_event(
             if properties.get("field").and_then(Value::as_str) == Some("text") {
                 if let Some(delta) = properties.get("delta").and_then(Value::as_str) {
                     let part_kind =
-                        neoism_ui::panels::agent_pane::stream_events::event_part_kind(
+                        neoism_workspace_domain::agent::stream_events::event_part_kind(
                             &properties,
                         );
                     let message_id = if part_kind == Some("compaction") {
@@ -652,7 +652,7 @@ pub(crate) fn forward_agent_server_event(
                             .or_else(|| properties.get("messageId"))
                             .and_then(Value::as_str)
                     } else {
-                        neoism_ui::panels::agent_pane::stream_events::event_part_id(
+                        neoism_workspace_domain::agent::stream_events::event_part_id(
                             &properties,
                         )
                         .or_else(|| {
@@ -679,7 +679,7 @@ pub(crate) fn forward_agent_server_event(
                     let _ = tx.send(AgentServerMessage::ContentDelta {
                         session_id: source_session.clone(),
                         message_id,
-                        parent_message_id: neoism_ui::panels::agent_pane::stream_events::event_message_id(&properties)
+                        parent_message_id: neoism_workspace_domain::agent::stream_events::event_message_id(&properties)
                             .map(str::to_owned),
                         kind,
                         text: delta.to_string(),
@@ -694,7 +694,7 @@ pub(crate) fn forward_agent_server_event(
         "message.part.updated" => {
             if let Some(part) = properties.get("part") {
                 if let Some(task) =
-                    neoism_ui::panels::agent_pane::stream_events::task_status_from_parent_part(part)
+                    neoism_workspace_domain::agent::stream_events::task_status_from_parent_part(part)
                 {
                     let terminal = |status: &str| {
                         matches!(status, "completed" | "error" | "failed" | "cancelled" | "canceled")
@@ -729,7 +729,7 @@ pub(crate) fn forward_agent_server_event(
                 // with the child's session id. Classify all part kinds through
                 // the shared utility so a tool-only child still appears live.
                 if source_session != bound_session_id {
-                    if let Some(activity) = neoism_ui::panels::agent_pane::stream_events::subagent_activity_from_part(part) {
+                    if let Some(activity) = neoism_workspace_domain::agent::stream_events::subagent_activity_from_part(part) {
                         let _ = tx.send(AgentServerMessage::SubagentUpdate {
                             session_id: source_session.clone(),
                             // A completed tool is not a completed child. Part
@@ -760,8 +760,8 @@ pub(crate) fn forward_agent_server_event(
                     let _ = tx.send(AgentServerMessage::MessageUpdated {
                         session_id: source_session.clone(),
                         message,
-                        parent_message_id: neoism_ui::panels::agent_pane::stream_events::event_message_id(part)
-                            .or_else(|| neoism_ui::panels::agent_pane::stream_events::event_message_id(&properties))
+                        parent_message_id: neoism_workspace_domain::agent::stream_events::event_message_id(part)
+                            .or_else(|| neoism_workspace_domain::agent::stream_events::event_message_id(&properties))
                             .map(str::to_owned),
                     });
                     return;
@@ -824,7 +824,7 @@ pub(crate) fn forward_agent_server_event(
             }
             if status_type == Some("busy") {
                 let (count, preview) =
-                    neoism_ui::panels::agent_pane::stream_events::queue_snapshot_fields(
+                    neoism_workspace_domain::agent::stream_events::queue_snapshot_fields(
                         status
                             .and_then(|status| status.get("queue"))
                             .unwrap_or(&Value::Null),
@@ -1329,18 +1329,7 @@ fn protocol_part_activity_status(status: &str) -> SubagentStatus {
     }
 }
 
-pub(crate) fn history_from_part(part: &Value) -> Option<HistoryMessage> {
-    // Same shared part expansion the desktop renders live SSE parts
-    // through — tool cards get status/title/detail/todos instead of a
-    // bare output string, so the web timeline streams with desktop
-    // fidelity.
-    neoism_ui::panels::agent_pane::api_mapping::part_block(part)
-        .map(|block| {
-            let mut message = history_from_agent_message(block);
-            message.created_at = part_created_at(part).unwrap_or(0);
-            message
-        })
-}
+pub(crate) use neoism_workspace_domain::agent::history::history_from_part;
 
 pub(crate) fn usage_from_value(value: Option<&Value>) -> Option<Usage> {
     let value = value?;
@@ -1393,6 +1382,7 @@ pub(crate) fn usage_from_value(value: Option<&Value>) -> Option<Usage> {
 
 #[cfg(test)]
 mod tests {
+    use neoism_protocol::agent::HistoryMessageKind;
     use super::*;
 
     #[test]

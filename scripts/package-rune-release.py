@@ -18,21 +18,21 @@ import tomllib
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
-DIST = Path(os.environ.get('NEOISM_RELEASE_DIST') or ROOT / 'neoism-frontend/gpuix/dist').resolve()
+DIST = Path(os.environ.get('NEOISM_RELEASE_DIST') or ROOT / 'target/rune-dist').resolve()
 VERSION = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
 SYSTEM = {'Linux': 'linux', 'Darwin': 'darwin', 'Windows': 'windows'}[platform.system()]
 ARCH = 'aarch64' if platform.machine().lower() in ('arm64', 'aarch64') else 'x86_64'
 SUFFIX = '.exe' if SYSTEM == 'windows' else ''
 LIBRARIES = {'linux': ['libghostty-vt.so'], 'darwin': ['libghostty-vt.dylib'], 'windows': ['ghostty-vt.dll']}[SYSTEM]
 OUT = Path(os.environ.get('NEOISM_RELEASE_OUT') or ROOT / 'release').resolve()
-OUT.mkdir(exist_ok=True)
 NAME = f'neoism-{SYSTEM}-{ARCH}'
 
 def verify_windows_payload(bundle):
     spec = importlib.util.spec_from_file_location('windows_bundle', ROOT / 'scripts/windows-bundle.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.verify_windows_bundle(bundle, ROOT / 'target/release')
+    target = Path(os.environ.get('CARGO_TARGET_DIR') or ROOT / 'target').resolve()
+    return module.verify_windows_bundle(bundle, target / 'release')
 
 def run(*args):
     try:
@@ -76,8 +76,8 @@ with tempfile.TemporaryDirectory(prefix='neoism-package-') as temporary:
     for name in ['neoism' + SUFFIX, 'neoism-workspace-daemon' + SUFFIX,
                  'neoism-agent' + SUFFIX, 'neoism-agent-lua-runner' + SUFFIX, *LIBRARIES, 'LICENSE.ghostty', 'LICENSE', 'NOTICE']:
         shutil.copy2(DIST / name, bundle / name)
-    run('node', ROOT / 'scripts/build-docs.mjs', '--verify', DIST / 'resources/docs')
-    for name in ['licenses', 'web/app', 'web/native', 'resources/docs']:
+    run('node', ROOT / 'scripts/build-docs.mjs', '--verify', DIST / 'resources/docs', '--source', ROOT / 'vendor/neoism-docs')
+    for name in ['licenses', 'web/app', 'resources/docs']:
         shutil.copytree(DIST / name, bundle / name)
     # The app is one native executable: the manifest only tells deployed updaters, which
     # require it, that there is nothing else to verify.
@@ -85,7 +85,9 @@ with tempfile.TemporaryDirectory(prefix='neoism-package-') as temporary:
     assert manifest['runtime'] == 'rune' and manifest['files'] == {}
     assert [path.name for path in (bundle / 'web/app').iterdir()] == ['manifest.json']
     runtime = bundle / 'web/native'
-    assert (runtime / ('neoism-update-helper' + SUFFIX)).is_file(), 'The update helper is missing from the bundle'
+    runtime.mkdir()
+    helper = 'neoism-update-helper' + SUFFIX
+    shutil.copy2(DIST / 'web/native' / helper, runtime / helper)
     for name in LIBRARIES:
         shutil.copy2(bundle / name, runtime / name)
     shutil.copytree(bundle / 'licenses', runtime / 'licenses')
@@ -95,12 +97,26 @@ with tempfile.TemporaryDirectory(prefix='neoism-package-') as temporary:
     # Only native trees were copied above: never preserve an old browser GUI.
     (bundle / 'web/agent-gui').mkdir()
     for marker in ['web/index.html', 'web/agent-gui/index.html']:
-        (bundle / marker).write_bytes(b'<!-- Neoism native runtime resources; no browser UI. -->\n')
+        if (DIST / marker).read_bytes() != b'<!-- Neoism native runtime resources; no browser UI. -->\n':
+            sys.exit(f'Unexpected native updater marker: {marker}')
+        shutil.copy2(DIST / marker, bundle / marker)
     service_hashes = verify_windows_payload(bundle) if SYSTEM == 'windows' else {}
+    if '--check-staging' in sys.argv[1:]:
+        print(f'Checked unsigned {NAME} payload without executing native binaries')
+        sys.exit(0)
+    OUT.mkdir(exist_ok=True)
     run(bundle / ('neoism' + SUFFIX), '--neoism-verify-runtime')
-    assert VERSION in run(bundle / ('neoism' + SUFFIX), '--version')
+    for name in ('neoism', 'neoism-workspace-daemon', 'neoism-agent', 'neoism-agent-lua-runner', 'neoism-update-helper'):
+        binary = (runtime if name == 'neoism-update-helper' else bundle) / (name + SUFFIX)
+        actual = run(binary, '--version')
+        if actual != f'{name} {VERSION}':
+            sys.exit(f'Expected {name} {VERSION}, got {actual!r}; refusing a mixed-version bundle')
     if SYSTEM == 'linux' and '--reuse-services' not in sys.argv[1:]:
-        subprocess.run(['cargo', 'test', '--locked', '--release', '-p', 'neoism-update-helper', '--bin', 'neoism-update-helper', 'legacy_installer_keeps_native_runtime'], cwd=ROOT, env={**os.environ, 'NEOISM_TEST_UPDATE_PAYLOAD': str(bundle)}, check=True)
+        command = [ROOT / 'target/release/updater-tests'] if '--assembled' in sys.argv else ['cargo', 'test', '--locked', '--release', '-p', 'neoism-update-helper', '--bin', 'neoism-update-helper']
+        result = subprocess.check_output([*command, 'legacy_installer_keeps_native_runtime'], cwd=ROOT / 'neoism-frontend/updater', env={**os.environ, 'NEOISM_TEST_UPDATE_PAYLOAD': str(bundle)}, text=True)
+        print(result)
+        if 'test result: ok. 1 passed;' not in result:
+            sys.exit('Linux installer payload test did not run')
     commit = run('git', 'rev-parse', 'HEAD')
     metadata = json.dumps({'version': VERSION, 'commit': commit,
         'platform': SYSTEM, 'architecture': ARCH, 'services': service_hashes}, indent=2) + '\n'
@@ -221,6 +237,9 @@ with tempfile.TemporaryDirectory(prefix='neoism-package-') as temporary:
     run(installed / ('neoism' + SUFFIX), '--neoism-verify-runtime')
     run(installed / ('neoism' + SUFFIX), 'update', '--help')
     run(installed / ('neoism' + SUFFIX), '--update', 'nightly', '--help')
+    if SYSTEM == 'linux' and '--install-linux' in sys.argv[1:]:
+        prefix = Path(os.environ.get('NEOISM_PREFIX') or Path.home() / '.local')
+        run('bash', installed / 'install-bundle.sh', installed, prefix, os.environ.get('NEOISM_BIN_DIR') or prefix / 'bin')
     for artifact in OUT.glob(NAME + '.*'):
         if artifact.suffix == '.sha256':
             continue

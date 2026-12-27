@@ -7,11 +7,9 @@ on:
       - "neoism-agent/crates/neoism-agent-server/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - ".cargo/**"
       - ".github/workflows/tool-composition.yml"
-      - ".github/actions/setup-blaze/**"
-      - "scripts/*blaze*"
-      - "neoism-frontend/gpuix/native/blaze-pin.json"
   push:
     branches: [main]
     paths:
@@ -19,11 +17,9 @@ on:
       - "neoism-agent/crates/neoism-agent-server/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - ".cargo/**"
       - ".github/workflows/tool-composition.yml"
-      - ".github/actions/setup-blaze/**"
-      - "scripts/*blaze*"
-      - "neoism-frontend/gpuix/native/blaze-pin.json"
   workflow_dispatch:
 
 permissions:
@@ -42,11 +38,16 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
+      - if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          submodules: recursive
-      - uses: dtolnay/rust-toolchain@1.92.0
+          toolchain: '1.92'
       - name: Check the built-in runtime
-        run: cargo check --locked -p neoism-agent-composition --all-targets
+        run: cargo check --locked -p neoism-agent-composition --examples
       - name: Test confinement, limits, and tool composition
-        run: cargo test --locked -p neoism-agent-composition
+        run: cargo test --locked -p neoism-agent-composition --tests
+      - run: cargo test --locked -p neoism-agent-composition --doc

@@ -4,6 +4,9 @@
     "private": true,
     "type": "module",
     "scripts": {
+        "predev": "node scripts/prepare-public-assets.mjs",
+        "prebuild": "node scripts/prepare-public-assets.mjs",
+        "pretest": "node scripts/prepare-public-assets.mjs",
         "dev": "vite --host 127.0.0.1",
         "build": "node --test scripts/check-module-paths.test.mjs && node scripts/check-module-paths.mjs && tsc --noEmit && vite build",
         "preview": "vite preview",

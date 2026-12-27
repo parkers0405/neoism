@@ -1,14 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { MessageWithParts, SessionRuntimeSnapshot } from "@neoism/sdk";
 import { ACTIVITY, STATUS, activityLabel, dotFrame, elapsedLabel, glyphFrame, phaseSeconds, resolveActivity, runtimeElapsed } from "./nativeActivityMotion";
-import { readFileSync } from "node:fs";
-const native = readFileSync(new URL("../../../../../../../neoism-frontend/shared/src/panels/agent_pane/view/user_input.rs", import.meta.url), "utf8");
 const message = (type: string, completed?: number) => [{ info: { id: "m", sessionId: "root", role: "assistant", time: { completed } }, parts: [{ id: "p", type, ...(type === "tool" ? { state: { status: "running" } } : {}) }] }] as unknown as MessageWithParts[];
 const runtime = (overrides: Partial<SessionRuntimeSnapshot> = {}): SessionRuntimeSnapshot => ({ rootSessionId: "root", familyRevision: 1, branches: [], ...overrides });
 describe("native activity motion port", () => {
     it("pins exact native constants and face, not sidebar orbit or generic pulse", () => {
         expect(ACTIVITY.scramble).toBe("|/-\\+!?>?<%#=@*~&^$");
-        for (const source of ["(0.7 / count.max(1) as f32)", "time * 44.0", "time * 5.6 + index as f32 * 0.82", "live_phase * 4.0 + ix as f32 * 0.95", "Press Start 2P", "word_motion.sin() * 1.8", "phase.sin() * 2.4", "cursor_x += 7.0", "0.40 + (swell * 0.5 + 0.5) * 0.45"]) expect(native).toContain(source);
+        const frame = glyphFrame("r", 1, 7, .5, 1);
+        expect(frame.x).toBeCloseTo(Math.sin(1.5) * 1.8 + Math.cos(3.62) * 1.5);
+        expect(frame.y).toBeCloseTo(-Math.sin(3.62) * 2.4 - Math.cos(1.08) * .8);
+        expect(dotFrame(1, .5).alpha).toBe(Math.round((.40 + (Math.sin(2.95) * .5 + .5) * .45) * 255) / 255);
         expect(ACTIVITY).toMatchObject({ scrambleSeconds: 0.7, scrambleHz: 44, lineHeight: 26, inset: 3.3 });
         expect(STATUS.thinking[0]).toBe("Pondering"); expect(STATUS.working[0]).toBe("Tinkering");
     });

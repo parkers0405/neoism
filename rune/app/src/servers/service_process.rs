@@ -1,3 +1,4 @@
+#![cfg(not(target_os = "ios"))]
 //! Host process readiness matches the original desktop; never dial an arbitrary port owner.
 use std::{io::{self,BufRead,Read},process::{Command,Stdio},sync::mpsc,time::{Duration,Instant},path::PathBuf};
 const BOOT_TIMEOUT:Duration=Duration::from_secs(120);

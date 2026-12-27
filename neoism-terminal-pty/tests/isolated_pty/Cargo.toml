@@ -1,0 +1,18 @@
+# Keep Rune's dynamic loader out of the PTY crate and the workspace lockfile.
+[workspace]
+
+[package]
+name = "isolated-pty"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[test]]
+name = "interaction"
+path = "interaction.rs"
+harness = false
+
+[dev-dependencies]
+neoism-terminal-pty = { path = "../.." }
+libloading = "0.8"
+tempfile = "3"

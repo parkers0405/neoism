@@ -112,7 +112,7 @@ impl App {
 fn system_theme_mobile_file_preserves_selected_id() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mobile-theme");
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     for name in ["tokyo_night", SYSTEM, "neoism_light"] {
         app.select_theme(name);
         app.save_mobile_theme(&path).unwrap();
@@ -133,7 +133,7 @@ fn system_theme_survives_desktop_restart() {
             .status().unwrap().success());
         return;
     }
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     assert_eq!(app.theme_selection(), SYSTEM);
     app.open_settings();
     assert_eq!(app.theme_selection(), SYSTEM);
@@ -141,7 +141,7 @@ fn system_theme_survives_desktop_restart() {
 
 #[test]
 fn system_theme_tracks_appearance_without_changing_selection() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.select_theme(SYSTEM);
     for dark in [false, true, false] {
         app.sync_appearance(dark);

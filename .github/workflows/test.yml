@@ -6,12 +6,24 @@ on:
       - '**/Cargo.toml'
       - '**/Cargo.lock'
       - 'rune/**'
-      - 'neoism-frontend/gpuix/**'
+      - 'packaging/*-pin.json'
+      - 'scripts/dev-neoism.sh'
+      - 'scripts/check-frontend-deps.sh'
+      - 'scripts/build-rune-release.py'
       - 'neoism-agent/sdk/typescript/**'
+      - 'assets/fonts/native/**'
+      - 'neoism-frontend/shared/assets/**'
+      - 'THIRD_PARTY_LICENSES/**'
+      - 'neoism-extensions/data/**'
+      - 'Dockerfile'
+      - 'Dockerfile.dockerignore'
+      - '.github/workflows/docker-publish.yml'
+      - 'neoism-agent/openapi/v2.json'
+      - '**/rust-toolchain.toml'
+      - 'vendor/winit-compat/**'
       - '.github/workflows/test.yml'
-      - '.github/actions/setup-blaze/**'
-      - 'scripts/*blaze*'
-      - 'scripts/test-workspace*'
+      - 'scripts/prepare-runner*'
+      - 'scripts/package-agent-gui*'
       - '.cargo/**'
       - 'vendor/blaze-compat/**'
       - 'vendor/neoism-docs'
@@ -21,16 +33,16 @@ on:
       - 'install.sh'
       - 'LICENSE'
       - 'NOTICE'
-      - '.github/workflows/build-stack.yml'
-      - 'scripts/gpuix.sh'
-      - 'scripts/package-gpuix.sh'
-      - 'scripts/install-gpuix-bundle.sh'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   rust:
     runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,10 +51,31 @@ jobs:
         with:
           toolchain: '1.92'
       - name: Install native service dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang pkg-config cmake libfontconfig1-dev libgbm-dev libxkbcommon-dev libwayland-dev libssl-dev
-      - run: cargo check --locked --workspace --all-targets
+        run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libfontconfig1-dev libfreetype-dev libgbm-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev libwayland-dev libasound2-dev libvulkan-dev
+      # Type-check standalone examples and benches without linking unused executables.
+      - run: cargo check --locked --workspace --examples --bench bench_poll
       - name: Guard the frontend boundary
         run: bash scripts/check-frontend-deps.sh
+      - run: cargo test --locked --workspace --tests --no-fail-fast
+      - run: cargo test --locked --workspace --doc --no-fail-fast
+  agent-gui:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: neoism-agent/sdk/typescript/package-lock.json
+      - run: node --test scripts/prepare-runner.test.mjs scripts/package-agent-gui.test.mjs
+      - working-directory: neoism-agent/sdk/typescript
+        run: |
+          npm ci
+          npm run build
+          npm run build -w @neoism/gui
+          # gui:test already checks font and parity asset drift.
+          node packages/gui/scripts/generate-wordmark.mjs --check
+          npm run gui:test
   rune:
     name: Rune frontend
     runs-on: ubuntu-24.04
@@ -61,7 +94,4 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang cmake ninja-build pkg-config libfontconfig1-dev libfreetype-dev libgbm-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev libwayland-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers
       - name: Run the app test suite
-        run: bash rune/app/build.sh test --locked --bin neoism-rune -- --test-threads=1
-  gpuix-compatibility:
-    name: Legacy GPUiX compatibility
-    uses: ./.github/workflows/build-stack.yml
+        run: bash rune/app/build.sh test --locked -- --test-threads=1

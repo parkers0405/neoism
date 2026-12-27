@@ -34,10 +34,10 @@ fn transport_created_at_history_preserves_user_tool_and_canonical_order() {
             ]}),
         json!({"info":{"id":"user", "role":"user", "sessionID":"session", "time":{"created":1000,"updated":9500},
             "agent":"build", "model":{"providerID":"test","modelID":"test"}},
-            "parts":[{"id":"user-part", "type":"text", "text":"hello", "time":{"start":1050}}]})
+            "parts":[{"id":"user-part", "role":"user", "messageID":"user", "type":"text", "text":"hello", "time":{"start":1050}}]})
     ];
     let canonical =
-        neoism_ui::panels::agent_pane::api_mapping::message_blocks_from_response(&items, true);
+        neoism_workspace_domain::agent::api_mapping::message_blocks_from_response(&items, true);
     let history = history_messages_from_response(&items);
     assert_eq!(
         history.iter().map(|m| &m.id).collect::<Vec<_>>(),

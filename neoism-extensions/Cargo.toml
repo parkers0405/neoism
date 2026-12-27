@@ -8,12 +8,16 @@ description = "Managed extension + MCP server installer for Neoism."
 [lib]
 path = "src/lib.rs"
 
-[build-dependencies]
-serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
-ureq = "2"
+# Refresh the checked-in registry explicitly, never during a consumer build.
+[[example]]
+name = "refresh-mcp-registry"
+required-features = ["registry-tools"]
+
+[features]
+registry-tools = ["dep:ureq"]
 
 [dependencies]
+ureq = { version = "2", optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

@@ -79,34 +79,10 @@ class OwnershipTests(unittest.TestCase):
 
 
 class ParsingTests(unittest.TestCase):
-    def test_bun_source_frontend_requires_distinctive_preload_and_entrypoint(self):
-        positives = [
-            "bun --preload ./scripts/display-binding-preload.ts src/main.tsx --workspace example",
-            "/nix/store/example-bun/bin/bun --preload ./scripts/display-binding-preload.ts src/main.tsx --workspace example",
-            "bun --preload=/project/scripts/display-binding-preload.ts /project/src/main.tsx",
-            "bun --preload './project with spaces/scripts/display-binding-preload.ts' ./src/main.tsx",
-        ]
-        negatives = [
-            "bun src/main.tsx",
-            "node --preload ./scripts/display-binding-preload.ts src/main.tsx",
-            "bun --preload ./scripts/other-preload.ts src/main.tsx",
-            "bun --preload ./display-binding-preload.ts src/main.tsx",
-            "bun --preload ./scripts/display-binding-preload.ts other/main.tsx",
-            "bun --preload ./scripts/display-binding-preload.ts src/main.tsx.bak",
-            "bun --preload ./scripts/display-binding-preload.ts.bak src/main.tsx",
-            "bun server.ts --preload ./scripts/display-binding-preload.ts src/main.tsx",
-            "bun src/main.tsx --preload ./scripts/display-binding-preload.ts",
-            "bun --preload ./scripts/display-binding-preload.ts --eval src/main.tsx",
-        ]
-        for args in positives:
-            with self.subTest(args=args):
-                self.assertEqual(profiler.classify("bun", args), "frontend")
-        for args in negatives:
-            with self.subTest(args=args):
-                self.assertEqual(profiler.classify("bun", args), "node_runtime")
-
-    def test_bun_frontend_role_keeps_active_root_ancestry_priority(self):
-        role = profiler.classify("bun", "bun --preload ./scripts/display-binding-preload.ts src/main.tsx")
+    def test_rune_frontend_role_keeps_active_root_ancestry_priority(self):
+        role = profiler.classify("neoism-rune", "/tmp/target/debug/neoism-rune")
+        self.assertEqual(role, "frontend")
+        self.assertEqual(profiler.classify("bun", "bun src/main.tsx"), "node_runtime")
         history = profiler.History(10, 90)
         history.add(0, [process(10, 1, "frontend"), process(11, 10, role), process(12, 11, "node_runtime")])
         for pid in (11, 12):

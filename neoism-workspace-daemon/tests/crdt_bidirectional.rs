@@ -11,7 +11,7 @@
 use neoism_protocol::crdt::{
     CrdtBufferUpdate, CrdtClientMessage, CrdtServerMessage, CrdtSyncEnvelope,
 };
-use neoism_ui::editor::crdt::{CrdtTextBuffer, CrdtTextEdit};
+use neoism_workspace_domain::crdt::{CrdtTextBuffer, CrdtTextEdit};
 use neoism_workspace_daemon::crdt::sync::{min_utf16_replace, CrdtSyncHub};
 use neoism_workspace_daemon::crdt::CrdtBufferRegistry;
 

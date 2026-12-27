@@ -15,15 +15,16 @@ set -euo pipefail
 
 VERSION="${1:?usage: release.sh X.Y.Z (no leading v)}"
 DRY_RUN=0
-if [ "${2:-}" = "--dry-run" ]; then
+if [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != "--dry-run" ]; }; then
+  echo 'usage: release.sh X.Y.Z [--dry-run]' >&2; exit 1
+elif [ "${2:-}" = "--dry-run" ]; then
   DRY_RUN=1
   echo "=== DRY RUN MODE ==="
 fi
 
-case "$VERSION" in
-  [0-9]*.[0-9]*.[0-9]*) ;;
-  *) echo "error: version must look like X.Y.Z (got: $VERSION)" >&2; exit 1 ;;
-esac
+if ! [[ $VERSION =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+  echo "error: version must look like X.Y.Z (got: $VERSION)" >&2; exit 1
+fi
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." >/dev/null 2>&1 && pwd)"
 cd "$ROOT"
@@ -31,19 +32,7 @@ cd "$ROOT"
 [ -z "$(git status --porcelain)" ] || { echo "error: working tree not clean" >&2; exit 1; }
 git rev-parse "v$VERSION" >/dev/null 2>&1 && { echo "error: tag v$VERSION already exists" >&2; exit 1; }
 
-CURRENT="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-echo "==> bumping workspace version: $CURRENT -> $VERSION"
-
-# More robust version bump: use perl for in-place edit to avoid sed quirks on BSD/macOS
-if [ $DRY_RUN -eq 0 ]; then
-  perl -pi -e "s/^version = \"${CURRENT//\./\\.}\"/version = \"$VERSION\"/" Cargo.toml
-  # Keep internal path-dependency version pins in lockstep with the workspace
-  # version. Without this a minor/major bump fails to resolve (a `^0.5.0` pin
-  # can't match a 0.6.0 crate). Only rewrites lines that declare a local `path`.
-  perl -pi -e "s/(path = \"[^\"]+\") version = \"[0-9]+\.[0-9]+\.[0-9]+\"/\1 version = \"$VERSION\"/" Cargo.toml
-else
-  echo "[dry-run] would bump Cargo.toml from $CURRENT to $VERSION"
-fi
+"${PYTHON:-python3}" scripts/release_version.py "$@"
 
 # Update AppStream metainfo.xml with new release (substantial addition for Linux packaging)
 METAINFO="misc/dev.neoism.Neoism.metainfo.xml"
@@ -63,10 +52,12 @@ if [ -f "$METAINFO" ]; then
   fi
 fi
 
-echo "==> refreshing Cargo.lock (workspace members only)"
+echo "==> refreshing root and Rune lockfiles"
 if [ $DRY_RUN -eq 0 ]; then
   cargo +1.92 update --workspace --quiet
-  git add Cargo.toml Cargo.lock "$METAINFO"
+  # Rune locks path dependencies inherited from the root workspace separately.
+  (cd rune/app && unset RUSTUP_TOOLCHAIN && cargo update --workspace --quiet)
+  git add Cargo.toml Cargo.lock rune/app/Cargo.lock "$METAINFO"
   git commit -m "release: v$VERSION"
   git tag "v$VERSION"
   echo "==> pushing main + v$VERSION (this triggers the release build)"

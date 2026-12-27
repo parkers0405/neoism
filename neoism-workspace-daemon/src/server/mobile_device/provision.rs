@@ -586,8 +586,9 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
             p
         };
-        let slow = script("slow", "exec /bin/sleep 30");
-        let big = script("big", "exec /usr/bin/yes PRIVATE");
+        // The isolated probe has no host PATH. Use only shell builtins in Nix too.
+        let slow = script("slow", "while :; do :; done");
+        let big = script("big", "while :; do echo PRIVATE; done");
         let invalid = script("bad", "echo 'PRIVATE' >&2; echo 'PRIVATE'");
         let ok = script(
             "CLI with spaces",

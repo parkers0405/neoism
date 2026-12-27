@@ -1,4 +1,4 @@
-# Archived pre-GPUIX Windows release notes
+# Archived Windows release notes
 
 These notes describe the retired winit/MSI release pipelines. Their workflow,
 script, and artifact names are historical evidence, not instructions for this

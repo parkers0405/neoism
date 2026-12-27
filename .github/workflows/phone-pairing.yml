@@ -6,6 +6,11 @@ on:
       - 'neoism-workspace-daemon/src/server/mobile_device/**'
       - 'neoism-workspace-daemon/src/windows_acl.rs'
       - 'neoism-workspace-daemon/Cargo.toml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - 'vendor/neoism-docs'
+      - '.gitmodules'
       - '.github/workflows/phone-pairing.yml'
   workflow_dispatch:
 permissions:
@@ -23,7 +28,9 @@ jobs:
     steps:
       - name: Preserve the pinned documentation's line endings
         if: runner.os == 'Windows'
-        run: git config --global core.autocrlf false
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
       - uses: actions/checkout@v4
         with:
           submodules: recursive

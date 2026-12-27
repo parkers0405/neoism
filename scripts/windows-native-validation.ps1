@@ -23,13 +23,8 @@ try {
     # All targets: includes helper tests, resize and process-wide handle-count probes.
     # Do not filter failures away on native Windows (Wine limitations do not apply).
     $failed = @()
-    foreach ($package in @('teletypewriter', 'neoism-terminal-pty', 'neoism-ui')) {
-        $args = "$common -p $package"
-        if ($package -eq 'neoism-ui') {
-            $args += ' --test windows_composer -- --ignored --test-threads=1 --nocapture'
-        } else {
-            $args += ' -- --include-ignored --test-threads=1 --nocapture'
-        }
+    foreach ($package in @('teletypewriter', 'neoism-terminal-pty')) {
+        $args = "$common -p $package -- --include-ignored --test-threads=1 --nocapture"
         try { Invoke-CheckedProcess 'cargo.exe' $args "$evidence/$package" 1800 }
         catch { $failed += "${package}: $_"; Write-Warning $_ }
     }

@@ -1,0 +1,85 @@
+name: Rune packaging checks
+on:
+  pull_request:
+    paths:
+      - .github/workflows/*packaging-checks.yml
+      - .github/workflows/release-neoism.yml
+      - .github/workflows/release-platform.yml
+      - scripts/**
+      - packaging/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - rune/app/assets/**
+      - neoism-frontend/shared/assets/icons/**
+      - vendor/blaze-compat/licenses/**
+      - LICENSE
+      - NOTICE
+      - rune/app/src/ghostty/bindings.rs
+      - .gitmodules
+      - neoism-frontend/updater/**
+      - misc/windows/**
+      - vendor/neoism-docs
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  docs:
+    name: Shared docs site and Linux packaging fixtures
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.92'
+      - name: Test portable resource manifest, staging and rollback
+        run: cargo test --locked -p neoism-update-helper --bin neoism-update-helper macos_update::tests
+      - run: node --test scripts/build-docs.test.mjs
+      - name: Build the pinned shared site into isolated staging
+        run: node scripts/build-docs.mjs --out "${{ runner.temp }}/docs-package/resources/docs"
+      - run: python3 scripts/test-nightly-dispatch.py
+      - run: python3 scripts/test-native-packaging.py
+      - run: python3 scripts/test-release-version.py
+      - run: python3 scripts/test-rune-staging.py
+      - run: python3 scripts/test_restore_cached_source_times.py
+      - run: python3 scripts/test-windows-bundle.py
+      - run: python3 scripts/test-install.py
+  check:
+    name: ${{ matrix.os }} packaging checks
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: Preserve source bytes before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check shared docs staging without changing frontend dist
+        run: node --test scripts/build-docs.test.mjs
+      - name: Check Windows updater policies and rollback in both PowerShell hosts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/windows-updater-tests.ps1
+          & "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./scripts/windows-updater-tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Windows PowerShell updater policy tests failed' }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python scripts/test_restore_cached_source_times.py
+      - run: python scripts/test-native-packaging.py
+      - run: python scripts/test-rune-staging.py

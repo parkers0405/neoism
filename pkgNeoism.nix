@@ -1,4 +1,4 @@
-# Source-built workspace services. The GPUIX desktop is distributed as a bundle
+# Source-built workspace services. The Rune desktop is distributed as a bundle
 # and runs on NixOS through the flake's neoism-runtime launcher.
 { rust-toolchain, makeRustPlatform, lib, stdenv, cmake, pkg-config, perl, cacert, util-linux, nodejs, gitMinimal, openssl,
   gcc-unwrapped, fontconfig, libGL, libgbm, dbus, zlib, vulkan-loader,
@@ -55,7 +55,7 @@ in rustPlatform.buildRustPackage {
     runHook postInstall
   '';
   meta = {
-    description = "Neoism workspace daemon and Agent CLI for the GPUIX frontend";
+    description = "Neoism workspace daemon and Agent CLI";
     homepage = cargoToml.workspace.package.homepage;
     license = lib.licenses.mit;
     platforms = lib.platforms.linux;

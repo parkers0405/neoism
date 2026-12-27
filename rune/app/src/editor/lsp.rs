@@ -255,6 +255,7 @@ impl Buffer {
             && self.error.is_none()
             && self.config.is_none()
             && !super::markdown::enabled(self)
+            && !super::drawing::enabled(self)
     }
 }
 

@@ -1,7 +1,7 @@
 //! Authoritative restore transactions use the existing hub, including peer edits.
 use neoism_protocol::crdt::{CrdtBufferUpdate, CrdtClientMessage, CrdtServerMessage};
 use neoism_protocol::git::{GitChangeBlock, GitClientMessage, GitServerMessage};
-use neoism_ui::editor::crdt::{CrdtTextBuffer, CrdtTextEdit};
+use neoism_workspace_domain::crdt::{CrdtTextBuffer, CrdtTextEdit};
 use neoism_workspace_daemon::{
     crdt::{crdt_buffer_id_for_path, sync::CrdtSyncHub},
     git,

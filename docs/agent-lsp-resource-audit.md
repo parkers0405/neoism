@@ -50,7 +50,7 @@ The frontend sends `CloseLspBuffer` during cleanup, but the daemon only removes 
 
 Agent mutation/query paths also open documents without a corresponding task-scoped close or document-LRU policy. This leaves server-side open-document state resident after the immediate consumer is done. It does not prove that all rust-analyzer memory is attributable to open documents; its project indexes are independently expensive.
 
-Evidence: `neoism-frontend/gpuix/src/editor/lsp.ts:132-136`; `neoism-workspace-daemon/src/server/socket.rs:1031-1047`; `neoism-agent/crates/neoism-agent-server/src/lsp_service.rs:2359-2389`; `tool_support/diagnostics.rs:23-35`.
+Evidence: `neoism-workspace-daemon/src/server/socket.rs:1031-1047`; `neoism-agent/crates/neoism-agent-server/src/lsp_service.rs:2359-2389`; `tool_support/diagnostics.rs:23-35`.
 
 Recommendation: reference-count document leases across surfaces and agent consumers; issue `didClose` when the last lease expires, not when any one tab closes. Add a bounded idle policy for agent-only documents and server instances. The existing agent workspace TTL is one hour and is checked during later acquisitions, not by an independent LSP idle sweeper (`workspace_runtime.rs:40,1438-1467`).
 

@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 neoism-protocol = { workspace = true }
-neoism-ui = { workspace = true }
+neoism-workspace-domain = { workspace = true }
 neoism-backend = { workspace = true }
 neoism-agent-server = { workspace = true }
 neoism-agent-service-api = { workspace = true }
@@ -41,7 +41,7 @@ notify = "8.2.0"
 thiserror = "1"
 futures = { workspace = true }
 libc = { workspace = true }
-git2 = { version = "0.20", default-features = false }
+git2.workspace = true
 walkdir = "2"
 rand = "0.8"
 sha2 = "0.10"

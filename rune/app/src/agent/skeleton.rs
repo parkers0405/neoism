@@ -194,7 +194,6 @@ mod tests {
 
     fn connected() -> App {
         let mut app = App::new();
-        app.chat_first = true;
         app.daemon = Some(crate::daemon::Daemon::capture_requests().0);
         app.connection = Connection::Connected;
         app

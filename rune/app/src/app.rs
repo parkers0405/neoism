@@ -82,7 +82,6 @@ pub enum Focus {
 
 
 pub struct App {
-    pub(crate) chat_first: bool,
     pub(crate) chat_chrome: crate::shells::chat_first::DesktopChrome,
     pub(crate) chat_sidebar_last: Sidebar,
     pub(crate) editor_vi: bool,
@@ -108,8 +107,6 @@ pub struct App {
     /// The agent transcript's selecting drag, and the text its last release copied.
     pub selection: crate::agent::timeline::Selecting,
     pub copied_selection: Option<String>,
-    /// The activity rail button under the pointer (its icon grows).
-    pub rail_hover: Option<&'static str>,
     /// Every scroll view's wheel and trackpad motion (`ui/scroll.rs`).
     pub scrollers: crate::ui::scroll::Scrollers,
     /// The activity line is pinned above the composer (following an overflowing transcript).
@@ -118,7 +115,7 @@ pub struct App {
     pub field_synced: bool,
     /// Keeps Rune drawing every vblank while the app steps a motion itself (a wheel glide, a
     /// trackpad coast, the cursor trail), so `poll` steps it once a frame.
-    pub heartbeat: crate::shells::full_workspace::Heartbeat,
+    pub heartbeat: crate::ui::motion::Heartbeat,
     /// The question-rail tick under the pointer: (conversation, tick).
     pub question_hover: Option<(String, usize)>,
     /// The status line's mode pill transition (scramble and colour cross-fade).
@@ -260,8 +257,6 @@ pub struct App {
     pub(crate) senders: crate::agent::sender::Senders,
     /// The active workspace's presence and shared-document plane (`collab`).
     pub collab: crate::collab::Collab,
-    /// The rail orb under the pointer, whose name shows beside it.
-    pub peer_hover: Option<String>,
     /// Other people's carets blink on this, lit for the first half of each half second.
     pub peer_blink: rune::Live<f32>,
     /// Presence orbs (profile pictures) shown so far.
@@ -401,14 +396,14 @@ impl App {
     }
 
     pub(crate) fn new_at(cwd: String) -> App {
-        Self::new_surface(cwd, false)
+        Self::new_surface(cwd)
     }
 
-    pub(crate) fn new_surface(cwd: String, chat_first: bool) -> App {
-        Self::surface_with_senders(cwd, chat_first, Default::default(), cfg!(target_os = "ios"))
+    pub(crate) fn new_surface(cwd: String) -> App {
+        Self::surface_with_senders(cwd, Default::default(), cfg!(target_os = "ios"))
     }
 
-    pub(crate) fn surface_with_senders(cwd: String, chat_first: bool, senders: crate::agent::sender::Senders, phone: bool) -> App {
+    pub(crate) fn surface_with_senders(cwd: String, senders: crate::agent::sender::Senders, phone: bool) -> App {
         let config = crate::config::load();
         let desktop_zoom = if cfg!(target_os = "ios") { None } else { crate::config::desktop_zoom() };
         let mut wordmark = Wordmark::default();
@@ -424,7 +419,6 @@ impl App {
             (crate::ui::orb::local_display_name(config.display_name.as_deref()), config.gold_avatar)
         };
         let mut app = App {
-            chat_first,
             chat_chrome: Default::default(),
             chat_sidebar_last: Sidebar::Conversations,
             editor_vi: config.editor_vi,
@@ -444,7 +438,7 @@ impl App {
             goal_celebration: Default::default(),
             connection_celebration: Default::default(),
             table_gesture: Default::default(),
-            marquee: Default::default(), workspaces: Vec::new(), workspace_active: 0, workspace_id: crate::workspace::new_id(), workspace_ready: false, agent_resync_due: false, workspace_closing: None, quit_requested: false, selection: Default::default(), copied_selection: None, rail_hover: None, scrollers: Default::default(), activity_pinned: false, field_synced: false, heartbeat: Default::default(), question_hover: None, mode_pill: Default::default(), chip_scramble: Default::default(), chip_scramble_moving: false, star_twinkle: std::array::from_fn(|_| rune::Live::new(0.5)), table_offsets: Default::default(), table_hover: None, table_active: None, table_seen: None, catalog_asked: None, esc_at: None, palette_category_hover: None, session_writer: Default::default(), session_closed: false, resources_closed: false, closing_connections: Vec::new(), tab_hover: None, workspace_hover: None, chrome_reveal: Vec::new(), strip_target: None, chrome_scroll: Default::default(), tab_drag: None, suppress_tab_press: false,
+            marquee: Default::default(), workspaces: Vec::new(), workspace_active: 0, workspace_id: crate::workspace::new_id(), workspace_ready: false, agent_resync_due: false, workspace_closing: None, quit_requested: false, selection: Default::default(), copied_selection: None, scrollers: Default::default(), activity_pinned: false, field_synced: false, heartbeat: Default::default(), question_hover: None, mode_pill: Default::default(), chip_scramble: Default::default(), chip_scramble_moving: false, star_twinkle: std::array::from_fn(|_| rune::Live::new(0.5)), table_offsets: Default::default(), table_hover: None, table_active: None, table_seen: None, catalog_asked: None, esc_at: None, palette_category_hover: None, session_writer: Default::default(), session_closed: false, resources_closed: false, closing_connections: Vec::new(), tab_hover: None, workspace_hover: None, chrome_reveal: Vec::new(), strip_target: None, chrome_scroll: Default::default(), tab_drag: None, suppress_tab_press: false,
             diag_popup: None,
             copy_feedback: Vec::new(),
             stream_pace: Default::default(),
@@ -555,7 +549,6 @@ impl App {
             buffers: HashMap::new(),
             finder: None,
             collab: crate::collab::Collab::new(&local_name),
-            peer_hover: None,
             peer_blink: rune::Live::new(1.0),
             orbs: crate::ui::orb::Orbs::new(gold.then(|| local_name.clone())),
             senders,
@@ -665,7 +658,7 @@ impl App {
                 if !cfg!(target_os = "ios") {
                     self.collab_reconnect();
                     self.tree_reconnected();
-                    self.git_connected();
+                    if !self.remote_project_workspace() { self.git_connected(); }
                 }
             }
             // The lid opened on a connection that survived it: nothing was lost on the way

@@ -1,10 +1,15 @@
+# syntax=docker/dockerfile:1.20
 # Build the standalone agent GUI without requiring Node in the runtime image.
 FROM node:22-bookworm-slim AS agent-gui
 WORKDIR /src
+COPY --parents neoism-agent/sdk/typescript/package*.json neoism-agent/sdk/typescript/packages/*/package.json ./
+RUN npm --prefix neoism-agent/sdk/typescript ci
 COPY neoism-agent/sdk/typescript/ neoism-agent/sdk/typescript/
+COPY assets/fonts/native/browser/ assets/fonts/native/browser/
+COPY assets/fonts/native/PressStart2P/ assets/fonts/native/PressStart2P/
+COPY neoism-frontend/shared/assets/illuminated/fonts/google-ofl/ neoism-frontend/shared/assets/illuminated/fonts/google-ofl/
 COPY scripts/package-agent-gui.mjs scripts/package-agent-gui.mjs
-RUN npm --prefix neoism-agent/sdk/typescript ci \
-    && npm --prefix neoism-agent/sdk/typescript run gui:build \
+RUN npm --prefix neoism-agent/sdk/typescript run gui:build \
     && node scripts/package-agent-gui.mjs neoism-agent/sdk/typescript/packages/gui/dist /gui
 
 # Match rust-toolchain.toml. Blaze cannot lower the scheduler's async state machine.
@@ -19,13 +24,19 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
-COPY . .
+# The GUI is loaded from the runtime filesystem, not embedded by Cargo.
+COPY --exclude=neoism-agent/sdk/typescript --exclude=scripts/package-agent-gui.mjs . .
 # Initialize submodules on the host before docker build; .git is not in context.
 # Fail clearly rather than fetching an unpinned latest docs revision in the image.
-RUN test -f vendor/neoism-docs/manifest.json || (echo 'Run git submodule update --init --recursive vendor/neoism-docs before docker build' >&2; exit 1)
-# Use the desktop release's compiler memory limits on hosted runners.
+RUN test -f vendor/neoism-docs/manifest.json \
+    && test -f vendor/neoism-docs/bundle/content.json \
+    && test -f vendor/neoism-docs/reference/openapi.json \
+    || (echo 'Run git submodule update --init --recursive vendor/neoism-docs before docker build' >&2; exit 1)
+# Keep the hosted runner memory limits and release semantics (including unwind).
+# Optimize at O2 without repeating whole-graph optimization for both binaries.
 RUN CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_DEBUG=0 \
-    CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=2 CARGO_PROFILE_RELEASE_LTO=off \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
     cargo build --locked --release -p neoism-workspace-daemon -p neoism-agent
 
 FROM debian:bookworm-slim AS runtime

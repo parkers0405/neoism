@@ -12,7 +12,7 @@ fn desktop_launches_locally_and_switching_systems_keeps_history_visible() {
     let path = dir.path().join("mobile-devices.json");
     let remote = Device { name: "Studio".into(), endpoint: "wss://studio.invalid/session".into(), token: "fixture".into(), profile: None, workspace_root: None, neo_look: None };
     save_devices_at(std::slice::from_ref(&remote), &path).unwrap();
-    let mut app = App::new_surface("/local".into(), true);
+    let mut app = App::new_surface("/local".into());
     app.chat_chrome.workspace_tabs = false;
     app.mobile_pairing.local_name = Some("This computer".into());
     restore_devices_at(&mut app, &path);
@@ -55,7 +55,7 @@ fn desktop_launches_locally_and_switching_systems_keeps_history_visible() {
 
 #[test]
 fn forget_system_cancels_safely_and_drops_only_the_confirmed_saved_connection() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("mobile-devices.json");
     let device = |host: &str| Device { name: "Studio".into(), endpoint: format!("wss://{host}.invalid/session"), token: host.into(), profile: None, workspace_root: None, neo_look: None };
@@ -82,7 +82,7 @@ fn forget_system_cancels_safely_and_drops_only_the_confirmed_saved_connection() 
 
 #[test]
 fn scan_pinned_v2_immediately_starts_a_claim_and_retains_the_ca_for_reconnect() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.mobile_pairing.gate = true;
     let base = include_str!("../../../fixtures/device-v2-qr.txt").trim().replace("studio.example.invalid", "127.0.0.1:1");
     let profile = ChatProfile { author: "Párker".into(), gold: true };
@@ -110,7 +110,7 @@ fn desktop_workspace_replaces_the_scoped_entry_and_reopens_the_granted_folder() 
         token: "new".into(), profile: None, workspace_root: Some("/host/project".into()), neo_look: None };
     remember_device_at(&mut saved, full.clone(), &path).unwrap();
     assert_eq!(saved.len(), 1);
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.mobile_pairing.saved = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     select_device(&mut app, full);
     assert_eq!(app.cwd, "/host/project");
@@ -124,7 +124,7 @@ fn desktop_workspace_replaces_the_scoped_entry_and_reopens_the_granted_folder() 
 #[test]
 fn legacy_override_is_never_uploaded_and_old_hosts_are_read_only() {
     use neoism_protocol::agent::AgentServerMessage::NeoAppearance;
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     let host: Device = serde_json::from_str(r#"{"name":"Studio","endpoint":"wss://desk.invalid/mobile-device/session#pin","token":"one","neo_look":{"shape":6}}"#).unwrap();
     let (daemon, requests) = crate::daemon::Daemon::capture_requests();
     daemon.retarget(crate::daemon::Target { url: host.endpoint.clone(), auth_token: Some(host.token.clone()), ..Default::default() });
@@ -151,7 +151,7 @@ fn legacy_override_is_never_uploaded_and_old_hosts_are_read_only() {
 #[test]
 fn paired_neo_appearance_tracks_its_host_without_overwriting_local_choices() {
     use neoism_protocol::agent::AgentServerMessage::NeoAppearance;
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     let local = (app.neo_lights.name.clone(), app.neo_lights.look);
     let host: Device = serde_json::from_str(r#"{"name":"Studio","endpoint":"wss://desk.invalid/mobile-device/session#pin","token":"one"}"#).unwrap();
     let profile = serde_json::from_str::<neoism_protocol::agent::NeoAvatar>(r#"{"name":"Pip","shape":6,"color":5,"face":4,"blink":false}"#).unwrap();
@@ -181,7 +181,7 @@ fn sender_fixture(root: &std::path::Path, device: &str) -> (App, impl Fn() -> Ve
     let phone = device == "phone";
     let senders = crate::agent::sender::Senders::load(&home,None);
     if phone { senders.save_phone_profile(&ChatProfile { author:"Alex".into(),gold:false }).unwrap(); }
-    let mut app = App::surface_with_senders(String::new(),true,senders,phone);
+    let mut app = App::surface_with_senders(String::new(),senders,phone);
     app.window = if phone { [390.,844.] } else { [1100.,740.] };
     app.ty.size = 17.;
     if !phone {
@@ -342,10 +342,11 @@ fn paired_sender_pixels() {
         let desktop = name == "mac";
         let senders = Senders::load(dir.path(),photo);
         if !desktop { senders.save_phone_profile(&ChatProfile { author: "Phone".into(), gold: name == "bare" }).unwrap(); }
-        let mut app = App::surface_with_senders(String::new(),true,senders,!desktop);
+        let mut app = App::surface_with_senders(String::new(),senders,!desktop);
         let (w,h) = if desktop { (1120,740) } else { (390,844) };
         app.window = [w as f32,h as f32];
         if desktop { app.local_name = "Mac".into(); app.orbs = crate::ui::orb::Orbs::new(None); }
+        app.orbs.fixture_time = Some(8.0);
         let url = if desktop { "wss://desk.invalid/mobile-device/workspace#pin" } else { "wss://desk.invalid/mobile-device/session#pin" };
         app.mobile_pairing.saved = serde_json::from_value(serde_json::json!([{"name":"Desk","endpoint":url,"token":"test"}])).unwrap();
         app.server.link.current = Some(app.mobile_pairing.saved[0].selection());
@@ -376,11 +377,11 @@ fn paired_sender_pixels() {
             // Fixture avatar column only. Don't compare animated chrome or text.
             let portrait = |i: usize| {
                 let Some(message) = rt.state.sessions["s"].messages.get(i) else { return Vec::new() };
-                let Some(([x,y,width,height],_)) = rt.presented(&format!("msg:{}",message.id)) else { return Vec::new() };
-                let right = (x+width).round() as usize;
-                let bottom = (y+height).round() as usize;
-                (bottom-25..bottom-7).flat_map(|line| {
-                    let start = (line * w as usize + right-25) * 4;
+                let Some(([x,y,width,height],_)) = rt.presented(&format!("sender:{}",message.id)) else { return Vec::new() };
+                let left = (x+width/2.).round() as usize - 9;
+                let top = (y+height/2.).round() as usize - 9;
+                (top..top+18).flat_map(|line| {
+                    let start = (line * w as usize + left) * 4;
                     bytes[start..start+72].iter().copied()
                 }).collect::<Vec<_>>()
             };
@@ -408,6 +409,7 @@ fn paired_sender_pixels() {
         let mut row = rt.state.sessions["s"].messages.last().unwrap().clone();
         let first = draw(&mut rt,"first");
         let initial = draw(&mut rt,"initial");
+        assert!(!initial.2.is_empty(), "{name}: missing outgoing portrait");
         if !desktop { assert!(first.2 == initial.2, "{name} first frame"); }
         rt.update(|a,_| {a.apply_agent(M::MobilePromptReceipt {session_id:"s".into(),message_id:row.id.clone(),accepted:true,retryable:false,error:None});});
         assert!(draw(&mut rt,"receipt").2 == initial.2, "{name} receipt");
@@ -490,7 +492,7 @@ fn paired_sender_pixels() {
 
 #[test]
 fn chat_profile_refresh_is_persisted_and_scoped_to_the_paired_credential() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.local_name = "Phone".into();
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("mobile-devices.json");
@@ -543,7 +545,7 @@ fn chat_profile_refresh_is_persisted_and_scoped_to_the_paired_credential() {
 
 #[test]
 fn scan_only_starts_claim_immediately_and_never_sends_stale_password() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.mobile_pairing.gate = true;
     // Reserve a local port; never contact a real host or save a credential.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -561,7 +563,7 @@ fn scan_only_starts_claim_immediately_and_never_sends_stale_password() {
 
 #[test]
 fn password_protected_desktop_qr_is_accepted_before_password_entry() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.mobile_pairing.gate = true;
     let invite = "https://sample.opentunnel.xyz/?name=Studio";
     accept_scanned_invite(&mut app, invite);

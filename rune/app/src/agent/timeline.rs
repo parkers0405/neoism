@@ -8,7 +8,6 @@ use super::tools;
 use crate::app::App;
 use crate::ui::ChildIf;
 use crate::ui::theme::rgb;
-use crate::wordmark;
 use neoism_protocol::agent::{HistoryMessage, HistoryMessageKind};
 use rune::{Color, Cx, El, ScrollSpec, Tx, WheelEvent, col, el, row, text};
 use rune_kit::markdown::{CodeFrame, Markdown, MarkdownStyle};
@@ -34,14 +33,10 @@ fn custom_chat_side_padding_uses_the_full_column_without_crushing_narrow_panes()
     assert_eq!(chat_side_padding(Some(100), 1000.0), 0.0);
     assert_eq!(chat_side_padding(Some(45), 300.0), 30.0);
 }
-/// The composer's height over the transcript's foot before its first layout reports it, and
-/// the room left under the last row at rest.
+/// The composer's height over the transcript's foot before its first layout reports it.
 const FOOT: f32 = 159.0;
-const REST_GAP: f32 = 41.0;
 
-/// Rune reports a wheel notch as 40 points; the original moves three text rows per notch.
-
-/// One agent tab: the wordmark home before the first prompt, then the transcript.
+#[cfg(test)]
 pub fn pane(app: &App, session: Option<&str>, _cx: &mut Cx<App>) -> El {
     pane_at_width(app, session, None)
 }
@@ -53,41 +48,33 @@ pub(crate) fn mobile_pane(app: &App, session: Option<&str>, width: f32) -> El {
 fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     let p = app.pal;
     let tab_id = app.active_tab().id;
-    let available = width.unwrap_or_else(|| app.rects.get(&format!("agent-area:{tab_id}")).map_or(app.window[0] - if app.chat_first { 0.0 } else { 55.5 }, |r| r[2]));
+    let available = width.unwrap_or_else(|| app.rects.get(&format!("agent-area:{tab_id}")).map_or(app.window[0], |r| r[2]));
     let custom = if cfg!(target_os = "ios") { None } else { app.chat_chrome.chat_width_percent };
     let chat_pad = chat_side_padding(custom, available);
     let composer_pad = if custom.is_some() { chat_pad } else { CHAT_COLUMN_PAD };
     let composer_max = if custom.is_some() { available.max(1.0) } else { CHAT_COLUMN_MAX };
     let Some(session_id) = session else {
-        if app.chat_first {
-            let tight = available < 640.0 && app.window[1] < 450.0;
-            if let Some(activity) = app.activity.as_ref().filter(|a| a.session.is_empty())
-                && app.phone_crafting() && app.active_tab().pending_prompt.is_some() {
-                return col().key("agent-pane").w_full().h_full().px(composer_pad).pb(10.0).instant_changes()
-                    .child(activity.view(app).instant_changes())
-                    .child(el().grow(1.0))
-                    .child(composer(app, composer_max).key("agent-composer-shell"));
-            }
-            return col().key("agent-pane").w_full().h_full().justify_center().items_center().px(composer_pad).pb(if tight { 0.0 } else { 10.0 }).gap(if tight { 0.0 } else { 22.0 })
-                .on_layout(move |a: &mut App, r| { a.rects.insert(format!("agent-area:{tab_id}"), r); })
-                .child_if(!tight, || crate::shells::chat_first::welcome(app).w_full())
-                .child(composer(app, composer_max).key("agent-composer-shell"))
-                .child_if(available >= 260.0, || {
-                    crate::shells::chat_first::splash_links(app, available - 2.0 * composer_pad)
-                        .w_full().max_w(composer_max).mt(if tight { 0.0 } else { -12.0 })
-                });
+        let tight = available < 640.0 && app.window[1] < 450.0;
+        if let Some(activity) = app.activity.as_ref().filter(|a| a.session.is_empty())
+            && app.phone_crafting() && app.active_tab().pending_prompt.is_some() {
+            return col().key("agent-pane").w_full().h_full().px(composer_pad).pb(10.0).instant_changes()
+                .child(activity.view(app).instant_changes())
+                .child(el().grow(1.0))
+                .child(composer(app, composer_max).key("agent-composer-shell"));
         }
-        return col().key("agent-pane").w_full().h_full().fill(app.surface(p.bg)).items_center().justify_center()
+        return col().key("agent-pane").w_full().h_full().justify_center().items_center().px(composer_pad).pb(if tight { 0.0 } else { 10.0 }).gap(if tight { 0.0 } else { 22.0 })
             .on_layout(move |a: &mut App, r| { a.rects.insert(format!("agent-area:{tab_id}"), r); })
-            .child(wordmark::view(app, &wordmark::host_key("agent", tab_id), 640.0_f32.min((available - 32.0).max(16.0))))
-            .child(el().h(47.0))
-            .child(composer(app, 845.0_f32.min((available - 24.0).max(16.0))).key("agent-composer-shell"));
+            .child_if(!tight, || crate::shells::chat_first::welcome(app).w_full())
+            .child(composer(app, composer_max).key("agent-composer-shell"))
+            .child_if(available >= 260.0, || {
+                crate::shells::chat_first::splash_links(app, available - 2.0 * composer_pad)
+                    .w_full().max_w(composer_max).mt(if tight { 0.0 } else { -12.0 })
+            });
     };
     let session = app.sessions.get(session_id);
     let messages = session.map(|s| s.messages.as_slice()).unwrap_or(&[]);
     let live_from = session.and_then(|s| s.live_from).unwrap_or(usize::MAX);
-    let pad = if app.chat_first { chat_pad }
-        else if available >= 700.0 { COLUMN_PAD_X } else { 24.0 };
+    let pad = chat_pad;
     let rows_pad = pad;
     let width_id = session_id.to_owned();
     // The transcript's rows: only those in the mounted window (the viewport and up to two
@@ -100,16 +87,16 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         || session.is_some_and(|s| s.activity_reveal.is_some());
     // Only replace the inline row once we have enough layout information to draw the overlay.
     // The skeleton isn't a scroll row, so an existing chat can have no scroll range yet.
-    let loading_crafting = activity && cfg!(any(target_os = "ios", test)) && app.chat_first
+    let loading_crafting = activity && cfg!(any(target_os = "ios", test))
         && available < 640.0 && !app.is_neo() && !app.families.is_child(session_id)
         && app.activity.as_ref().is_some_and(|a| a.session == session_id && a.state == super::activity::State::Generating)
         && session.is_some_and(|s| super::skeleton::showing(s, available - 2.0 * pad));
-    let composer_pin = loading_crafting || (activity && app.chat_first && !app.families.is_child(session_id) && app.activity_pinned
+    let composer_pin = loading_crafting || (activity && !app.families.is_child(session_id) && app.activity_pinned
         && (app.is_neo() || app.activity.as_ref().is_some_and(|a| a.state.composer_status())));
     let activity_pin = composer_top(app, tab_id).zip(app.rects.get(&format!("agent-area:{tab_id}")))
         .filter(|_| activity && app.activity_pinned && !composer_pin)
         .map(|(card_top, area)| (card_top - area[1] - app.activity_row_height() - 6.0).max(0.0));
-    if cfg!(any(target_os = "ios", test)) && app.chat_first && app.paired_chat_device() {
+    if cfg!(any(target_os = "ios", test)) && app.paired_chat_device() {
         let link = app.daemon.as_ref().map_or(0, |d| d.link_number);
         let connected = app.connection == crate::app::Connection::Connected;
         let state = app.activity.as_ref().filter(|a| a.session == session_id).map(|a| a.state);
@@ -143,17 +130,17 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     // the reply and "Crafting".)
     let foot = transcript_foot(app, tab_id);
     // Keep the last bubble and its moving portrait above the composer's fade.
-    let rest_gap = if app.is_neo() { 28.0 * app.ty.scale() } else if app.chat_first { 12.0 } else { REST_GAP };
+    let rest_gap = if app.is_neo() { 28.0 * app.ty.scale() } else { 12.0 };
     // Card bounds arrive one layout late. On submit the draft has already cleared,
     // so the extra lines must not push the first measured bubble above its target.
-    let compact = app.chat_first && !child && !items.is_empty();
+    let compact = !child && !items.is_empty();
     let extra = if compact { app.rects.get(&format!("composer-card:{tab_id}")).map_or(0.0, |card|
         (card[3] - super::composer::empty_card_height(app, tab_id)).max(0.0)) } else { 0.0 };
     let gap = if activity { 0.0 } else { rest_gap }
         + if app.active_tab().draft.text.is_empty() { 0.0 } else { extra };
     // Sends grow from zero. Shrink the space they replace on that same
     // spring, not by dropping the padding in full before either row has opened.
-    let rows = col().key(format!("timeline:{session_id}")).w_full().pl(left_pad).pr(rows_pad).pt(if app.chat_first { 12.0 } else { 16.0 })
+    let rows = col().key(format!("timeline:{session_id}")).w_full().pl(left_pad).pr(rows_pad).pt(12.0)
         .pb(foot - extra + if compact { 0.0 } else { gap }).gap(0.0);
     // A just-sent message rests at the top of the view: room for that, whatever the reply
     // under it has come to so far (`turn.rs`). No floor at all otherwise.
@@ -176,7 +163,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         .on_visible_rows(move |a: &mut App, range: std::ops::Range<usize>| a.timeline_rows_visible(&visible_id, &visible_items, &question_rows, range))
         // The rows move on every frame of a scroll; only a new width re-runs the views.
         .on_layout_tx(move |a: &mut App, [_, _, w, _]: [f32; 4], tx: &mut Tx| {
-            let side = if a.chat_first { chat_side_padding(custom, w) } else { rows_pad };
+            let side = chat_side_padding(custom, w);
             let width = (w - side.max(rail_min) - side).max(0.0);
             match a.sessions.get_mut(&width_id) {
                 Some(session) if (session.width - width).abs() > 0.5 => session.width = width,
@@ -210,7 +197,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     } else { rows };
     let scroll_key = format!("conversation:{session_id}");
     let mirror = session.map(|s| s.scroll.clone()).unwrap_or_default();
-    let touch_scrolled_up = session.filter(|_| app.chat_first).map(|s| s.touch_scrolled_up.clone());
+    let touch_scrolled_up = session.map(|s| s.touch_scrolled_up.clone());
     let following_bottom = session.map(|s| s.following_bottom.clone()).unwrap_or_default();
     let wheel_id = session_id.to_owned();
     let view_id = session_id.to_owned();
@@ -278,7 +265,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
                 .label("Scroll to bottom")
                 .on_press_tx(move |a: &mut App, tx: &mut Tx| a.jump_to_latest(&id, tx)))
     };
-    let jump = match (session.filter(|s| s.away && (!app.chat_first || child)), composer_top(app, tab_id), app.rects.get(&format!("agent-area:{tab_id}"))) {
+    let jump = match (session.filter(|s| s.away && child), composer_top(app, tab_id), app.rects.get(&format!("agent-area:{tab_id}"))) {
         (Some(_), Some(card_top), Some(area)) => {
             let s = app.ty.scale();
             jump_button()
@@ -286,9 +273,9 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         }
         _ => el(),
     };
-    let timeline = if app.chat_first { timeline.clip_rounded(0.0) } else { timeline };
+    let timeline = timeline.clip_rounded(0.0);
     let skeleton_bottom = if child { 0.0 } else if loading_crafting { foot + app.activity_row_height() } else { foot + rest_gap };
-    let welcome = app.chat_first && !child && messages.is_empty() && app.is_neo_session(session_id)
+    let welcome = !child && messages.is_empty() && app.is_neo_session(session_id)
         && !app.agent_resync_due && !app.server.link.verifying_reconnect
         && (app.daemon.is_none() || (app.connection == crate::app::Connection::Connected && app.workspace_ready))
         && session.is_some_and(|s| s.loaded && !s.resync && !s.loading_older && s.older_cursor.is_none()
@@ -301,34 +288,30 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         // Outside virtual rows and the scroll view: never seed heights, anchors or scroll range.
         .children(session.and_then(|s| super::skeleton::view(app, s, available - 2.0 * pad))
             .map(|loading| loading.pin(Some(pad), Some(fade_top), Some(pad), Some(skeleton_bottom))))
-        .children(app.chat_first.then(|| {
+        .child({
             let bg = rgb(p.bg);
             el().key("mobile-chat-title-fade").pin(Some(0.0), Some(fade_top), Some(0.0), None).h(14.0)
                 .gradient(bg.alpha(if app.wallpaper.active() { 0.5 } else { 1.0 }), bg.alpha(0.0))
-        }))
+        })
         .child(pinned).child(rail).child(jump);
     if child { return pane; }
-    if app.chat_first {
-        // Anchor to the responsive composer's actual column, not cached pane/card rects.
-        // Those may be absent after a workspace switch with unchanged geometry. Keep the
-        // control outside the card's blur/clip and above its right edge at every width.
-        let column = col().w_full().max_w(composer_max).child(composer(app, composer_max))
-            // Pin to this layout's composer, not a previous frame's window Y
-            // during keyboard animation, safe-area changes or draft collapse.
-            .child_if(composer_pin, || col().key("activity-pinned").instant_changes().transition(rune::Transition::none())
-                .pin(Some(0.0), Some(-app.activity_row_height() - 6.0), Some(0.0), None)
-                .children(app.activity.as_ref().map(|a| a.view(app))))
-            .child_if(session.is_some_and(|s| s.away), || el().key("chat-jump-anchor")
-                .pin(Some(0.0), Some(0.0), Some(0.0), None).h(0.0)
-                .child(jump_button().pin(None, None, Some(0.0), Some(10.0 * app.ty.scale()))));
-        let bar = col().key("agent-composer-overlay").w_full().px(composer_pad)
-            .pb(if cfg!(target_os = "ios") { 0.0 } else { 10.0 }).items_center()
-            .child(column);
-        let bar = if composer_pin { bar.instant_changes() } else { bar };
-        return pane.child(bar.pin(Some(0.0), None, Some(0.0), Some(0.0)));
-    }
-    pane.child(col().w_full().px((pad - 16.0).max(12.0)).pb(6.0)
-        .items_center().pin(Some(0.0), None, Some(0.0), Some(0.0)).child(composer(app, f32::INFINITY)))
+    // Anchor to the responsive composer's actual column, not cached pane/card rects.
+    // Those may be absent after a workspace switch with unchanged geometry. Keep the
+    // control outside the card's blur/clip and above its right edge at every width.
+    let column = col().w_full().max_w(composer_max).child(composer(app, composer_max))
+        // Pin to this layout's composer, not a previous frame's window Y
+        // during keyboard animation, safe-area changes or draft collapse.
+        .child_if(composer_pin, || col().key("activity-pinned").instant_changes().transition(rune::Transition::none())
+            .pin(Some(0.0), Some(-app.activity_row_height() - 6.0), Some(0.0), None)
+            .children(app.activity.as_ref().map(|a| a.view(app))))
+        .child_if(session.is_some_and(|s| s.away), || el().key("chat-jump-anchor")
+            .pin(Some(0.0), Some(0.0), Some(0.0), None).h(0.0)
+            .child(jump_button().pin(None, None, Some(0.0), Some(10.0 * app.ty.scale()))));
+    let bar = col().key("agent-composer-overlay").w_full().px(composer_pad)
+        .pb(if cfg!(target_os = "ios") { 0.0 } else { 10.0 }).items_center()
+        .child(column);
+    let bar = if composer_pin { bar.instant_changes() } else { bar };
+    pane.child(bar.pin(Some(0.0), None, Some(0.0), Some(0.0)))
 }
 
 /// The window y the transcript is visible down to: the input bar's top, or (a sub-agent's
@@ -602,7 +585,7 @@ impl App {
         // Only while someone scrolls up toward it (`request_older` checks): parked at the top,
         // nothing loads by itself.
         if range.start == 0 { self.request_older(session_id); }
-        let remember = self.chat_first && self.is_neo_session(session_id);
+        let remember = self.is_neo_session(session_id);
         let Some(session) = self.sessions.get_mut(session_id) else { return false };
         let (offset, max) = session.scroll.get();
         let first = rows.partition_point(|r| *r < range.start);
@@ -693,11 +676,9 @@ fn timeline_width(app: &App) -> f32 {
     if let crate::tabs::TabKind::Agent { session: Some(id) } = &app.active_tab().kind {
         if let Some(session) = app.sessions.get(id).filter(|s| s.width > 0.0) { return session.width; }
     }
-    if app.chat_first {
-        let width = app.rects.get(&format!("agent-area:{}", app.active_tab().id)).map_or(app.window[0], |rect| rect[2]);
-        let custom = if cfg!(target_os = "ios") { None } else { app.chat_chrome.chat_width_percent };
-        (width - 2.0 * chat_side_padding(custom, width)).max(1.0)
-    } else { 830.0 }
+    let width = app.rects.get(&format!("agent-area:{}", app.active_tab().id)).map_or(app.window[0], |rect| rect[2]);
+    let custom = if cfg!(target_os = "ios") { None } else { app.chat_chrome.chat_width_percent };
+    (width - 2.0 * chat_side_padding(custom, width)).max(1.0)
 }
 
 // Rune reports marker offsets in its input. Keep those separate from the stable
@@ -1204,7 +1185,6 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                                       // Constrain the column before measuring the image's aspect ratio.
                                       if let Some([w, _]) = frame.image.size() { col().w_full().max_w(w as f32).child(image) } else { image }
                                  })
-                                 .highlights(if app.chat_first { Vec::new() } else { prose::highlights(&display, p) })
                                 .streaming(arriving)
                                 .reveal(0.0)
                                  .code_frame(diagram_frame(app, diagrams, format!("{tab_id}:{}:{n}:{k}", message.id)))
@@ -1367,7 +1347,7 @@ impl App {
             }
             return;
         }
-        if self.chat_first && cfg!(target_os = "ios") { return; }
+        if cfg!(target_os = "ios") { return; }
         let Some((path, line, anchor)) = file_link(url) else { return };
         use crate::editor::markdown::links::{editor_link_path, normalize};
         let path = editor_link_path(self, &normalize(&std::path::Path::new(&self.cwd).join(path)));
@@ -1436,7 +1416,7 @@ mod send_tests {
     #[test]
     fn only_neo_replies_point_toward_the_avatar() {
         for neo in [false, true] {
-            let mut app = App::new_surface(String::new(), true);
+            let mut app = App::new_surface(String::new());
             app.load_fixture("s", "Chat", r#"[{"id":"a","kind":"Assistant","role":"Assistant","text":"Hi"}]"#);
             if neo { app.sessions.get_mut("s").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into(); }
             let mut rt = rune::Runtime::new(app, |a: &App, _: &mut Cx<App>| {
@@ -1458,7 +1438,7 @@ mod send_tests {
     #[test]
     fn neo_first_reply_hugs_live_text_and_wraps_in_a_narrow_column() {
         use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.load_fixture("s", "Neo", "[]");
         let session = app.sessions.get_mut("s").unwrap();
         session.selection.get_or_insert_with(Default::default).agent = "neo".into();
@@ -1489,7 +1469,7 @@ mod send_tests {
     #[test]
     fn neo_markdown_finishes_its_fade_through_metadata_and_idle() {
         use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.load_fixture("s", "Neo", "[]");
         let session = app.sessions.get_mut("s").unwrap();
         session.selection.get_or_insert_with(Default::default).agent = "neo".into();
@@ -1662,7 +1642,6 @@ mod reasoning_tests {
 
     fn check_portrait_spacing(width: f32) {
         let mut app = App::new();
-        app.chat_first = true;
         app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbImage::from_pixel(480, 960, image::Rgb([50, 90, 140])).write_to(&mut png, image::ImageFormat::Png).unwrap();
@@ -1698,7 +1677,6 @@ mod reasoning_tests {
             "id":"styles", "role":"Assistant", "kind":"Assistant",
             "text":format!("## 6. Outlined: Send below\n\n![Outlined: Send below]({source})")
         }]).to_string());
-        app.chat_first = true;
         app.connection = crate::app::Connection::Connected;
         app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
         let (daemon, requests) = crate::daemon::Daemon::capture_requests();
@@ -1785,7 +1763,7 @@ fn older_page_and_background_history_keep_the_transcript_in_place() {
         "text": format!("Message {i}: {}", "some text ".repeat(i % 7 + 1)),
     })).collect());
     app.load_fixture("reader", "History", &page("recent", 40).to_string());
-    let mut rt = rune::Runtime::with_text(app, crate::shells::full_workspace::root, (1000.0, 600.0), rune::Env::new(true, 1.0),
+    let mut rt = rune::Runtime::with_text(app, crate::shells::chat_first::root, (1000.0, 600.0), rune::Env::new(true, 1.0),
         rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO)));
     rt.poll = Some(crate::poll);
     for _ in 0..30 { rt.frame(1.0 / 60.0); }
@@ -1855,7 +1833,7 @@ mod link_tests {
             } else { "See [Section](notes/a%23b.md#H%C3%A9%20%E4%B8%96%E7%95%8C)." };
             let fixture = serde_json::json!([{"id":"reference", "role":"Assistant", "kind":"Assistant", "text":body}]);
             app.load_fixture("references", "References", &fixture.to_string());
-            let mut rt = rune::Runtime::with_text(app, crate::shells::full_workspace::root, (900.0, 600.0), rune::Env::new(true, 1.0),
+            let mut rt = rune::Runtime::with_text(app, crate::shells::chat_first::root, (900.0, 600.0), rune::Env::new(true, 1.0),
                 rune::text::TextSystem::new(crate::FONTS, ("Geist", "Geist Mono")));
             rt.on_key = Some(crate::on_key);
             rt.poll = Some(crate::poll);

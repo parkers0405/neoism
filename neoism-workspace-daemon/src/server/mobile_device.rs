@@ -1352,7 +1352,10 @@ mod tests {
         if std::env::var_os("NEOISM_TEST_PAIRED_SIGNER").is_none() {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .arg("paired_mobile_prompt_reaches_authenticated_embedded_agent").arg("--nocapture")
-                .env_clear().env("NEOISM_TEST_PAIRED_SIGNER", "1")
+                .env_clear()
+                // Winsock needs SystemRoot to load its service providers.
+                .envs(std::env::var_os("SystemRoot").filter(|_| cfg!(windows)).map(|root| ("SystemRoot", root)))
+                .env("NEOISM_TEST_PAIRED_SIGNER", "1")
                 .env("NEOISM_DAEMON_TOKEN", "isolated-paired-agent-test-key")
                 .env("XDG_RUNTIME_DIR", dir.path()).env("HOME", dir.path())
                 .env("NEOISM_AGENT_STATE_DIR", dir.path()).status().unwrap();

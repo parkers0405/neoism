@@ -22,6 +22,8 @@ fn paired_images_stay_on_authenticated_host() {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap()])
             .env_clear()
+            // Winsock needs SystemRoot, not the parent's credentials.
+            .envs(std::env::var_os("SystemRoot").filter(|_| cfg!(windows)).map(|root| ("SystemRoot", root)))
             .current_dir(root.path())
             .env("IMAGE_TRANSPORT_CHILD", "1")
             .env("NEOISM_AGENT_SIGNING_KEY", KEY)

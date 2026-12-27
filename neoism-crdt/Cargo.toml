@@ -1,0 +1,11 @@
+[package]
+name = "neoism-crdt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+thiserror.workspace = true
+web-time = "1.1"
+yrs = { version = "0.26", features = ["sync"] }

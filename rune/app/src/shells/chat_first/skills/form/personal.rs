@@ -18,7 +18,11 @@ impl App {
     }
 
     pub(crate) fn poll_personal_skill(&mut self) -> bool {
-        let Some(form) = self.composer.picker.as_mut().and_then(|p| p.skill_form.as_mut()) else { return false };
+        let parked = self.chat_navigation.skills.as_deref_mut().and_then(|p| p.skill_form.as_mut());
+        let background = parked.as_ref().is_some_and(|f| f.local_io.is_some());
+        let Some(form) = (if background { parked } else {
+            self.composer.picker.as_mut().and_then(|p| p.skill_form.as_mut())
+        }) else { return false };
         let Some(job) = &form.local_io else { return false };
         let result = match job.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return false,
@@ -26,9 +30,13 @@ impl App {
             Ok(result) => result,
         };
         form.local_io = None;
-        if self.cwd != form.root { self.cancel_skill_form(); return true; }
+        if self.cwd != form.root {
+            if background { self.chat_navigation.skills = None; } else { self.cancel_skill_form(); }
+            return true;
+        }
         match result {
             Ok(Some(source)) => form.error = form.load(&form.path.clone(), &source).err(),
+            Ok(None) if background => self.reload_parked_skills(),
             Ok(None) => self.load_skills_page(),
             Err(error) => form.error = Some(error),
         }

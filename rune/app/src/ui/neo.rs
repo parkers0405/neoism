@@ -497,7 +497,7 @@ fn avatar(app: &App, size: f32, working: bool, key: &str) -> El {
 
 #[test]
 fn neo_pointer_follows_each_layout_and_respects_motion_settings() {
-    let mut app = App::new_surface(String::new(), true);
+    let mut app = App::new_surface(String::new());
     app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
     app.neo_lights.look = Look::default();
     app.neo_lights.reduced = false;

@@ -346,7 +346,7 @@ impl App {
         // Systems rows open their settings inside the palette rather than closing it.
         if let Some(picker) = &self.picker {
             match picker.rows().get(index.unwrap_or(picker.selected)).map(|r| r.target) {
-                Some(Target::System(i)) if self.chat_first => {
+                Some(Target::System(i)) => {
                     let system = picker.systems[i].clone();
                     if system.local || system.enabled {
                         self.picker = None;
@@ -355,7 +355,6 @@ impl App {
                     }
                     return;
                 }
-                Some(Target::System(i)) => return self.open_system_settings(i),
                 Some(Target::Setting(setting)) => return self.run_setting(setting),
                 _ => {}
             }
@@ -404,7 +403,7 @@ impl App {
         let count = self.tabs.len();
         match action {
             Action::NewWorkspace => self.new_workspace(),
-            Action::NewTab if self.chat_first && !cfg!(target_os = "ios") => crate::shells::chat_first::new_chat_tab(self),
+            Action::NewTab if !cfg!(target_os = "ios") => crate::shells::chat_first::new_chat_tab(self),
             Action::NewTab => { self.open_tab(TabKind::Home); }
             Action::CloseTab => self.close_tab(self.active),
             Action::CloseWorkspace => self.close_workspace(self.workspace_active),
@@ -449,7 +448,7 @@ impl App {
     pub(crate) fn set_font_size(&mut self, size: f32) {
         if !size.is_finite() { return; }
         #[cfg(debug_assertions)]
-        if self.chat_first && std::env::var_os("NEOISM_TRACE_MAC_ZOOM").is_some() {
+        if std::env::var_os("NEOISM_TRACE_MAC_ZOOM").is_some() {
             eprintln!("zoom trace: font size {} -> {}", self.ty.size, size.clamp(8.0, 40.0));
         }
         self.ty.size = size.clamp(8.0, 40.0);

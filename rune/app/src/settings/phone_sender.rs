@@ -73,7 +73,7 @@ pub(super) fn view(app: &App, edit: &Draft) -> El {
 fn phone_sender_settings_survive_startup_without_desktop_presence() {
     use crate::agent::sender::Senders;
     let dir = tempfile::tempdir().unwrap();
-    let boot = || App::surface_with_senders(String::new(), true, Senders::load(dir.path(), None), true);
+    let boot = || App::surface_with_senders(String::new(), Senders::load(dir.path(), None), true);
     let mut app = boot();
     assert_eq!(app.local_name, "You");
     app.settings = Some(Default::default());

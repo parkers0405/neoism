@@ -259,7 +259,7 @@ pub async fn current_branch_snapshot() -> GitServerMessage {
 /// last known counts).
 pub fn git_changes_snapshot(repo: &Path) -> (u64, u64) {
     // LINE totals, not file counts — mirrors the desktop status pill
-    // (`neoism-ui::panels::git_branch::read_change_summary`): tracked
+    // (`git_branch::read_change_summary`): tracked
     // changes via `git diff HEAD --numstat`, plus every untracked
     // file's line count folded into `added`, so the pill agrees with
     // the side diff panel's `+N -M` header.
@@ -785,7 +785,7 @@ fn collect_changed_files_checked(workdir: &Path) -> Result<Vec<GitFileChange>, S
     .map_err(|e| e.to_string())?;
     let numstat = Some(numstat)
         .filter(|o| o.status.success())
-        .map(|o| neoism_ui::panels::git_diff::parse_numstat(&o.stdout))
+        .map(|o| neoism_workspace_domain::git::parse_numstat(&o.stdout))
         .unwrap_or_default();
 
     let mut files = Vec::new();

@@ -158,7 +158,7 @@ mod tests {
     use super::*;
 
     fn recording() -> App {
-        let mut app = App::new_surface(String::new(), true);
+        let mut app = App::new_surface(String::new());
         app.load_fixture("voice", "Dictation", "[]");
         app.tabs[app.active].draft.paste("Keep this");
         app.mobile_dictation = Some(Dictation::new(&app));

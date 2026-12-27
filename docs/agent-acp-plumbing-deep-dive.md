@@ -8,7 +8,7 @@ This is a source-backed investigation, not an implementation or a live-provider 
 
 Neoism does not need a replacement ACP client. It needs current-frontend wiring, explicit runtime ownership/capabilities, stronger external-task controls, and provider qualification. Antigravity is an additional integration, not another model name. Native Neoism should remain the default execution path and the owner of delegated tasks.
 
-References prefixed `N/server/` are relative to `neoism-agent/crates/neoism-agent-server/src/`; `N/gpuix/` means `neoism-frontend/gpuix/src/`; `T/` means the pinned T3 repository root. Line references describe this source snapshot, not permanent API locations.
+References prefixed `N/server/` are relative to `neoism-agent/crates/neoism-agent-server/src/`; `T/` means the pinned T3 repository root. Line references describe this source snapshot, not permanent API locations.
 
 ## 1. T3's architecture is larger than ACP
 
@@ -130,30 +130,30 @@ CreateSessionRequest.externalProvider + externalOptions
 
 Sources: `N/server/session_routes.rs:320-367`, `session_prompt.rs:89-91`, `external_agent/lifecycle.rs:361-409,480-609`, `external_agent/acp_run.rs:340-519`.
 
-The GPUIX new-thread request does not currently supply the external fields (`N/gpuix/model.ts:1466-1468`), although the SDK generated contract already admits them. The old shared Rust pane's option UI is a different surface and must not be counted as completed GPUIX wiring.
+The SDK contract admits external fields. Verify that the desktop actually supplies them when creating a thread.
 
 ### Missing frontend and authorization edges
 
 | Layer | What is present | What remains |
 | --- | --- | --- |
-| Composer state and persisted drafts | Native agent/provider/model/connection/thinking state. | `neoism-frontend/service-client/src/protocol.ts:50-70` has no external ownership/options. Extend canonical state rather than only adding picker labels. |
-| New-thread creation | SDK creation accepts external fields; server overrides synthetic native identity appropriately. | `N/gpuix/model.ts:1457-1478` does not send them. Separate native API account/model state from external selection. |
-| Existing-session restoration | Sidebar recognizes explicit ACP root source; server retains real execution ownership. | `N/gpuix/daemon/sdk.ts:7-8` drops external metadata; daemon switch returns native state (`neoism-workspace-daemon/src/agent/handlers.rs:111-144`). Hydrate canonical external identity/options in the composer. |
+| Composer state and persisted drafts | Native agent/provider/model/connection/thinking state. | `neoism-protocol/src` has no external ownership/options. Extend canonical state rather than only adding picker labels. |
+| New-thread creation | SDK creation accepts external fields; server overrides synthetic native identity appropriately. | Separate native API account/model state from external selection. |
+| Existing-session restoration | The server retains execution ownership. | Hydrate canonical external identity/options in the composer. |
 | TypeScript operations | Generated preview/catalog/import/session-option operations exist. | High-level external helper collection and discriminated option DTOs are absent; low-level `operations.request` is usable. Sources: SDK `packages/core/src/client.ts:86-143,193-195`, `generated/contract.ts:265-266,400-403`. |
 | Desktop authority routing | Workspace-scoped requests plus daemon-confirmed system workflow access for reopened sessions. | `neoism-agent/crates/neoism-agent-service-api/src/daemon_credential.rs:189-263` does not admit external preview/catalog/import/session-option routes. Choose scope deliberately and add only intended concrete grants; do not bypass authorization or broadly allow plugins. |
-| Browser ingress | Session paths allowed subject to upstream checks; GET preview is allowlisted. | `neoism-frontend/gpuix/native/src/fast_servers.rs:759-799` blocks native external catalog/import and POST preview. Browser parity needs an explicit policy, not automatic host-history exposure. |
-| Native history import | Backend authorizes canonical cwd, source host, replay, and idempotent import. | GPUIX lacks catalog/import UI. Imported text-only roots are intentionally filtered from normal lists (`N/server/v2_routes.rs:992-997,1052-1058`); use the authorized external catalog path rather than deleting this ownership filter. |
+| Browser ingress | Session paths are subject to upstream checks. | Browser access requires explicit policy, not automatic host-history exposure. |
+| Native history import | Backend authorizes canonical cwd, source host, replay, and idempotent import. | Imported text-only roots are intentionally filtered from normal lists (`N/server/v2_routes.rs:992-997,1052-1058`); use the authorized external catalog path rather than deleting this ownership filter. |
 
-Reopened ACP prompts remain externally routed even if GPUIX sends native model/agent defaults: `session_prompt.rs` dispatches on persisted ownership before processing those defaults. However, native picker changes also PATCH mutable session model/agent metadata (`N/gpuix/model.ts:1348-1373`, `N/server/session_routes.rs:655-684`). That can make restored/displayed state misleading without changing actual runtime ownership. Canonical hydration and server mutation validation are both needed.
+Reopened ACP prompts remain externally routed even if a client sends native defaults: `session_prompt.rs` dispatches on persisted ownership first. Validate picker mutations (`N/server/session_routes.rs:655-684`) so mutable session metadata cannot misrepresent runtime ownership.
 
 ### Unsupported native actions must not leak into external sessions
 
-| Current GPUIX action | Boundary to fix |
+| Client action | Boundary to fix |
 | --- | --- |
 | Native undo/redo/revert | Neoism history/revert markers change without ACP history rewind. Server handlers need external-aware rejection or a real qualified provider operation, not merely a hidden button (`N/server/session_undo.rs:367-429`). |
 | Native compact/summarize | Admission queues Neoism compaction, not external compaction (`N/server/session_queue.rs:58-76`). The native compaction path can select a native compaction model/provider; don't expose it as provider `/compact`. |
-| Native slash catalog/templates | GPUIX does not consume persisted external advertised commands. Native template/agent resolution can run before ACP dispatch (`N/gpuix/agent/SlashController.ts:390-439`, `N/server/session_actions.rs:3257-3356`). Define command ownership and route only confirmed provider commands or explicitly labeled app actions. |
-| Attachments | GPUIX emits file parts; external root handling rejects non-text parts (`N/gpuix/daemon/sdk.ts:20-28`, `N/server/external_agent/lifecycle.rs:377-391`). Disable until negotiated translation exists. |
+| Native slash catalog/templates | Native template/agent resolution can run before ACP dispatch (`N/server/session_actions.rs:3257-3356`). Route only confirmed provider commands or explicitly labeled app actions. |
+| Attachments | External root handling rejects non-text parts (`N/server/external_agent/lifecycle.rs:377-391`). Disable until negotiated translation exists. |
 | Native model/thinking/account controls | Do not set ACP options, and can PATCH misleading native metadata. Bind to provider-confirmed external options instead. |
 | Directory change | Stored directory can change without revalidating imported native source identity (`N/server/session_routes.rs:685-740`). Specify whether existing external sessions can move and revalidate host/cwd/continuation accordingly. |
 | Direct Neoism shell | An app operation, not proof that the external provider implements a corresponding tool/slash command. Preserve this ownership distinction. |
@@ -238,20 +238,19 @@ An Antigravity enum entry plus command launch is therefore only a prototype. A s
 
 | Stage | Deliverable | Minimum acceptance |
 | --- | --- | --- |
-| 1 | GPUIX direct use of existing Claude/Codex/OpenCode runtimes, Neoism first/default, with safe capability guards. | Create with explicit runtime/options; deliberate scope grants; preserve drafts and reopened ownership; provider-confirmed models; stream tools; answer approvals; cancel; continue after reconnect; reject unsupported native mutations/attachments; no silent fallback to native execution. |
+| 1 | Desktop direct use of existing Claude/Codex/OpenCode runtimes, Neoism first/default, with safe capability guards. | Create with explicit runtime/options; deliberate scope grants; preserve drafts and reopened ownership; provider-confirmed models; stream tools; answer approvals; cancel; continue after reconnect; reject unsupported native mutations/attachments; no silent fallback to native execution. |
 | 2 | External command/history discovery and richer qualified controls. | Add authorized external catalog/import and advertised commands; handle text-only import honestly; implement additional options/actions only where supported. Synthetic native children stay read-only unless independently controllable. |
 | 3 | Reliable Neoism outward orchestration. | Target external options, reject mismatched/missing task IDs, deliver or reject active follow-ups, stop both foreground/background children, preserve exact-generation parent completion across reload, define shared-checkout versus worktree policy and resource admission. |
 | 4 | Qualified official Antigravity local ACP integration. | Verify executable/helper and protocol shape; explicit host auth; model/options discovery; approvals/questions; cancellation/cleanup; persisted continuation; truthful capability exclusions. Expand API/SDK/provider admission consistently. |
 | 5 | Configured instances and generic local ACP commands. | Stable instance/continuation/credential-domain ownership; literal argv; deliberate installation; clear unavailable/auth states; no inherited-credential fallback for explicit credentials. |
 | 6 | Optional advanced features. | Native Codex/Claude bridges only for measured ACP gaps; warm runtime reuse after benchmarks; scoped inbound MCP orchestration; managed registry install; multi-account and remote OAuth handoff. |
 
-Do not block the first GPUIX increment on a generic registry, native SDK rewrite, warm-session manager, or full T3-style handoff architecture. Do not claim that the picker increment alone completes orchestration.
+Do not block the first desktop increment on a generic registry, native SDK rewrite, warm-session manager, or full T3-style handoff architecture. Do not claim that the picker increment alone completes orchestration.
 
 ### Concrete first-increment touchpoints
 
-- State and hydration: `neoism-frontend/service-client/src/protocol.ts`, `N/gpuix/model.ts`, `N/gpuix/daemon/sdk.ts`, and `neoism-workspace-daemon/src/agent/handlers.rs` (or replace its restoration dependency with canonical SDK hydration).
-- Composer and command ownership: `N/gpuix/ui/App.tsx`, `N/gpuix/agent/SlashController.ts`.
-- Endpoint authority: `neoism-agent/crates/neoism-agent-service-api/src/daemon_credential.rs`; browser ingress separately in `neoism-frontend/gpuix/native/src/fast_servers.rs`.
+- State and hydration: `neoism-protocol/src` and `neoism-workspace-daemon/src/agent/handlers.rs` (or replace its restoration dependency with canonical SDK hydration).
+- Endpoint authority: `neoism-agent/crates/neoism-agent-service-api/src/daemon_credential.rs`.
 - Server invariants: `N/server/session_routes.rs` for metadata/directory mutations; `session_undo.rs`, `session_queue.rs`, and `session_actions.rs` for unsupported history/compaction/native command paths.
 - Later orchestration work: `N/server/tool_registry.rs`, `plugins/subagents.rs`, `external_agent/lifecycle.rs`, and `external_agent/helpers.rs`, reusing existing completion state rather than creating another task manager.
 
@@ -266,14 +265,6 @@ cargo test -p neoism-agent-server --lib external_agent::tests_lifecycle::three_p
 ```
 
 The four-minute bound expired during compilation, after reaching `neoism-agent-server`; no test result was produced. This is neither a passing test nor a demonstrated test failure. No full suite or release build was run. Existing fixture coverage establishes test intent, not live authentication, entitlements, provider-internal policy enforcement, or platform cleanup guarantees.
-
-The targeted GPUIX baseline command was also attempted from `neoism-frontend/gpuix`:
-
-```sh
-bun test ./tests/sdk.test.ts ./tests/session-selection.test.ts ./tests/agent-catalog-http.test.ts ./tests/slash-controller.test.ts
-```
-
-It could not start because `bun` is not installed/in `PATH`. No runtime was installed to make the research pass runnable. These tests cover current routing/native selection/catalog projection/slash behavior, not the missing external composer path.
 
 Required new coverage should exercise actual operation routing and state transitions: external create/draft/restore, desktop/browser route admission, imported-session discovery, rejection of native mutations on ACP roots, child runtime/origin mismatch, missing continuation ID, active-child follow-up delivery, foreground/background cancellation, and parent delivery across restart. T3's referenced tests were inventoried, not executed.
 

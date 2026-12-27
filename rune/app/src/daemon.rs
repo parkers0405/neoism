@@ -111,11 +111,17 @@ impl Daemon {
 
     #[cfg(test)]
     pub(crate) fn capture_numbered_requests() -> (Self, impl Fn() -> Vec<(u64, Family, Value)>) {
+        let (daemon, requests) = Self::capture_scoped_requests();
+        (daemon, move || requests().into_iter().map(|(id, family, message, _)| (id, family, message)).collect())
+    }
+
+    // The offline shortcut fixture also uses this sender; it has no transport thread.
+    pub(crate) fn capture_scoped_requests() -> (Self, impl Fn() -> Vec<(u64, Family, Value, Option<String>)>) {
         let (outbound, requests) = channel();
         let daemon = Self { link_number: 0, outbound, sequence: Arc::new(1.into()), target: Default::default(), local_auth: Default::default(), _lifetime: Arc::new(()) };
         (daemon, move || requests.try_iter().filter_map(|message| match message {
-            Outbound::Request(id, family, value, _) => Some((id, family, value)),
-            Outbound::Prompt(id, family, _, prompt) => Some((id, family, serde_json::to_value(prompt).unwrap())),
+            Outbound::Request(id, family, value, scope) => Some((id, family, value, scope)),
+            Outbound::Prompt(id, family, _, prompt) => Some((id, family, serde_json::to_value(prompt).unwrap(), None)),
             Outbound::Close(..) => None,
         }).collect())
     }
@@ -303,7 +309,10 @@ pub fn probe(target: &Target, timeout: Duration) -> Result<(), String> {
 /// Where the local daemon publishes its endpoint and token: the one path the daemon, the agent
 /// and every client agree on (`daemon_credential::canonical_daemon_token_path`), which differs
 /// per system.
+#[cfg(not(target_os = "ios"))]
 fn token_file() -> PathBuf { neoism_agent_service_api::daemon_credential::canonical_daemon_token_path() }
+#[cfg(target_os = "ios")]
+fn token_file() -> PathBuf { crate::config::dir().join("daemon-token") }
 fn endpoint_file() -> PathBuf { token_file().with_file_name("daemon-endpoint.json") }
 
 /// Never send a local control credential to a workspace/SSH target or an arbitrary URL override.

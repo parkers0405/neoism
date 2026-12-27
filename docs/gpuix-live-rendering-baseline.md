@@ -1,4 +1,6 @@
-# GPUiX live rendering baseline
+# Live rendering baseline (historical desktop)
+
+These measurements predate Rune. For the current desktop, see [Rune live conversation frame pacing](rune-live-growth-frame-pacing.md).
 
 ## Scope
 
@@ -31,9 +33,7 @@ The frame feedback does not establish that occasional freezes, delayed clicks, e
 
 ## Rare-stall tracing
 
-The updated frontend supports `NEOISM_GPUIX_STALL_TRACE=1`. It retains at most 256 completed timed operations of at least 1 ms from the preceding five seconds, checks event-loop progress every 32 ms, and emits `[neoism-gpuix-stall]` records for at least 50 ms excess timer delay or a completed operation lasting at least 50 ms. Requested native display-wake wait time is now explicitly measured, so a late native callback can be reported even when JavaScript timers remain responsive. Inactive time with no requested native wake is not itself counted as a wake wait.
-
-Records contain wall-clock timestamps, process CPU deltas, RSS, the last observed native draw sample, the trigger, and bounded operation metadata. No text, file paths, daemon credentials, or conversation content are recorded by these hooks. Emission is limited to once per second, with a suppressed-event count. Nested spans and waits overlap and must not be summed as CPU work. `input.*` observations are retained as context but cannot independently trigger a stall: no-op wheel input at a boundary may wait for an unrelated future draw. Ordinary two-second profiler logs remain off unless `NEOISM_GPUIX_PROFILE=1` is separately enabled.
+The historical trace captured bounded operation timings, CPU deltas and RSS without text, file paths, credentials or conversation content. Overlapping waits and nested spans must not be added together.
 
 This is opt-in diagnostic code, not a rendering fix. It requires launching the updated frontend with the environment flag and retaining its stderr; the currently running installed binary cannot acquire these hooks without an update/relaunch. No running user session was restarted. Tests exercise a bounded 130 ms event-loop block in a separate subprocess, plus an independently delayed native wake, so trace behavior is verified without freezing the user's app.
 
@@ -67,9 +67,7 @@ Sysstat 12.8.0 was obtained in an isolated Nix environment; no system packages o
 
 ## Real multi-workspace experiment protocol
 
-`neoism-frontend/gpuix/scripts/profile-real-agent-experiment.ts --run-real-models` creates two disposable projects and fresh real conversations, rather than importing fabricated messages. The checkout project delegates money, inventory, and order implementations to three native children; the telemetry project delegates statistics and rolling-window implementations to two. The parents integrate real edits and run Node tests. Prompts require real LSP queries, Bash tests, native file tools, and no network/packages or edits outside their disposable project. This is an explicit paid-model experiment, not a normal unit test.
-
-An updated source frontend uses the existing native libraries, a private recovery-state file, and opt-in stall tracing. Twelve tabs cover two agent conversations, five TypeScript files, two Markdown documents, two Git working-diff surfaces, and a real Bash PTY. The driver cycles workspaces and tabs, scrolls visible content, and runs `node --version`, `git diff --stat`, and `npm test` inside the terminal while the agents work. `src/terminal/buffer.ts` confirms that this terminal loads libghostty for VT state and feeds its snapshots to GPUiX; it is separate from the Bash tool's agent-output cards.
+The experiment used two disposable projects with fresh agent conversations and native children. Twelve tabs covered conversations, TypeScript, Markdown, Git diffs and a Bash PTY.
 
 The harness saves capped frontend traces and private results in `/tmp/neoism-real-agent-experiment-*`, preserves project files for verification, aborts only its owned sessions/children at teardown, closes only its own PTY/workspaces/window, and leaves existing user projects untouched. Action timings include automation and a deliberate 350 ms workspace-settle wait, so they are not input-to-presentation latency. The source frontend must be classified separately from generic Node processes in resource summaries; the process profiler recognizes its distinctive Bun/preload/entrypoint combination.
 
@@ -97,17 +95,11 @@ The post-cleanup check confirmed that all nine targeted wrapper roots had exited
 
 ## Implemented fix: display-rate terminal publication
 
-The follow-up isolated terminal replay found that every incoming PTY packet synchronously rebuilt the visible terminal frame and serialized its canvas display list. The terminal already used native GPUiX text commands, so replacing CPU text-run images was not the relevant change in this path. During a finite 1,000-line log burst, 1,008 Ghostty feed calls produced 1,001 viewport paints and about 6.5 MB of batch JSON.
+The follow-up isolated terminal replay found that every incoming PTY packet synchronously rebuilt the visible terminal frame and serialized its canvas display list. The terminal already used native text commands, so replacing CPU text-run images was not the relevant change in this path. During a finite 1,000-line log burst, 1,008 Ghostty feed calls produced 1,001 viewport paints and about 6.5 MB of batch JSON.
 
-`src/terminal/TerminalView.tsx` now keeps Ghostty ingestion and terminal responses immediate, while coalescing visible frame publication through the existing native presentation scheduler. Each display frame samples the latest buffer state, not an old captured packet. Cursor animation remains independently coalesced on the same display clock. Unmount cancels pending publication. No bytes, scrollback, selection state, or protocol replies are dropped.
+The replay kept Ghostty ingestion and terminal responses immediate, while coalescing visible frame publication through the existing native presentation scheduler. Each display frame samples the latest buffer state, not an old captured packet. Cursor animation remains independently coalesced on the same display clock. Unmount cancels pending publication. No bytes, scrollback, selection state, or protocol replies are dropped.
 
 The actual-component regression failed before the fix with 20 immediate frame reads for 20 packets, then passed with zero reads before presentation and exactly one latest-state publication on the next display frame. It also checks final output, dense ANSI scrollback, selection highlighting, and cancellation during engine disposal. Twenty-nine relevant terminal/display/stall tests and TypeScript checking passed.
-
-The replay command uses the completed real project's tests and a bounded Node log stream, without making further model requests:
-
-```sh
-bun scripts/profile-terminal-replay.ts /tmp/neoism-real-agent-experiment-jJZzNE/checkout
-```
 
 | Output-burst metric | Baseline | Patched run 1 | Patched run 2 |
 | --- | --- | --- | --- |
@@ -149,13 +141,11 @@ Working daemon regression command:
 CARGO_BUILD_JOBS=2 cargo test -q -p neoism-workspace-daemon --config 'profile.test.package.neoism-agent-server.opt-level=0' --config 'profile.test.package.neoism-workspace-daemon.opt-level=0' --lib sessions::tests::lifecycle_ -- --test-threads=1
 ```
 
-Local GPUiX packaging uses `make gpuix-build`; `node scripts/launch-gpuix-preview.mjs --user-config /home/parkersettle/projects/neoism` launches the resulting frontend with its newly built daemon, user configuration, and private runtime/state without replacing the existing running chat.
-
 ## Background timeline interpretation
 
 The dump lists retained native timeline engines, including engines whose views have been unmounted. A background engine reporting `user_orb`, `streaming`, or `running_tool` is not proof that it is currently scheduling frames. Normal tab switching unmounts the old view and disposes its scheduler. A visible but unfocused split can still animate. `user_orb` is also independently active for a visible user-message decoration, even when the session is Idle.
 
-Source checks found existing transcript-event routing and changed-message layout invalidation, not blanket transcript rebuilding for every child delta. Broader lifecycle updates can still request a visible-timeline frame. Frame generation, cached raster reuse, and actual raster cache misses must be measured separately. See `src/agent/AgentTimelineView.tsx`, `src/agent/timeline-event-routing.ts`, and `native/src/agent_timeline.rs` under `neoism-frontend/gpuix`.
+Source checks found existing transcript-event routing and changed-message layout invalidation, not blanket transcript rebuilding for every child delta. Broader lifecycle updates can still request a visible-timeline frame. Frame generation, cached raster reuse, and actual raster cache misses must be measured separately.
 
 Separate editor/agent LSP ownership and document/process lifecycle risks remain as documented in [the resource audit](agent-lsp-resource-audit.md). This test did not prove a duplicate server started or quantify LSP lock contention.
 
@@ -175,21 +165,9 @@ This single pair reduced explicit image-upload bytes but increased process CPU b
 
 An earlier synthetic run generally reached 120 FPS for code, Markdown, and agent output. A subsequent run lost focus and changed window geometry during several Markdown/agent phases; those phases are excluded from comparative conclusions. A large root-draw gap during a scroll-boundary interval cannot be classified as a stall merely from its duration.
 
-## Benchmark changes and reproduction
-
-`tests/support/scenario-fps-window.tsx` now reports process CPU time, image API bytes/calls/time, batch bytes/calls/time, input callback gaps, and code/Markdown scroll range. `NEOISM_BENCH_NATIVE_CODE_TEXT=1` selects and checks the code-text fallback. Scenarios return a failing exit status on exceptions or detected focus/geometry invalidation. Focus/size validity is checked only at interval endpoints; unknown focus is reported as `null`, not silently certified. These changes affect the test harness, not production rendering.
-
-Run from `neoism-frontend/gpuix`, with a working Bun runtime and the native artifacts' runtime libraries available:
-
-```sh
-NEOISM_BENCH_MAXIMIZED=1 NEOISM_BENCH_SCROLL=touchpad-regular NEOISM_BENCH_MS=4000 bun scripts/native-scenario-fps.ts code
-NEOISM_BENCH_MAXIMIZED=1 NEOISM_BENCH_SCROLL=touchpad-regular NEOISM_BENCH_MS=4000 NEOISM_BENCH_NATIVE_CODE_TEXT=1 bun scripts/native-scenario-fps.ts code
-```
-
-For the next real-chat comparison, retain the real history/tool/diff/subagent structure and instrument event arrival, model application, layout/preparation, raster misses, native batch submission, and content presentation. Record distributions and pauses alongside CPU and process-tree resources, with one/three/five active children and warm/cold LSP activity separated. Do not call average FPS, draw-only duration, or reduced upload traffic an input-latency improvement.
 ## Per-frame miss attribution (2026-11-09)
 
-Presentation feedback on Hyprland reports `sequence=0` for every frame, so missed vblanks must be derived from presentation timestamps, not sequence numbers. `NEOISM_GPUIX_FRAME_TRACE=1` logs frame-wake arrivals and every JavaScript operation of at least 0.3 ms (or 64 KiB) on the same monotonic clock as `GPUI_WAYLAND_PRESENTATION_TRACE=1`, plus native timeline phases (`[core-timeline]`), the slowest painted transcript row (`[neoism-timeline-row-slow]`), and large daemon messages by variant and size. `scripts/analyze-gpuix-frames.py` replays the FPS pill's 500 ms buckets and classifies each missed vblank (late native wake, long or late JavaScript, GPU blocking, long UI frame, or compositor latch). Tracing adds JavaScript overhead; compare traced runs only with traced runs.
+Presentation feedback on Hyprland reports `sequence=0` for every frame, so missed vblanks must be derived from presentation timestamps, not sequence numbers. Tracing adds overhead; compare traced runs only with traced runs.
 
 Measured on a mirror of the live window (same session, 1252x674 logical at scale 2, 120 Hz), all without restarting the user's app or daemon:
 

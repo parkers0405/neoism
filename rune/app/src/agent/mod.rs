@@ -12,7 +12,6 @@ pub mod pdf;
 mod composer;
 mod composer_tokens;
 pub(crate) mod prompts;
-#[path = "../../../../neoism-frontend/shared/src/panels/agent_pane/question_policy.rs"]
 mod question_policy;
 pub(crate) mod family;
 mod header;
@@ -46,7 +45,7 @@ pub use family::Families;
 pub use header::Step as HeaderStep;
 pub use projects::{ProjectMenu, view as project_menu};
 pub use catalog::Catalog;
-pub use project_add::{ProjectAdd, ProjectJob, Source as ProjectSource, view as project_add};
+pub use project_add::{ProjectAdd, ProjectJob, view as project_add};
 
 /// Conversations asked for at a time in one project's list.
 const THREAD_PAGE: u32 = 30;
@@ -61,8 +60,7 @@ pub struct ThreadPaging {
     extended: bool,
     loading: bool,
 }
-pub use sidebar::{ConvHeader, ConvRow, catalog_scope, conversations};
-pub use timeline::pane;
+pub use sidebar::{ConvHeader, ConvRow, catalog_scope};
 
 use crate::app::App;
 use crate::daemon::Family;
@@ -620,7 +618,7 @@ impl App {
     /// A conversation in the open panel is at work: its status mark needs frames.
     pub fn sidebar_working(&self) -> bool {
         self.sidebar == Some(crate::app::Sidebar::Conversations)
-            && ((self.chat_first && sidebar::Status::for_neo(self).animated())
+            && ((sidebar::Status::for_neo(self).animated())
                 || self.threads.iter().any(|t| !matches!(self.activity_of(t), "idle" | "permission") || self.sessions.get(&t.session_id).is_some_and(|s| s.compacting)))
     }
 
@@ -1031,6 +1029,12 @@ impl App {
 
     /// The first prompt of a new conversation waits for `ThreadCreated`, then submits.
     pub fn create_thread(&mut self, index: usize, text: String) {
+        // Slash commands and follow-up actions can bypass the normal submit guard.
+        if self.waiting_for_remote_project() {
+            if self.tabs[index].draft.text.is_empty() { self.tabs[index].draft.replace_text(&text); }
+            self.modal = Some(crate::ui::modal::Modal::notice("Remote folder not confirmed", "Select a folder before starting a new chat."));
+            return;
+        }
         self.tabs[index].creating_since = (self.phone_crafting() && !text.starts_with('/')).then(std::time::Instant::now);
         self.tabs[index].pending_prompt = Some(text);
         self.send_or_queue_prompt(AgentClientMessage::CreateThread {
@@ -1092,7 +1096,7 @@ impl App {
             session.messages.push(echo.clone());
             if mode.as_deref() == Some("neo") {
                 session.neo_work_after = None;
-                if self.chat_first { self.neo_lights.direct_send(&message_id); }
+                self.neo_lights.direct_send(&message_id);
                 session.neo_stopped = false;
                 // A paired echo can wait behind another request. Only dispatch
                 // transfers the waiting indicator to the new prompt.
@@ -1105,7 +1109,7 @@ impl App {
         }
         // A local send resumes following, even for a steer with no immediate bubble.
         // The optional turn-at-top mode already owns the scroll for a new turn.
-        if self.chat_first && !(idle && turn_at_top) {
+        if !(idle && turn_at_top) {
             self.scrollers.stop(&format!("conversation:{session_id}"));
             session.forget_rows();
             session.return_row = None;
@@ -1256,7 +1260,7 @@ impl App {
         let mut primary = None;
         if let AgentServerMessage::SessionEvent { session_id, kind, properties } = &message {
             if kind == "session.queue.updated" {
-                let neo = self.chat_first && self.is_neo_session(session_id);
+                let neo = self.is_neo_session(session_id);
                 let animate = self.active_session().as_deref() == Some(session_id.as_str()) && neo;
                 let phone = self.phone_crafting() && !neo;
                 let session = self.sessions.entry(session_id.clone()).or_default();
@@ -1466,7 +1470,7 @@ impl App {
             }
             AgentServerMessage::HistoryChunk { session_id, messages, next_cursor } => {
                 // A page requested before leaving a chat must not repopulate the closed view.
-                if self.chat_first && !self.sessions.contains_key(&session_id) {
+                if !self.sessions.contains_key(&session_id) {
                     self.prefetching.remove(&session_id);
                     return false;
                 }
@@ -1478,7 +1482,7 @@ impl App {
                 let mut messages = messages;
                 identify_anonymous_rows(&mut messages);
                 let id = session_id.clone();
-                let active_neo = self.chat_first && self.active_session().as_deref() == Some(id.as_str()) && self.is_neo_session(&id);
+                let active_neo = self.active_session().as_deref() == Some(id.as_str()) && self.is_neo_session(&id);
                 let phone = self.phone_crafting() && !self.is_neo_session(&id);
                 let session = self.sessions.entry(session_id).or_default();
                 session.first_history = Default::default();
@@ -1550,7 +1554,7 @@ impl App {
             }
             AgentServerMessage::MessageUpdated { session_id, mut message, parent_message_id } => {
                 let paired_reply = message.kind == HistoryMessageKind::Assistant && self.paired_neo_stream(&session_id);
-                let local_echo = message.kind == HistoryMessageKind::User && self.chat_first && self.active_session().as_deref() == Some(session_id.as_str()) && self.is_neo_session(&session_id);
+                let local_echo = message.kind == HistoryMessageKind::User && self.active_session().as_deref() == Some(session_id.as_str()) && self.is_neo_session(&session_id);
                 let phone = message.kind == HistoryMessageKind::User && self.phone_crafting() && !self.is_neo_session(&session_id);
                 if message.tool == "neo_task" && self.is_neo_session(&session_id) { self.refresh_neo_tasks(); }
                 let live = self.session_live(&session_id);

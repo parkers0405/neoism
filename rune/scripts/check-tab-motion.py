@@ -1,23 +1,16 @@
 #!/usr/bin/env python3
-"""Assert GPUiX-style live tab slides and pointer-following ghosts in Rune frame traces."""
-import argparse,json,os,subprocess
-from pathlib import Path
-from rune_paths import default_binary
-p=argparse.ArgumentParser(description=__doc__)
-p.add_argument('--binary',default=default_binary())
-p.add_argument('--output',default='/tmp/neoism-rune-tab-motion')
-a=p.parse_args(); out=Path(a.output); out.mkdir(parents=True,exist_ok=True)
-def nodes(v):
-    if isinstance(v,dict):
-        yield v
-        for c in v.values():yield from nodes(c)
-    elif isinstance(v,list):
-        for c in v:yield from nodes(c)
-def run(name,at,events=()):
-    script=out/f'{name}-input.json';script.write_text(json.dumps(events))
-    result=subprocess.run([a.binary,'--scene','tab-reorder','--size','1252x674','--at',str(at),'--fps','120','--script',str(script),'--snap',str(out/f'{name}.png'),'--tree',str(out/f'{name}.json'),'--trace',str(out/f'{name}.jsonl')],env={**os.environ,'NEOISM_RUNE_OFFLINE':'1','NEOISM_REDUCED_MOTION':'0'},capture_output=True,text=True)
-    (out/f'{name}.log').write_text(result.stderr);assert result.returncode==0,result.stderr
-    return {n['key']:n for n in nodes(json.loads((out/f'{name}.json').read_text())['accessibility']) if 'key'in n}
+"""Assert live chat and workspace tab slides and pointer-following ghosts in Rune traces."""
+import json
+from scene_fixture import SceneFixture
+
+fixture = SceneFixture(__doc__, '/tmp/neoism-rune-tab-motion', motion=True, fps=120, trace=True)
+
+out = fixture.out
+
+def run(name, at, events=()):
+    # Fit the full strip beside history so scrolling cannot mask a reorder.
+    return fixture.indexed(name, 'chat-tab-reorder', events, at=at, size='1700x800')
+
 def frames(name):
     meta={};state={}
     for line in (out/f'{name}.jsonl').read_text().splitlines():

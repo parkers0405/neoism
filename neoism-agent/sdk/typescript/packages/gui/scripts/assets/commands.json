@@ -1,0 +1,203 @@
+[
+  {
+    "aliases": [],
+    "description": "Show available commands",
+    "name": "/help"
+  },
+  {
+    "aliases": [
+      "/models"
+    ],
+    "description": "Switch model",
+    "name": "/model"
+  },
+  {
+    "aliases": [],
+    "description": "Connect a provider (OAuth or API key)",
+    "name": "/connect"
+  },
+  {
+    "aliases": [],
+    "description": "View Codex account usage and reset times",
+    "name": "/usage"
+  },
+  {
+    "aliases": [
+      "/reasoning"
+    ],
+    "description": "Set reasoning effort",
+    "name": "/think"
+  },
+  {
+    "aliases": [
+      "/agents"
+    ],
+    "description": "Switch agent",
+    "name": "/agent"
+  },
+  {
+    "aliases": [
+      "/compaction",
+      "/comapction"
+    ],
+    "description": "Compact session context",
+    "name": "/compact"
+  },
+  {
+    "aliases": [],
+    "description": "Move this session to another directory",
+    "name": "/cd"
+  },
+  {
+    "aliases": [],
+    "description": "Show, set, pause, resume, or clear the session goal",
+    "name": "/goal"
+  },
+  {
+    "aliases": [],
+    "description": "Revert the last session change",
+    "name": "/undo"
+  },
+  {
+    "aliases": [],
+    "description": "Restore the reverted session change",
+    "name": "/redo"
+  },
+  {
+    "aliases": [
+      "/helper",
+      "/help-strip",
+      "/footer"
+    ],
+    "description": "Toggle the helper row below the input",
+    "name": "/hints"
+  },
+  {
+    "aliases": [],
+    "description": "Toggle the Agent sidebar and its default",
+    "name": "/sidebar"
+  },
+  {
+    "aliases": [],
+    "description": "A tiny visitor waters your session (the model hears about it)",
+    "name": "/piss"
+  },
+  {
+    "aliases": [
+      "/swear"
+    ],
+    "description": "The tiny visitor returns, furious (#$@!) — the model hears about it",
+    "name": "/cuss"
+  },
+  {
+    "aliases": [],
+    "description": "He unplugs your session for a second — the model remembers",
+    "name": "/glitch"
+  },
+  {
+    "aliases": [
+      "/dance"
+    ],
+    "description": "Disco ball, beams, confetti — he came to celebrate",
+    "name": "/disco"
+  },
+  {
+    "aliases": [
+      "/shootout"
+    ],
+    "description": "Two crews, one corridor of tracer fire — his side wins",
+    "name": "/gangfight"
+  },
+  {
+    "aliases": [
+      "/worship",
+      "/amen"
+    ],
+    "description": "Jesus on the throne, everyone bowing — a moment of worship",
+    "name": "/praise"
+  },
+  {
+    "aliases": [
+      "/session"
+    ],
+    "description": "List sessions",
+    "name": "/sessions"
+  },
+  {
+    "aliases": [
+      "/subagents",
+      "/sub"
+    ],
+    "description": "List subagent sessions",
+    "name": "/sub-agent"
+  },
+  {
+    "aliases": [
+      "/skill"
+    ],
+    "description": "Search discovered skills",
+    "name": "/skills"
+  },
+  {
+    "aliases": [
+      "/mcps"
+    ],
+    "description": "Manage MCP servers",
+    "name": "/mcp"
+  },
+  {
+    "aliases": [],
+    "description": "Show queued prompts",
+    "name": "/queue"
+  },
+  {
+    "aliases": [],
+    "description": "Show pending permissions",
+    "name": "/permissions"
+  },
+  {
+    "aliases": [
+      "/dangerously-skip-permissions",
+      "/skip-permissions"
+    ],
+    "description": "Skip ALL permission prompts (dangerous) — toggle",
+    "name": "/yolo"
+  },
+  {
+    "aliases": [],
+    "description": "Show pending questions",
+    "name": "/questions"
+  },
+  {
+    "aliases": [],
+    "description": "Reply to permission",
+    "name": "/permit"
+  },
+  {
+    "aliases": [],
+    "description": "Answer pending question",
+    "name": "/answer"
+  },
+  {
+    "aliases": [
+      "/deny"
+    ],
+    "description": "Reject question/permission",
+    "name": "/reject"
+  },
+  {
+    "aliases": [],
+    "description": "Abort current run",
+    "name": "/abort"
+  },
+  {
+    "aliases": [],
+    "description": "Create a new session",
+    "name": "/new"
+  },
+  {
+    "aliases": [],
+    "description": "Close this agent tab",
+    "name": "/exit"
+  }
+]

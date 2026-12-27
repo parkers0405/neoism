@@ -170,7 +170,6 @@ mod tests {
     #[test]
     fn foreground_catches_missed_neo_turn_without_replaying_or_losing_live_text() {
         let mut app = App::new();
-        app.chat_first = true;
         app.connection = crate::app::Connection::Connected;
         app.open_conversation("personal");
         app.apply_agent(page("personal", vec![row("old", "User", "User", "before")], None));

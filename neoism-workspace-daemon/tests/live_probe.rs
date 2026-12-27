@@ -9,7 +9,7 @@
 //! and round-trips a probe edit so live screens visibly receive it.
 
 use futures::{SinkExt, StreamExt};
-use neoism_ui::editor::crdt::{CrdtTextBuffer, CrdtTextEdit};
+use neoism_workspace_domain::crdt::{CrdtTextBuffer, CrdtTextEdit};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;

@@ -1,6 +1,6 @@
 use super::*;
 use neoism_protocol::crdt::{CrdtCursorPosition, CrdtPresenceColor};
-use neoism_ui::editor::crdt::{CrdtTextBuffer, CrdtTextEdit};
+use neoism_workspace_domain::crdt::{CrdtTextBuffer, CrdtTextEdit};
 
 fn fixture() -> (tempfile::TempDir, String, CrdtSyncHub) {
     let root = tempfile::tempdir().unwrap();

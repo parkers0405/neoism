@@ -1,5 +1,4 @@
-//! Port of `neoism-frontend/shared/src/primitives/wordmark_animation.rs` (itself a port of
-//! `neoism-web/src/pixel-wordmark.ts`): the fifteen NEOISM click effects, sampled per 31.25-unit
+//! The fifteen NEOISM click effects, sampled per 31.25-unit
 //! cell of each letter's bitmask and emitted as quads. Timing runs on Rune's frame clock instead of
 //! `Instant`, so headless `--at` renders are deterministic. The Press Start 2P glyph path the
 //! original also carries (for pixel labels) is not needed here and was left out.

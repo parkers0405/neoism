@@ -1863,7 +1863,7 @@ pub(crate) async fn handle_socket(
                         // `cfg(not(target_arch = "wasm32"))`, so a browser
                         // build cannot parse at all and degrades to a
                         // per-line lexer; the daemon is native and already
-                        // links `neoism-ui`, so it runs the real parse here.
+                        // links `neoism-workspace-domain`, so it runs the real parse here.
                         // Off the socket loop: a large file is CPU work.
                         EditorClientMessage::HighlightBuffer {
                             path,
@@ -2764,7 +2764,7 @@ fn highlight_spans_for(
     text: &str,
 ) -> Option<Vec<neoism_protocol::editor::SyntaxSpan>> {
     use neoism_protocol::editor::{SyntaxSpan, SyntaxToken};
-    use neoism_ui::syntax::{highlight_source, Lang, SynTok};
+    use neoism_workspace_domain::syntax::{highlight_source, Lang, SynTok};
 
     let lang = Lang::from_path(&path.to_string_lossy());
     let spans = highlight_source(text, lang)?;

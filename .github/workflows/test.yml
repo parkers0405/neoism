@@ -116,6 +116,12 @@ jobs:
           workspaces: rune/app -> target
           cache-bin: false
           key: ${{ hashFiles('rune/app/rust-toolchain.toml', 'rune/app/Cargo.lock') }}
+      # Zig builds the VT library for the host CPU, not just its architecture.
+      - name: Identify native VT target
+        id: vt-cpu
+        run: |
+          cpu=$(LC_ALL=C lscpu | grep -E '^(Vendor ID|CPU family|Model|Stepping|Flags):' | sha256sum)
+          echo "key=${cpu%% *}" >> "$GITHUB_OUTPUT"
       - name: Cache pinned VT test library separately from release engines
         uses: actions/cache@v4
         with:
@@ -123,6 +129,6 @@ jobs:
             rune/app/target/ghostty-test/artifacts/libghostty-vt.so
             rune/app/target/ghostty-test/artifacts/LICENSE.ghostty
             rune/app/target/ghostty-test/artifacts/ghostty-*.json
-          key: pr-ghostty-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/ghostty-pin.json', 'rune/app/src/ghostty/bindings.rs', 'scripts/build-rune-release.py') }}
+          key: pr-ghostty-${{ runner.os }}-${{ runner.arch }}-${{ steps.vt-cpu.outputs.key }}-${{ hashFiles('packaging/ghostty-pin.json', 'rune/app/src/ghostty/bindings.rs', 'scripts/build-rune-release.py') }}
       - name: Run the app test suite
         run: bash rune/app/build.sh test --locked -- --test-threads=1

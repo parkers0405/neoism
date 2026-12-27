@@ -145,11 +145,13 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let changed = changed | connection_celebration::poll(app, tx);
     #[cfg(target_os = "ios")]
     app.chat_activation(rune::activation_count());
-    let (inbound_changed, inbound_pending) = app.drain();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1);
+    // Reserve one turn for the separate personal socket, even under sustained load.
+    let (inbound_changed, inbound_pending) = app.drain_budgeted(deadline, 256 - 16);
     let (mcp_wait, mcp_changed) = app.mcp_oauth_tick(std::time::Instant::now());
     if let Some(wait) = mcp_wait { wake!("mcp-oauth", wait); }
     let changed = changed | app.poll_workflows();
-    let changed = changed | app.poll_neo(tx);
+    let changed = changed | app.poll_neo_until(tx, deadline);
     let changed = changed | app.poll_neo_profile(tx);
     let changed = changed | app.poll_mobile_outbox(tx, std::time::Instant::now());
     let changed = changed | app.poll_skill_attachments();

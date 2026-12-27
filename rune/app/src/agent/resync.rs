@@ -30,8 +30,18 @@ impl App {
         self.mobile_outbox.resume();
         self.refresh_neo_tasks();
         if self.connection == crate::app::Connection::Connected && !self.agent_resync_due {
+            self.stream_pace.last_activation_sync = Some(std::time::SystemTime::now());
             self.agent_resync(false);
         }
+    }
+
+    pub(crate) fn socket_woke(&mut self) {
+        // A matching wake pong often arrives just after UIKit asked for the same
+        // heads. Consume only one overlapping signal. Wall time includes iOS sleep.
+        #[cfg(any(target_os = "ios", test))]
+        if self.stream_pace.last_activation_sync.take().is_some_and(|at|
+            at.elapsed().is_ok_and(|age| age < std::time::Duration::from_secs(4))) { return; }
+        self.agent_resync(false);
     }
 
     /// The conversations open in this workspace's tabs.
@@ -46,6 +56,8 @@ impl App {
     /// the socket is a new one.
     pub(crate) fn agent_resync(&mut self, reconnected: bool) {
         if reconnected {
+            #[cfg(any(target_os = "ios", test))]
+            { self.stream_pace.last_activation_sync = None; }
             self.composer.prompts.reconnect();
             // The new socket hydrates families independently. Don't replay the old
             // socket's background row while waiting for the catalog and job list.
@@ -183,6 +195,7 @@ mod tests {
         // No disconnect or socket wake. A whole page passed while backgrounded.
         app.chat_activation(1);
         app.chat_activation(1);
+        app.apply_inbound(crate::daemon::Inbound::Woke);
         assert_eq!(sent(&app, "ResumeStream", "personal"), 1);
         assert_eq!(sent(&app, "GetHistory", "personal"), 1);
         app.apply_agent(delta("already streaming"));

@@ -203,6 +203,12 @@ impl Orbs {
         el().w(size).h(size).pixels(&orb.pixels)
     }
 
+    #[cfg(test)]
+    pub(crate) fn rendered_at(&self, size: f32) -> Vec<(String, bool)> {
+        self.orbs.borrow().keys().filter(|(_, side, _)| *side == (size * TEXELS).round() as u32)
+            .map(|(seed, _, gold)| (seed.clone(), *gold)).collect()
+    }
+
     /// Flow every orb to now, at most every `STEP`. Returns when to tick again, `None` with
     /// no orb.
     pub fn tick(&self) -> Option<std::time::Duration> {
@@ -217,8 +223,10 @@ impl Orbs {
 }
 
 impl crate::app::App {
-    pub(crate) fn profile_orb(&self, author: Option<&str>, size: f32) -> El {
-        let (seed, gold) = self.chat_orb_identity(author);
+    pub(crate) fn profile_orb(&self, name: &str, sender: Option<&neoism_protocol::agent::SenderProfile>, size: f32) -> El {
+        // Legacy peers have only a name. Never borrow the viewer's or QR host's palette.
+        let legacy = if name.trim().is_empty() { "unknown-user" } else { name.trim() };
+        let (seed, gold) = sender.map_or((legacy, false), |p| (p.seed.as_str(), p.gold));
         self.orbs.view_with_palette(seed, size, gold)
     }
 

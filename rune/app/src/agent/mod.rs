@@ -91,6 +91,8 @@ pub struct StreamPace {
     neo_pending: bool,
     #[cfg(any(target_os = "ios", test))]
     activation: usize,
+    #[cfg(any(target_os = "ios", test))]
+    last_activation_sync: Option<std::time::SystemTime>,
 }
 
 impl StreamPace {
@@ -496,6 +498,11 @@ fn settle_task_card(families: &family::Families, message: &mut HistoryMessage, l
     true
 }
 
+pub(crate) struct QueuedPrompt {
+    message: AgentClientMessage,
+    workspace: Option<(crate::daemon::Target, String, String, bool)>,
+}
+
 impl App {
     fn send_agent(&self, message: AgentClientMessage) {
         if let AgentClientMessage::GetHistory { session_id, cursor: None, .. } = &message
@@ -630,8 +637,26 @@ impl App {
     pub(crate) fn workspace_chat_ready(&mut self) {
         self.agent_connected();
         if std::mem::take(&mut self.agent_resync_due) { self.agent_resync(true); }
-        for message in std::mem::take(&mut self.composer.outbox) {
-            self.dispatch_prompt(message);
+        self.flush_chat_prompts();
+    }
+
+    fn flush_chat_prompts(&mut self) {
+        if !self.workspace_ready || self.recovering_chat() || self.connection != crate::app::Connection::Connected { return; }
+        for queued in std::mem::take(&mut self.composer.outbox) {
+            if let Some((target, workspace, root, personal)) = &queued.workspace {
+                if self.workspace_id != *workspace || self.cwd != *root
+                    || self.daemon.as_ref().and_then(|d| d.http_target()).as_ref() != Some(target)
+                    || (*personal && !matches!(&queued.message, AgentClientMessage::SubmitPrompt { session_id, .. }
+                        if self.workspace_neo_target(session_id) == Some(target))) {
+                    self.modal = Some(crate::ui::modal::Modal::notice("Message not sent", "The paired workspace or folder changed. Retry in the original conversation."));
+                    continue;
+                }
+                if *personal && self.personal_client().is_none() {
+                    self.composer.outbox.push(queued);
+                    continue;
+                }
+            }
+            self.dispatch_prompt(queued.message);
         }
     }
 
@@ -1010,8 +1035,12 @@ impl App {
 
     fn send_or_queue_prompt(&mut self, message: AgentClientMessage) {
         // Only hold new submissions. Replaying a write that might have reached the host risks a second turn.
-        if self.recovering_chat() {
-            self.composer.outbox.push(message);
+        let personal = matches!(&message, AgentClientMessage::SubmitPrompt { session_id, .. } if self.workspace_neo_target(session_id).is_some());
+        if self.recovering_chat() || (personal && self.personal_client().is_none()) {
+            let workspace = self.daemon.as_ref().and_then(|d| d.http_target())
+                .filter(|t| crate::daemon::workspace_chat(t).is_some())
+                .map(|target| (target, self.workspace_id.clone(), self.cwd.clone(), personal));
+            self.composer.outbox.push(QueuedPrompt { message, workspace });
         } else {
             self.dispatch_prompt(message);
         }
@@ -1030,6 +1059,15 @@ impl App {
             return;
         }
         self.neo_dispatched(&message);
+        if self.workspace_profile_device() && self.remote_project_workspace()
+            && let Some(daemon) = &self.daemon && let Some(target) = daemon.http_target() {
+            if self.server.link.current.as_ref().is_some_and(|s| s.endpoint == target.url && s.auth_token == target.auth_token) {
+                daemon.workspace_prompt(target, self.workspace_id.clone(), self.cwd.clone(), message);
+            } else {
+                self.modal = Some(crate::ui::modal::Modal::notice("Message not sent", "The paired system changed. Retry in the original conversation."));
+            }
+            return;
+        }
         self.send_agent(message);
     }
 
@@ -1060,10 +1098,7 @@ impl App {
             else { Some(self.composer.selection.agent.clone()).filter(|a| !a.is_empty()) };
         let (attachments, echo) = self.take_attachments(session_id);
         let author = self.local_name.clone();
-        let sender = Some(neoism_protocol::agent::SenderProfile {
-            v: 1, name: author.trim().chars().take(32).collect(), seed: self.senders.seed.clone(),
-            gold: self.orbs.uses_gold(&author),
-        }).filter(|p| p.valid());
+        let sender = self.local_sender_profile();
         let turn_at_top = self.turn_at_top;
         let paired = self.paired_chat_device() && self.server.link.current.as_ref().is_some_and(|s| s.auth_token.is_some());
         let immediate = self.instant_crafting() && !self.is_neo_session(session_id);

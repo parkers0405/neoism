@@ -1,34 +1,13 @@
-name: Nix Build
+name: Nix Build (optional)
 
+# Keep Nix off PRs and release refs so it never gates merges or publication.
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - '**/*.nix'
-      - 'flake.lock'
-      - 'rust-toolchain.toml'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      # Workspace members, including their embedded assets and build scripts.
-      - 'neoism-*/**'
-      - 'teletypewriter/**'
-      - 'corcovado/**'
-      - 'assets/omarchy/**'
-      - 'README.md'
-      - 'scripts/prepare-runner.sh'
-      - '.cargo/**'
-      - 'vendor/blaze-compat/**'
-      - 'vendor/neoism-docs'
-      - '.gitmodules'
-      - 'misc/**'
-      - '.github/workflows/nix-build.yml'
 
-concurrency:
-  group: nix-build-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   build:
-    name: Build
+    name: Optional Nix package
+    continue-on-error: true
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4

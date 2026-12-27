@@ -87,10 +87,11 @@ impl Collab {
 
     /// Everyone in the workspace for the rail, this user first; empty while alone
     /// (`topBarPeers`).
-    pub fn rail_peers(&self, color: [u8; 3]) -> Vec<PresenceAvatarPeer> {
+    pub fn rail_peers(&self, color: [u8; 3], sender: Option<neoism_protocol::agent::SenderProfile>) -> Vec<PresenceAvatarPeer> {
         let remote = self.remote.avatar_peers();
         if !self.live || remote.is_empty() { return Vec::new(); }
-        let me = PresenceAvatarPeer { peer_id: self.publisher.peer_id().to_owned(), display_name: self.publisher.display_name().to_owned(), client_os: Some(client_os().to_owned()), color, rainbow: false };
+        let display_name = sender.as_ref().map_or_else(|| self.publisher.display_name().to_owned(), |p| p.name.clone());
+        let me = PresenceAvatarPeer { peer_id: self.publisher.peer_id().to_owned(), display_name, sender, client_os: Some(client_os().to_owned()), color, rainbow: false };
         std::iter::once(me).chain(remote).collect()
     }
 
@@ -192,7 +193,7 @@ impl App {
         if !wanted { return (None, self.presence_leave()); }
         if !self.collab.live {
             self.collab.live = true;
-            // A changed display name or a dropped connection starts the publisher afresh.
+            // A new connection must publish immediately, even if nothing moved.
             self.collab.publisher = publisher(&self.local_name);
             let known: Vec<String> = std::iter::once(WORKSPACE_PRESENCE_BUFFER_ID.to_owned()).chain(self.collab.known.iter().cloned()).collect();
             for buffer in known { self.presence_snapshot(&buffer); }
@@ -207,6 +208,8 @@ impl App {
             self.collab.focus = Some(buffer.clone());
         }
         let [r, g, b] = self.presence_color();
+        let sender = self.local_sender_profile();
+        self.collab.publisher.set_profile(&self.local_name, sender);
         self.collab.publisher.set_color(PresenceColor { r, g, b });
         let wall = now_ms();
         for message in self.collab.publisher.tick(Some((&buffer, cursor, selection, insert)), wall) { self.crdt_send(&message); }
@@ -396,19 +399,19 @@ mod tests {
     fn the_rail_lists_this_user_first_and_only_in_company() {
         let mut collab = Collab::new("me");
         collab.live = true;
-        assert!(collab.rail_peers([1, 2, 3]).is_empty(), "alone, there is nothing to show");
+        assert!(collab.rail_peers([1, 2, 3], None).is_empty(), "alone, there is nothing to show");
         let peer = neoism_protocol::crdt::CrdtPeerPresence {
-            buffer_id: "file:///w/a.rs".into(), peer_id: "zed@elsewhere".into(), display_name: "Zed".into(), client_os: None,
+            buffer_id: "file:///w/a.rs".into(), peer_id: "zed@elsewhere".into(), display_name: "Zed".into(), sender: None, client_os: None,
             color: neoism_protocol::crdt::CrdtPresenceColor { r: 9, g: 9, b: 9 },
             cursor: neoism_protocol::crdt::CrdtCursorPosition { line: 2, column: 1, offset: None }, selection: None, insert: true, rainbow: false, updated_at_ms: now_ms(),
         };
         assert!(collab.remote.apply_server_message(&In::Presence { update: neoism_protocol::crdt::CrdtPresenceUpdate::Upsert(peer) }));
-        let rail = collab.rail_peers([1, 2, 3]);
+        let rail = collab.rail_peers([1, 2, 3], None);
         assert_eq!(rail.iter().map(|p| p.display_name.as_str()).collect::<Vec<_>>(), vec!["me", "Zed"]);
         assert_eq!(collab.peers_in("file:///w/a.rs").len(), 1);
         assert!(collab.peers_in("file:///w/b.rs").is_empty());
         assert!(collab.remote.prune_stale(now_ms() + PEER_TTL_MS + 1, PEER_TTL_MS));
-        assert!(collab.rail_peers([1, 2, 3]).is_empty());
+        assert!(collab.rail_peers([1, 2, 3], None).is_empty());
     }
 }
 

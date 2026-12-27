@@ -140,7 +140,7 @@ mod tests {
                 let id = b.shared.as_ref().unwrap().buffer_id.clone();
                 let column = b.doc.lines[1][..byte].encode_utf16().count() as u32;
                 a.collab.stage(vec![CrdtPeerPresence {
-                    buffer_id: id, peer_id: "code-peer".into(), display_name: "Ada".into(), client_os: None,
+                    buffer_id: id, peer_id: "code-peer".into(), display_name: "Ada".into(), sender: None, client_os: None,
                     color: CrdtPresenceColor { r: 10, g: 200, b: 100 },
                     cursor: CrdtCursorPosition { line: 1, column, offset: None },
                     selection: None, insert: true, rainbow: false, updated_at_ms: if edit { 2 } else { 1 },
@@ -148,7 +148,7 @@ mod tests {
             });
             for _ in 0..4 { rt.frame(1.0 / 60.0); }
             let local = cursor_rect(&rt.state, rt.state.active_buffer().unwrap()).unwrap();
-            let peers: Vec<_> = rt.elements().into_iter().filter(|e| e.key.as_deref() == Some("peer-caret:Ada")).collect();
+            let peers: Vec<_> = rt.elements().into_iter().filter(|e| e.key.as_deref() == Some("peer-caret:code-peer")).collect();
             assert_eq!(peers.len(), 1);
             assert!((peers[0].rect[0] - local[0]).abs() < 0.2);
             // Presence deliberately uses a shorter, vertically centered beam.

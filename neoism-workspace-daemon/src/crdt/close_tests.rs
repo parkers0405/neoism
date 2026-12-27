@@ -51,6 +51,7 @@ fn explicit_close_waits_for_all_views_and_clients_then_removes_document_state() 
     });
     hub.handle_socket_message(2, CrdtClientMessage::PublishPresence { presence: CrdtPeerPresence {
         buffer_id: id.clone(), peer_id: "peer".into(), display_name: "Peer".into(), client_os: None,
+        sender: None,
         color: CrdtPresenceColor { r: 1, g: 2, b: 3 },
         cursor: CrdtCursorPosition { line: 0, column: 0, offset: Some(0) },
         selection: None, insert: false, rainbow: false, updated_at_ms: 1,

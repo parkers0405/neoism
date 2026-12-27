@@ -57,6 +57,7 @@ async fn files_rename_preserves_dirty_replica_and_rejects_stale_saves() {
             presence: CrdtPeerPresence {
                 buffer_id: old_id.clone(), peer_id: "peer".into(), display_name: "Peer".into(),
                 client_os: None, color: neoism_protocol::crdt::CrdtPresenceColor { r: 1, g: 2, b: 3 },
+                sender: None,
                 cursor: neoism_protocol::crdt::CrdtCursorPosition { line: 0, column: 0, offset: Some(0) },
                 selection: None, insert: false, rainbow: false, updated_at_ms: 1,
             },

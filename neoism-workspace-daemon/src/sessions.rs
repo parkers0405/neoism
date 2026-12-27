@@ -899,7 +899,7 @@ __neoism_prompt_command() {
   local __neoism_status=$?
   __neoism_in_prompt=1
   local __neoism_saved_command
-  for __neoism_saved_command in "${__neoism_saved_prompt_commands[@]}"; do
+  for __neoism_saved_command in ${__neoism_saved_prompt_commands[@]+"${__neoism_saved_prompt_commands[@]}"}; do
     eval "$__neoism_saved_command"
   done
   PS1="$__neoism_hidden_ps1"
@@ -911,7 +911,8 @@ __neoism_prompt_command() {
   printf '\033]777;neoism-control;%s;B\007' "${NEOISM_DIRECTORY_CONTROL_TOKEN:-}"
   __neoism_in_prompt=0
 }
-__neoism_saved_prompt_commands=("${PROMPT_COMMAND[@]}")
+# Bash 3.2 with nounset rejects direct expansion of an unset or empty array.
+__neoism_saved_prompt_commands=(${PROMPT_COMMAND[@]+"${PROMPT_COMMAND[@]}"})
 # Replace the whole array, not only element zero: leftover title/zoxide hooks
 # would otherwise run AFTER our ready marker and produce a false preexec.
 unset PROMPT_COMMAND

@@ -1112,6 +1112,12 @@ pub fn notes_workspace_dir(name: &str) -> PathBuf {
     base.join(name)
 }
 
+#[cfg(test)]
+pub fn notes_vaults_dir() -> PathBuf {
+    crate::test_support::notes_vaults_dir()
+}
+
+#[cfg(not(test))]
 pub fn notes_vaults_dir() -> PathBuf {
     std::env::var_os("NEOISM_NOTES_HOME")
         .map(PathBuf::from)
@@ -1186,12 +1192,9 @@ mod tests {
         root
     }
 
-    use crate::test_support::{lock_notes_home, temp_notes_home};
-
     #[test]
     fn init_creates_marker_cache_and_stable_config() {
         let root = temp_root("init");
-        let notes_home = temp_notes_home("init");
         let workspace = init_workspace(&root).unwrap();
 
         assert!(workspace_config_path(&root).is_file());
@@ -1212,13 +1215,12 @@ mod tests {
         assert_eq!(reloaded.config.id, workspace.config.id);
 
         let _ = fs::remove_dir_all(root);
-        let _ = fs::remove_dir_all(&notes_home);
     }
 
     #[test]
     fn link_workspace_creates_project_metadata_in_vault() {
         let root = temp_root("link-workspace-root");
-        let notes_home = temp_notes_home("link-workspace-root");
+        let notes_home = notes_vaults_dir();
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(root.join(NEOISM_DIR)).unwrap();
         let mut workspace = NeoismWorkspace {
@@ -1239,7 +1241,6 @@ mod tests {
         assert!(metadata.contains(&format!("\"name\": \"{project_name}\"")));
         assert!(metadata.contains("\"kind\": \"dir\""));
         let _ = fs::remove_dir_all(root);
-        let _ = fs::remove_dir_all(&notes_home);
     }
 
     #[test]
@@ -1384,7 +1385,6 @@ mod tests {
         // `notes_workspace_dir()`. It must be exactly the ONE vault dir
         // under `~/Neoism/Vaults`, never the `Vaults` parent (which would
         // leak every vault to a joined guest).
-        let notes_home = temp_notes_home("linked-vault-scope");
         let code_root = temp_root("linked-vault-scope-code");
         fs::create_dir_all(&code_root).unwrap();
         fs::create_dir_all(code_root.join(NEOISM_DIR)).unwrap();
@@ -1409,12 +1409,10 @@ mod tests {
         assert_ne!(advertised, notes_vaults_dir());
 
         let _ = fs::remove_dir_all(code_root);
-        let _ = fs::remove_dir_all(&notes_home);
     }
 
     #[test]
     fn default_notes_workspace_has_stable_global_identity() {
-        let _guard = lock_notes_home();
         let first = default_notes_workspace();
         let second = default_notes_workspace();
         assert_eq!(first.config.id, DEFAULT_NOTES_WORKSPACE_ID);
@@ -1442,7 +1440,6 @@ mod tests {
 
     #[test]
     fn nested_project_scope_resolves_for_project_children_but_indexes_whole_vault() {
-        let notes_home = temp_notes_home("nested-project-scope");
         let vault = vault_notes_workspace("Personal");
         ensure_notes_workspace(&vault).unwrap();
         let scope = vault.notes_vault_dir().join("Projects/Thing");
@@ -1494,12 +1491,10 @@ mod tests {
         assert_eq!(moved.workspace.notes_workspace_dir(), moved_scope);
 
         let _ = fs::remove_dir_all(code_root);
-        let _ = fs::remove_dir_all(&notes_home);
     }
 
     #[test]
     fn linked_scope_can_move_between_vaults_without_losing_its_project() {
-        let notes_home = temp_notes_home("move-scope-between-vaults");
         let source_vault = vault_notes_workspace("Work");
         let destination_vault = vault_notes_workspace("Archive");
         ensure_notes_workspace(&source_vault).unwrap();
@@ -1536,12 +1531,11 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(code_root);
-        let _ = fs::remove_dir_all(&notes_home);
     }
 
     #[test]
     fn renaming_default_vault_preserves_identity_and_fallback() {
-        let notes_home = temp_notes_home("rename-default-vault");
+        let notes_home = notes_vaults_dir();
         let original = default_notes_workspace();
         ensure_notes_workspace(&original).unwrap();
         let original_id = original.config.notes.vault_id.clone().unwrap();
@@ -1572,12 +1566,10 @@ mod tests {
         assert!(!notes_home.join(DEFAULT_NOTES_WORKSPACE).exists());
 
         let _ = fs::remove_dir_all(code_root);
-        let _ = fs::remove_dir_all(&notes_home);
     }
 
     #[test]
     fn standalone_vault_conversion_moves_notes_and_preserves_project_link() {
-        let notes_home = temp_notes_home("convert-vault");
         let source = vault_notes_workspace("Thing");
         ensure_notes_workspace(&source).unwrap();
         fs::write(source.notes_vault_dir().join("Plan.md"), "# Plan\n").unwrap();
@@ -1611,6 +1603,5 @@ mod tests {
             .is_none());
 
         let _ = fs::remove_dir_all(code_root);
-        let _ = fs::remove_dir_all(&notes_home);
     }
 }

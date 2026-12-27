@@ -63,9 +63,7 @@ jobs:
           cache-bin: false
       - name: Guard the frontend boundary
         run: bash scripts/check-frontend-deps.sh
-      - name: Linux phone pairing (reuse workspace target)
-        run: cargo test --locked -p neoism-workspace-daemon --lib server::mobile_device
-      - name: Workspace tests
+      - name: Workspace tests (including Linux phone pairing)
         if: ${{ !cancelled() }}
         run: cargo test --locked --workspace --tests --no-fail-fast
       - name: Workspace doctests

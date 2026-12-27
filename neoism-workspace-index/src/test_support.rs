@@ -1,66 +1,35 @@
-//! Process-wide environment isolation shared by all notes tests.
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-/// `NEOISM_NOTES_HOME` is process-global state and the vault registry
-/// lives inside it, but `cargo test` runs tests on parallel threads of
-/// one process. Any test that reads or mutates the notes home must hold
-/// this lock for its full duration — otherwise another test's `set_var`
-/// lands between this test's setup and its assertions, and registry
-/// writes teleport into the other test's temp home.
-static NOTES_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-pub(crate) fn lock_notes_home() -> std::sync::MutexGuard<'static, ()> {
-    NOTES_HOME_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// A per-test notes home: takes the global lock, points
-/// `NEOISM_NOTES_HOME` at a fresh temp dir, and restores the previous
-/// value when dropped.
-pub(crate) struct NotesHome {
-    root: PathBuf,
-    previous: Option<std::ffi::OsString>,
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-impl std::ops::Deref for NotesHome {
-    type Target = Path;
-    fn deref(&self) -> &Path {
-        &self.root
-    }
-}
-
-impl AsRef<Path> for NotesHome {
-    fn as_ref(&self) -> &Path {
-        &self.root
-    }
-}
+// Even default config construction can update the registry. Isolate implicit
+// readers too, without changing the process environment during parallel tests.
+struct NotesHome(PathBuf);
 
 impl Drop for NotesHome {
     fn drop(&mut self) {
-        unsafe {
-            match &self.previous {
-                Some(value) => std::env::set_var("NEOISM_NOTES_HOME", value),
-                None => std::env::remove_var("NEOISM_NOTES_HOME"),
-            }
-        }
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-pub(crate) fn temp_notes_home(name: &str) -> NotesHome {
-    let lock = lock_notes_home();
-    let root = std::env::temp_dir()
-        .join(format!("neoism-notes-home-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    let previous = std::env::var_os("NEOISM_NOTES_HOME");
-    unsafe {
-        std::env::set_var("NEOISM_NOTES_HOME", &root);
+pub(crate) fn notes_vaults_dir() -> PathBuf {
+    thread_local! {
+        static HOME: NotesHome = NotesHome(std::env::temp_dir()
+            .join(format!("neoism-notes-home-{}", uuid::Uuid::new_v4())));
     }
-    NotesHome {
-        root,
-        previous,
-        _lock: lock,
-    }
+    HOME.with(|home| home.0.clone())
+}
+
+#[test]
+fn parallel_vault_readers_have_independent_defaults() {
+    let vault = crate::vaults::default_notes_vault().unwrap();
+    std::fs::create_dir_all(&vault.path).unwrap();
+    crate::vaults::rename_notes_vault(vault.path, "Personal Notes").unwrap();
+    let other = std::thread::spawn(crate::vaults::default_notes_vault)
+        .join()
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.name, crate::config::DEFAULT_NOTES_WORKSPACE);
+    assert_eq!(
+        crate::vaults::default_notes_vault().unwrap().name,
+        "Personal Notes"
+    );
 }

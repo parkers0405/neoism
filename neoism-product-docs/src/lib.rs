@@ -35,7 +35,7 @@ mod tests {
             "Rust interpreter",
             "Every child call",
             "not automatically repeated or rolled back",
-            "Unsupported syntax is rejected before tool effects",
+            "Unsupported syntax produces diagnostics before execution",
             "String.indexOf",
             "Array.push",
             "String(error)",

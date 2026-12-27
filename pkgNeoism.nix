@@ -1,7 +1,7 @@
 # Source-built workspace services. The Rune desktop is distributed as a bundle
 # and runs on NixOS through the flake's neoism-runtime launcher.
 { rust-toolchain, makeRustPlatform, lib, stdenv, cmake, pkg-config, perl, cacert, util-linux, nodejs, gitMinimal, openssl, bashInteractive,
-  gcc-unwrapped, fontconfig, libGL, libgbm, dbus, zlib, vulkan-loader,
+  coreutils, gcc-unwrapped, fontconfig, libGL, libgbm, dbus, zlib, vulkan-loader,
   libxkbcommon, libX11, libXcursor, libXi, libXrandr, libxcb, wayland, ... }:
 let
   cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
@@ -31,6 +31,18 @@ in rustPlatform.buildRustPackage {
       substituteInPlace "neoism-workspace-daemon/tests/$test.rs" \
         --replace-fail /bin/bash ${bashInteractive}/bin/bash
     done
+    # The prompt hooks publish snapshots before the completion worker can run.
+    substituteInPlace neoism-workspace-daemon/src/terminal_completion.rs \
+      --replace-fail /bin/rm ${coreutils}/bin/rm \
+      --replace-fail /bin/mv ${coreutils}/bin/mv \
+      --replace-fail /bin/bash ${bashInteractive}/bin/bash
+    substituteInPlace neoism-workspace-daemon/src/shell_environment.rs \
+      --replace-fail /bin/bash ${bashInteractive}/bin/bash \
+      --replace-fail /bin/sleep ${coreutils}/bin/sleep \
+      --replace-fail /usr/bin/printf ${coreutils}/bin/printf \
+      --replace-fail /usr/bin/env ${coreutils}/bin/env
+    substituteInPlace neoism-workspace-daemon/src/sessions.rs \
+      --replace-fail /usr/bin/env ${coreutils}/bin/env
   '';
   cargoBuildFlags = [ "-p" "neoism-workspace-daemon" "-p" "neoism-agent" ];
   cargoTestFlags = [ "-p" "neoism-workspace-daemon" "-p" "neoism-agent" ];

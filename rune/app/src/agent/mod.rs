@@ -2068,6 +2068,13 @@ mod message_lookup_tests {
         });
     }
 
+    fn indexed_app() -> App {
+        let mut app = App::new();
+        // History for a closed session is intentionally discarded.
+        app.open_conversation("indexed");
+        app
+    }
+
     fn history(app: &mut App, rows: Vec<HistoryMessage>) {
         app.apply_agent(AgentServerMessage::HistoryChunk {
             session_id: "indexed".into(), messages: rows, next_cursor: None,
@@ -2096,7 +2103,7 @@ mod message_lookup_tests {
 
     #[test]
     fn indexed_mutations_follow_older_prepend_and_same_length_head_reorder() {
-        let mut app = App::new();
+        let mut app = indexed_app();
         history(&mut app, vec![row("a", "a"), row("b", "b")]);
         delta(&mut app, "a", "1"); // Warm the old positions.
         app.sessions.get_mut("indexed").unwrap().loading_older = true;
@@ -2112,7 +2119,7 @@ mod message_lookup_tests {
 
     #[test]
     fn indexed_mutations_survive_removal_id_reuse_and_restart() {
-        let mut app = App::new();
+        let mut app = indexed_app();
         history(&mut app, vec![row("a", "a"), row("b", "b"), row("c", "c")]);
         delta(&mut app, "b", "1");
         app.apply_agent(AgentServerMessage::PartRemoved { session_id: "indexed".into(), part_id: "a".into() });
@@ -2131,7 +2138,7 @@ mod message_lookup_tests {
 
     #[test]
     fn fixture_replacement_and_placeholder_insertion_update_the_right_rows() {
-        let mut app = App::new();
+        let mut app = indexed_app();
         history(&mut app, vec![row("a", "a"), row("b", "b")]);
         delta(&mut app, "a", "1");
         let fixture = serde_json::to_string(&vec![row("b", "fixture b"), row("a", "fixture a")]).unwrap();
@@ -2146,7 +2153,7 @@ mod message_lookup_tests {
 
     #[test]
     fn indexed_updates_follow_hidden_echo_and_queue_consumption() {
-        let mut app = App::new();
+        let mut app = indexed_app();
         history(&mut app, vec![row("answer", "answer")]);
         app.submit_prompt("indexed", "queued echo".into());
         let echo = app.sessions["indexed"].pending_prompts.values().next().unwrap().clone();

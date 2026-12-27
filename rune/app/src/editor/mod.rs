@@ -848,7 +848,7 @@ mod leader_tests {
     fn event(key: rune::Key) -> rune::KeyEvent { rune::KeyEvent { key, mods: Default::default() } }
     fn text(value: &str) -> rune::KeyEvent { event(rune::Key::Text(value.into())) }
     fn editor() -> App {
-        let mut app = App::new();
+        let mut app = App::with_home_tab();
         app.open_file("leader.rs", None);
         app.apply_opened_file("leader.rs", b"fn main() {}\n");
         app

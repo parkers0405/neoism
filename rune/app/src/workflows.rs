@@ -846,7 +846,7 @@ mod tests {
         app.window = [1000.0, 650.0];
         app.open_picker(crate::palette::Mode::Commands);
         let mut rt = Runtime::new(app, |a: &App, _: &mut Cx<App>| col().w_full().h_full()
-            .child(crate::palette::view(a)).child(view(a)).child(crate::ui::modal::view(a)), (1000.0, 650.0), Env::new(true, 1.0));
+            .child(crate::palette::view(a)).child(view(a)).child(crate::ui::context::menu_view(a)).child(crate::ui::modal::view(a)), (1000.0, 650.0), Env::new(true, 1.0));
         rt.on_key = Some(crate::keys::on_key);
         fn settle(rt: &mut Runtime<App>) { for _ in 0..30 { rt.frame(1.0 / 120.0); } }
         fn key(rt: &mut Runtime<App>, key: Key) {
@@ -863,14 +863,25 @@ mod tests {
         assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("workflow-detail:weekly-review") && !e.exiting));
         key(&mut rt, Key::Text("daily".into()));
         assert_eq!(rt.state.workflows.as_ref().unwrap().matching().len(), 1);
-        let [x, y, w, h] = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("workflow-button:Run now") && !e.exiting).unwrap().rect;
+        rt.update(|a, _| a.inspect_automation(0));
+        settle(&mut rt);
+        let (x, y) = rt.find("automation-more").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        assert!(rt.state.context.is_some());
+        let [x, y, w, h] = rt.elements().into_iter()
+            .find(|e| !e.exiting && e.text.as_deref() == Some("Run now")).unwrap().rect;
         rt.pointer_down(x + w * 0.5, y + h * 0.5);
         rt.pointer_up(x + w * 0.5, y + h * 0.5);
         settle(&mut rt);
+        assert!(rt.state.context.is_none());
         assert_eq!(rt.state.modal.as_ref().unwrap().selected, 0);
         assert_eq!(rt.state.workflows.as_ref().unwrap().confirmation.as_ref().unwrap().revision, "sha256:fixture-daily");
         key(&mut rt, Key::Escape);
         assert!(rt.state.workflows.as_ref().unwrap().pending.is_none());
+        key(&mut rt, Key::Escape);
+        assert!(!rt.state.workflows.as_ref().unwrap().inspecting);
         key(&mut rt, Key::Escape);
         assert!(rt.state.workflows.is_none());
     }

@@ -49,6 +49,8 @@ fn finger_tab_close_requires_a_tap_not_a_drag_or_cancel() {
         ["tap", "close-drag", "tab-drag", "cancel"].map(|gesture| (workspace, gesture))
     }) {
         let mut app = App::new();
+        app.chat_chrome.content_tabs = true;
+        app.chat_chrome.workspace_tabs = true;
         if workspace { app.new_workspace(); } else { app.open_tab(crate::tabs::TabKind::Home); }
         let tab = app.active_tab().id;
         let workspace_id = app.workspace_id.clone();

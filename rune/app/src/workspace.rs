@@ -1405,7 +1405,7 @@ mod tests {
 
     #[test]
     fn a_windows_shell_reporting_its_folder_does_not_empty_the_workspace() {
-        let mut app = App::new();
+        let mut app = App::with_home_tab();
         app.cwd = "C:\\Users\\me".into();
         let home = app.active_tab().id;
         app.terminals.get_mut(&home).unwrap().shell.session = Some("shell".into());
@@ -1696,7 +1696,7 @@ mod tests {
 
     #[test]
     fn the_workspace_moves_only_to_a_folder_the_daemon_has() {
-        let mut app = App::new();
+        let mut app = App::with_home_tab();
         app.cwd = "/home/me".into();
         let (daemon, _inbox) = Daemon::start_to(Some(crate::daemon::Target { url: "ws://127.0.0.1:9/session".into(), ..Default::default() }), || {});
         app.daemon = Some(daemon);
@@ -1727,7 +1727,7 @@ mod tests {
 
     #[test]
     fn the_filesystem_root_stays_a_root() {
-        let mut app = App::new();
+        let mut app = App::with_home_tab();
         let home = app.active_tab().id;
         app.terminals.get_mut(&home).unwrap().shell.session = Some("shell".into());
         let root = if cfg!(windows) { "C:\\" } else { "/" };
@@ -1738,10 +1738,10 @@ mod tests {
     }
 
     #[test]
-    fn directory_choices_move_the_first_terminal_before_the_workspace_without_popups() {
+    fn directory_choices_sync_the_terminal_and_workspace_without_popups() {
         let path = "/new";
         for from_project_menu in [false, true] {
-            let mut app = App::new();
+            let mut app = App::with_home_tab();
             app.cwd = "/old".into();
             let home = app.active_tab().id;
             let term = app.terminals.get_mut(&home).unwrap();
@@ -1754,18 +1754,24 @@ mod tests {
             let all_projects = app.project_rows()[0].value.clone();
             app.activate_project(&all_projects);
             assert_eq!(app.cwd, "/old");
+            let root = crate::startup::home();
+            let Some(DirectoryChange::Workspace { request_id, .. }) = app.pending_cd else { panic!("the host should confirm home") };
+            app.workspace_reply(request_id, &json!({"HostWorkspaceUpserted":{"workspace":{"id":app.workspace_id,"root_dir":root}}}));
+            app.directory_changed("shell", "rune-project-cd-home", Ok(&root));
+            assert_eq!(app.cwd, root);
             assert!(app.pending_cd.is_none());
             if from_project_menu {
                 app.activate_project(&format!("project:{path}"));
             } else {
                 app.change_directory(path);
+                let Some(DirectoryChange::Shell { request_id, .. }) = &app.pending_cd else { panic!("direct directory changes must try the live shell") };
+                let request_id = request_id.clone();
+                app.directory_changed("shell", &request_id, Ok(path));
             }
-            let Some(DirectoryChange::Shell { request_id, .. }) = &app.pending_cd else { panic!("both folder choices must try the live shell") };
-            let request_id = request_id.clone();
-            app.directory_changed("shell", &request_id, Ok(path));
             let Some(DirectoryChange::Workspace { request_id, .. }) = app.pending_cd else { panic!("the host should confirm the workspace") };
-            assert_eq!(app.cwd, "/old");
+            assert_eq!(app.cwd, root);
             app.workspace_reply(request_id, &json!({"HostWorkspaceUpserted":{"workspace":{"id":app.workspace_id,"root_dir":path}}}));
+            if from_project_menu { app.directory_changed("shell", "rune-project-cd-new", Ok(path)); }
 
             assert_eq!(app.cwd, path);
             assert!(!app.conv_all);

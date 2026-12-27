@@ -69,7 +69,8 @@ pub(super) fn new_terminal_tab(app: &mut App) {
 pub(crate) fn desktop_shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if cfg!(target_os = "ios") || app.settings.is_some() || app.modal.is_some() || app.browser.is_some()
         || app.mobile_pairing.gate || app.mobile_pairing.adding { return false; }
-    if cfg!(target_os = "linux") && crate::keys::clipboard_shortcut(app, event, tx) { return true; }
+    if (cfg!(target_os = "linux") || (cfg!(target_os = "macos") && matches!(event.key, Key::Command('c' | 'C'))))
+        && crate::keys::clipboard_shortcut(app, event, tx) { return true; }
     let m = event.mods;
     // Rune also sets cmd for physical Ctrl on Linux and Windows. logo distinguishes Super.
     let alt_move = m.alt && m.shift && !m.logo;

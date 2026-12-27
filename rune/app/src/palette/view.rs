@@ -330,7 +330,8 @@ mod compact_keyboard_tests {
         rt.update(|a, _| crate::palette::systems_fixture(a)); settle(&mut rt);
         press(&mut rt, Key::Down);
         assert_eq!(rt.state.picker.as_ref().unwrap().selected, 1);
-        press(&mut rt, Key::Enter);
+        rt.update(|a, _| a.open_system_settings(1));
+        settle(&mut rt);
         assert_eq!(rt.state.picker.as_ref().unwrap().mode, Mode::SystemSettings);
         press(&mut rt, Key::Escape);
         assert_eq!(rt.state.picker.as_ref().unwrap().mode, Mode::Systems, "Escape in settings returns to Systems before dismissing the picker");

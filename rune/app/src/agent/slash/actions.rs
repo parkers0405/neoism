@@ -1567,6 +1567,8 @@ mod selection_tests {
 
     fn onboarding_app() -> App {
         let mut app = App::new();
+        app.connection = crate::app::Connection::Connected;
+        app.workspace_ready = true;
         app.composer = super::super::Composer::new(None, None);
         app.open_tab(TabKind::Agent { session: None });
         app.agent_sent.borrow_mut().clear();

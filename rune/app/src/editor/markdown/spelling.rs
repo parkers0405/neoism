@@ -207,6 +207,8 @@ mod tests {
     fn native_spelling_requires_opt_in_and_turning_off_removes_cached_marks_and_actions() {
         let raw = "A **mispelled** word and a _recieve_ typo.\n";
         let mut app = super::super::tests::app(raw);
+        let (daemon, requests) = crate::daemon::Daemon::capture_requests();
+        app.daemon = Some(daemon);
         app.markdown_spellcheck = false;
         app.window = [900.0, 600.0];
         let mut rt = rune::Runtime::with_text(app, crate::shells::chat_first::root, (900.0, 600.0), rune::Env::new(true, 1.0),
@@ -218,6 +220,8 @@ mod tests {
         assert!(words(&rt.state, rt.state.active_buffer().unwrap(), 0).is_empty());
         assert!(!super::super::spelling_changed(&rt.state));
         rt.update(|a, _| a.write_setting("editor.markdown.spellcheck", serde_json::json!(true)));
+        assert!(rt.state.markdown_spellcheck);
+        assert!(requests().iter().any(|(_, request)| request["SetSetting"]["key"] == "editor.markdown.spellcheck" && request["SetSetting"]["value"] == true));
         let found = finish(&rt.state, 0);
         rt.update(|_, _| {});
         for _ in 0..4 { rt.frame(1.0 / 60.0); }
@@ -230,6 +234,7 @@ mod tests {
         rt.update(|a, _| {
             a.open_spelling_context(target.clone(), [30.0, 30.0]);
             a.write_setting("editor.markdown.spellcheck", serde_json::json!(false));
+            assert!(!a.markdown_spellcheck);
             apply(a, &target, Command::SpellingReplace(0));
         });
         for _ in 0..4 { rt.frame(1.0 / 60.0); }

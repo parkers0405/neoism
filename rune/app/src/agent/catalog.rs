@@ -231,7 +231,15 @@ mod tests {
         app.open_workspace(Opening {
             id: new_id(), title: "Remote".into(), cwd: "/remote/current".into(), target: None, link,
         });
+        app.daemon = Some(crate::daemon::Daemon::capture_requests().0);
+        app.workspace_ready = true;
         app.activate_project(super::super::projects::ALL_PROJECTS);
+        let Some(crate::workspace::DirectoryChange::Workspace { request_id, .. }) = app.pending_cd else {
+            panic!("expected a remote home request");
+        };
+        app.workspace_reply(request_id, &serde_json::json!({"HostWorkspaceUpserted": {
+            "workspace": {"id": app.workspace_id, "root_dir": "/remote/current"}
+        }}));
         app.conv_query.replace_text("remote chat");
         let project = |directory: &str| vec![SessionProjectSummary { directory: directory.into(), updated_ms: 1 }];
         app.apply_session_projects(IDENTITY, project("/remote/other"), vec![serde_json::json!({

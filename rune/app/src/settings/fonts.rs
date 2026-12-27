@@ -31,7 +31,7 @@ mod tests {
 
     #[test]
     fn font_controls_apply_independently_and_follow_config_reload() {
-        let mut app = App::new();
+        let (mut app, _requests) = super::super::tests::connected_app();
         app.open_settings();
         app.apply_config_reply(0, &json!({"Config": {"value": {}}}));
         // The installed daemon may still advertise only the original font field.

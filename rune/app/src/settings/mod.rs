@@ -857,13 +857,32 @@ mod tests {
     }
     use super::*;
 
+    // Desktop writes require a local Config connection, even for live previews.
+    pub(super) fn connected_app() -> (App, impl Fn() -> Vec<(Family, Value)>) {
+        let mut app = App::new();
+        let (daemon, requests) = crate::daemon::Daemon::capture_requests();
+        app.daemon = Some(daemon);
+        (app, requests)
+    }
+
+    #[test]
+    #[cfg(not(target_os = "ios"))]
+    fn disconnected_desktop_rejects_live_setting_writes() {
+        let mut app = App::new();
+        app.daemon = None;
+        app.set_markdown_spellcheck(false);
+        app.write_setting("editor.markdown.spellcheck", json!(true));
+        assert!(!app.markdown_spellcheck);
+        assert!(app.modal.is_some());
+    }
+
     #[test]
     fn liquid_glass_selection_schema_and_live_apply_are_independent() {
         let descriptors = with_liquid_glass_selection_fallback(Vec::new());
         assert_eq!(descriptors.len(), 1);
         assert_eq!(descriptors[0].default, json!(false));
         assert_eq!(with_liquid_glass_selection_fallback(descriptors.clone()), descriptors);
-        let mut app = App::new();
+        let (mut app, _requests) = connected_app();
         app.cursor.liquid_glass = true;
         app.write_setting("appearance.effects.liquid-glass-selection", json!(true));
         assert!(app.liquid_glass_selection);
@@ -901,8 +920,7 @@ mod tests {
 
     #[test]
     fn liquid_glass_cursor_toggle_and_reload_apply_without_settings_open() {
-        let mut app = App::new();
-        app.daemon = None;
+        let (mut app, _requests) = connected_app();
         app.settings = Some(Settings::default());
         app.apply_config_reply(0, &json!({"ConfigSchema": {"descriptors": []}}));
         let index = app.settings.as_ref().unwrap().rows.iter().position(|row| row.path == "appearance.effects.liquid-glass-cursor").unwrap();
@@ -954,8 +972,8 @@ mod tests {
 
     #[test]
     fn vi_setting_applies_immediately_and_follows_config_reload() {
-        let mut app = App::new();
-        app.daemon = None;
+        let (mut app, _requests) = connected_app();
+        app.set_editor_vi(true);
         app.write_setting("editor.vim-mode", json!(false));
         assert!(!app.set_editor_vi(false), "the write has already turned Vi off");
         assert!(app.apply_config_reply(0, &json!({"Config": {"value": {}}})));
@@ -966,7 +984,7 @@ mod tests {
 
     #[test]
     fn markdown_spelling_toggle_and_reload_use_the_opt_in_default() {
-        let mut app = App::new();
+        let (mut app, _requests) = connected_app();
         app.set_markdown_spellcheck(false);
         app.settings = Some(Settings::default());
         app.apply_config_reply(0, &json!({"ConfigSchema":{"descriptors":[]}}));
@@ -989,15 +1007,18 @@ mod tests {
     fn liquid_glass_cursor_survives_remote_server_and_system_config_reloads() {
         for system in [None, Some("ssh-system".to_owned())] {
             let mut app = App::new();
-            app.cursor.liquid_glass = true;
+            // Remote replies must leave the local desktop snapshot untouched.
+            app.settings = Some(Settings::default());
+            app.apply_config_reply(0, &json!({"Config":{"value":{"appearance":{"effects":{"liquid-glass-cursor":true}}}}}));
+            let local_settings = app.settings.take();
             let local = app.workspace_active;
             let mut link = crate::servers::flow::Link::default();
             link.current = Some(crate::servers::Selection { id: "remote".into(), system, ..Default::default() });
             app.open_workspace(crate::workspace::Opening { id: "remote-workspace".into(), title: "Remote".into(), cwd: "~".into(), target: None, link });
-            app.settings = Some(Settings::default());
+            app.settings = local_settings;
             for value in [json!({}), json!({"appearance":{"effects":{"liquid-glass-cursor":false}}})] {
                 let reply = json!({"Config":{"value":value}});
-                app.apply_config_reply(0, &reply);
+                assert!(!app.apply_config_reply(0, &reply));
                 assert!(app.cursor.liquid_glass);
                 assert_eq!(app.settings.as_ref().unwrap().value("appearance.effects.liquid-glass-cursor"), Some(&json!(true)));
                 assert!(!app.apply_inbound(crate::daemon::Inbound::Reply { family: "Config".into(), request_id: 0, message: reply }), "unchanged remote polling must not redraw");
@@ -1036,7 +1057,7 @@ mod tests {
 
     #[test]
     fn wordmark_fire_toggle_and_reload_apply_without_settings_open() {
-        let mut app = App::new();
+        let (mut app, _requests) = connected_app();
         app.settings = Some(Settings::default());
         app.apply_config_reply(0, &json!({"ConfigSchema": {"descriptors": []}}));
         app.wordmark.fire_enabled = true;

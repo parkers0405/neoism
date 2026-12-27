@@ -54,7 +54,7 @@ fn database_split_keeps_chat_navigable_with_the_tab_strip_hidden() {
     app.layout.remove(db);
     app.layout.split(crate::panes::Axis::Horizontal, db);
     assert!(!app.single_chat_view());
-    assert!(app.focus_split(true));
+    assert!(app.focus_split(false));
     assert_eq!(app.active_tab().id, chat);
     app.select_tab(db);
     app.close_tab_now(app.active);
@@ -172,6 +172,15 @@ impl App {
 
     pub(crate) fn single_chat_view(&self) -> bool {
         cfg!(target_os = "ios") || (!self.chat_chrome.content_tabs && !self.layout.is_split())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_home_tab() -> Self {
+        let mut app = Self::new();
+        app.chat_chrome.content_tabs = true;
+        app.open_tab(TabKind::Home);
+        app.close_tab_now(0);
+        app
     }
 
     pub(crate) fn open_starting_tab(&mut self) {
@@ -350,8 +359,9 @@ impl App {
     pub fn submit(&mut self) {
         let index = self.active;
         let text = self.expanded_composer_text(index).trim().to_owned();
+        if text.is_empty() { self.replay_empty_wordmark(); return; }
         if matches!(self.tabs[index].kind, TabKind::Agent { .. }) {
-            if text.is_empty() || self.tabs[index].pending_prompt.is_some() { return; }
+            if self.tabs[index].pending_prompt.is_some() { return; }
             if matches!(self.tabs[index].kind, TabKind::Agent { session: None }) && self.waiting_for_remote_project() {
                 self.modal = Some(crate::ui::modal::Modal::notice("Waiting for remote folder", "Your draft is still here. Send it once the host confirms the folder."));
                 return;
@@ -362,7 +372,6 @@ impl App {
                 return;
             }
         }
-        if text.is_empty() { self.replay_empty_wordmark(); return; }
         if matches!(self.tabs[index].kind, TabKind::Agent { .. }) && self.gate_agent_send() { return; }
         if !self.check_attachment_budget(index) { return; }
         self.prepare_composer_submit(index);

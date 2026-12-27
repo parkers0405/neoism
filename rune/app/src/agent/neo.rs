@@ -967,6 +967,8 @@ mod tests {
     #[test]
     fn typing_hands_off_to_first_visible_reply_during_streaming() {
         let mut app = App::new();
+        // Compact chat hands off on the first reply; desktop waits for settlement.
+        app.window = [390., 844.];
         app.neo_lights.reduced = false;
         app.load_fixture("root-neo", "Neo", r#"[
             {"id":"q","kind":"User","role":"User","text":"Hello"},

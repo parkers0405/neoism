@@ -661,7 +661,7 @@ mod tests {
     #[test]
     fn alt_shift_recovers_when_a_workspace_switch_interrupts_a_tab_drag() {
         use rune::{Env, Runtime};
-        let mut app = App::new();
+        let mut app = App::with_home_tab();
         app.window = [1000.0, 700.0];
         let home = app.active_tab().id;
         app.open_file("drag.rs", None);

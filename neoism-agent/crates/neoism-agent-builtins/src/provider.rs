@@ -78,7 +78,14 @@ impl ProviderRegistry {
             }) {
                 connected.push(provider.id.clone());
             }
-            if provider.env.iter().any(|key| std::env::var(key).is_ok()) {
+            let env_connected = if provider.id == "xai" {
+                xai_env_key(auth_store.scope(), auth_store.connection_id(), &provider.env, |key| {
+                    std::env::var(key).ok()
+                }).is_some()
+            } else {
+                provider.env.iter().any(|key| std::env::var(key).is_ok())
+            };
+            if env_connected {
                 connected.push(provider.id.clone());
             }
         }
@@ -242,7 +249,13 @@ impl ProviderRegistry {
         provider_id: &str,
         env_keys: &[String],
     ) -> anyhow::Result<Option<AuthInfo>> {
-        if let Some(auth) = auth_store.get(provider_id).await? {
+        let stored = auth_store.get(provider_id).await?;
+        if provider_id == "xai" {
+            return resolve_xai_auth(stored, auth_store.scope(), auth_store.connection_id(), env_keys, |key| {
+                std::env::var(key).ok()
+            });
+        }
+        if let Some(auth) = stored {
             return Ok(Some(auth));
         }
         if auth_store.connection_id().is_some() {
@@ -259,6 +272,81 @@ impl ProviderRegistry {
             }
         }
         Ok(None)
+    }
+}
+
+fn xai_env_key(
+    scope: &CredentialScope,
+    connection_id: Option<&str>,
+    env_keys: &[String],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    // Process credentials are never substitutes for a tenant or named account.
+    if scope.tenant_id != "local" || connection_id.is_some() {
+        return None;
+    }
+    let read = |name: &str| {
+        lookup(name).map(|value| value.trim().to_owned()).filter(|value| !value.is_empty())
+    };
+    if env_keys.is_empty() {
+        read("XAI_API_KEY")
+    } else {
+        env_keys.iter().find_map(|name| read(name))
+    }
+}
+
+fn resolve_xai_auth(
+    stored: Option<AuthInfo>,
+    scope: &CredentialScope,
+    connection_id: Option<&str>,
+    env_keys: &[String],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Option<AuthInfo>> {
+    match stored {
+        Some(AuthInfo::Api { key, metadata }) if !key.trim().is_empty() => {
+            Ok(Some(AuthInfo::Api { key: key.trim().into(), metadata }))
+        }
+        Some(auth @ AuthInfo::OAuth { .. }) => Ok(Some(auth)),
+        Some(_) => anyhow::bail!("invalid xAI credential; reconnect xAI"),
+        None if connection_id.is_some() => anyhow::bail!("provider connection not found"),
+        None => Ok(xai_env_key(scope, connection_id, env_keys, lookup)
+            .map(|key| AuthInfo::Api { key, metadata: None })),
+    }
+}
+
+#[cfg(test)]
+mod xai_credentials {
+    use super::*;
+
+    #[test]
+    fn xai_env_is_local_nonblank_and_respects_replacement_keys() {
+        let local = CredentialScope::local();
+        let lookup = |key: &str| match key {
+            "XAI_API_KEY" => Some(" default ".into()),
+            "CUSTOM" => Some(" replacement ".into()),
+            _ => Some("  ".into()),
+        };
+        assert_eq!(xai_env_key(&local, None, &[], lookup).as_deref(), Some("default"));
+        assert!(xai_env_key(&local, None, &["EMPTY".into()], lookup).is_none());
+        let keys = ["EMPTY".into(), "CUSTOM".into()];
+        let auth = resolve_xai_auth(None, &local, None, &keys, lookup).unwrap();
+        assert!(matches!(auth, Some(AuthInfo::Api { key, .. }) if key == "replacement"));
+        assert!(resolve_xai_auth(None, &local, Some("missing"), &keys, lookup).is_err());
+        let hosted = CredentialScope { tenant_id: "tenant".into(), workspace_id: None };
+        assert!(xai_env_key(&hosted, None, &[], |_| panic!("host lookup")).is_none());
+    }
+
+    #[test]
+    fn xai_stored_api_and_oauth_win_without_environment_lookup() {
+        let local = CredentialScope::local();
+        let api = AuthInfo::Api { key: " stored ".into(), metadata: None };
+        let oauth = AuthInfo::OAuth {
+            access: "synthetic".into(), refresh: String::new(), expires: 0,
+            account_id: None, enterprise_url: None, client_id: None,
+        };
+        let resolve = |auth| resolve_xai_auth(Some(auth), &local, None, &[], |_| panic!("env lookup")).unwrap();
+        assert!(matches!(resolve(api), Some(AuthInfo::Api { key, .. }) if key == "stored"));
+        assert!(matches!(resolve(oauth), Some(AuthInfo::OAuth { .. })));
     }
 }
 

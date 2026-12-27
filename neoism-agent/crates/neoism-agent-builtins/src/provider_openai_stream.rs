@@ -20,6 +20,10 @@ pub(super) struct ParsedStreamLine {
 }
 
 pub(super) fn parse_stream_line(raw: &[u8]) -> anyhow::Result<ParsedStreamLine> {
+    parse_chat_line(raw, false)
+}
+
+pub(super) fn parse_chat_line(raw: &[u8], xai: bool) -> anyhow::Result<ParsedStreamLine> {
     let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
     let line = std::str::from_utf8(raw)?.trim();
     let Some(data) = line.strip_prefix("data:").map(str::trim) else {
@@ -35,8 +39,39 @@ pub(super) fn parse_stream_line(raw: &[u8]) -> anyhow::Result<ParsedStreamLine> 
         });
     }
 
-    let chunk: ChatCompletionStreamChunk = serde_json::from_str(data)
-        .context("failed to decode OpenAI-compatible streaming chunk")?;
+    let chunk: ChatCompletionStreamChunk = if xai {
+        // Both {code, error: string} and nested errors occur. Never echo
+        // provider payloads (which can include request data) into transcripts.
+        let mut value: serde_json::Value = serde_json::from_str(data)
+            .map_err(|_| anyhow::anyhow!("Malformed xAI streaming response"))?;
+        if !value["error"].is_null() || value["type"] == "error" {
+            anyhow::bail!("xAI reported an error during generation");
+        }
+        if value["choices"].is_null() && value["usage"].is_object() {
+            value["choices"] = serde_json::json!([]);
+        }
+        for choice in value["choices"].as_array_mut().into_iter().flatten() {
+            if choice["delta"].is_null() && choice["finish_reason"].is_string() {
+                choice["delta"] = serde_json::json!({});
+            }
+            if let Some(delta) = choice["delta"].as_object_mut() {
+                if delta.get("tool_calls").is_some_and(serde_json::Value::is_null) {
+                    delta.remove("tool_calls");
+                }
+                // Preserve only the activity signal, even for structured traces.
+                for key in ["reasoning", "reasoning_content"] {
+                    if let Some(trace) = delta.get_mut(key) {
+                        if !trace.is_null() && trace != "" {
+                            *trace = serde_json::json!("active");
+                        }
+                    }
+                }
+            }
+        }
+        serde_json::from_value(value).map_err(|_| anyhow::anyhow!("Invalid xAI streaming chunk"))?
+    } else {
+        serde_json::from_str(data).context("failed to decode OpenAI-compatible streaming chunk")?
+    };
     let chunk = match chunk {
         ChatCompletionStreamChunk::Completion(chunk) => chunk,
         ChatCompletionStreamChunk::Error { error } => anyhow::bail!(

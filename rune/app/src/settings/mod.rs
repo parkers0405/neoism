@@ -64,7 +64,7 @@ impl Category {
             Category::Terminal => "Terminal",
             Category::Agent => "Agent",
             Category::Presence => "Presence",
-            Category::Ui => "Interface",
+            Category::Ui => "System",
             Category::Platform => "Platform",
             Category::Developer => "Developer",
         }

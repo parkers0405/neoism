@@ -27,7 +27,7 @@ fn icon(glyph: &'static str, size: f32, color: u32) -> El {
 }
 
 fn is_mobile_subpage(category: Category) -> bool {
-    matches!(category, Category::Agent | Category::Themes | Category::Backgrounds | Category::Layout | Category::Vi | Category::Keybinds)
+    matches!(category, Category::Agent | Category::Themes | Category::Backgrounds | Category::Layout | Category::Vi | Category::Keybinds | Category::Ui)
 }
 
 pub(crate) fn mobile_back(app: &mut App) {
@@ -79,6 +79,14 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
                 .child(text("Connect or manage accounts").font(app.ty.sans(14.0, 500.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
                 .child(crate::ui::feather::view(app, crate::ui::feather::Icon::Right, 15.0, p.dim))
                 .on_press(App::open_connect)))
+    } else if category == Category::Ui && !cfg!(target_os = "ios") {
+        col().w_full().padding(20.0).gap(10.0)
+            .child(mobile_toggle(app, s, "show-home", "Show Home", app.show_home())
+                .on_press(|a: &mut App| { a.set_show_home(!a.show_home()); a.chat_chrome.save(); }))
+            .child(text("Start new windows and workspaces on the Home command screen instead of chat.").font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap())
+            .child(mobile_toggle(app, s, "show-fps", "Show FPS", app.chat_chrome.show_fps)
+                .on_press(|a: &mut App| { a.chat_chrome.show_fps = !a.chat_chrome.show_fps; a.chat_chrome.save(); }))
+            .child(text("Display the frame rate at the bottom of the window.").font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap())
     } else if category == Category::Layout {
         layout_preferences(app, settings, s, wide)
     } else if settings.category == Category::Keybinds {
@@ -138,7 +146,8 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
             .child(item("mobile-settings-top-chrome", Category::Layout))
             .child_if(settings.phone_sender.is_none(), || text("Editing").mt(8.0).font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
             .child_if(settings.phone_sender.is_none(), || item("mobile-settings-vi", Category::Vi))
-            .child_if(settings.phone_sender.is_none(), || item("mobile-settings-controls", Category::Keybinds));
+            .child_if(settings.phone_sender.is_none(), || item("mobile-settings-controls", Category::Keybinds))
+            .child_if(!cfg!(target_os = "ios"), || item("mobile-settings-system", Category::Ui));
         col().key("mobile-settings-root-scroll").w_full().h(0.0).grow(1.0).min_h(0.0)
             .scroll(ScrollSpec { stick_bottom: false }).child(root)
     };
@@ -150,6 +159,7 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
             ("Appearance", Category::Backgrounds, "Backgrounds", "mobile-settings-backgrounds", "wallpaper image"),
             ("Editing", Category::Vi, "Vim & Cursor", "mobile-settings-vi", "editor glass"),
             ("Editing", Category::Keybinds, "Controls", "mobile-settings-controls", "keybindings keyboard shortcuts"),
+            ("General", Category::Ui, "System", "mobile-settings-system", "show home startup terminal command show fps frame rate"),
         ];
         let query = settings.category_search.text.trim().to_lowercase();
         let mut nav = col().w_full().gap(2.0);

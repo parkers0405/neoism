@@ -280,7 +280,12 @@ impl Activity {
         let line = if self.state == State::Compacting {
             self.work_line(app).key("activity-compacting")
         } else if app.is_neo() && self.state != State::Background {
-            crate::ui::neo::typing(app, LINE_H * s)
+            let dots = crate::ui::neo::typing(app, LINE_H * s);
+            if self.state == State::Thinking {
+                dots.label(format!("{} thinking", app.neo_lights.name))
+                    .child(text(self.state.label()).key("neo-thinking").pl(8.0 * s)
+                        .font(app.ty.sans(13.0, 400.0)).color(rgb(app.pal.dim)))
+            } else { dots }
         } else { self.work_line(app) };
         self.status_rows(app, line)
     }
@@ -449,6 +454,7 @@ impl App {
             .then_some(State::Background);
         let Some(session) = self.sessions.get(session_id).filter(|_| self.session_live(session_id)) else { return background };
         if session.retry_warning.is_some() { return Some(State::Generating); }
+        let phase = if session.thinking_phase { State::Thinking } else { State::Generating };
         let from = session.live_from.unwrap_or(0);
         let running = |s: &str| matches!(s, "" | "running" | "pending");
         let live = &session.messages[from.min(session.messages.len())..];
@@ -463,11 +469,11 @@ impl App {
                 if prompt.is_some_and(|i| session.neo_settled_prompt.as_ref() == Some(&live[i].id))
                     || session.showing_paired_reply() { return background; }
                 if turn.last().is_some_and(|m| super::tools::live_subagent(m) || m.tool == "neo_task") { return background; }
-                return Some(State::Generating);
+                return Some(phase);
             }
             if session.streaming && self.desktop_neo(session_id) {
                 if prompt.is_some_and(|i| session.neo_settled_prompt.as_ref() == Some(&live[i].id)) { return background; }
-                return Some(State::Generating);
+                return Some(phase);
             }
             if let Some(reply) = turn.iter().rev().find(|m| m.kind == HistoryMessageKind::Assistant
                 && (!m.text.trim().is_empty() || !m.attachments.is_empty())) {
@@ -480,6 +486,7 @@ impl App {
                 return background;
             }
         }
+        if session.thinking_phase { return Some(State::Thinking); }
         match live.last() {
             Some(m) if m.kind == HistoryMessageKind::Reasoning => Some(State::Thinking),
             // Waiting on sub-agents says nothing here: their rows in the sidebar and their
@@ -679,6 +686,27 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xai_status_only_thinking_tracks_regular_and_neo_without_timeline_parts() {
+        use neoism_protocol::agent::{AgentServerMessage as M, ContentKind, StreamingState};
+        for agent in ["build", "neo"] {
+            let mut app = App::new();
+            app.load_fixture("chat", "Chat", "[]");
+            let selection = app.sessions.get_mut("chat").unwrap().selection.get_or_insert_with(Default::default);
+            selection.agent = agent.into();
+            selection.model = "xai/grok-4.7".into();
+            let phase = |state| M::StreamingState { session_id: "chat".into(), state, label: None };
+            app.apply_agent(phase(StreamingState::Thinking));
+            assert_eq!(app.activity_state("chat"), Some(State::Thinking));
+            assert!(app.sessions["chat"].messages.is_empty());
+            app.apply_agent(M::ContentDelta { session_id: "chat".into(), message_id: "answer".into(),
+                parent_message_id: None, kind: ContentKind::Text, text: "Hello".into() });
+            assert_ne!(app.activity_state("chat"), Some(State::Thinking));
+            app.apply_agent(phase(StreamingState::Idle));
+            assert_eq!(app.activity_state("chat"), None);
+        }
+    }
 
     #[test]
     fn repeated_provider_errors_warn_until_recovery_or_idle() {

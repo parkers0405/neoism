@@ -260,7 +260,7 @@ pub fn view(app: &App) -> El {
             pills.push(Pill { icon: ("DAEMON".into(), None), icon_bg: color, text: vec![(label, color)], live: None });
         }
     }
-    if let Some(fps) = app.fps {
+    if app.chat_chrome.show_fps && let Some(fps) = app.fps {
         // The reading is live text in a three-digit slot: a new one repaints the label only.
         let metric = if app.fps_presented { "FPS" } else { "SUB" };
         pills.push(Pill { icon: (metric.into(), None), icon_bg: p.cyan, text: vec![(fps_label(fps), p.cyan)], live: Some(&app.fps_live) });
@@ -278,7 +278,7 @@ pub fn view(app: &App) -> El {
         let mut label = row().h(pill_h).center_y();
         for (part, color) in &pill.text {
             let part = thick(&m, part, None, rgb(*color));
-            label = label.child(match pill.live { Some(live) => part.live_text(live), None => part });
+            label = label.child(match pill.live { Some(live) => part.key("bottom-fps").live_text(live), None => part });
         }
         let glyph = el().w(*icon_w).h(pill_h).center().child(thick(&m, &pill.icon.0, pill.icon.1, black));
         bar = bar

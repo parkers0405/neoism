@@ -772,7 +772,7 @@ mod family_tests {
         app.apply_agent(jobs(1, vec![job.clone()]));
         assert_eq!(app.activity_of(&app.threads[0]), "background", "legacy fallback");
 
-        // A catalog refresh sees completion before the session stream catches up.
+        // The sidebar follows the catalog, but its refresh cannot end versioned jobs.
         let mut threads = app.threads.clone();
         threads[0].catalog_activity = Some("idle".into());
         threads[1].catalog_activity = Some("idle".into());
@@ -780,7 +780,7 @@ mod family_tests {
         app.apply_agent(M::ThreadList { threads, requested_cursor: None, next_cursor: None });
         let activities = |app: &App| app.threads.iter().map(|t| app.activity_of(t).to_owned()).collect::<Vec<_>>();
         assert_eq!(activities(&app), ["idle", "idle", "running"]);
-        assert_eq!(app.activity_state("release"), None, "stale background counts cannot keep the conversation activity alive either");
+        assert_eq!(app.activity_state("release"), Some(crate::agent::activity::State::Background));
         assert!(!app.session_live("diagnosing"));
         assert!(app.session_live("optimistic"));
 
@@ -790,6 +790,7 @@ mod family_tests {
             assert_eq!(app.activity_of(&app.threads[0]), activity);
         }
         app.apply_agent(jobs(2, vec![]));
+        assert_eq!(app.activity_state("release"), None);
         app.apply_agent(jobs(1, vec![job]));
         assert_eq!(app.background_count("release"), 0, "an older job snapshot cannot revive completed work");
         assert_eq!(activities(&app), ["idle", "idle", "running"]);

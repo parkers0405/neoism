@@ -564,8 +564,7 @@ pub(crate) fn init() -> App {
 }
 
 pub(crate) fn init_at(directory: String) -> App {
-    let mut app = App::new_surface(directory);
-    app.chat_chrome = DesktopChrome::load();
+    let mut app = App::surface_with_chrome(directory, DesktopChrome::load());
     app.glass_selection_policy.0 = crate::glass_selection::header_supported()
         && app.cursor.liquid_glass && crate::glass_selection::transparency_allowed();
     if !cfg!(target_os = "ios") {

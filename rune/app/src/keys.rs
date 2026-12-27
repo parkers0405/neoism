@@ -700,7 +700,7 @@ mod tests {
             app.keybindings = serde_json::json!([]);
             let home = app.active_tab().id;
             match surface {
-                "home" => { app.open_tab(TabKind::Home); }
+                "home" => { app.set_show_home(true); app.open_tab(TabKind::Home); }
                 "code" | "insert" => {
                     app.open_file("reorder.rs", None);
                     app.apply_opened_file("reorder.rs", b"let value = 1;\n");

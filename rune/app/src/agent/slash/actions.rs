@@ -536,14 +536,20 @@ impl App {
         self.composer.recent_models.retain(|m| *m != model);
         self.composer.recent_models.insert(0, model.clone());
         self.composer.recent_models.truncate(8);
+        // Grok's explicit off is not the empty default stop on other sliders.
+        if self.composer.selection.thinking == "none" && catalog::supports_off(&self.composer.selection.model)
+            && !catalog::supports_off(&model) {
+            self.composer.selection.thinking.clear();
+        }
         self.composer.selection.model = model.clone();
         self.composer.selection.connection_id = connection_id.clone();
+        // Resolve inherited Neo effort against the destination before sending SetModel.
+        self.sync_chips();
         if let Some(session_id) = self.active_session() {
             let thinking = Some(self.composer.selection.thinking.clone()).filter(|t| !t.is_empty());
             self.agent_send(Client::SetModel { session_id, model, connection_id, thinking });
         }
         self.remember_composer_selection();
-        self.sync_chips();
     }
 
     fn set_agent(&mut self, agent: String) {
@@ -554,7 +560,8 @@ impl App {
         self.sync_chips();
     }
 
-    pub(super) fn set_thinking(&mut self, thinking: String) {
+    pub(super) fn set_thinking(&mut self, mut thinking: String) {
+        catalog::normalize_thinking(&self.composer.selection.model, &mut thinking);
         self.composer.selection.thinking = thinking.clone();
         if let Some(session_id) = self.active_session() {
             if self.is_neo_session(&session_id) {
@@ -618,10 +625,15 @@ impl App {
                 self.composer.selection.thinking.clone_from(&self.composer.defaults.thinking);
             }
         }
-        let s = &self.composer.selection;
+        let s = &mut self.composer.selection;
+        catalog::normalize_thinking(&s.model, &mut s.thinking);
         self.model = if s.model.is_empty() { "Select model".into() } else { crate::agent::title_case(&s.model) };
         self.agent = crate::agent::title_case(if s.agent.is_empty() { "build" } else { &s.agent });
-        self.effort = crate::agent::title_case(if s.thinking.is_empty() { "default" } else { &s.thinking });
+        self.effort = crate::agent::title_case(match s.thinking.as_str() {
+            "" => "default",
+            "none" if catalog::supports_off(&s.model) => "off",
+            level => level,
+        });
     }
 
     // -- picker choices ------------------------------------------------------------------
@@ -1687,6 +1699,40 @@ mod selection_tests {
     }
     fn effort_default(level: &str) -> Server {
         Server::ConfigDefaults { agent: None, model: None, thinking: Some(level.into()), input_help_visible: None, sidebar_visible: None }
+    }
+
+    #[test]
+    fn xai_regular_model_change_and_explicit_off_reach_wire() {
+        let mut app = App::new();
+        app.open_tab(TabKind::Agent { session: Some("chat".into()) });
+        app.apply_agent(provider("chat", "openai", "gpt-6.3-astra", Some("max")));
+        app.set_model("xai/grok-4.3".into());
+        assert_eq!(app.effort, "Default");
+        app.set_thinking("none".into());
+        assert_eq!(app.effort, "Off");
+        app.submit_prompt("chat", "hello".into());
+        let sent = app.agent_sent.borrow();
+        assert!(sent.iter().any(|m| matches!(serde_json::from_str::<Client>(m), Ok(Client::SetModel { thinking: None, model, .. }) if model == "xai/grok-4.3")));
+        assert!(sent.iter().any(|m| matches!(serde_json::from_str::<Client>(m), Ok(Client::SetThinkingMode { thinking, .. }) if thinking == "none")));
+        assert!(sent.iter().any(|m| matches!(serde_json::from_str::<Client>(m), Ok(Client::SubmitPrompt { thinking: Some(t), .. }) if t == "none")));
+    }
+
+    #[test]
+    fn xai_neo_inherited_effort_recomputed_before_model_send() {
+        let mut app = App::new();
+        app.sessions.entry("neo".into()).or_default().selection = Some(super::super::Selection { agent: "neo".into(), ..Default::default() });
+        app.open_tab(TabKind::Agent { session: Some("neo".into()) });
+        app.apply_agent(provider("neo", "xai", "grok-4.3", None));
+        app.apply_agent(effort_default("xhigh"));
+        assert_eq!(app.effort, "Default");
+        app.set_model("xai/grok-4.7".into());
+        assert_eq!(app.composer.selection.thinking, "xhigh");
+        assert!(app.agent_sent.borrow().iter().any(|m| matches!(serde_json::from_str::<Client>(m), Ok(Client::SetModel { thinking: Some(t), .. }) if t == "xhigh")));
+        app.set_model("xai/grok-4.3".into());
+        app.set_thinking("none".into());
+        app.apply_agent(effort_default("low"));
+        app.submit_prompt("neo", "hello".into());
+        assert!(app.agent_sent.borrow().iter().any(|m| matches!(serde_json::from_str::<Client>(m), Ok(Client::SubmitPrompt { thinking: Some(t), .. }) if t == "none")));
     }
 
     #[test]

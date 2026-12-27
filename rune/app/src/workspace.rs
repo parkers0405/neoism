@@ -661,6 +661,39 @@ pub fn new_id() -> String {
 }
 
 impl App {
+    pub(crate) fn set_show_home(&mut self, enabled: bool) {
+        self.chat_chrome.show_home = enabled;
+        if enabled { return; }
+
+        // Keep live shells, scrollback and command drafts on their original IDs. Only
+        // panes displaying Home need a new chat; never move focus to another pane.
+        let mut hide = |tabs: &mut Vec<Tab>, layout: &mut crate::panes::Layout, active: &mut usize| {
+            for index in 0..tabs.len() {
+                if tabs[index].kind != TabKind::Home { continue; }
+                tabs[index].kind = TabKind::Terminal;
+                let id = tabs[index].id;
+                let Some(pane_id) = layout.pane_of(id) else { continue };
+                let pane = layout.pane_mut(pane_id).unwrap();
+                if pane.active_tab() != Some(id) { continue; }
+                let chat = self.next_tab;
+                self.next_tab += 1;
+                pane.tabs.insert(pane.active, chat);
+                if *active == index {
+                    tabs[index].draft.focused = false;
+                    *active = tabs.len();
+                }
+                tabs.push(Tab { id: chat, kind: TabKind::Agent { session: None }, draft: rune::TextEdit::new(""),
+                    pastes: Default::default(), pending_prompt: None, creating_since: None, selection: None });
+            }
+        };
+        let previous = self.active;
+        hide(&mut self.tabs, &mut self.layout, &mut self.active);
+        for state in self.workspaces.iter_mut().filter_map(|entry| entry.state.as_mut()) {
+            hide(&mut state.tabs, &mut state.layout, &mut state.active);
+        }
+        if self.active != previous { self.restore_composer_selection(); }
+    }
+
     pub(crate) fn set_content_tabs_visible(&mut self, visible: bool) {
         self.chat_chrome.content_tabs = visible;
         if visible {

@@ -260,7 +260,7 @@ impl App {
         let shell = |a: &App, id: u64| a.tabs.iter().position(|t| t.id == id && matches!(t.kind, TabKind::Home | TabKind::Terminal));
         let index = self.main_terminal_tab().and_then(|id| shell(self, id))
             .or_else(|| self.tabs.iter().position(|t| matches!(t.kind, TabKind::Home | TabKind::Terminal)))
-            .unwrap_or_else(|| self.open_tab(TabKind::Home));
+            .unwrap_or_else(|| self.open_tab(if self.show_home() { TabKind::Home } else { TabKind::Terminal }));
         let id = self.tabs[index].id;
         self.select_tab(id);
         self.focus = crate::app::Focus::Content;

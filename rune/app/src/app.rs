@@ -400,10 +400,19 @@ impl App {
     }
 
     pub(crate) fn new_surface(cwd: String) -> App {
-        Self::surface_with_senders(cwd, Default::default(), cfg!(target_os = "ios"))
+        Self::surface_with_chrome(cwd, Default::default())
     }
 
+    pub(crate) fn surface_with_chrome(cwd: String, chat_chrome: crate::shells::chat_first::DesktopChrome) -> App {
+        Self::build_surface(cwd, Default::default(), cfg!(target_os = "ios"), chat_chrome)
+    }
+
+    #[cfg(test)]
     pub(crate) fn surface_with_senders(cwd: String, senders: crate::agent::sender::Senders, phone: bool) -> App {
+        Self::build_surface(cwd, senders, phone, Default::default())
+    }
+
+    fn build_surface(cwd: String, senders: crate::agent::sender::Senders, phone: bool, chat_chrome: crate::shells::chat_first::DesktopChrome) -> App {
         let config = crate::config::load();
         let desktop_zoom = if cfg!(target_os = "ios") { None } else { crate::config::desktop_zoom() };
         let mut wordmark = Wordmark::default();
@@ -419,7 +428,7 @@ impl App {
             (crate::ui::orb::local_display_name(config.display_name.as_deref()), config.gold_avatar)
         };
         let mut app = App {
-            chat_chrome: Default::default(),
+            chat_chrome,
             chat_sidebar_last: Sidebar::Conversations,
             editor_vi: config.editor_vi,
             mobile_composer_menu: false,

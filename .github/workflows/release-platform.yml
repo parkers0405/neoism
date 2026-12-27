@@ -59,25 +59,34 @@ jobs:
         if: matrix.component == 'app'
         working-directory: rune/app
         run: rustc --version
+      # Release objects never come from PR tests. Match the exact compiler,
+      # runner and release settings even when falling back across lockfile edits.
+      - name: Identify release build environment
+        id: build-env
+        shell: bash
+        run: |
+          if [[ "$NATIVE_COMPONENT" == app ]]; then cd rune/app; fi
+          compiler=$(rustc -vV | awk '/^commit-hash:/ {print $2}')
+          test -n "$compiler"
+          echo "compiler=$compiler" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         if: matrix.component == 'services'
         id: service-cache
         with:
           path: target/release
-          key: rune-services-${{ inputs.asset }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: release-services-${{ inputs.runner }}-${{ inputs.asset }}-${{ steps.build-env.outputs.compiler }}-${{ hashFiles('.cargo/config.toml', '.github/workflows/release-platform.yml', 'scripts/build-rune-release.py') }}-${{ hashFiles('Cargo.lock') }}-${{ inputs.commit }}
           restore-keys: |
-            rune-services-${{ inputs.asset }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}-
-            rune-services-${{ inputs.asset }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+            release-services-${{ inputs.runner }}-${{ inputs.asset }}-${{ steps.build-env.outputs.compiler }}-${{ hashFiles('.cargo/config.toml', '.github/workflows/release-platform.yml', 'scripts/build-rune-release.py') }}-${{ hashFiles('Cargo.lock') }}-
+            release-services-${{ inputs.runner }}-${{ inputs.asset }}-${{ steps.build-env.outputs.compiler }}-${{ hashFiles('.cargo/config.toml', '.github/workflows/release-platform.yml', 'scripts/build-rune-release.py') }}-
       - uses: actions/cache/restore@v4
         if: matrix.component == 'app'
         id: app-cache
         with:
           path: rune/app/target
-          # A fresh key retains compilation completed since the previous retry.
-          key: rune-app-${{ inputs.asset }}-${{ hashFiles('rune/app/rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('rune/app/Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: release-app-${{ inputs.runner }}-${{ inputs.asset }}-${{ steps.build-env.outputs.compiler }}-${{ hashFiles('.cargo/config.toml', 'rune/app/.cargo/config.toml', '.github/workflows/release-platform.yml', 'scripts/build-rune-release.py') }}-${{ hashFiles('rune/app/Cargo.lock') }}-${{ inputs.commit }}
           restore-keys: |
-            rune-app-${{ inputs.asset }}-${{ hashFiles('rune/app/rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('rune/app/Cargo.lock') }}-
-            rune-app-${{ inputs.asset }}-${{ hashFiles('rune/app/rust-toolchain.toml', '.cargo/config.toml') }}-
+            release-app-${{ inputs.runner }}-${{ inputs.asset }}-${{ steps.build-env.outputs.compiler }}-${{ hashFiles('.cargo/config.toml', 'rune/app/.cargo/config.toml', '.github/workflows/release-platform.yml', 'scripts/build-rune-release.py') }}-${{ hashFiles('rune/app/Cargo.lock') }}-
+            release-app-${{ inputs.runner }}-${{ inputs.asset }}-${{ steps.build-env.outputs.compiler }}-${{ hashFiles('.cargo/config.toml', 'rune/app/.cargo/config.toml', '.github/workflows/release-platform.yml', 'scripts/build-rune-release.py') }}-
       - name: Look up a pinned engine from the last published stable release
         if: matrix.component == 'app'
         id: engine
@@ -118,20 +127,20 @@ jobs:
           overwrite: true
           retention-days: 7
           compression-level: 1
-      - name: Record source freshness for complete and partial compilation
-        if: always()
+      - name: Record source freshness for verified compilation
+        if: success()
         env:
           SERVICE_CACHE_SAVE_KEY: ${{ steps.service-cache.outputs.cache-primary-key }}
           APP_CACHE_SAVE_KEY: ${{ steps.app-cache.outputs.cache-primary-key }}
         run: python scripts/restore-cached-source-times.py --save
-      - name: Save app compilation progress even if later checks fail
-        if: always() && steps.app-cache.outputs.cache-primary-key != ''
+      - name: Save verified app compilation
+        if: success() && steps.app-cache.outputs.cache-hit != 'true' && steps.app-cache.outputs.cache-primary-key != ''
         uses: actions/cache/save@v4
         with:
           path: rune/app/target
           key: ${{ steps.app-cache.outputs.cache-primary-key }}
       - name: Save service compilation progress
-        if: always() && steps.service-cache.outputs.cache-primary-key != ''
+        if: success() && steps.service-cache.outputs.cache-hit != 'true' && steps.service-cache.outputs.cache-primary-key != ''
         uses: actions/cache/save@v4
         with:
           path: target/release

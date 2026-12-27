@@ -23,6 +23,9 @@ on:
       - 'misc/**'
       - '.github/workflows/nix-build.yml'
 
+concurrency:
+  group: nix-build-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   build:
     name: Build

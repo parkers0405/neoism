@@ -26,8 +26,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: tool-composition-${{ github.ref }}
-  cancel-in-progress: true
+  group: tool-composition-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_OPT_LEVEL: '0'
+  CARGO_PROFILE_DEV_OPT_LEVEL: '0'
+  CARGO_INCREMENTAL: '0'
 
 jobs:
   runtime:
@@ -46,8 +52,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.92'
-      - name: Check the built-in runtime
-        run: cargo check --locked -p neoism-agent-composition --examples
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: pr-interpreter-test-v1
+          cache-bin: false
       - name: Test confinement, limits, and tool composition
         run: cargo test --locked -p neoism-agent-composition --tests
       - run: cargo test --locked -p neoism-agent-composition --doc
+      - name: Check the built-in runtime examples
+        run: cargo check --locked -p neoism-agent-composition --examples

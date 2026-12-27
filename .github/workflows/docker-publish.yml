@@ -23,6 +23,9 @@ permissions:
 
 jobs:
   check:
+    concurrency:
+      group: docker-check-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:

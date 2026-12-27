@@ -22,6 +22,8 @@ on:
       - '**/rust-toolchain.toml'
       - 'vendor/winit-compat/**'
       - '.github/workflows/test.yml'
+      - '.github/workflows/phone-pairing.yml'
+      - 'neoism-workspace-daemon/src/server/mobile_device/**'
       - 'scripts/prepare-runner*'
       - 'scripts/package-agent-gui*'
       - '.cargo/**'
@@ -36,13 +38,18 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_OPT_LEVEL: '0'
+  CARGO_PROFILE_DEV_OPT_LEVEL: '0'
+  CARGO_INCREMENTAL: '0'
 jobs:
   rust:
     runs-on: ubuntu-24.04
-    env:
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,12 +59,23 @@ jobs:
           toolchain: '1.92'
       - name: Install native service dependencies
         run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libfontconfig1-dev libfreetype-dev libgbm-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev libwayland-dev libasound2-dev libvulkan-dev
-      # Type-check standalone examples and benches without linking unused executables.
-      - run: cargo check --locked --workspace --examples --bench bench_poll
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: pr-workspace-test-v1
+          cache-bin: false
       - name: Guard the frontend boundary
         run: bash scripts/check-frontend-deps.sh
-      - run: cargo test --locked --workspace --tests --no-fail-fast
-      - run: cargo test --locked --workspace --doc --no-fail-fast
+      - name: Linux phone pairing (reuse workspace target)
+        run: cargo test --locked -p neoism-workspace-daemon --lib server::mobile_device
+      - name: Workspace tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --workspace --tests --no-fail-fast
+      - name: Workspace doctests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --workspace --doc --no-fail-fast
+      - name: Check standalone examples and benchmark without linking them
+        if: ${{ !cancelled() }}
+        run: cargo check --locked --workspace --examples --bench bench_poll
   agent-gui:
     runs-on: ubuntu-24.04
     steps:
@@ -80,6 +98,7 @@ jobs:
     name: Rune frontend
     runs-on: ubuntu-24.04
     env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/rune/app/target
       NEOISM_CHAT_FIRST_DEFAULT: '1'
       NEOISM_RUNE_OFFLINE: '1'
     steps:
@@ -93,5 +112,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang cmake ninja-build pkg-config libfontconfig1-dev libfreetype-dev libgbm-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev libwayland-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: pr-rune-test-v1
+          workspaces: rune/app -> target
+          cache-bin: false
+          key: ${{ hashFiles('rune/app/rust-toolchain.toml', 'rune/app/Cargo.lock') }}
+      - name: Cache pinned VT test library separately from release engines
+        uses: actions/cache@v4
+        with:
+          path: |
+            rune/app/target/ghostty-test/artifacts/libghostty-vt.so
+            rune/app/target/ghostty-test/artifacts/LICENSE.ghostty
+            rune/app/target/ghostty-test/artifacts/ghostty-*.json
+          key: pr-ghostty-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/ghostty-pin.json', 'rune/app/src/ghostty/bindings.rs', 'scripts/build-rune-release.py') }}
       - name: Run the app test suite
         run: bash rune/app/build.sh test --locked -- --test-threads=1

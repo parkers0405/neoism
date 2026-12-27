@@ -23,6 +23,14 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: rune-packaging-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_OPT_LEVEL: '0'
+  CARGO_INCREMENTAL: '0'
 jobs:
   docs:
     name: Shared docs site and Linux packaging fixtures
@@ -37,6 +45,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.92'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: pr-updater-test-v1
+          cache-bin: false
       - name: Test portable resource manifest, staging and rollback
         run: cargo test --locked -p neoism-update-helper --bin neoism-update-helper macos_update::tests
       - run: node --test scripts/build-docs.test.mjs

@@ -1332,49 +1332,12 @@ pub(crate) async fn steer_child_task_prompt(
     Ok(queue_len)
 }
 
-pub(crate) fn task_metadata(
-    child_session_id: &str,
-    agent: &str,
-    status: &str,
-    background: bool,
-) -> Value {
-    json!({
-        "sessionId": child_session_id,
-        "agent": agent,
-        "status": status,
-        "background": background,
-    })
-}
-
-pub(crate) fn task_started_output(child_session_id: &str) -> String {
-    [
-        format!("task_id: {child_session_id} (use this to check or continue the subagent task)"),
-        "status: running".to_string(),
-        String::new(),
-        "The subagent is running in the background and the user can still message the main session. Unless the user explicitly asked you to continue with independent work, stop your turn now and wait to be notified when the subagent finishes. Call task_result with this task_id only if you need to manually check or continue the same child session later."
-            .to_string(),
-    ]
-    .join("\n")
-}
-
 pub(crate) fn task_running_output(child_session_id: &str) -> String {
     [
         format!("task_id: {child_session_id}"),
         "status: running".to_string(),
         String::new(),
         "The subagent is still running. Unless the user explicitly asked you to continue with independent work, stop your turn now and wait for the subagent completion notification."
-            .to_string(),
-    ]
-    .join("\n")
-}
-
-pub(crate) fn task_queued_output(child_session_id: &str, queue_len: usize) -> String {
-    [
-        format!("task_id: {child_session_id}"),
-        "status: queued".to_string(),
-        format!("queue: {queue_len}"),
-        String::new(),
-        "The subagent is currently running. This follow-up prompt was queued and will be delivered to the same child session after its current reply finishes."
             .to_string(),
     ]
     .join("\n")

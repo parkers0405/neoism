@@ -14,6 +14,7 @@ async fn setup() -> (
         Id::ascending(IdKind::Event)
     ));
     std::fs::create_dir_all(&root).unwrap();
+    super::enable_permission_prompts(&root);
     std::fs::write(root.join("target.txt"), "before\n").unwrap();
     let state = AppState::open_database(root.join("agent.sqlite3"))
         .await
@@ -422,7 +423,14 @@ async fn live_composition_moves_one_in_flight_call_and_keeps_base_authority() {
     let turn = crate::session_run::start_session_run(&state, &session.id).await.unwrap_or_else(|_| panic!("fresh run"));
     let prompt = serde_json::from_value(json!({"messageId": message_id, "parts": [{"type":"text", "text":"fixture"}]})).unwrap();
     state.claim_prompt_run(session.id.as_str(), &turn.id, &prompt).await.unwrap();
-    let fixture = Arc::new(GatedRead { definition: snapshot.runtime_tools["read"].definition(),
+    // The real read handler checks paths internally. This replacement has no
+    // handler checks, so declare its gate at dispatch, before counting calls.
+    let mut definition = snapshot.runtime_tools["read"].definition();
+    definition.permission = Some(neoism_agent_plugin_api::PluginToolPermission {
+        permission: "read".into(),
+        argument: "filePath".into(),
+    });
+    let fixture = Arc::new(GatedRead { definition,
         calls: AtomicUsize::new(0), entered: Default::default() });
     let snapshot = snapshot.test_with_runtime_tool("read", fixture.clone());
     let scope = CallScope { interactive_run: Some(turn.id.clone()),
@@ -636,7 +644,7 @@ async fn background_composition_handoff_status_and_stop_are_scoped() {
     crate::session_run::finish_session_run(&state, session.id.as_str(), &run.id).await;
     drop(snapshot);
 }
-async fn pause_live_durable_composition(resume: bool) {
+async fn pause_live_durable_composition(resume: bool, revoke_edit: bool) {
     use crate::tool_runtime::{execute_tool_call_in_generation, execute_tool_call_scoped};
 
     let (state, session, snapshot) = setup().await;
@@ -748,11 +756,22 @@ async fn pause_live_durable_composition(resume: bool) {
         let stale = router.clone().oneshot(request(method, &path, None)).await.unwrap();
         assert_eq!(stale.status(), StatusCode::NOT_FOUND);
     }
+    let mut permissions = allow();
+    permissions.push(PermissionRule {
+        permission: "edit".into(), pattern: "*".into(),
+        action: if revoke_edit { PermissionAction::Deny } else { PermissionAction::Ask },
+    });
     let result = execute_tool_call_in_generation(
-        &state, &session.id, &Id::ascending(IdKind::Message), &session.directory,
-        vec![PermissionRule { permission: "edit".into(), pattern: "*".into(), action: PermissionAction::Deny }],
+        &state, &session.id, &Id::ascending(IdKind::Message), &session.directory, permissions,
         "continue", "compose", json!({"resume":checkpoint}), snapshot,
-    ).await.unwrap();
+    ).await;
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "after\n");
+    if revoke_edit {
+        // Removing edit changes the eligible catalog before the script can run.
+        assert_eq!(result.err().as_deref(), Some("Checkpoint does not match this runtime, catalog or limits"));
+        return;
+    }
+    let result = result.unwrap();
     let replay: Value = serde_json::from_str(&result.output).unwrap();
     assert_eq!(replay["value"], "done", "{replay}");
     assert_eq!(result.metadata.unwrap()["composition"]["toolCalls"], json!([]));
@@ -854,8 +873,9 @@ async fn durable_wait_reattaches_only_with_current_authorization() {
 
 #[tokio::test]
 async fn composition_live_pause_durable_start_and_resume() {
-    pause_live_durable_composition(false).await;
-    pause_live_durable_composition(true).await;
+    pause_live_durable_composition(false, false).await;
+    pause_live_durable_composition(true, false).await;
+    pause_live_durable_composition(true, true).await;
 }
 
 #[tokio::test]

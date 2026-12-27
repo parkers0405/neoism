@@ -84,12 +84,14 @@ fn lifecycle_idle_retirement_preserves_other_views_requests_and_live_tasks() {
 async fn lifecycle_config_reload_reuses_complete_service_across_live_turns() {
     let workspace = TestWorkspace::new("generation-reuse");
     let root = &workspace.path;
-    let file = root.join("src/main.rs");
+    // The public hover entry point selects all matching adapters, including
+    // any installed Rust server. Only the protocol fixture should match here.
+    let file = root.join("src/main.lspfixture");
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, "broken_v1").unwrap();
     let server = compile_fake_server(&workspace);
     let log = root.join("generation.log");
-    write_lsp_config(root, &server, &log, "serve");
+    write_lsp_config_with_extension(root, &server, &log, "serve", "lspfixture");
     let state = crate::state::AppState::open_database(root.join("state.sqlite3")).await.unwrap();
     let owner = state.workspace_runtime(&root.to_string_lossy()).await.unwrap();
     let old_turn = owner.published_snapshot();
@@ -102,7 +104,7 @@ async fn lifecycle_config_reload_reuses_complete_service_across_live_turns() {
 
     let path = root.join(".agent/agent.json");
     let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    config["dangerouslySkipPermissions"] = json!(true);
+    config["dangerouslySkipPermissions"] = json!(false);
     fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
     assert!(crate::workspace_runtime::refresh_plugins(&owner, &state).await.unwrap());
     let new_turn = owner.published_snapshot();
@@ -212,7 +214,7 @@ fn lifecycle_concurrent_generation_consumers_share_startup() {
     let services = crate::standard_services();
     let (first, _) = neoism_agent_builtins::plugin::config::load(&services, &root.to_string_lossy()).unwrap();
     let mut second = first.clone();
-    second.dangerously_skip_permissions = true;
+    second.dangerously_skip_permissions = false;
     let store = Arc::new(super::super::LspRuntimeStore::default());
     let barrier = Arc::new(Barrier::new(3));
     let mut workers = Vec::new();
@@ -1492,7 +1494,7 @@ fn write_lsp_config_with_extension(
                 "command": [
                     server.to_string_lossy(),
                     mode,
-                    path_to_file_uri(&root.join("src/main.rs")),
+                    path_to_file_uri(&root.join(format!("src/main.{extension}"))),
                     log.to_string_lossy(),
                     path_to_file_uri(root),
                 ],

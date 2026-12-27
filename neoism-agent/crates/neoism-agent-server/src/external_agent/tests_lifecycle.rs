@@ -850,6 +850,7 @@ async fn three_provider_roots_run_via_real_http_queue_and_reload() {
         )
         .await;
         assert_eq!(persisted.title, "Renamed external chat");
+        assert_eq!(persisted.extra["externalAgent"]["historyState"], "loaded");
         assert_eq!(
             persisted.extra["externalAgent"]["externalSessionId"],
             format!("native-{provider}")

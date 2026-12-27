@@ -2580,7 +2580,7 @@ mod tests {
         let before = runtime.published_snapshot().generation;
         std::fs::write(
             root.join(".agent/agent.json"),
-            r#"{"dangerouslySkipPermissions":true}"#,
+            r#"{"dangerouslySkipPermissions":false}"#,
         )
         .unwrap();
 

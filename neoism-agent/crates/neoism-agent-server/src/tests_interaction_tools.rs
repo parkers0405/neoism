@@ -76,7 +76,7 @@ async fn pinned_session_tools_survive_plugin_generation_refresh() {
     let pinned = runtime.snapshot();
     std::fs::write(
         root.join(".agent/agent.json"),
-        r#"{"dangerouslySkipPermissions":true}"#,
+        r#"{"dangerouslySkipPermissions":false}"#,
     )
     .unwrap();
     assert!(crate::workspace_runtime::refresh_plugins(&runtime, &state)
@@ -521,6 +521,7 @@ async fn multi_file_apply_patch_uses_one_permission_request_for_every_path() {
     ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
+    super::enable_permission_prompts(&root);
     let db_path = root.join("agent.sqlite3");
     cleanup_sqlite_files(&db_path);
     let state = AppState::open_database(db_path.clone()).await.unwrap();
@@ -778,6 +779,7 @@ async fn background_task_external_directory_asks_then_resumes() {
     ));
     let external = root.with_extension("external");
     std::fs::create_dir_all(&root).unwrap();
+    super::enable_permission_prompts(&root);
     std::fs::create_dir_all(&external).unwrap();
     let db_path = root.join("agent.sqlite3");
     let state = AppState::open_database(db_path.clone()).await.unwrap();
@@ -2120,15 +2122,14 @@ async fn permission_and_question_replies_publish_events() {
         },
     );
     for id in [&question_id, &rejected_question_id] {
-        state.inner.questions.write().await.insert(
-            (*id).clone(),
-            QuestionRequestInfo {
-                id: (*id).clone(),
-                session_id: Id::ascending(IdKind::Session).to_string(),
-                message_id: Id::ascending(IdKind::Message).to_string(),
-                questions: vec![json!({ "label": "Proceed?" })],
-            },
-        );
+        let question = QuestionRequestInfo {
+            id: (*id).clone(),
+            session_id: Id::ascending(IdKind::Session).to_string(),
+            message_id: Id::ascending(IdKind::Message).to_string(),
+            questions: vec![json!({ "label": "Proceed?" })],
+        };
+        state.inner.store.save_question_request(&question).await.unwrap();
+        state.inner.questions.write().await.insert((*id).clone(), question);
     }
     let mut events = state.subscribe();
     let app = app(state.clone());

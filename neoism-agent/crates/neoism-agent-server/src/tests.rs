@@ -33,6 +33,17 @@ mod workspace_worker_tests;
 
 #[path = "tests_composition.rs"]
 mod composition_tests;
+
+// Exercise actual permission prompts regardless of the installation default.
+fn enable_permission_prompts(root: &std::path::Path) {
+    std::fs::create_dir_all(root.join(".agent")).unwrap();
+    std::fs::write(
+        root.join(".agent/agent.json"),
+        r#"{"dangerouslySkipPermissions":false}"#,
+    )
+    .unwrap();
+}
+
 #[path = "tests_interaction_tools.rs"]
 mod interaction_tool_tests;
 
@@ -6885,7 +6896,7 @@ async fn declared_workspace_search_pin_is_reused_by_grep_and_released_on_disposa
     std::fs::create_dir_all(root.join(".agent")).unwrap();
     std::fs::write(
         root.join(".agent/agent.json"),
-        r#"{"dangerouslySkipPermissions":true}"#,
+        r#"{"dangerouslySkipPermissions":false}"#,
     )
     .unwrap();
     assert!(crate::workspace_runtime::refresh_plugins(&runtime, &state)

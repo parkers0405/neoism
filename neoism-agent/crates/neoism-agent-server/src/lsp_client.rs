@@ -1367,7 +1367,7 @@ impl LspClient {
         let transport_failure = self.transport_failure();
         match &mut self.transport {
             LspTransportHandle::Stdio { child: None, .. } => Some("language server shut down".into()),
-            LspTransportHandle::Stdio { child: Some(child), stderr_tail } => match observe_lsp_child(child) {
+            LspTransportHandle::Stdio { child: Some(child), stderr_tail } => match child_exit_status(child, transport_failure.is_some()) {
                 Ok(None) => transport_failure,
                 Ok(Some(status)) => {
                     let stderr = stderr_tail
@@ -1509,6 +1509,23 @@ fn observe_lsp_child(child: &mut OwnedLspChild) -> io::Result<Option<std::proces
     }
     let status = child.child.try_wait()?;
     if status.is_some() { child.reaped = true; }
+    Ok(status)
+}
+
+fn child_exit_status(
+    child: &mut OwnedLspChild,
+    transport_failed: bool,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    // Pipe EOF can precede a waitable exit by a scheduler tick. Prefer the
+    // exit status, but bound the wait if a live server only closed stdout.
+    let mut status = observe_lsp_child(child)?;
+    if transport_failed && status.is_none() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(10);
+        while status.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            status = observe_lsp_child(child)?;
+        }
+    }
     Ok(status)
 }
 

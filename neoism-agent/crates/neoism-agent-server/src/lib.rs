@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 mod agent_tool_registry;
 mod app_router;
+mod subagent_defaults;
 pub mod client_projection;
 mod artifact_routes;
 mod attachments;

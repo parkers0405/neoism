@@ -556,7 +556,7 @@ pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
                     "external_options": {
                         "type": "object",
                         "additionalProperties": {"type": "string"},
-                        "description": "Optional explicit native provider selection for a new or resumed external task. Use subagent_options to discover the provider's exact option IDs and values before selecting a model. Never infer them from the Neoism API model. Unsupported selections fail."
+                        "description": "Optional explicit native provider selection for a new or resumed external task. Use subagent_options to discover the provider's exact option IDs and values before selecting a model. Never infer them from the parent session's API model. Unsupported selections fail."
                     },
                     "background": {
                         "type": "boolean",

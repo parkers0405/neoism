@@ -9,7 +9,7 @@ CACHE_BRANCH = 'nightly-builds'
 
 
 def dispatch(repo, tag, sha):
-    if not re.fullmatch(r'v\d+\.\d+\.\d+-nightly\.[A-Za-z0-9.]+', tag):
+    if not re.fullmatch(r'v\d+\.\d+\.\d+-nightly(?:\.[A-Za-z0-9-]+)+', tag):
         raise ValueError('Only nightly releases may use the shared cache branch')
     if not re.fullmatch(r'[0-9a-f]{40}', sha):
         raise ValueError('An exact source commit is required')

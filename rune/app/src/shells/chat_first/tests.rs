@@ -269,6 +269,47 @@ fn delivery_alert_and_sheet_are_separate_tap_targets() {
 }
 
 #[test]
+fn desktop_background_survives_idle_refresh_until_last_job_exits() {
+    use neoism_protocol::agent::{AgentRuntimeSnapshot, AgentServerMessage as M, BackgroundJobRuntime};
+    let tasks = |count| (0..count).map(|i| BackgroundJobRuntime {
+        job_id: i.to_string(), session_id: "jobs".into(), started_at: 1,
+    }).collect();
+    let snapshot = |revision, count| M::RuntimeSnapshot { session_id: "jobs".into(), snapshot: AgentRuntimeSnapshot {
+        root_session_id: "jobs".into(), background_jobs_epoch: Some("host".into()), background_jobs_revision: Some(revision),
+        running_background_tasks: Some(tasks(count)), ..Default::default()
+    }};
+    let update = |revision, count| M::BackgroundTasksUpdated {
+        session_id: "jobs".into(), epoch: "host".into(), revision, tasks: tasks(count),
+    };
+    for neo in [false, true] {
+        let mut app = App::new();
+        app.load_fixture("jobs", "Tasks", "[]");
+        if neo { app.sessions.get_mut("jobs").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into(); }
+        app.apply_agent(snapshot(1, 1));
+        let mut rt = rune::Runtime::new(app, root, (1000.0, 700.0), rune::Env::default());
+        for frame in 0..240 {
+            let event = match frame {
+                30 => Some(update(2, 2)),
+                60 | 120 => Some(M::CatalogActivity { session_id: "jobs".into(), activity: "idle".into(), neo_completed: false }),
+                61 => Some(snapshot(2, 2)),
+                90 => Some(update(3, 1)),
+                121 => Some(snapshot(2, 0)),
+                239 => Some(snapshot(4, 0)),
+                _ => None,
+            };
+            if let Some(event) = event { rt.update(|a,_| { a.apply_agent(event); }); }
+            if rt.state.poll_chat_animation(frame as f64 / 60.0).1 { rt.invalidate(); }
+            rt.frame(1.0 / 60.0);
+            if frame < 20 { continue; }
+            let row = rt.presented("activity-background");
+            if frame == 239 { assert!(row.is_none() && rt.state.activity.is_none()); break; }
+            assert!(row.is_some_and(|(r, alpha)| alpha > 0.95 && r[1] >= 0.0 && r[1]+r[3] <= 700.0), "neo={neo} frame={frame} {row:?}");
+            assert_eq!(rt.state.activity.as_ref().unwrap().background, if (30..90).contains(&frame) { 2 } else { 1 });
+        }
+    }
+}
+
+#[test]
 fn phone_background_jobs_hold_their_slot_and_do_not_repin_history() {
     use neoism_protocol::agent::{AgentServerMessage as M, BackgroundJobRuntime};
     let jobs = |revision, count| M::BackgroundTasksUpdated {

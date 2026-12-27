@@ -548,8 +548,11 @@ impl App {
     /// the conversation on screen is finished and unread until it is opened; working again
     /// clears that. Only changes seen from here on count: nothing is marked from history.
     pub(crate) fn note_activity(&mut self, session_id: &str, activity: &str, neo_completed: bool) {
-        if activity == "idle" {
-            // Do not carry the previous run's count or timer into a later catalog start.
+        // Catalog idle can trail a versioned job list. Only a newer list can end
+        // those jobs: a repeat snapshot at the same revision is ignored.
+        if activity == "idle" && !(self.background_job_versions.contains_key(session_id)
+            && self.background_jobs.get(session_id).is_some_and(|count| *count > 0)) {
+            // Clear legacy counts and let a later catalog start follow an empty list.
             self.background_jobs.remove(session_id);
             self.background_started.remove(session_id);
         }

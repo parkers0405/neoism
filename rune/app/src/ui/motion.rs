@@ -57,6 +57,8 @@ fn glass_cursor_hidden_editor_popup_does_not_override_tab_or_workspace_material(
 #[test]
 fn glass_cursor_theme_picker_does_not_restore_a_stale_editor_popup() {
     let mut app = App::new();
+    let (daemon, _requests) = crate::daemon::Daemon::capture_requests();
+    app.daemon = Some(daemon);
     app.open_file("theme-test.rs", None);
     app.apply_opened_file("theme-test.rs", b"let value = 1;\n");
     app.focus = crate::app::Focus::Content;

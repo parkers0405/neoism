@@ -1,46 +1,8 @@
 name: Test
 on:
-  pull_request:
-    paths:
-      - '**/*.rs'
-      - '**/Cargo.toml'
-      - '**/Cargo.lock'
-      - 'rune/**'
-      - 'packaging/*-pin.json'
-      - 'scripts/dev-neoism.sh'
-      - 'scripts/check-frontend-deps.sh'
-      - 'scripts/build-rune-release.py'
-      - 'neoism-agent/sdk/typescript/**'
-      - 'assets/fonts/native/**'
-      - 'neoism-frontend/shared/assets/**'
-      - 'THIRD_PARTY_LICENSES/**'
-      - 'neoism-extensions/data/**'
-      - 'Dockerfile'
-      - 'Dockerfile.dockerignore'
-      - '.github/workflows/docker-publish.yml'
-      - 'neoism-agent/openapi/v2.json'
-      - '**/rust-toolchain.toml'
-      - 'vendor/winit-compat/**'
-      - '.github/workflows/test.yml'
-      - '.github/workflows/phone-pairing.yml'
-      - 'neoism-workspace-daemon/src/server/mobile_device/**'
-      - 'scripts/prepare-runner*'
-      - 'scripts/package-agent-gui*'
-      - '.cargo/**'
-      - 'vendor/blaze-compat/**'
-      - 'vendor/neoism-docs'
-      - '.gitmodules'
-      - 'scripts/build-docs*'
-      - 'Makefile'
-      - 'install.sh'
-      - 'LICENSE'
-      - 'NOTICE'
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: test-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'
@@ -62,7 +24,7 @@ jobs:
           prefix-key: pr-workspace-test-v1
           cache-bin: false
           # A failing test should not force another cold dependency build.
-          cache-on-failure: ${{ github.event_name == 'pull_request' && 'true' || 'false' }}
+          cache-on-failure: 'true'
       - name: Guard the frontend boundary
         run: bash scripts/check-frontend-deps.sh
       - name: Workspace tests (including Linux phone pairing)

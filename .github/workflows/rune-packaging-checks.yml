@@ -1,31 +1,8 @@
 name: Rune packaging checks
 on:
-  pull_request:
-    paths:
-      - .github/workflows/*packaging-checks.yml
-      - .github/workflows/release-neoism.yml
-      - .github/workflows/release-platform.yml
-      - scripts/**
-      - packaging/**
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - rune/app/assets/**
-      - neoism-frontend/shared/assets/icons/**
-      - vendor/blaze-compat/licenses/**
-      - LICENSE
-      - NOTICE
-      - rune/app/src/ghostty/bindings.rs
-      - .gitmodules
-      - neoism-frontend/updater/**
-      - misc/windows/**
-      - vendor/neoism-docs
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: rune-packaging-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'

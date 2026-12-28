@@ -159,12 +159,7 @@ fn provider_messages_with_options(
                         // Only the addressed turn can act on this one-time request.
                         let system = if system == crate::session_messaging::SYSTEM
                             && current_user == Some(&user.id)
-                            && user.id.as_str().starts_with("msg_peer_neo_")
-                            && user.author.as_deref() == Some("Neo")
-                            && serde_json::from_str::<Value>(&text).is_ok_and(|body| {
-                                body["recipient_session_id"] == user.session_id.as_str()
-                                    && body["delegation"] == true
-                            })
+                            && crate::session_messaging::delegation_sender(user, &text).is_some()
                         {
                             crate::session_messaging::DELEGATED
                         } else { system.as_str() };

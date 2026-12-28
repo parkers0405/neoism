@@ -14,6 +14,8 @@ Internal notes do not contribute to the user-facing Queued count, preview, or pr
 
 Use `wake:true` only when a Neoism recipient needs to respond immediately. This requires the separate `session_message_wake` permission for that recipient. Waking external recipients is not supported; use their inbox or an ordinary task follow-up instead.
 
+For an authorized personal Neo `delegate:true, wake:true` task to an existing independent Build chat, put the result and verification or blocker in the final answer. While that request is still current, the runtime sends the answer back to the originating Neo with `wake:true`, subject to Build's messaging and wake permissions. Do not send a separate acknowledgment or completion. Ordinary peer messages (including `request_reply:true`) do not trigger this behavior. `neo_task` uses its own completion path.
+
 ## Other chats
 
 Ask the agent in each participating root chat to enable cross-chat messaging. It calls `{"action":"configure","enabled":true}` and requests the exact `session_message` / `configure` permission. A broad allow-all grant does not count as this consent. Child agents and external bridges cannot opt a root chat in themselves.

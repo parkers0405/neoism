@@ -90,7 +90,6 @@ async fn idle_build_receipt() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.unwrap();
-        assert_eq!(send().await.unwrap().metadata.unwrap()["status"], "delivered");
         let messages = state.inner.store.list_messages(tid).await.unwrap();
         let rendered = crate::message_model::provider_messages(&messages);
         if signed {
@@ -117,10 +116,24 @@ async fn idle_build_receipt() {
         tokio::time::timeout(Duration::from_secs(5), async {
             while !catalog().await { tokio::time::sleep(Duration::from_millis(20)).await; }
         }).await.expect("idle Neo wake in an existing chat should auto-read");
+        let replies = state.inner.store.list_queued_prompt_entries(sid).await.unwrap();
+        assert_eq!(replies.len(), 1);
+        let reply = &replies[0].0;
+        assert!(!reply.no_reply && reply.author.is_none());
+        assert_eq!(reply.system.as_deref(), Some(crate::session_messaging::SYSTEM));
+        let neoism_agent_core::PromptPart::Text { text } = &reply.parts[0] else { panic!() };
+        let result: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(result["sender_session_id"], tid);
+        assert_eq!(result["recipient_session_id"], sid);
+        assert_eq!(result["wake"], true);
+        assert!(result.get("delegation").is_none() && result.get("request_reply").is_none());
+        assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(&state, sid).await, 1);
+        assert!(send().await.is_err(), "the result is not a new direct user turn");
         crate::session_prompt::append_prompt(&state, tid, serde_json::from_value(json!({
             "author":"Neo", "model":{"providerId":"neoism", "modelId":"stub"},
             "parts":[{"type":"text", "text":"Continue manually"}]
-        })).unwrap(), false).await.unwrap();
+        })).unwrap(), true).await.unwrap();
         assert!(!catalog().await, "display name alone must not suppress a human turn");
+        assert!(state.inner.store.list_queued_prompt_entries(sid).await.unwrap().is_empty());
     }
 }

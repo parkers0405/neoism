@@ -16,6 +16,11 @@ pub(crate) fn can_receive_invalidation(
 }
 
 fn authorized(state: &AppState, claims: Option<&caller::CallerClaims>) -> bool {
+    if let Some(c) = claims.filter(|c| c.subject == neoism_agent_service_api::daemon_credential::CABINET_SUBJECT) {
+        return !state.services().hosted && state.services().workspace_worker.is_none()
+            && !c.hosted && c.worker.is_none() && c.resolved.is_none()
+            && c.tenant_id == "local" && c.workspace_id.is_none() && c.directory_prefixes.is_empty();
+    }
     can_receive_invalidation(state, claims)
         && !claims.is_some_and(caller::CallerClaims::is_system_workflow)
 }

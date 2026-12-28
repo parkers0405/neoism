@@ -83,7 +83,7 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
             .child_if(manage_cabinet, || mobile_toggle(app, s, "cabinet", "Cabinet", app.cabinet_enabled()).mt(20.0)
                 .on_press(|a: &mut App| a.toggle_cabinet()))
             .child_if(manage_cabinet, || text("Appoint Build chats as Ministers from their menus. As Supreme Leader, your personal Neo can delegate to them in their project directory. Turning this off keeps your appointments.").font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap())
-            .child_if(manage_cabinet && app.catalog.cabinet_failed, || text("Could not update the Cabinet. Check your host and try again.").font(app.ty.chat_sized(13.0)).color(rgb(p.fg)).wrap()))
+            .child_if(manage_cabinet && app.catalog.cabinet_error.is_some(), || text(app.catalog.cabinet_error.unwrap_or_default()).font(app.ty.chat_sized(13.0)).color(rgb(p.fg)).wrap()))
     } else if category == Category::Ui && !cfg!(target_os = "ios") {
         col().key("system-options").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false })
             .child(col().w_full().padding(20.0).gap(10.0)

@@ -269,23 +269,39 @@ pub(crate) async fn handle_search_threads(
 
 /// Serialize snapshots and edits per connection, outside the activity stream.
 pub(crate) async fn handle_cabinet(inner: Arc<AgentInner>, edit: Option<Value>) {
+    use neoism_protocol::agent::CabinetFailure as Failure;
     let _guard = inner.cabinet_sync.lock().await;
     let permitted = local_bind_target(&inner.agent_server).is_some() && match &*inner.authority.lock() {
         AgentAuthority::Operator => true,
         AgentAuthority::LocalPeer => edit.is_none(),
         AgentAuthority::Workspace(..) => false,
     };
-    let result = if !permitted {
-        None
-    } else if let Some(body) = &edit {
-        http_post_json(&inner, "/cabinet", body).await.ok()
+    if !permitted {
+        let _ = inner.tx.send(if edit.is_some() {
+            AgentServerMessage::CabinetError(Failure::LocalOnly)
+        } else {
+            AgentServerMessage::Cabinet(Default::default())
+        });
+        return;
+    }
+    let response = if let Some(body) = &edit {
+        post_json_response(&inner, "/cabinet", body).await
     } else {
-        http_get_json(&inner, "/cabinet").await.ok()
+        get_json_response(&inner, "/cabinet").await
     };
-    let message = match result.and_then(|value| serde_json::from_value(value).ok()) {
-        Some(snapshot) => AgentServerMessage::Cabinet(snapshot),
-        None if edit.is_some() => AgentServerMessage::CabinetUpdateFailed,
-        None => AgentServerMessage::Cabinet(Default::default()),
+    // Never forward server response text, paths or transport details to the UI.
+    let message = match response {
+        Err(_) => AgentServerMessage::CabinetError(Failure::Unavailable),
+        Ok(resp) if !resp.status().is_success() => AgentServerMessage::CabinetError(match resp.status().as_u16() {
+            401 | 403 => Failure::Unauthorized,
+            400 | 409 | 422 => Failure::InvalidChange,
+            404 | 405 => Failure::Incompatible,
+            _ => Failure::Server,
+        }),
+        Ok(resp) => match resp.json().await {
+            Ok(snapshot) => AgentServerMessage::Cabinet(snapshot),
+            Err(_) => AgentServerMessage::CabinetError(Failure::Incompatible),
+        },
     };
     let _ = inner.tx.send(message);
 }

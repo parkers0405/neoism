@@ -47,24 +47,68 @@ async fn idle_build_receipt() {
     let MessageInfo::Assistant(step) = last.info else { panic!() };
     assert_eq!(step.parent_id.as_str(), "msg_rune_101");
     drop(state);
-    let state = AppState::open_database_with_services(dir.path().join("agent.db"), services).await.unwrap();
+    let state = AppState::open_database_with_services(dir.path().join("agent.db"), services.clone()).await.unwrap();
     assert_eq!(crate::neo::session(&state, None).await.unwrap().id, neo.id);
     assert!(state.inner.direct_prompt.lock().await.is_none());
     state.inner.session_coordinator.install_run(sid, crate::state::SessionRun {
         id: "isolated".into(), started_at: 0, cancel: Default::default(),
     }).await;
     tokio::time::timeout(Duration::from_secs(15), release_chat_routing(&state, &neo, &token, dir.path())).await.unwrap();
+    let mut selected = store_test_session(&neoism_agent_core::new_session_id(), now_millis());
+    selected.directory = dir.path().to_string_lossy().into_owned();
+    selected.agent = Some("build".into());
+    selected.model = model_ref_from_config("neoism/stub");
+    state.inner.store.insert_session(&selected).await.unwrap();
+    let rules = ["enable_cabinet", "appoint", selected.id.as_str(), "list"].map(|pattern| PermissionRule {
+        permission: "session_message".into(), pattern: pattern.into(), action: PermissionAction::Allow,
+    });
+    let mut saved = Value::Null;
+    for (text, input) in [
+        ("Enable Cabinet".to_owned(), json!({"action":"enable_cabinet"})),
+        (format!("Appoint {} as Editor | Update examples", selected.id),
+            json!({"action":"appoint","target":selected.id,"directory":selected.directory})),
+    ] {
+        let id = Id::ascending(IdKind::Message);
+        let mut req = request(Method::POST, &format!("/v2/sessions/{sid}/prompt"), Some(json!({
+            "messageId":id,"agent":"neo","delivery":"steer","parts":[{"type":"text","text":text}]
+        })));
+        req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+        assert!(app(state.clone()).oneshot(req).await.unwrap().status().is_success());
+        assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(&state, sid).await, 1);
+        let aid = crate::provider_stream_message::start_assistant_step(&state, &neo.id, sid, &id,
+            &neo.directory, now_millis(), "primary".into(), "neo".into(), "model".into(), "provider".into(), true).await.unwrap().assistant_id;
+        let result = crate::tool_runtime::execute_tool_call_with_permission_wait(&state, &neo.id, &aid,
+            &neo.directory, rules.to_vec(), "cabinet", "session_message", input).await.unwrap();
+        saved = serde_json::from_str(&result.output).unwrap();
+    }
+    assert_eq!(saved["session_id"], selected.id.as_str());
+    assert_eq!(saved["minister"]["name"], "Editor");
+    assert_eq!(saved["minister"]["responsibility"], "Update examples");
+    drop(state);
+    let state = AppState::open_database_with_services(dir.path().join("agent.db"), services).await.unwrap();
+    assert!(state.inner.direct_prompt.lock().await.is_none());
+    let roster = crate::session_messaging::execute(&state, sid, &json!({"action":"list"}), &rules)
+        .await.unwrap().metadata.unwrap();
+    assert_eq!(roster["cabinet"], json!([saved]));
+    state.inner.session_coordinator.install_run(sid, crate::state::SessionRun {
+        id: "after-appointment".into(), started_at: 0, cancel: Default::default(),
+    }).await;
     let text = "Ask Build to update examples.\nOnly after the patch lands.";
     use base64::{engine::general_purpose::STANDARD, Engine};
     let mut png = std::io::Cursor::new(Vec::new());
     image_rs::RgbImage::new(3, 4).write_to(&mut png, image_rs::ImageFormat::Png).unwrap();
     let url = format!("data:image/png;base64,{}", STANDARD.encode(png.get_ref()));
     for (route, signed) in [("mobile-prompt", true), ("prompt", true), ("mobile-prompt", false), ("prompt", false)] {
-        let mut build = store_test_session(&neoism_agent_core::new_session_id(), now_millis());
-        build.directory = dir.path().to_string_lossy().into_owned();
-        build.agent = Some("build".into());
-        build.model = model_ref_from_config("neoism/stub");
-        state.inner.store.insert_session(&build).await.unwrap();
+        let build = if signed && route == "prompt" {
+            state.inner.store.get_session(roster["cabinet"][0]["session_id"].as_str().unwrap()).await.unwrap().unwrap()
+        } else {
+            let mut build = store_test_session(&neoism_agent_core::new_session_id(), now_millis());
+            build.directory = dir.path().to_string_lossy().into_owned();
+            build.agent = Some("build".into());
+            build.model = model_ref_from_config("neoism/stub");
+            state.inner.store.insert_session(&build).await.unwrap();
+            build
+        };
         let tid = build.id.as_str();
         let rules = ["session_message", "session_message_wake"].map(|permission| PermissionRule {
             permission: permission.into(), pattern: tid.into(), action: PermissionAction::Allow,
@@ -242,4 +286,5 @@ async fn release_chat_routing(state: &AppState, neo: &SessionInfo, token: &str, 
         assert_eq!(envelope["delegation"], true);
         assert!(envelope.get("user_authorization").is_none());
     }
+    assert!(change(json!({"enabled":false})).await.unwrap().status().is_success());
 }

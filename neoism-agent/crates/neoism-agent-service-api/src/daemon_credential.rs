@@ -68,6 +68,7 @@ fn signing_key_from_sources(
 pub const SYSTEM_WORKFLOW_VERSION: u32 = 1;
 pub const SYSTEM_WORKFLOW_SUBJECT: &str = "daemon:system-workflow";
 pub const LOCAL_AGENT_SUBJECT: &str = "daemon:local-agent";
+pub const CABINET_SUBJECT: &str = "daemon:cabinet";
 pub const LOCAL_WORKFLOW_CATALOG_SUBJECT: &str = "daemon:local-workflow-catalog";
 pub const LOCAL_WORKFLOW_CATALOG_PATH: &str = "/v2/plugins/dev.neoism.workflows/local-catalog";
 pub const LOCAL_PROMPT_WORKFLOW_PATH: &str = "/v2/plugins/dev.neoism.workflows/local-prompt";
@@ -81,6 +82,7 @@ pub enum DaemonCredentialKind {
     SystemWorkflow,
     /// Existing unscoped local/paired Agent bridge, explicitly NOT root owner.
     LocalAgent,
+    Cabinet,
     LocalWorkflowCatalog,
     LocalPromptWorkflow,
 }
@@ -103,6 +105,13 @@ pub struct DaemonCredentialClaims {
 }
 
 impl DaemonCredentialClaims {
+    pub fn cabinet(now: i64, lifetime_secs: i64) -> Result<Self, &'static str> {
+        let mut claims = Self::system_workflow(now, lifetime_secs)?;
+        claims.kind = DaemonCredentialKind::Cabinet;
+        claims.subject = CABINET_SUBJECT.into();
+        Ok(claims)
+    }
+
     pub fn local_agent(now: i64, lifetime_secs: i64) -> Result<Self, &'static str> {
         let mut claims = Self::system_workflow(now, lifetime_secs)?;
         claims.kind = DaemonCredentialKind::LocalAgent;
@@ -240,17 +249,22 @@ fn validate_shape(claims: &DaemonCredentialClaims) -> Result<(), &'static str> {
                 .workspace_id
                 .as_deref()
                 .is_none_or(|id| id.trim().is_empty())
-                || matches!(claims.subject.as_str(), SYSTEM_WORKFLOW_SUBJECT | LOCAL_AGENT_SUBJECT | LOCAL_WORKFLOW_CATALOG_SUBJECT | LOCAL_PROMPT_WORKFLOW_SUBJECT)
+                || matches!(claims.subject.as_str(), SYSTEM_WORKFLOW_SUBJECT | LOCAL_AGENT_SUBJECT | CABINET_SUBJECT | LOCAL_WORKFLOW_CATALOG_SUBJECT | LOCAL_PROMPT_WORKFLOW_SUBJECT)
             {
                 return Err("invalid workspace credential scope");
             }
         }
-        DaemonCredentialKind::SystemWorkflow | DaemonCredentialKind::LocalAgent => {
+        DaemonCredentialKind::SystemWorkflow | DaemonCredentialKind::LocalAgent | DaemonCredentialKind::Cabinet => {
+            let subject = match claims.kind {
+                DaemonCredentialKind::Cabinet => CABINET_SUBJECT,
+                DaemonCredentialKind::LocalAgent => LOCAL_AGENT_SUBJECT,
+                _ => SYSTEM_WORKFLOW_SUBJECT,
+            };
             if claims.workspace_id.is_some()
                 || claims.hosted
                 || claims.tenant_id != "local"
                 || !claims.directory_prefixes.is_empty()
-                || claims.subject != if claims.kind == DaemonCredentialKind::SystemWorkflow { SYSTEM_WORKFLOW_SUBJECT } else { LOCAL_AGENT_SUBJECT }
+                || claims.subject != subject
             {
                 return Err("invalid system workflow credential scope");
             }

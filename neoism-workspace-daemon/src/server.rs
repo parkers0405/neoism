@@ -1127,6 +1127,13 @@ pub(crate) fn mint_system_agent_credential() -> Result<String, Response> {
     sign_agent_credential(&claims)
 }
 
+pub(crate) fn mint_cabinet_credential() -> Result<String, Response> {
+    let claims = neoism_agent_service_api::daemon_credential::DaemonCredentialClaims::cabinet(
+        time::OffsetDateTime::now_utc().unix_timestamp(), AGENT_CREDENTIAL_LIFETIME_SECS,
+    ).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    sign_agent_credential(&claims)
+}
+
 pub(crate) fn mint_local_agent_credential() -> Result<String, Response> {
     let claims = neoism_agent_service_api::daemon_credential::DaemonCredentialClaims::local_agent(
         time::OffsetDateTime::now_utc().unix_timestamp(), AGENT_CREDENTIAL_LIFETIME_SECS,

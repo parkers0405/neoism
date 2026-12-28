@@ -869,11 +869,14 @@ impl AgentInner {
         let authority = self.authority.lock().clone();
         let local = local_bind_target(&self.agent_server).is_some();
         let token = match authority {
+            // Keep a failed mint in the signed verifier, even on hosts without a static bearer.
+            AgentAuthority::Operator if local && path == "/cabinet" => Some(crate::server::mint_cabinet_credential()
+                .unwrap_or_else(|_| format!("{}.invalid", neoism_agent_service_api::daemon_credential::PREFIX))),
             // Desktop account management belongs to the local agent, not a workflow.
-            AgentAuthority::Operator if local && (path == "/cabinet" || path.starts_with("/v2/providers")
+            AgentAuthority::Operator if local && path.starts_with("/v2/providers")
                 && reqwest::Url::parse(&format!("{}{path}", self.agent_server)).is_ok_and(|url| {
                     url.path() == "/v2/providers" || url.path().starts_with("/v2/providers/")
-                })) => Some(crate::server::mint_local_agent_credential().unwrap_or_else(|_| "invalid-local-agent-capability".into())),
+                }) => Some(crate::server::mint_local_agent_credential().unwrap_or_else(|_| "invalid-local-agent-capability".into())),
             AgentAuthority::Operator if local => crate::server::mint_system_agent_credential().ok()
                 .or_else(|| self.agent_server_token.clone()),
             // Never disclose a local operator capability to a remote server.
@@ -910,6 +913,79 @@ pub use dispatcher::dispatch;
 #[cfg(test)]
 mod readiness_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn desktop_cabinet_authenticated_relaunch() {
+        const CHILD: &str = "NEOISM_TEST_CABINET_RUNTIME";
+        let Some(root) = std::env::var_os(CHILD) else {
+            let dir = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_clear();
+            #[cfg(windows)]
+            child.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+            let status = child.args(["desktop_cabinet_authenticated_relaunch", "--nocapture"])
+                .env(CHILD, dir.path()).env("HOME", dir.path())
+                .env("XDG_RUNTIME_DIR", dir.path()).env("TMP", dir.path()).env("TEMP", dir.path())
+                .env("NEOISM_DAEMON_TOKEN", "inherited-test-token")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let path = crate::daemon_token::ensure_managed_token(true);
+        let services = neoism_agent_server::standard_services().with_config(Arc::new(
+            neoism_agent_service_api::StandardConfigSourceService::new(&root),
+        ));
+        let state = neoism_agent_server::AppState::open_database_with_services(
+            root.join("test.db"), services,
+        ).await.unwrap();
+        let app = neoism_agent_server::app(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for relaunch in [false, true] {
+            if relaunch {
+                std::fs::remove_file(&path).unwrap();
+                crate::daemon_token::repair_managed_token();
+            }
+            let token = std::fs::read_to_string(&path).unwrap();
+            assert!(crate::auth::verify(Some(token.trim())).is_ok());
+            assert_eq!(crate::server::legacy_upgrade_auth_reason(Some(token.trim())), Some("valid daemon token"));
+            let (tx, mut rx) = reply_queue::channel();
+            let desktop = AgentSession::with_endpoint(Some("test".into()), String::new(), tx, format!("http://{address}"));
+            let inner = &desktop.inner;
+            if relaunch {
+                start_catalog_event_stream(inner, None);
+            } else {
+                // The previous desktop path sent this paired-agent credential.
+                let denied = inner.agent_http.post(format!("http://{address}/cabinet"))
+                    .bearer_auth(crate::server::mint_local_agent_credential().unwrap())
+                    .json(&json!({"enabled":true})).send().await.unwrap();
+                assert_eq!(denied.status(), 403);
+                let outside = inner.agent_http.get(format!("http://{address}/v2/sessions"))
+                    .bearer_auth(crate::server::mint_cabinet_credential().unwrap()).send().await.unwrap();
+                assert_eq!(outside.status(), 403);
+                dispatcher::dispatch(&desktop, AgentClientMessage::SetCabinetEnabled { enabled: true });
+            }
+            let mut snapshot = async || {
+                loop {
+                    match rx.recv().await.unwrap() {
+                        AgentServerMessage::Cabinet(catalog) => return catalog,
+                        AgentServerMessage::CatalogReset { .. } => continue,
+                        reply => panic!("{reply:?}"),
+                    }
+                }
+            };
+            assert!(tokio::time::timeout(Duration::from_secs(10), snapshot()).await.unwrap().enabled);
+            if relaunch {
+                // A change outside this socket must trigger a fresh snapshot over the catalog SSE stream.
+                http_post_json(inner, "/cabinet", &json!({"enabled":false})).await.unwrap();
+                assert!(!tokio::time::timeout(Duration::from_secs(10), snapshot()).await.unwrap().enabled);
+                stop_event_stream(inner, "catalog:all");
+            }
+        }
+        server.abort();
+    }
 
     #[test]
     fn server_exit_preserves_database_error_chain() {

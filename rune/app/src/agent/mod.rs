@@ -1453,9 +1453,20 @@ impl App {
                 self.catalog.cabinet = snapshot;
                 self.minister_tip = None;
                 if self.minister_studio().is_none() { self.minister_draft = None; }
-                self.catalog.cabinet_failed = false;
+                self.catalog.cabinet_error = None;
             }
-            AgentServerMessage::CabinetUpdateFailed => self.catalog.cabinet_failed = true,
+            AgentServerMessage::CabinetUpdateFailed => self.catalog.cabinet_error = Some("Cabinet update failed. Restart the local host and try again."),
+            AgentServerMessage::CabinetError(reason) => {
+                use neoism_protocol::agent::CabinetFailure::*;
+                self.catalog.cabinet_error = Some(match reason {
+                    LocalOnly => "Manage the Cabinet from the local desktop.",
+                    Unauthorized => "Cabinet access denied. Reconnect to your local desktop host.",
+                    InvalidChange => "Check that Cabinet is enabled and the Minister is a local Build chat with a valid profile.",
+                    Incompatible => "Cabinet needs a compatible host. Update and restart the local host.",
+                    Server => "The local host could not load or save the Cabinet. Check host storage and retry.",
+                    Unavailable => "Cannot reach the local agent. Restart your local host and retry.",
+                });
+            }
             AgentServerMessage::SessionProjects { catalog_identity, items, pinned_sessions, .. } => self.apply_session_projects(&catalog_identity, items, pinned_sessions),
             AgentServerMessage::SessionProjectsChanged => if self.conversations_dashboard() { self.refresh_catalog(); },
             AgentServerMessage::ProjectSessionPage { catalog_identity, directory, requested_cursor, threads, next_cursor, .. } => self.apply_project_page(&catalog_identity, &directory, requested_cursor, threads, next_cursor),

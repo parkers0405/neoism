@@ -3,6 +3,108 @@ use axum::{body::Body, http::Request};
 use futures::StreamExt;
 use tower::ServiceExt;
 
+async fn direct_step(state: &AppState, neo: &SessionInfo, text: &str) -> Id {
+    use axum::{extract::{Path, State}, Json};
+    let prompt = Id::ascending(IdKind::Message);
+    let sid = neo.id.as_str();
+    let _ = crate::v2_routes::v2_prompt(State(state.clone()), Path(sid.into()), None,
+        Json(serde_json::from_value(json!({"messageId":prompt,"prompt":text})).unwrap())).await.unwrap();
+    assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(state, sid).await, 1);
+    crate::provider_stream_message::start_assistant_step(state, &neo.id, sid, &prompt,
+        &neo.directory, crate::now_millis(), "primary".into(), "neo".into(), "model".into(), "provider".into(), true)
+        .await.unwrap().assistant_id
+}
+
+#[tokio::test]
+async fn cabinet_rejects_build_on_another_host_even_at_same_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = AppState::open_database(dir.path().join("local.db")).await.unwrap();
+    let other = AppState::open_database(dir.path().join("other.db")).await.unwrap();
+    let neo = crate::neo::session(&local, None).await.unwrap();
+    let sid = neo.id.as_str();
+    let foreign = build(&other, dir.path().to_str().unwrap(), 10).await;
+    running(&local, &neo).await;
+    let mut rules = grants();
+    rules.push(PermissionRule {
+        permission: "session_message_wake".into(), pattern: foreign.id.to_string(), action: PermissionAction::Allow,
+    });
+    let enable = direct_step(&local, &neo, "Enable Cabinet").await;
+    execute_native(&local, sid, &enable, &json!({"action":"enable_cabinet"}), &rules).await.unwrap();
+    let aid = direct_step(&local, &neo, &format!("Appoint {} as Editor | Review examples", foreign.id)).await;
+    let appoint = json!({"action":"appoint","target":foreign.id,"directory":foreign.directory});
+    assert!(execute_native(&local, sid, &aid, &appoint, &rules).await.err().unwrap().contains("independent local Build"));
+    let aid = direct_step(&local, &neo, "Ask the editor to review examples").await;
+    let send = json!({"action":"send","target":foreign.id,"delegate":true,"wake":true,"message":"Review examples"});
+    assert_eq!(execute_native(&local, sid, &aid, &send, &rules).await.err().unwrap(), "Recipient unavailable");
+    assert_eq!(request(&local, Value::Null, true).await, json!({"enabled":true,"items":[]}));
+    assert_eq!(request(&other, Value::Null, true).await, json!({"enabled":false,"items":[]}));
+    assert_eq!(other.inner.store.queued_prompt_count(foreign.id.as_str()).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn cabinet_appointment_requires_exact_direct_selection_and_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::open_database(dir.path().join("agent.db")).await.unwrap();
+    let neo = crate::neo::session(&state, None).await.unwrap();
+    let sid = neo.id.as_str();
+    let chat = build(&state, dir.path().to_str().unwrap(), 10).await;
+    let other = build(&state, &chat.directory, 11).await;
+    running(&state, &neo).await;
+    let input = json!({"action":"appoint","target":chat.id,"directory":chat.directory});
+    let enable = json!({"action":"enable_cabinet"});
+    let command = format!("Appoint {} as Documentation | Review examples", chat.id);
+    let rules = grants();
+    let mut changes = state.inner.cabinet_changes.subscribe();
+    let first = direct_step(&state, &neo, &command).await;
+    for body in [&input, &enable] {
+        assert!(execute_native(&state, sid, &first, body, &rules).await.is_err());
+    }
+    assert!(!changes.has_changed().unwrap());
+    let opt_in = direct_step(&state, &neo, "Enable Cabinet").await;
+    assert!(execute_native(&state, sid, &first, &enable, &rules).await.is_err());
+    assert!(execute(&state, sid, &enable, &rules).await.is_err());
+    execute_native(&state, sid, &opt_in, &enable, &rules).await.unwrap();
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    assert!(execute_native(&state, sid, &opt_in, &input, &rules).await.is_err());
+    let denied = direct_step(&state, &neo, &format!("Do not {command}")).await;
+    assert!(execute_native(&state, sid, &denied, &input, &rules).await.is_err());
+    let aid = direct_step(&state, &neo, &command).await;
+    for (key, value) in [("target", json!(other.id)), ("directory", json!("/wrong")),
+        ("wake", json!(true)), ("name", json!("Other"))] {
+        let mut wrong = input.clone();
+        wrong[key] = value;
+        assert!(execute_native(&state, sid, &aid, &wrong, &rules).await.is_err());
+    }
+    assert!(execute_native(&state, chat.id.as_str(), &aid, &input, &rules).await.is_err());
+    let mut restricted = rules.clone();
+    restricted.push(PermissionRule {
+        permission: "session_message".into(), pattern: chat.id.to_string(), action: PermissionAction::Deny,
+    });
+    assert!(execute_native(&state, sid, &aid, &input, &restricted).await.is_err());
+    for key in [crate::caller::TENANT_EXTRA_KEY, crate::caller::CREATED_BY_EXTRA_KEY, "neoSessionId", "externalAgent"] {
+        let mut invalid = chat.clone();
+        invalid.extra.insert(key.into(), json!("foreign"));
+        state.inner.store.update_session(&invalid).await.unwrap();
+        assert!(execute_native(&state, sid, &aid, &input, &rules).await.is_err(), "{key}");
+        state.inner.store.update_session(&chat).await.unwrap();
+    }
+    assert!(!changes.has_changed().unwrap());
+    let saved = execute_native(&state, sid, &aid, &input, &rules).await.unwrap().metadata.unwrap();
+    assert!(changes.has_changed().unwrap());
+    assert_eq!(saved["minister"]["name"], "Documentation");
+    assert_eq!(saved["minister"]["responsibility"], "Review examples");
+    let avatar = saved["minister"]["avatar"].as_u64().unwrap();
+    assert!(neoism_agent_service_api::NeoLook::clay_group(avatar as usize).is_some());
+    let edit = direct_step(&state, &neo, &format!("Appoint {} as Editor | Edit docs", chat.id)).await;
+    execute_native(&state, sid, &edit, &input, &rules).await.unwrap();
+    let rows = state.inner.store.cabinet(Some(&neo), None).await.unwrap().items;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].minister.avatar as u64, avatar);
+    assert_eq!(rows[0].minister.responsibility, "Edit docs");
+    assert_eq!(state.inner.store.get_session(chat.id.as_str()).await.unwrap().unwrap().time.updated, chat.time.updated);
+}
+
 pub(super) async fn request(state: &AppState, change: Value, success: bool) -> Value {
     let get = change.is_null();
     let response = crate::app(state.clone())

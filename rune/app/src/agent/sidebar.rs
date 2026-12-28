@@ -94,6 +94,7 @@ impl App {
         // The search field keeps the chats whose title or project contains it.
         let needle = self.conv_query.text.trim().to_lowercase();
         let matches = |t: &&ThreadSummary| needle.is_empty() || t.title.to_lowercase().contains(&needle)
+            || self.minister(&t.session_id).is_some_and(|c| c.name.to_lowercase().contains(&needle))
             || t.directory.as_deref().is_some_and(|d| project_name(d).to_lowercase().contains(&needle));
         let (pinned, recent): (Vec<&ThreadSummary>, Vec<&ThreadSummary>) = self.threads.iter().filter(matches).partition(|t| t.pinned);
         // A conversation's sub-agents follow it, in the family's order.
@@ -372,14 +373,26 @@ pub fn conversations(app: &App) -> El {
     let row_for = |index: usize, t: &ThreadSummary| {
         let id = t.session_id.clone();
         // A title cut short slides to show the rest while the pointer is on its row.
-        let (title_key, title_w) = (format!("thread:{}", t.session_id), crate::ui::marquee::natural(&t.title, title_font) * 0.86);
+        let minister = app.minister(&id);
+        let title = minister.map_or(&t.title, |c| &c.name);
+        let (title_key, title_w) = (format!("thread:{}", t.session_id), crate::ui::marquee::natural(title, title_font) * 0.86);
+        let role = minister.map(|m| m.responsibility.trim()).filter(|s| !s.is_empty());
+        let mut role_hover = None;
+        let name = app.title(&title_key, title.clone(), title_font, rgb(p.fg), None);
+        let label = if let Some(description) = role {
+            let key = format!("minister-role:{id}");
+            let subtitle = app.role_marquee.line(app, &key, description.into(), meta, rgb(p.muted), None);
+            role_hover = Some((key, rune::text::measure(description, &[], meta, None).0));
+            col().w(0.0).grow(1.0).min_w(0.0).gap(2.0 * s)
+                .child(name.w_full()).child(subtitle.w_full())
+        } else { name.grow(1.0) };
         let open = app.workflows.is_none() && app.skills_page().is_none() && matches!(&app.active_tab().kind, TabKind::Agent { session: Some(s) }
             if *s == t.session_id || app.families.root_of(s) == t.session_id);
         let directory = t.directory.as_deref().unwrap_or_default().trim_end_matches('/');
         let home = crate::startup::home();
         let project = if directory.is_empty() { None } else if directory == home.trim_end_matches('/') { Some("~".to_owned()) } else { Some(project_name(directory)) };
         let item = col().key(format!("thread:{}", t.session_id)).w_full()
-            .px(12.0 * s).py(9.0 * s).gap(5.0 * s).radius(9.0 * s);
+            .px(12.0 * s).py(if role.is_some() { 7.0 * s } else { 9.0 * s }).gap(5.0 * s).radius(9.0 * s);
         let item = keyboard_row(index, item);
         // A conversation at work turns the loader beside its age: the theme's ink while it
         // runs, red for background work, yellow while it waits on a permission.
@@ -392,9 +405,17 @@ pub fn conversations(app: &App) -> El {
                 // At work (or waiting on you) the mark takes the age's place.
                 .child(if status == Status::Idle { text(ago(t.updated_at)).font(meta).color(rgb(p.muted)) } else { status_mark(app, status) }))
             .child(row().w_full().center_y().gap(8.0 * s)
-                .child(app.title(&title_key, t.title.clone(), title_font, rgb(p.fg), None).grow(1.0))
+                .children(minister.map(|c| row().w(20.0 * s).h(14.0 * s).center()
+                    .child(crate::ui::context::minister_avatar(app, c.avatar, 20.0 * s)
+                        .key(format!("minister-avatar:{id}")))))
+                .child(label)
                 .child(framework_mark(app, t, 14.0 * s)))
-            .on_hover_change(move |a: &mut App, inside: bool, _: &mut rune::Tx| a.title_hover(&title_key, title_w, inside))
+            .on_hover_change(move |a: &mut App, inside: bool, _: &mut rune::Tx| {
+                let animate = inside && (role_hover.is_none() || (!a.neo_lights.reduced && !crate::glass_cursor::reduce_motion()
+                    && std::env::var("NEOISM_REDUCED_MOTION").as_deref() != Ok("1")));
+                a.title_hover(&title_key, title_w, animate);
+                if let Some((key, width)) = &role_hover { a.role_marquee.hover(key, *width, animate); }
+            })
             .on_press({ let id = id.clone(); move |s: &mut App| s.open_conversation(&id) })
             // Right-click or a mobile long press: pin, rename or delete the chat.
             .on_secondary_press(move |a: &mut App, at: rune::PointerPress, _: &mut rune::Tx| a.open_chat_context(&id, [at.x, at.y]));

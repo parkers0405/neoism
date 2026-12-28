@@ -267,6 +267,29 @@ pub(crate) async fn handle_search_threads(
     });
 }
 
+/// Serialize snapshots and edits per connection, outside the activity stream.
+pub(crate) async fn handle_cabinet(inner: Arc<AgentInner>, edit: Option<Value>) {
+    let _guard = inner.cabinet_sync.lock().await;
+    let permitted = local_bind_target(&inner.agent_server).is_some() && match &*inner.authority.lock() {
+        AgentAuthority::Operator => true,
+        AgentAuthority::LocalPeer => edit.is_none(),
+        AgentAuthority::Workspace(..) => false,
+    };
+    let result = if !permitted {
+        None
+    } else if let Some(body) = &edit {
+        http_post_json(&inner, "/cabinet", body).await.ok()
+    } else {
+        http_get_json(&inner, "/cabinet").await.ok()
+    };
+    let message = match result.and_then(|value| serde_json::from_value(value).ok()) {
+        Some(snapshot) => AgentServerMessage::Cabinet(snapshot),
+        None if edit.is_some() => AgentServerMessage::CabinetUpdateFailed,
+        None => AgentServerMessage::Cabinet(Default::default()),
+    };
+    let _ = inner.tx.send(message);
+}
+
 pub(crate) async fn handle_session_projects(
     inner: Arc<AgentInner>,
     catalog_identity: String,

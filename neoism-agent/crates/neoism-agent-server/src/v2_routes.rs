@@ -570,12 +570,21 @@ pub(crate) async fn v2_session_catalog_events(
             .and_then(|resolved| resolved.expires_at)
     });
     let mut receiver = state.subscribe();
+    let cabinet_access = crate::state::cabinet::can_receive_invalidation(&state, claims.as_ref());
+    let mut changes = state.inner.cabinet_changes.subscribe();
     let stream = async_stream::stream! {
         let Ok(mut catalog) = crate::catalog_activity::CatalogProjection::load(&state).await else { return };
         let Ok(baseline) = catalog.baseline(&state, directory.as_deref(), claims.as_ref()).await else { return };
         for event in baseline { yield Ok(v2_live_sse_event(event)); }
         loop {
-            let event = match receiver.recv().await {
+            let received = tokio::select! {
+                result = receiver.recv() => result,
+                Ok(()) = changes.changed(), if cabinet_access => {
+                    yield Ok(v2_live_sse_event(neoism_agent_core::EventPayload::new("cabinet.changed", serde_json::json!({}))));
+                    continue;
+                }
+            };
+            let event = match received {
                 Ok(event) => event,
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "session catalogue subscriber lagged; closing stream for recovery");

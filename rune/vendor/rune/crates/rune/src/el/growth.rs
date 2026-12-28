@@ -10,6 +10,11 @@ impl El {
         self.vis.cold_mut().append_duration = seconds;
         self
     }
+    /// Permit a larger same-width append, e.g. a decoded image replacing a placeholder.
+    pub fn append_limit(mut self, points: f32) -> Self {
+        self.vis.cold_mut().append_limit = points.max(0.0);
+        self
+    }
     /// Keep this descendant on the painted bottom of an `ease_appends` row.
     pub fn growth_bottom(mut self) -> Self {
         self.vis.cold_mut().growth_bottom = true;

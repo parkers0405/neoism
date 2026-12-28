@@ -46,6 +46,28 @@ pub(crate) fn window() -> rune::App<App> {
             ("pair-add", |app| { fixture(app); open_history(app); app.mobile_pairing.adding = true; }),
             ("splash-replay", |app| { app.replay_empty_wordmark(); }),
             ("settings", |app| { fixture(app); open_history(app); open_settings(app); }),
+            ("cabinet-settings", |app| {
+                fixture(app);
+                open_settings(app);
+                app.settings.as_mut().unwrap().category = crate::settings::Category::Ui;
+            }),
+            ("cabinet-off", |app| { fixture(app); open_history(app); }),
+            ("minister-chat", |app| minister_chat(app, false)),
+            ("minister-stream", |app| minister_chat(app, true)),
+            ("cabinet", |app| {
+                use neoism_protocol::agent::{CabinetCatalog, CabinetEntry, Minister};
+                fixture(app);
+                let items = [("preview-history-3", "Piper", 5), ("preview-history-2", "Atlas", 12)]
+                    .into_iter().map(|(id, name, avatar)| CabinetEntry {
+                        session_id: id.into(), directory: "/projects/neoism".into(),
+                        minister: Minister { name: name.into(), avatar, responsibility: match name {
+                            "Piper" => "Review release notes and verify desktop and mobile builds before publication",
+                            _ => "Map agent events",
+                        }.into() },
+                    }).collect();
+                app.apply_agent(neoism_protocol::agent::AgentServerMessage::Cabinet(CabinetCatalog { enabled: true, items }));
+                open_history(app);
+            }),
             ("layout-settings", |app| { open_settings(app); app.settings.as_mut().unwrap().category = crate::settings::Category::Layout; }),
             ("settings-first-dropdown", |app| {
                 open_settings(app);
@@ -675,6 +697,23 @@ fn queued(app: &mut App, neo: bool) {
     }
     app.apply_agent(M::CatalogActivity { neo_completed: false, session_id: id.into(), activity: "running".into() });
     app.apply_agent(M::QueueUpdate { session_id: id.into(), count: 2, preview: None, started_at: None });
+}
+
+pub(super) fn minister_chat(app: &mut App, streaming: bool) {
+    use neoism_protocol::agent::{AgentServerMessage, CabinetCatalog, CabinetEntry, Minister};
+    app.cwd = "/projects/studio".into();
+    app.load_fixture("preview-piper", "Build verification", r#"[
+        {"id":"q1","kind":"User","role":"User","text":"Which targets passed?"},
+        {"id":"tool1","kind":"Tool","role":"Assistant","tool":"bash","title":"Check build results","status":"completed","text":"2 passed"},
+        {"id":"a1","kind":"Assistant","role":"Assistant","text":"Both targets passed.\n\n| Target | Checks | Result |\n|---|---:|---|\n| Desktop | 18 | Passed |\n| iOS | 12 | Passed |"},
+        {"id":"q2","kind":"User","role":"User","text":"How do I run the sidebar checks?"},
+        {"id":"a2","kind":"Assistant","role":"Assistant","text":"From the app directory, run:\n\n```sh\ncargo test sidebar\n```"}
+    ]"#);
+    app.sessions.get_mut("preview-piper").unwrap().streaming = streaming;
+    app.apply_agent(AgentServerMessage::Cabinet(CabinetCatalog { enabled: true, items: vec![CabinetEntry {
+        session_id: "preview-piper".into(), directory: app.cwd.clone(),
+        minister: Minister { name: "Piper".into(), avatar: 5, responsibility: "Verify builds".into() },
+    }] }));
 }
 
 pub(super) fn fixture(app: &mut App) {

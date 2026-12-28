@@ -743,6 +743,7 @@ impl App {
         self.discard_build_link();
         self.cancel_paired_neo();
         self.neo_lights.open = false;
+        self.minister_draft = None;
         self.neo_lights.rename = None;
         self.presence_leave();
         self.editor_hidden();

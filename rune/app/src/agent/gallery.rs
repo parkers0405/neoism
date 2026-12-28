@@ -14,8 +14,12 @@ pub(super) fn separate_photos(source: &str) -> (std::borrow::Cow<'_, str>, Vec<P
     let mut cursor = 0;
     let mut alt = String::new();
     let mut image = None;
-    for (event, range) in Parser::new(source).into_offset_iter() {
+    let mut in_table = false;
+    for (event, range) in Parser::new_ext(source, pulldown_cmark::Options::ENABLE_TABLES).into_offset_iter() {
         match event {
+            Event::Start(Tag::Table(_)) => in_table = true,
+            Event::End(TagEnd::Table) => in_table = false,
+            _ if in_table => continue,
             Event::Start(Tag::Image { dest_url, title, .. }) if image.is_none() => {
                 image = Some((range, dest_url, title));
                 alt.clear();

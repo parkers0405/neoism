@@ -50,7 +50,7 @@ const MOBILE_SETTINGS_MAX_W: f32 = 1360.0;
 
 fn modal_page(settings: &Settings, width: f32) -> (bool, Category) {
     let wide = !cfg!(target_os = "ios") && width >= 768.0;
-    let category = if wide && settings.category == Category::General { Category::Layout } else { settings.category };
+    let category = if wide && settings.category == Category::General { Category::Ui } else { settings.category };
     (wide, category)
 }
 
@@ -62,9 +62,10 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
     let sidebar_w = if wide { 240.0 } else { 0.0 };
     let subpage = is_mobile_subpage(category);
     let body = if category == Category::Agent {
+        let manage_cabinet = app.can_manage_cabinet();
         col().key("settings-models-scroll").w_full().h(0.0).grow(1.0).scroll(ScrollSpec { stick_bottom: false })
             .child(col().w_full().padding(24.0).gap(10.0)
-            .child(text("New chats").font(app.ty.sans(16.0, 600.0)).color(rgb(p.fg)))
+            .child(text("Models").font(app.ty.sans(16.0, 600.0)).color(rgb(p.fg)))
             .child(row().key("settings-default-model").label("Choose default model").w_full().h(70.0).px(14.0).gap(12.0).center_y()
                 .radius(10.0).fill(rgb(p.surface)).border(1.0, rgb(p.border)).hover(rgb(p.hover))
                 .child(col().grow(1.0).shrink().gap(4.0)
@@ -72,21 +73,26 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
                     .child(text(app.configured_model().unwrap_or("Choose a model").to_owned()).font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).truncate()))
                 .child(crate::ui::feather::view(app, crate::ui::feather::Icon::Right, 15.0, p.dim))
                 .on_press(|a: &mut App| a.open_selection(crate::agent::slash::Kind::Model)))
-            .child(text("Changing the default leaves existing chats unchanged.").font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap())
-            .child(text("Model providers").mt(20.0).font(app.ty.sans(16.0, 600.0)).color(rgb(p.fg)))
+            .child(text("The default applies only to new chats.").font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap())
+            .child(text("Model providers").mt(10.0).font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)))
             .child(row().key("settings-model-providers").label("Manage model providers").w_full().h(54.0).px(14.0).gap(8.0).center_y()
                 .radius(9.0).border(1.0, rgb(p.border)).hover(rgb(p.hover))
                 .child(text("Connect or manage accounts").font(app.ty.sans(14.0, 500.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
                 .child(crate::ui::feather::view(app, crate::ui::feather::Icon::Right, 15.0, p.dim))
-                .on_press(App::open_connect)))
+                .on_press(App::open_connect))
+            .child_if(manage_cabinet, || mobile_toggle(app, s, "cabinet", "Cabinet", app.cabinet_enabled()).mt(20.0)
+                .on_press(|a: &mut App| a.toggle_cabinet()))
+            .child_if(manage_cabinet, || text("Appoint Build chats as Ministers from their menus. As Supreme Leader, your personal Neo can delegate to them in their project directory. Turning this off keeps your appointments.").font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap())
+            .child_if(manage_cabinet && app.catalog.cabinet_failed, || text("Could not update the Cabinet. Check your host and try again.").font(app.ty.chat_sized(13.0)).color(rgb(p.fg)).wrap()))
     } else if category == Category::Ui && !cfg!(target_os = "ios") {
-        col().w_full().padding(20.0).gap(10.0)
+        col().key("system-options").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false })
+            .child(col().w_full().padding(20.0).gap(10.0)
             .child(mobile_toggle(app, s, "show-home", "Show Home", app.show_home())
                 .on_press(|a: &mut App| { a.set_show_home(!a.show_home()); a.chat_chrome.save(); }))
             .child(text("Start new windows and workspaces on the Home command screen instead of chat.").font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap())
             .child(mobile_toggle(app, s, "show-fps", "Show FPS", app.chat_chrome.show_fps)
                 .on_press(|a: &mut App| { a.chat_chrome.show_fps = !a.chat_chrome.show_fps; a.chat_chrome.save(); }))
-            .child(text("Display the frame rate at the bottom of the window.").font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap())
+            .child(text("Display the frame rate at the bottom of the window.").font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap()))
     } else if category == Category::Layout {
         layout_preferences(app, settings, s, wide)
     } else if settings.category == Category::Keybinds {
@@ -129,7 +135,7 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
             })
     } else if subpage { content_with_inset(app, settings, s, horizontal_inset + sidebar_w).w_full().h(0.0).grow(1.0) } else {
         let item = |key, category: Category| {
-            let label = if category == Category::Agent { "Models" } else if category == Category::Keybinds { "Controls" } else { category.label() };
+            let label = if category == Category::Keybinds { "Controls" } else { category.label() };
             row().key(key).label(label).w_full().h(58.0).px(14.0).center_y().gap(12.0)
             .radius(10.0).fill(rgb(p.surface)).border(1.0, rgb(p.border)).hover(rgb(p.hover))
             .child(icon(category.icon(), 17.0, p.fg))
@@ -154,7 +160,7 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
     if wide {
         let sections = [
             ("Chat", Category::Layout, "Layout", "mobile-settings-top-chrome", "header style show chat title chat width input bar neo activity delegated sessions bubble footer window show content tabs show workspace tabs show status bar show skills show automations"),
-            ("Chat", Category::Agent, "Models", "mobile-settings-models", "default provider connect"),
+            ("Chat", Category::Agent, Category::Agent.label(), "mobile-settings-models", "models default model providers connect manage accounts cabinet ministers neo delegation"),
             ("Appearance", Category::Themes, "Themes", "mobile-settings-themes", "colors light dark"),
             ("Appearance", Category::Backgrounds, "Backgrounds", "mobile-settings-backgrounds", "wallpaper image"),
             ("Editing", Category::Vi, "Vim & Cursor", "mobile-settings-vi", "editor glass"),
@@ -215,7 +221,7 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
                 .child(text(if subpage { "Settings" } else { "Chats" }).font(app.ty.sans(14.0, 500.0)).color(rgb(p.fg)))
                 .on_press(mobile_back))
             .child(text("/").font(app.ty.sans(14.0, 400.0)).color(rgb(p.muted)))
-            .child(text(if settings.category == Category::Agent { "Models" } else if settings.category == Category::Keybinds { "Controls" } else if subpage { settings.category.label() } else { "Settings" }).font(app.ty.sans(14.0, 650.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
+            .child(text(if settings.category == Category::Keybinds { "Controls" } else if subpage { settings.category.label() } else { "Settings" }).font(app.ty.sans(14.0, 650.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
             .child(el().key("settings-close").label("Close Settings").w(34.0).h(34.0).center().radius(8.0).hover(rgb(p.hover))
                 .child(crate::ui::feather::view(app, crate::ui::feather::Icon::Close, 17.0, p.fg))
                 .on_press(|a: &mut App| a.settings = None)))

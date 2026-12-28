@@ -385,7 +385,7 @@ pub fn open_link(app: &mut App, src: &str) -> bool {
 fn filename(path: &str) -> &str { Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("Document.pdf") }
 
 fn open(app: &mut App, name: String, source: Source) {
-    app.attach.preview = None;
+    app.attach.close_preview();
     let tab = &mut app.tabs[app.active];
     tab.draft.focused = false;
     let state = &mut app.attach.pdf;

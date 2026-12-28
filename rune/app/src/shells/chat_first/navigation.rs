@@ -164,6 +164,8 @@ pub(crate) fn desktop_shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> 
 pub(super) fn compact_width(width: f32) -> bool { width < 640.0 }
 
 pub(crate) fn select_chat_from_history(app: &mut App) {
+    app.minister_tip = None;
+    app.minister_draft = None;
     super::studio::dismiss(app);
     app.neo_lights.open = false;
     app.neo_lights.rename = None;
@@ -184,6 +186,7 @@ pub(crate) fn new_chat_tab(app: &mut App) {
 }
 
 fn open_chat_draft(app: &mut App, reuse: bool) {
+    app.minister_draft = None;
     super::studio::dismiss(app);
     app.neo_lights.open = false;
     app.neo_lights.rename = None;
@@ -237,6 +240,7 @@ pub(super) fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         if app.settings.is_some() { crate::settings::mobile_back(app); return true; }
         if app.mobile_pairing.adding { app.mobile_pairing.adding = false; return true; }
         if app.mobile_pairing.devices { app.mobile_pairing.devices = false; return true; }
+        if app.minister_tip.take().is_some() || app.minister_draft.take().is_some() { return true; }
         if app.neo_lights.open && app.neo_lights.rename.take().is_some() { return true; }
         if app.neo_lights.open && app.neo_lights.customizing.is_some() {
             super::studio::dismiss(app);

@@ -66,7 +66,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let sidebar_width = if resizable {
         crate::ui::sidebar::width(app, SIDEBAR_KEY, default_sidebar_width, min_sidebar_width, max_sidebar_width)
     } else { default_sidebar_width };
-    let studio = app.is_neo() && app.neo_lights.open && !pairing && (!side_open || docked)
+    let studio = ((app.is_neo() && app.neo_lights.open) || app.minister_studio().is_some()) && !pairing && (!side_open || docked)
         && app.workflows.is_none() && app.skills_page().is_none();
     let room = available - if docked { sidebar_width } else { 0.0 };
     let studio_width = if !studio { 0.0 } else if compact || room < 600.0 { room } else {
@@ -88,7 +88,9 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let chat_visible = app.workflows.is_none() && app.skills_page().is_none();
     let resolving = app.resolving_neo_view(chat_width);
     let opening_neo = resolving.is_some();
-    let has_title = chat_visible && (session.is_some() || opening_neo) && (!history || docked) && (opening_neo || app.is_neo() || !(desktop_chrome && app.chat_chrome.hide_chat_title));
+    let minister = session.as_deref().filter(|_| !opening_neo && !app.is_neo())
+        .and_then(|id| app.minister(id).map(|profile| (id, profile)));
+    let has_title = chat_visible && (session.is_some() || opening_neo) && (!history || docked) && (opening_neo || app.is_neo() || minister.is_some() || !(desktop_chrome && app.chat_chrome.hide_chat_title));
     let show_link = !link.is_empty();
     let title_below_tabs = tabs_visible && (has_title || show_link);
     let title_height = 40.0;
@@ -104,6 +106,17 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
     };
     let heading = || col().min_w(0.0).px(12.0).items_center().gap(2.0)
         .child_if(has_title, || {
+            if let Some((id, profile)) = minister {
+                let control = row().key("minister-profile").min_w(0.0).shrink().gap(7.0).center_y()
+                    .h(if compact && !show_link { 44.0 } else { 34.0 })
+                    .child(crate::ui::context::minister_avatar(app, profile.avatar, 34.0))
+                    .child(text(profile.name.clone()).key("mobile-chat-title").font(app.ty.sans(15.0, 600.0))
+                        .color(rgb(header_colors.fg)).truncate().shrink());
+                if !app.can_manage_cabinet() { return control; }
+                let session = id.to_owned();
+                return control.label(format!("Edit Minister: {}", profile.name)).cursor(rune::Cursor::Pointer)
+                    .on_press(move |a: &mut App| a.edit_minister(&session));
+            }
             let title = text(if opening_neo { app.neo_lights.name.clone() } else { app.tab_title(app.active_tab()) }).key("mobile-chat-title")
                 .max_w(f32::INFINITY).font(app.ty.sans(15.0, 600.0)).color(rgb(header_colors.fg)).truncate();
             if opening_neo || app.is_neo() {
@@ -219,6 +232,16 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(app.project_add.is_some(), || crate::agent::project_add(app))
         .child_if(app.picker.is_some(), || crate::palette::view(app))
         .child_if(desktop_chrome && app.picker.is_some() && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::window_cursor::cursor_quad(app))
+        .children(app.minister_tip.as_ref().and_then(|(chat, id)| {
+            let (_, profile) = minister.filter(|(active, _)| *active == chat && !studio && (!history || docked))?;
+            let scale = app.ty.scale();
+            Some(row().key(format!("minister-tip:{id}")).instant_changes().transition(rune::Transition::none())
+                .anchored(format!("minister-reply:{id}"), rune::Side::Bottom, rune::Align::Start, 3.0 * scale)
+                .max_w((app.window[0] - 24.0).max(1.0)).px(9.0 * scale).py(5.0 * scale)
+                .radius(7.0 * scale).fill(rgb(p.surface)).border(1.0, rgb(p.border))
+                .child(text(profile.name.clone()).font(app.ty.sans(12.0, 600.0)).color(rgb(p.fg)).wrap_anywhere().shrink())
+                .on_press(|a: &mut App| a.minister_tip = None))
+        }))
         .child_if(app.browser.is_some(), || crate::browser::view::view(app))
         .child_if(app.form.is_some(), || crate::servers::form::view(app))
         .child_if(app.settings.is_some(), || {
@@ -240,7 +263,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .children(crate::workflows::schedule_modal(app))
         .child_if(desktop_chrome && app.menu.is_some(), || crate::ui::menu::view(app))
         .child_if(app.modal.is_some(), || crate::ui::modal::chat_view(app, bottom))
-        .child_if(app.context.is_some(), || crate::ui::context::menu_view(app))
+        .child_if(app.context.is_some(), || crate::ui::context::menu_view_in(app, [top, right, bottom, left]))
         .child_if(app.prompt.is_some(), || crate::ui::context::prompt_view(app))
         .child_if(app.server.progress().is_some(), || crate::servers::flow::progress_view(app))
         .child(crate::agent::pdf::preview(app, [top, right, bottom, left], chrome.height))

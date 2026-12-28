@@ -15,6 +15,7 @@ use crate::text::Icon;
 #[derive(Clone, Debug)]
 pub struct VisualCold {
     pub(crate) append_duration: f32,
+    pub(crate) append_limit: f32,
     pub(crate) growth_bottom: bool,
     pub(crate) growth_fill: bool,
     pub surface: Option<(crate::NativeSurface, crate::SurfaceFit)>,
@@ -136,6 +137,7 @@ impl Empty for VisualCold {
         clip: None,
         clip_radius: None,
         append_duration: 0.0,
+        append_limit: 80.0,
         growth_bottom: false,
         growth_fill: false,
         clip_corners: None,

@@ -13,6 +13,9 @@ use crate::daemon::Family;
 use neoism_protocol::agent::AgentClientMessage;
 use rune::{Color, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 
+mod minister;
+pub(crate) use minister::{minister_avatar, Draft as MinisterDraft};
+
 const WIDTH: f32 = 196.0;
 const ITEM_H: f32 = 26.0;
 const PAD_Y: f32 = 4.0;
@@ -31,7 +34,7 @@ pub enum Target {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Command { Open, NewFile, NewFolder, Rename, Delete, Pin, RenameChat, DeleteChat, SpellingReplace(usize), SpellingIgnore, SpellingLearn, Automation(crate::workflows::Operation) }
+pub enum Command { Open, NewFile, NewFolder, Rename, Delete, Pin, RenameChat, DeleteChat, Appoint, EditMinister, RemoveMinister, SpellingReplace(usize), SpellingIgnore, SpellingLearn, Automation(crate::workflows::Operation) }
 
 impl Command {
     fn label(self, target: &Target) -> &str {
@@ -45,6 +48,9 @@ impl Command {
             Command::Pin => if matches!(target, Target::Chat { pinned: true, .. }) { "Unpin Chat" } else { "Pin Chat" },
             Command::RenameChat => "Rename Chat",
             Command::DeleteChat => "Delete Chat",
+            Command::Appoint => "Appoint Minister",
+            Command::EditMinister => "Edit Minister",
+            Command::RemoveMinister => "Remove from Cabinet",
             Command::SpellingReplace(index) => match target { Target::Spelling(word) => word.suggestions.get(index).map_or("", String::as_str), _ => "" },
             Command::SpellingIgnore => "Ignore Word",
             Command::SpellingLearn => "Add to Dictionary",
@@ -60,6 +66,9 @@ impl Command {
             Command::Rename | Command::RenameChat => 'r',
             Command::Delete | Command::DeleteChat => 'd',
             Command::Pin => 'p',
+            Command::Appoint => 'a',
+            Command::EditMinister => 'e',
+            Command::RemoveMinister => 'c',
             Command::SpellingReplace(index) => char::from_digit(index as u32 + 1, 10).unwrap_or(' '),
             Command::SpellingIgnore => 'i',
             Command::SpellingLearn => 'a',
@@ -81,6 +90,7 @@ pub struct Prompt {
     meta: String,
     accept: &'static str,
     input: Option<TextEdit>,
+    minister: Option<neoism_protocol::agent::Minister>,
     target: Target,
     command: Command,
 }
@@ -148,10 +158,29 @@ impl App {
     }
 
     /// Right-click on a conversation row.
+    fn chat_target(&self, session: &str) -> Option<Target> {
+        let thread = self.threads.iter().find(|t| t.session_id == session)?;
+        Some(Target::Chat { session: session.to_owned(), title: thread.title.clone(), pinned: thread.pinned })
+    }
+
+    pub(crate) fn edit_minister(&mut self, session: &str) {
+        if self.active_session().as_deref() != Some(session) { return; }
+        if self.minister_studio().is_some() { self.minister_draft = None; }
+        else { self.open_minister_studio(session, false); }
+    }
+
     pub fn open_chat_context(&mut self, session: &str, at: [f32; 2]) {
-        let Some(thread) = self.threads.iter().find(|t| t.session_id == session) else { return };
-        let target = Target::Chat { session: session.to_owned(), title: thread.title.clone(), pinned: thread.pinned };
-        self.context = Some(Menu { at, target, items: vec![Command::Pin, Command::RenameChat, Command::DeleteChat], selected: 0 });
+        let Some(target) = self.chat_target(session) else { return };
+        let mut items = vec![Command::Pin, Command::RenameChat];
+        if self.cabinet_enabled() && self.can_manage_cabinet() {
+            if self.minister(session).is_some() {
+                items.extend([Command::EditMinister, Command::RemoveMinister]);
+            } else if self.can_promote(session) {
+                items.push(Command::Appoint);
+            }
+        }
+        items.push(Command::DeleteChat);
+        self.context = Some(Menu { at, target, items, selected: 0 });
     }
 
     pub(crate) fn automation_menu(&mut self, source: String, revision: String, actions: Vec<crate::workflows::Operation>) {
@@ -185,13 +214,13 @@ impl App {
                 title: if command == Command::NewFolder { "New Folder" } else if *notes { "New Note" } else { "New File" }.into(),
                 body: format!("Create in {}", if directory.is_empty() { self.tree_root_label(&target) } else { directory.clone() }),
                 meta: if *notes { "Use / for nested paths; end with / to create a folder.".into() } else { String::new() },
-                accept: "Create", input: field(if *notes && command == Command::NewFile { "Untitled.md" } else { "" }), target, command }),
+                accept: "Create", input: field(if *notes && command == Command::NewFile { "Untitled.md" } else { "" }), minister: None, target, command }),
             (Target::Tree { path: Some(path), .. }, Command::Rename) => Some(Prompt {
                 title: "Rename".into(), body: format!("Rename \u{201c}{path}\u{201d}."), meta: String::new(), accept: "Rename",
-                input: field(file_name(path)), target, command }),
+                input: field(file_name(path)), minister: None, target, command }),
             (Target::Tree { path: Some(path), is_dir, .. }, Command::Delete) => Some(Prompt {
                 title: "Delete?".into(), body: format!("Delete \u{201c}{path}\u{201d}{}?", if *is_dir { " and its contents" } else { "" }),
-                meta: "This cannot be undone.".into(), accept: "Delete", input: None, target, command }),
+                meta: "This cannot be undone.".into(), accept: "Delete", input: None, minister: None, target, command }),
             (Target::Chat { session, pinned, .. }, Command::Pin) => {
                 let (session, pinned) = (session.clone(), !*pinned);
                 self.update_thread_metadata(&session, None, Some(pinned));
@@ -200,10 +229,15 @@ impl App {
             }
             (Target::Chat { title, .. }, Command::RenameChat) => Some(Prompt {
                 title: "Rename Chat".into(), body: format!("Rename \u{201c}{title}\u{201d}."), meta: "Changes the conversation title everywhere.".into(),
-                accept: "Rename", input: field(title), target, command }),
+                accept: "Rename", input: field(title), minister: None, target, command }),
+            (Target::Chat { session, .. }, Command::Appoint | Command::EditMinister) => {
+                self.open_minister_studio(session, command == Command::Appoint);
+                None
+            }
+            (Target::Chat { .. }, Command::RemoveMinister) => minister::removal(self, target),
             (Target::Chat { title, .. }, Command::DeleteChat) => Some(Prompt {
                 title: "Delete Chat?".into(), body: format!("Delete \u{201c}{title}\u{201d} and its conversation history?"),
-                meta: "This cannot be undone.".into(), accept: "Delete", input: None, target, command }),
+                meta: "This cannot be undone.".into(), accept: "Delete", input: None, minister: None, target, command }),
             _ => None,
         };
     }
@@ -249,6 +283,9 @@ impl App {
                     daemon.send_scoped(Family::Files, serde_json::json!({"Delete": {"path": path}}), &root);
                 }
             }
+            (Target::Chat { session, .. }, Command::RemoveMinister) => {
+                if self.minister(session) == prompt.minister.as_ref() { self.set_minister(session, None); }
+            }
             (Target::Chat { session, .. }, Command::RenameChat) => {
                 if value.is_empty() { self.prompt = Some(prompt); return; }
                 self.update_thread_metadata(session, Some(&value), None);
@@ -293,15 +330,21 @@ impl App {
     }
 }
 
-/// The menu card at the pointer, kept inside the window.
+#[cfg(test)]
 pub fn menu_view(app: &App) -> El {
+    menu_view_in(app, [0.0; 4])
+}
+
+/// The menu card at the pointer, kept above the phone's home indicator.
+pub(crate) fn menu_view_in(app: &App, safe: [f32; 4]) -> El {
     let Some(menu) = &app.context else { return el() };
     let p = app.pal;
     let s = app.ty.scale();
     let item_h = (ITEM_H * s).max(44.0);
     let height = item_h * menu.items.len() as f32 + PAD_Y * s * 2.0;
-    let x = menu.at[0].min((app.window[0] - WIDTH * s - 4.0).max(0.0));
-    let y = menu.at[1].min((app.window[1] - height - 4.0).max(0.0));
+    let [top, right, bottom, left] = if matches!(menu.target, Target::Chat { .. }) { safe } else { [0.0; 4] };
+    let x = menu.at[0].min(app.window[0] - right - WIDTH * s - 4.0).max(left);
+    let y = menu.at[1].min(app.window[1] - bottom - height - 4.0).max(top);
     let last = menu.items.len() - 1;
     let mut rows = col().w_full().py(PAD_Y * s);
     for (index, item) in menu.items.iter().enumerate() {

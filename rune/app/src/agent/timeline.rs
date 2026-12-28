@@ -455,8 +455,8 @@ fn build_row(app: &App, session_id: &str, item: RowItem, tab_id: u64, activity_p
                     tool_row(app, session_id, session, tab_id, std::slice::from_ref(message), || tools::row(app, message)),
                 // A reply's memo reports itself (under its own key); the plain rows here.
                 HistoryMessageKind::Assistant if !(message.text.trim().is_empty() && message.attachments.is_empty()) =>
-                    reply_row(app, message, streaming, if app.is_neo() { super::focus::linked(session, app, index) } else { Vec::new() }),
-                _ => tracked(message_row(app, message, streaming), session_id, &format!("msg:{}", message.id), tab_id),
+                    reply_row(app, session_id, message, streaming, if app.is_neo() { super::focus::linked(session, app, index) } else { Vec::new() }),
+                _ => tracked(reply_row(app, session_id, message, streaming, Vec::new()), session_id, &format!("msg:{}", message.id), tab_id),
             }
         }
     }
@@ -498,7 +498,7 @@ fn user_row(app: &App, session_id: &str, session: &super::Session, message: &His
         let bubble = if let Some(failure) = delivery {
             super::user::failed(app, message, timeline_width(app), &sid, failure, sender).pt(26.0).arrives_whole()
         } else {
-            super::user::sent(app, message, timeline_width(app), sender).key(format!("msg:{mid}")).pt(26.0).arrives_whole()
+            super::user::sent(app, message, timeline_width(app), &sid, sender).key(format!("msg:{mid}")).pt(26.0).arrives_whole()
         };
         let bubble = if let Some(sent) = app.neo_lights.sent.as_ref().filter(|s| s.id == mid) {
             bubble.live_offset(&sent.offset).live_opacity(&sent.opacity)
@@ -533,7 +533,8 @@ fn user_row(app: &App, session_id: &str, session: &super::Session, message: &His
     let photo = app.senders.photo.as_ref().filter(|_| sender.own).map(|(_, key)| key);
     let version = (revision, delivery, session_id, app.is_neo(), sender, photo, app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits());
     // Keyed as the row is, so the question rail still finds it by `msg:<id>`.
-    rune::memo(format!("msg:{}", message.id), version, build)
+    let images = (!message.attachments.is_empty()).then(|| app.inline_images_version());
+    rune::memo(format!("msg:{}", message.id), (version, images), build)
 }
 
 impl App {
@@ -978,8 +979,9 @@ fn reasoning_row(app: &App, message: &HistoryMessage, streaming: bool, newest_on
     body
 }
 
+#[cfg(test)]
 fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
-    reply_row(app, message, streaming, Vec::new())
+    reply_row(app, &app.active_session().unwrap_or_default(), message, streaming, Vec::new())
 }
 
 pub(super) struct Incoming {
@@ -996,7 +998,7 @@ pub(super) fn incoming(p: &crate::ui::theme::Palette) -> Incoming {
     }
 }
 
-fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<super::focus::Handoff>) -> El {
+fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, streaming: bool, tasks: Vec<super::focus::Handoff>) -> El {
     use crate::shells::chat_first::NeoPlacement;
     let p = app.pal;
     let key = format!("msg:{}", message.id);
@@ -1042,6 +1044,14 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                 .child(el().grow(1.0).h(1.0).fill(rgb(p.border)))
         },
         HistoryMessageKind::System if message.tool == super::WORKFLOW_NOTICE => workflow_notice(app, message),
+        HistoryMessageKind::System if super::outcome::is_notice(message) => {
+            let failed = message.title == "Agent error";
+            let body = super::outcome::summary(&message.text);
+            text(if failed { format!("Agent error: {body}") } else { body }).key(key)
+                .font(app.ty.sans(14.0, 500.0)).color(rgb(if failed { p.red } else { p.yellow }))
+                .pt(16.0).w_full().wrap().max_lines(6)
+                .selectable(true).selection_color(selection_color(app))
+        }
         // Bound notices to six source lines before layout: `max_lines`
         // alone leaves a many-paragraph text its full height, which breaks narrow transcripts.
         HistoryMessageKind::System => text(message.text.lines().take(6).collect::<Vec<_>>().join("\n")).key(key)
@@ -1051,10 +1061,7 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
         // (a blank line) above where the text will start.
         HistoryMessageKind::Assistant if message.text.trim().is_empty() && message.attachments.is_empty() => el().key(key).w_full().h(0.0),
         HistoryMessageKind::Assistant => {
-            let revision = (app.inline_images_version(), match &app.active_tab().kind {
-                crate::tabs::TabKind::Agent { session: Some(id) } => app.sessions.get(id).and_then(|s| s.message_versions.get(&message.id)).copied().unwrap_or(0),
-                _ => 0,
-            });
+            let revision = (app.inline_images_version(), app.sessions.get(session_id).and_then(|s| s.message_versions.get(&message.id)).copied().unwrap_or(0));
             // A wide table's scroll bar holds above the composer: only a reply with a table is
             // built from where that is.
             let foot = if message.text.contains('|') { transcript_foot(app, app.active_tab().id) } else { 0.0 };
@@ -1066,7 +1073,7 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
             let version = (revision, app.pal as *const _ as usize, app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits(), streaming, foot.to_bits(), wheeled, app.table_hover.clone(), diagrams, pdf_version);
             let tab_id = app.active_tab().id;
             let memo_key = format!("assistant:{tab_id}:{}", message.id);
-            let session_id = match &app.active_tab().kind { crate::tabs::TabKind::Agent { session: Some(id) } => id.clone(), _ => String::new() };
+            let session_id = session_id.to_owned();
             let portrait = app.is_neo().then_some(app.neo_lights.look);
             let arriving = app.neo_lights.arriving.as_deref() == Some(message.id.as_str());
             let source = message.text.as_str();
@@ -1095,7 +1102,7 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
             let pad = 12.0 * scale;
             let available = timeline_width(app);
             let width = if neo { (super::user::neo_column(available, scale) - 2.0 * pad).max(1.0) } else { available };
-            let mut strip = super::attach::message_strip(app, &message.id, &message.attachments, width);
+            let mut strip = super::attach::message_strip(app, &session_id, &message.id, &message.attachments, width);
             let (mut text, photos) = if neo && source.contains("![") {
                 super::gallery::separate_photos(source)
             } else { (std::borrow::Cow::Borrowed(source), Vec::new()) };
@@ -1152,7 +1159,7 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                               let diagram_version = if crate::ui::mermaid::contains_fence(piece) { diagrams } else { (0, 0) };
                               let base = piece.as_ptr() as usize - text.as_ptr() as usize;
                               rune::memo(format!("md:{n}:{k}"), (piece, look, arriving, revision.0, diagram_version, scope, base), || {
-                                 let images = app.message_images(&message.id, piece);
+                                 let images = app.session_images(&session_id, &message.id, piece);
                                  let mut content = col().w_full();
                                  for part in super::gallery::parts(piece) {
                                  let piece = match part {
@@ -1179,13 +1186,15 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                                          }
                                      });
                                  }
+                                 let image_session = session_id.clone();
                                  let block = md
                                  .images(move |src| images.get(src).cloned())
                                  .image_frame(move |image, frame| {
                                      let message_id = message_id.clone();
                                      let src = frame.src.to_owned();
                                       let name = if frame.alt.is_empty() { "Image preview" } else { frame.alt }.to_owned();
-                                      let image = image.on_press(move |app: &mut App| app.preview_inline_image(&message_id, &src, &name));
+                                      let session = image_session.clone();
+                                      let image = image.on_press(move |app: &mut App| app.preview_session_image(&session, &message_id, &src, &name));
                                       // Constrain the column before measuring the image's aspect ratio.
                                       if let Some([w, _]) = frame.image.size() { col().w_full().max_w(w as f32).child(image) } else { image }
                                  })
@@ -1232,7 +1241,7 @@ fn reply_row(app: &App, message: &HistoryMessage, streaming: bool, tasks: Vec<su
                     let mut stack = col().items_start().gap(8.0 * scale);
                     if let Some(media) = strip.take() { stack = stack.child(media); }
                     if !photos.is_empty() {
-                        let images = app.message_images(&message.id, &message.text);
+                        let images = app.session_images(&session_id, &message.id, &message.text);
                         stack = stack.child(super::gallery::view(app, &format!("neo-gallery:{tab_id}:{}", message.id), &photos, &images, width));
                     }
                     if !plain.is_empty() || footer { stack = stack.child(body); }

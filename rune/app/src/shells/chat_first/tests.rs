@@ -17,6 +17,48 @@ fn chat_runtime(app: App, size: (f32, f32)) -> rune::Runtime<App> {
 }
 
 #[test]
+fn normal_chat_renders_terminal_notices_after_idle() {
+    use neoism_protocol::agent::AgentServerMessage as M;
+    use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
+    use serde_json::json;
+    let capture = std::env::var("NEOISM_OUTCOME_CAPTURE").ok().map(|prefix| (prefix, Gpu::headless()));
+    for size in [(1252.0, 900.0), (320.0, 740.0)] {
+        let mut app = App::new_surface(String::new());
+        app.load_fixture("normal", "Normal", "[]");
+        let mut rt = chat_runtime(app, size);
+        rt.frame(1.0 / 60.0);
+        rt.update(|app, tx| {
+            app.apply_agent(M::HistoryChunk { session_id: "normal".into(), next_cursor: None,
+                messages: serde_json::from_value(json!([
+                    {"id":"u", "role":"User", "kind":"User", "text":"Question"},
+                    {"id":"agent-outcome:a", "role":"System", "kind":"System", "title":"No reply", "text":"The provider finished without returning a reply."},
+                    {"id":"v", "role":"User", "kind":"User", "text":"Again"}
+                ])).unwrap() });
+            app.apply_agent(M::SessionEvent { session_id:"normal".into(), kind:"session.error".into(),
+                properties:json!({"error":{"message":"Provider declined"}}) });
+            app.apply_agent(M::SessionIdle { session_id:"normal".into() });
+            tx.instant();
+        });
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        for label in ["The provider finished without returning a reply.", "Agent error: Provider declined"] {
+            assert_eq!(rt.elements().iter().filter(|e| e.text.as_deref() == Some(label)).count(), 1, "{label} at {size:?}");
+        }
+        if let Some((prefix, gpu)) = &capture {
+            let (w, h) = (size.0 as u32, size.1 as u32);
+            let target = Offscreen::with_format(&gpu.device, w, h, OFFSCREEN_FORMAT);
+            let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (w, h));
+            renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+            target.copy(&mut enc);
+            renderer.submit(&gpu.queue, enc);
+            write_png(std::path::Path::new(&format!("{prefix}-{w}.png")), w, h, &target.read(&gpu.device)).unwrap();
+        }
+    }
+}
+
+#[test]
 fn system_theme_first_and_selectable_on_desktop_and_phone() {
     for (width, height) in [(1252.0, 900.0), (320.0, 740.0)] {
         let mut app = App::new_surface(String::new());

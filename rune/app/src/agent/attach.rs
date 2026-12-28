@@ -232,9 +232,22 @@ impl App {
     /// A daemon upgrade/reconnect can make formerly unavailable images readable.
     /// Evict only unfinished requests; decoded images remain useful offline.
     pub(crate) fn retry_chat_images(&self) {
-        self.attach.remote_misses.borrow_mut().clear();
+        self.retry_image_link(false);
+    }
+
+    pub(super) fn retry_personal_images(&self) {
+        self.retry_image_link(true);
+    }
+
+    fn retry_image_link(&self, personal: bool) {
+        let other = |key: &str| key.starts_with("chat-image:true:") != personal;
+        self.attach.remote_misses.borrow_mut().retain(|key, _| other(key));
         let mut images = self.attach.images.borrow_mut();
-        for key in self.attach.remote_retry.borrow_mut().drain().map(|(key, _)| key) { images.remove(&key); }
+        self.attach.remote_retry.borrow_mut().retain(|key, _| {
+            if other(key) { return true; }
+            images.remove(key);
+            false
+        });
         self.attach.inline_version.set(self.attach.inline_version.get().wrapping_add(1));
     }
 
@@ -243,19 +256,24 @@ impl App {
     }
 
     pub(crate) fn message_images(&self, message: &str, source: &str) -> HashMap<String, rune::Image> {
+        self.session_images(self.remote_image_session().unwrap_or_default(), message, source)
+    }
+
+    pub(super) fn session_images(&self, session: &str, message: &str, source: &str) -> HashMap<String, rune::Image> {
         let mut result = HashMap::new();
         for event in pulldown_cmark::Parser::new(source) {
             let pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { dest_url, .. }) = event else { continue };
             let src = dest_url.to_string();
-            let image = self.message_image(message, &src);
+            let image = self.message_image(session, message, &src);
             if let Some(image) = image { result.insert(src, image); }
         }
         result
     }
 
-    fn message_image(&self, message: &str, src: &str) -> Option<rune::Image> {
+    fn message_image(&self, session: &str, message: &str, src: &str) -> Option<rune::Image> {
         if src.starts_with("data:image/") { return self.markdown_image_at(src, &self.cwd); }
-        if let Some(session) = self.remote_image_session() {
+        if self.daemon.as_ref().and_then(|d| d.http_target()).is_some() || self.workspace_neo_target(session).is_some() {
+            if session.is_empty() { return None; }
             return self.remote_chat_image(session, &message_source(message, src));
         }
         self.inline_image_at(src, &self.cwd, message)
@@ -269,14 +287,20 @@ impl App {
         }
     }
 
+    fn remote_image_key(&self, session: &str, source: &str) -> Option<String> {
+        let (link, personal, _) = self.image_link(session)?;
+        Some(format!("chat-image:{personal}:{}:{}:{}:{session}:{source}", link.link_number, link.target_epoch(), session.len()))
+    }
+
     fn remote_chat_image(&self, session: &str, source: &str) -> Option<rune::Image> {
-        let key = remote_image_key(session, source);
+        let key = self.remote_image_key(session, source)?;
         if let Some(image) = self.attach.images.borrow().get(&key) { return image.clone(); }
         // Keep a long timeout for silent older daemons. Explicit misses retry sooner.
-        if self.connection != crate::app::Connection::Connected { return None; }
+        let (_, _, connected) = self.image_link(session)?;
+        if !connected { return None; }
         self.attach.remote_retry.borrow_mut().insert(key.clone(), std::time::Instant::now() + std::time::Duration::from_secs(60));
         self.attach.images.borrow_mut().insert(key, None);
-        self.daemon.as_ref()?.agent(&neoism_protocol::agent::AgentClientMessage::GetChatImage {
+        self.send_agent(neoism_protocol::agent::AgentClientMessage::GetChatImage {
             session_id: session.to_owned(), source: source.to_owned(), accept_base64: true, preview_first: true,
         });
         // Requests originate during view construction, after poll. Arrange one
@@ -286,7 +310,7 @@ impl App {
     }
 
     pub(super) fn apply_chat_preview(&mut self, session: &str, source: &str, bytes: Vec<u8>) {
-        let key = remote_image_key(session, source);
+        let Some(key) = self.remote_image_key(session, source) else { return };
         if !self.attach.remote_retry.get_mut().contains_key(&key) { return; }
         let Some(cache) = &self.images else { return };
         let image = cache.load(bytes);
@@ -295,7 +319,7 @@ impl App {
     }
 
     pub(super) fn apply_chat_image(&mut self, session: &str, source: &str, bytes: Vec<u8>) {
-        let key = remote_image_key(session, source);
+        let Some(key) = self.remote_image_key(session, source) else { return };
         if !self.attach.remote_retry.borrow().contains_key(&key) { return; }
         let image = self.images.as_ref().filter(|_| !bytes.is_empty()).map(|cache| cache.load(bytes));
         if let Some(original) = &image {
@@ -354,13 +378,18 @@ impl App {
     }
 
     pub fn preview_inline_image(&mut self, message: &str, src: &str, name: &str) {
-        let Some(preview) = self.inline_preview(message, src, name) else { return };
+        let session = self.remote_image_session().unwrap_or_default().to_owned();
+        self.preview_session_image(&session, message, src, name);
+    }
+
+    pub(super) fn preview_session_image(&mut self, session: &str, message: &str, src: &str, name: &str) {
+        let Some(preview) = self.inline_preview(session, message, src, name) else { return };
         self.open_image_gallery(vec![preview], 0);
     }
 
-    fn inline_preview(&self, message: &str, src: &str, name: &str) -> Option<Preview> {
-        let key = if !src.starts_with("data:image/") && let Some(session) = self.remote_image_session() {
-            remote_image_key(session, &message_source(message, src))
+    fn inline_preview(&self, session: &str, message: &str, src: &str, name: &str) -> Option<Preview> {
+        let key = if !src.starts_with("data:image/") && self.daemon.as_ref().and_then(|d| d.http_target()).is_some() {
+            self.remote_image_key(session, &message_source(message, src))?
         } else {
             let path = inline_path(src, &self.cwd).or_else(|| src.starts_with("data:image/").then(|| src.to_owned()))?;
             inline_key(message, &path)
@@ -545,9 +574,9 @@ impl App {
     }
 
     /// A history attachment's image, keyed by its message and place.
-    pub fn history_image(&self, message_id: &str, index: usize, a: &HistoryAttachment) -> Option<rune::Image> {
+    pub fn history_image(&self, session: &str, message_id: &str, index: usize, a: &HistoryAttachment) -> Option<rune::Image> {
         if !a.url.starts_with("data:") {
-            return self.message_image(message_id, &a.url);
+            return self.message_image(session, message_id, &a.url);
         }
         let url = a.url.clone();
         self.attachment_image(&format!("history:{message_id}:{index}"), move || history_bytes(&url))
@@ -641,10 +670,6 @@ fn message_source(message: &str, src: &str) -> String {
     if message.is_empty() { src.to_owned() } else { format!("{src}#neoism-message={message}") }
 }
 
-fn remote_image_key(session: &str, source: &str) -> String {
-    format!("chat-image:{session}:{}:{source}", source.len())
-}
-
 /// The composer's attachment strip: a 64 pt thumbnail (or the file's name) and a × per
 /// attachment, scrolling sideways when they overflow.
 pub fn composer_strip(app: &App, tab: u64) -> Option<El> {
@@ -677,8 +702,8 @@ pub fn composer_strip(app: &App, tab: u64) -> Option<El> {
 }
 
 /// A standalone photo or a fanned, swipeable stack. Every image remains reachable.
-pub fn message_strip(app: &App, message_id: &str, attachments: &[HistoryAttachment], max_w: f32) -> Option<El> {
-    let photos = photo_strip(app, message_id, attachments, max_w);
+pub fn message_strip(app: &App, session: &str, message_id: &str, attachments: &[HistoryAttachment], max_w: f32) -> Option<El> {
+    let photos = photo_strip(app, session, message_id, attachments, max_w);
     let mut cards = attachments.iter().enumerate().filter(|(_, a)| super::pdf::is_pdf(a)).map(|(i, a)| {
         super::pdf::attachment_card(app, message_id, i, a, max_w)
     });
@@ -690,11 +715,11 @@ pub fn message_strip(app: &App, message_id: &str, attachments: &[HistoryAttachme
     Some(strip)
 }
 
-fn photo_strip(app: &App, message_id: &str, attachments: &[HistoryAttachment], max_w: f32) -> Option<El> {
+fn photo_strip(app: &App, session: &str, message_id: &str, attachments: &[HistoryAttachment], max_w: f32) -> Option<El> {
     let images: Vec<(usize, &HistoryAttachment)> = attachments.iter().enumerate().filter(|(_, a)| a.mime.starts_with("image/")).collect();
     if images.is_empty() { return None; }
     // Decode all members once so cycling and opening the gallery never produces missing keys.
-    let decoded: Vec<_> = images.iter().map(|(index, a)| app.history_image(message_id, *index, a)).collect();
+    let decoded: Vec<_> = images.iter().map(|(index, a)| app.history_image(session, message_id, *index, a)).collect();
     let gallery: Vec<_> = images.iter().zip(&decoded).map(|((index, a), image)|
         app.gallery_preview(format!("history:{message_id}:{index}"), a.filename.clone(), image.clone())).collect();
     Some(photo_stack(app, message_id, gallery, decoded, max_w, false))
@@ -1171,7 +1196,7 @@ mod tests {
         let images = app.message_images(id, &markdown);
         assert!(images[source].wait().is_ok());
         let attachments = [HistoryAttachment { filename: "Town".into(), url: source.into(), mime: "image/png".into() }];
-        assert!(message_strip(&app, "assistant-photo", &attachments, 300.0).is_some());
+        assert!(message_strip(&app, "remote-images", "assistant-photo", &attachments, 300.0).is_some());
         assert!(app.attach.images.borrow()["history:assistant-photo:0"].as_ref().unwrap().wait().is_ok());
         assert!(app.inline_images_changed());
         assert!(requests().is_empty());
@@ -1252,7 +1277,7 @@ mod tests {
         app.with_workspace(&original, |parked| {
             parked.apply_inbound(crate::daemon::Inbound::Connected { again: true });
             assert!(parked.attach.remote_retry.borrow().is_empty());
-            assert!(!parked.attach.images.borrow().contains_key(&remote_image_key("remote-images", source)));
+            assert!(!parked.attach.images.borrow().contains_key(&parked.remote_image_key("remote-images", source).unwrap()));
         });
         requests(); // Reconnect also refreshes catalog/history.
         app.select_workspace(0);

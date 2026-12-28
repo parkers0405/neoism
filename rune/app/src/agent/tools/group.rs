@@ -4,6 +4,7 @@ use neoism_protocol::agent::{HistoryMessage, HistoryMessageKind, HistoryOutputKi
 
 /// Show the live turn's trace; settled turns retain messages and explicit user content.
 pub fn visible(message: &HistoryMessage, index: usize, live_from: usize) -> bool {
+    if crate::agent::outcome::is_notice(message) { return true; }
     if message.kind == HistoryMessageKind::Reasoning && message.text.trim().is_empty()
         && matches!(message.title.trim(), "" | "Thinking") { return false; }
     let tool = message.tool.as_str();

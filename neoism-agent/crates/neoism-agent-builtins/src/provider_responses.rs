@@ -10,6 +10,8 @@ const REASONING_ID: &str = "reasoning";
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ResponsesSseParser {
+    xai: bool,
+    visible_text: bool,
     event: Option<String>,
     data: Vec<String>,
     text_started: bool,
@@ -141,6 +143,10 @@ pub(crate) fn parse_responses_sse_line(
 }
 
 impl ResponsesSseParser {
+    pub(crate) fn xai() -> Self {
+        Self { xai: true, ..Self::default() }
+    }
+
     pub(crate) fn push_line(
         &mut self,
         line: &str,
@@ -181,6 +187,13 @@ impl ResponsesSseParser {
         }
 
         let value: Value = serde_json::from_str(&data)?;
+        if self.xai && (!value["error"].is_null() || !value["response"]["error"].is_null()
+            || matches!(value["response"]["status"].as_str(), Some("failed" | "cancelled")))
+        {
+            return Ok(vec![ProviderStreamEvent::Error {
+                message: "xAI reported an error during generation".into(),
+            }]);
+        }
         let event = self.event.take().or_else(|| {
             value
                 .get("type")
@@ -193,18 +206,14 @@ impl ResponsesSseParser {
 
         let mut events = Vec::new();
         match event.as_str() {
+            "response.output_text.done" if self.xai && !self.visible_text => {
+                if let Some(text) = value["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                    self.emit_text(text.to_owned(), &mut events);
+                }
+            }
             "response.output_text.delta" => {
                 if let Some(delta) = string_field(&value, &["delta", "text"]) {
-                    if !self.text_started {
-                        events.push(ProviderStreamEvent::TextStart {
-                            id: TEXT_ID.to_string(),
-                        });
-                        self.text_started = true;
-                    }
-                    events.push(ProviderStreamEvent::TextDelta {
-                        id: TEXT_ID.to_string(),
-                        delta,
-                    });
+                    self.emit_text(delta, &mut events);
                 }
             }
             "response.reasoning_text.delta" => {
@@ -273,6 +282,19 @@ impl ResponsesSseParser {
                     .and_then(|response| response.get("output"))
                     .and_then(Value::as_array)
                 {
+                    // Recover a final-only reply, never replay deltas or reasoning items.
+                    if self.xai && !self.visible_text {
+                        let text: String = output.iter()
+                            .filter(|item| item["type"] == "message" && item["role"] == "assistant")
+                            .filter_map(|item| item["content"].as_array())
+                            .flatten()
+                            .filter(|part| part["type"] == "output_text")
+                            .filter_map(|part| part["text"].as_str())
+                            .collect();
+                        if !text.trim().is_empty() {
+                            self.emit_text(text, &mut events);
+                        }
+                    }
                     for (index, item) in output.iter().enumerate() {
                         self.remember_tool_call(item);
                         events.extend(self.finish_tool_call(item));
@@ -361,6 +383,15 @@ impl ResponsesSseParser {
             _ => {}
         }
         Ok(events)
+    }
+
+    fn emit_text(&mut self, delta: String, events: &mut Vec<ProviderStreamEvent>) {
+        self.visible_text |= !delta.trim().is_empty();
+        if !self.text_started {
+            events.push(ProviderStreamEvent::TextStart { id: TEXT_ID.into() });
+            self.text_started = true;
+        }
+        events.push(ProviderStreamEvent::TextDelta { id: TEXT_ID.into(), delta });
     }
 
     fn replay_item(&mut self, index: u64, item: &Value) -> Option<ProviderStreamEvent> {

@@ -45,11 +45,16 @@ fn provisioned() -> bool {
     std::env::var(DAEMON_TOKEN_ENV).is_ok_and(|s| !s.trim().is_empty())
 }
 
-pub(crate) fn ensure_managed_token() -> PathBuf {
+pub(crate) fn ensure_managed_token(desktop: bool) -> PathBuf {
     let managed = !provisioned();
     let path = ensure_daemon_token();
-    if managed {
+    if managed || desktop {
         let _ = MANAGED_PATH.set(path.clone());
+        // A relaunched GUI need not inherit the helper's environment. Mint a
+        // separate local credential, never persist the inherited secret.
+        if !managed {
+            repair_managed_token();
+        }
     }
     path
 }
@@ -235,7 +240,7 @@ mod tests {
     fn managed_desktop_bootstrap_and_recovery() {
         const CHILD: &str = "NEOISM_TEST_MANAGED_RUNTIME";
         let Some(root) = std::env::var_os(CHILD) else {
-            for case in ["fresh", "empty-file", "blank-env", "operator"] {
+            for case in ["fresh", "empty-file", "blank-env", "operator", "desktop-inherited"] {
                 let dir = tempfile::tempdir().unwrap();
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
                 child.args(["--exact", "daemon_token::tests::managed_desktop_bootstrap_and_recovery"])
@@ -243,7 +248,7 @@ mod tests {
                     .env(CHILD, dir.path()).env("HOME", dir.path())
                     .env("XDG_RUNTIME_DIR", dir.path()).env("TMP", dir.path()).env("TEMP", dir.path())
                     .env("USERNAME", "Test User!").env("TEST_CASE", case);
-                if case == "operator" { child.env(DAEMON_TOKEN_ENV, "operator-fixture"); }
+                if matches!(case, "operator" | "desktop-inherited") { child.env(DAEMON_TOKEN_ENV, "operator-fixture"); }
                 if case == "blank-env" { child.env(DAEMON_TOKEN_ENV, "  "); }
                 assert!(child.status().unwrap().success());
             }
@@ -258,7 +263,7 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, "").unwrap();
         }
-        ensure_managed_token();
+        ensure_managed_token(case == "desktop-inherited");
         if case == "operator" {
             repair_managed_token();
             assert!(!path.exists());
@@ -267,6 +272,10 @@ mod tests {
         }
         let read = || fs::read_to_string(&path).unwrap().trim().to_owned();
         let initial = read();
+        if case == "desktop-inherited" {
+            assert!(initial != "operator-fixture");
+            assert!(crate::auth::verify(Some("operator-fixture")).is_ok());
+        }
         assert!(!initial.is_empty() && crate::auth::verify(Some(&initial)).is_ok());
         assert!(crate::cloud_auth::legacy_daemon_token_matches(&initial));
         repair_managed_token();

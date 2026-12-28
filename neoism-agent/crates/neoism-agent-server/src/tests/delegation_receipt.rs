@@ -11,6 +11,7 @@ async fn idle_build_receipt() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "tests::delegation_receipt::idle_build_receipt", "--nocapture"])
             .env_clear().env("HOME", dir.path()).env("XDG_RUNTIME_DIR", dir.path())
+            .env("TMP", dir.path()).env("TEMP", dir.path())
             .env("NEOISM_AGENT_STATE_DIR", dir.path()).env("NEOISM_DAEMON_TOKEN", key)
             .env("NEOISM_RECEIPT_CHILD", "1").status().unwrap();
         assert!(status.success());
@@ -20,13 +21,39 @@ async fn idle_build_receipt() {
     let services = crate::standard_services().with_config(std::sync::Arc::new(
         neoism_agent_service_api::StandardConfigSourceService::new(dir.path()),
     ));
-    let state = AppState::open_database_with_services(dir.path().join("agent.db"), services).await.unwrap();
+    let state = AppState::open_database_with_services(dir.path().join("agent.db"), services.clone()).await.unwrap();
     let neo = crate::neo::session(&state, None).await.unwrap();
     let sid = neo.id.as_str();
+    // Model a desktop bootstrap repair after the server captured its inherited key.
+    use neoism_agent_service_api::daemon_credential::{canonical_daemon_token_path, agent_signing_key};
+    let path = canonical_daemon_token_path();
+    assert!(path.starts_with(std::env::var_os("XDG_RUNTIME_DIR").unwrap()));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "recovered-fixture").unwrap();
+    let signing = agent_signing_key().unwrap();
+    assert_ne!(signing, key);
+    let token = issue(&DaemonCredentialClaims::system_workflow((now_millis()/1000) as i64, 60).unwrap(), signing.as_bytes()).unwrap();
+    // Own the worker so the second prompt is deterministically consumed as a steer.
+    assert!(state.inner.session_coordinator.wake(sid).await);
+    for id in ["msg_rune_100", "msg_rune_101"] {
+        let mut req = request(Method::POST, &format!("/v2/sessions/{sid}/prompt"), Some(json!({
+            "messageId":id,"agent":"neo","delivery":"steer","parts":[{"type":"text","text":"Update examples"}]
+        })));
+        req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+        assert!(app(state.clone()).oneshot(req).await.unwrap().status().is_success());
+    }
+    let (row, prompt, delivery, saved) = state.inner.store.peek_prompt_admission(sid, false).await.unwrap().unwrap();
+    let last = crate::session_prompt::append_prompt_admission(&state, sid, prompt, true, Some((&row, saved, &delivery))).await.unwrap();
+    let MessageInfo::Assistant(step) = last.info else { panic!() };
+    assert_eq!(step.parent_id.as_str(), "msg_rune_101");
+    drop(state);
+    let state = AppState::open_database_with_services(dir.path().join("agent.db"), services).await.unwrap();
+    assert_eq!(crate::neo::session(&state, None).await.unwrap().id, neo.id);
+    assert!(state.inner.direct_prompt.lock().await.is_none());
     state.inner.session_coordinator.install_run(sid, crate::state::SessionRun {
         id: "isolated".into(), started_at: 0, cancel: Default::default(),
     }).await;
-    let token = issue(&DaemonCredentialClaims::system_workflow((now_millis()/1000) as i64, 60).unwrap(), key.as_bytes()).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), release_chat_routing(&state, &neo, &token, dir.path())).await.unwrap();
     let text = "Ask Build to update examples.\nOnly after the patch lands.";
     use base64::{engine::general_purpose::STANDARD, Engine};
     let mut png = std::io::Cursor::new(Vec::new());
@@ -135,5 +162,84 @@ async fn idle_build_receipt() {
         })).unwrap(), true).await.unwrap();
         assert!(!catalog().await, "display name alone must not suppress a human turn");
         assert!(state.inner.store.list_queued_prompt_entries(sid).await.unwrap().is_empty());
+    }
+}
+
+async fn release_chat_routing(state: &AppState, neo: &SessionInfo, token: &str, root: &std::path::Path) {
+    use crate::tool_runtime::execute_tool_call_with_permission_wait as tool;
+    let sid = neo.id.as_str();
+    let mut chat = store_test_session(&neoism_agent_core::new_session_id(), now_millis());
+    chat.directory = root.to_string_lossy().into_owned();
+    chat.agent = Some("build".into());
+    chat.title = "Pinned release chat".into();
+    state.inner.store.insert_session(&chat).await.unwrap();
+    let tid = chat.id.as_str();
+    state.inner.session_coordinator.install_run(tid, crate::state::SessionRun {
+        id: "fixture-recipient".into(), started_at: 0, cancel: Default::default(),
+    }).await;
+    let rules = [("session_message", "list"), ("session_message", tid), ("session_message_wake", tid)]
+        .map(|(permission, pattern)| PermissionRule { permission: permission.into(), pattern: pattern.into(), action: PermissionAction::Allow });
+    let change = |body| app(state.clone()).oneshot(request(Method::POST, "/cabinet", Some(body)));
+    let appointment = json!({"session_id":tid,"directory":chat.directory,
+        "minister":{"name":"Release","responsibility":"Packaging","avatar":40}});
+    for (n, status) in ["disabled", "no_matches", "matches"].into_iter().enumerate() {
+        if n == 1 { assert!(change(json!({"enabled":true})).await.unwrap().status().is_success()); }
+        if n == 2 { assert!(change(appointment.clone()).await.unwrap().status().is_success()); }
+        let id = Id::parse(IdKind::Message, format!("msg_rune_20{n}")).unwrap();
+        let mut req = request(Method::POST, &format!("/v2/sessions/{sid}/prompt"), Some(json!({
+            "messageId":id,"agent":"neo","delivery":"steer","parts":[{"type":"text","text":"Ask the release chat to review the checklist"}]
+        })));
+        req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+        assert!(app(state.clone()).oneshot(req).await.unwrap().status().is_success());
+        assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(state, sid).await, 1);
+        let step = || crate::provider_stream_message::start_assistant_step(state, &neo.id, sid, &id,
+            &neo.directory, now_millis(), "primary".into(), "neo".into(), "model".into(), "provider".into(), true);
+        let lookup = step().await.unwrap().assistant_id;
+        let list = json!({"action":"list","cabinet_query":"release","directory":chat.directory});
+        let result = tool(state, &neo.id, &lookup, &neo.directory, rules.to_vec(), "discover", "session_message", list).await.unwrap();
+        let rows: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(rows["cabinet_status"], status);
+        let row = rows["chats"].as_array().unwrap().iter().find(|r| r["session_id"] == tid).unwrap();
+        assert_eq!(row["delegation"], if n == 2 { "minister" } else { "ordinary" });
+        if n == 2 {
+            let filtered = execute_native(state, sid, &lookup, &json!({"action":"list","directory":"/other"}), &rules).await.unwrap().metadata.unwrap();
+            assert_eq!(filtered["cabinet_status"], "no_matches");
+            assert!(filtered["chats"].as_array().unwrap().iter().any(|r| r["session_id"] == tid && r["delegation"] == "minister"));
+        }
+        let aid = step().await.unwrap().assistant_id;
+        let mut send = json!({"action":"send","delegate":true,"wake":true,"request_reply":true,
+            "target":row["session_id"],"message":"Review the checklist"});
+        let attempt = async |body: &Value| execute_native(state, sid, &aid, body, &rules).await;
+        let mut mistaken = send.clone();
+        mistaken["directory"] = json!("/wrong");
+        assert!(attempt(&mistaken).await.err().unwrap().contains("does not match"));
+        if n != 1 { send["directory"] = row["directory"].clone(); }
+        assert_eq!(execute_native(state, sid, &lookup, &send, &rules).await.err().unwrap(), "Requires the current direct personal Neo turn");
+        if n == 0 {
+            let original = state.inner.store.latest_user_message(sid).await.unwrap().unwrap();
+            let mut synthetic = original.clone();
+            let Part::Text(part) = &mut synthetic.parts[0] else { panic!() };
+            part.synthetic = Some(true);
+            state.inner.store.update_message(sid, &synthetic).await.unwrap();
+            assert_eq!(attempt(&send).await.err().unwrap(), "Requires the current direct personal Neo turn");
+            state.inner.store.update_message(sid, &original).await.unwrap();
+            let run = state.inner.session_coordinator.active_run(sid).await.unwrap();
+            run.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(attempt(&send).await.err().unwrap(), "Requires the current direct personal Neo turn");
+            run.cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        assert_eq!(state.inner.store.queued_prompt_count(tid).await.unwrap(), 0);
+        tool(state, &neo.id, &aid, &neo.directory, rules.to_vec(), "handoff", "session_message", send.clone()).await.unwrap();
+        if n == 2 {
+            assert!(change(json!({"session_id":tid,"directory":chat.directory,"minister":null})).await.unwrap().status().is_success());
+            attempt(&send).await.unwrap();
+        }
+        assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(state, tid).await, 1);
+        let task = state.inner.store.latest_user_message(tid).await.unwrap().unwrap();
+        let Part::Text(text) = &task.parts[0] else { panic!() };
+        let envelope: Value = serde_json::from_str(&text.text).unwrap();
+        assert_eq!(envelope["request_reply"], true);
+        assert_eq!(envelope["delegation"], true);
+        assert!(envelope.get("user_authorization").is_none());
     }
 }

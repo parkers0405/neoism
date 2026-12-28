@@ -769,7 +769,8 @@ pub(crate) async fn append_prompt_admission(
     )
     .await?;
 
-    // Assistant steps retain the run's original parent even after steering.
+    // Neo's direct-turn check requires the consumed prompt as the parent, also
+    // on subsequent tool steps. Other agents retain the original run parent.
     let mut reply_to = (!restarting && peer_message).then_some(parent_message_id.clone());
     loop {
         let (steered, last_prompt) =
@@ -871,7 +872,7 @@ pub(crate) async fn append_prompt_admission(
             &session_id,
             &session_id_text,
             &run_id,
-            &parent_message_id,
+            if info.is_neo() { reply_to.as_ref().unwrap_or(&parent_message_id) } else { &parent_message_id },
             &info,
             &agent_info,
             &reply_model,

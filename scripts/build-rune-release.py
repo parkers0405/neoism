@@ -82,7 +82,7 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def download_pinned(url, destination, digest, work):
+def download_pinned(url, destination, digest, work, *, zig_mirrors=True):
     """Only complete bytes matching the reviewed pin are kept, whichever mirror serves them.
     The mirrors are the ones ziglang.org lists; trust comes from the pinned SHA-256."""
     if destination.exists() and sha256(destination) == digest:
@@ -90,7 +90,10 @@ def download_pinned(url, destination, digest, work):
     name = url.rsplit('/', 1)[-1]
     pending = work / 'zig.part'
     failures = []
-    for source in (url, f'https://pkg.hexops.org/zig/{name}?source=neoism', f'https://ziglang.freetls.fastly.net/{name}?source=neoism'):
+    sources = [url]
+    if zig_mirrors:
+        sources.extend([f'https://pkg.hexops.org/zig/{name}?source=neoism', f'https://ziglang.freetls.fastly.net/{name}?source=neoism'])
+    for source in sources:
         host = source.split('/')[2]
         print(f'Downloading {name} from {host}…', flush=True)
         # Bound stalled mirrors without cutting off a slow, progressing 100 MB transfer.
@@ -145,6 +148,13 @@ def build_ghostty():
         # Windows ships bsdtar, which also extracts the verified ZIP archive.
         run('tar', '-xf', archive, '--strip-components=1', '-C', tools)
         zig = tools / ('zig.exe' if SYSTEM == 'windows' else 'zig')
+        # Seed the package cache without Codeberg's Git transport. Zig still
+        # resolves translate_c's original dependency by its content hash.
+        arocc = ARTIFACTS / 'arocc.tar.gz'
+        download_pinned(pin['arocc']['url'], arocc, pin['arocc']['sha256'], work, zig_mirrors=False)
+        package = source / 'zig-pkg' / pin['arocc']['package']
+        package.mkdir(parents=True)
+        run('tar', '-xf', arocc, '--strip-components=1', '-C', package)
         run(zig, 'build', '-Demit-lib-vt', '-Demit-xcframework=false', '-Doptimize=ReleaseFast', cwd=source, env=build_env)
         built = source / 'zig-out' / ('bin' if SYSTEM == 'windows' else 'lib') / GHOSTTY
         # Dereference versioned symlinks before publishing. Commit the stamp last.

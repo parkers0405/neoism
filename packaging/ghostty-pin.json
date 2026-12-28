@@ -2,6 +2,11 @@
   "repository": "https://github.com/ghostty-org/ghostty.git",
   "revision": "46e9dc9a927b2e7e7cba79e6902c176127dbdf2c",
   "zigVersion": "0.17.0",
+  "arocc": {
+    "package": "aro-0.0.0-JSD1QtuBNwCASyBtNF3pqTl_W3oAJQGEVyFAtrBSE_Pa",
+    "url": "https://codeberg.org/ziglang/arocc/archive/d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b.tar.gz",
+    "sha256": "42f5ac4d1fb7c55ad4073dc462b02d485ace4da6d7fc29b35acfa99e28f2cb7d"
+  },
   "zig": {
     "x86_64-linux": {
       "url": "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz",

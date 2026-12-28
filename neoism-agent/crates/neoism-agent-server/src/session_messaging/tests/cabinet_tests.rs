@@ -104,14 +104,11 @@ async fn cabinet_search_is_current_paged_scoped_and_read_only() {
     for chat in [&release, &docs, &twin, &_ordinary] {
         assert_eq!(state.inner.store.queued_prompt_count(chat.id.as_str()).await.unwrap(), 0);
     }
-    assert!(cabinet_index::check_assignment(&state, &neo, &release, Some(&json!(other))).await.is_err());
-    assert!(cabinet_index::check_assignment(&state, &neo, &release, Some(&json!(here))).await.is_ok());
     first["minister"]["responsibility"] = json!("Quality assurance");
     request(&state, first.clone(), true).await;
     assert_eq!(discover(&state, &neo, job).await, json!([]));
     first["minister"] = Value::Null;
     request(&state, first, true).await;
-    assert!(cabinet_index::check_assignment(&state, &neo, &release, Some(&json!(here))).await.is_err());
     assert_eq!(discover(&state, &neo, search("quality")).await, json!([]));
     state.shutdown().await.unwrap();
 }

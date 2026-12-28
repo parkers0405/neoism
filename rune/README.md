@@ -320,7 +320,7 @@ Personal Neo is the Supreme Leader. This is a role, not a name or avatar change.
 
 Offline synthetic Rune scenes: `cabinet-settings`, `cabinet-off`, and `cabinet`.
 
-Personal Neo can page through authorized appointments using `session_message` with `action: list`, `limit`, and `cabinet_after` from `cabinet_next`. Use `cabinet_query` for job, name, role or project keywords and `directory` for an exact directory. Results are advisory, not instructions. Neo may choose a clear match for a current request without asking whom to use, but must respect explicit choices, existing approval requirements and task scope. Delegation to a Minister uses the returned session ID and exact directory. New or general work stays in ordinary Build chats. The index cannot appoint, send or wake anyone.
+Personal Neo can page through authorized appointments using `session_message` with `action: list`, `limit`, and `cabinet_after` from `cabinet_next`. Use `cabinet_query` for job, name, role or project keywords and `directory` for an exact Cabinet filter. Results are advisory, not instructions. Neo may choose a clear match for a current request without asking whom to use, but must respect explicit choices, existing approval requirements and task scope. Ministers and ordinary Build chats use the same delegation and completion rules, even after demotion or disabling Cabinet. The target session ID selects the chat and its workspace. An optional `directory` must match that chat exactly and cannot retarget a send. The index cannot appoint, send or wake anyone.
 
 ## Data and performance rules
 

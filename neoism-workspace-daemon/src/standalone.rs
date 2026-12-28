@@ -405,7 +405,9 @@ async fn run(cli: Cli, nonce: Option<String>, hosted_nonce: Option<String>) -> S
     } else { None };
     // A second launcher must not provision credentials for an existing owner.
     let token_path = if cli.auto_port {
-        crate::daemon_token::ensure_managed_token()
+        let desktop = cfg!(target_os = "macos")
+            && std::env::args_os().nth(1).is_some_and(|arg| arg == "--neoism-macos-local-bootstrap");
+        crate::daemon_token::ensure_managed_token(desktop)
     } else {
         crate::daemon_token::ensure_daemon_token()
     };

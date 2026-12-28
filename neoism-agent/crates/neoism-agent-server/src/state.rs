@@ -3828,7 +3828,7 @@ impl SessionStore {
         Ok(sessions)
     }
 
-    pub(crate) async fn messaging_chats(&self, source: &SessionInfo, limit: usize) -> anyhow::Result<Vec<Value>> {
+    pub(crate) async fn messaging_chats(&self, source: &SessionInfo, limit: usize) -> anyhow::Result<Vec<SessionInfo>> {
         let tenant = crate::caller::session_tenant(source);
         let rows = self.db.fetch_all(
             &format!("SELECT s.id FROM sessions s LEFT JOIN session_messaging_settings m ON m.session_id = s.id WHERE COALESCE(m.enabled, 1) = 1 AND s.id != ?2 AND {} AND json_extract(info_json, '$.parentId') IS NULL AND json_extract(info_json, '$.time.archived') IS NULL ORDER BY updated DESC LIMIT ?3", hosting::tenant_predicate("s", "id", "?1")),
@@ -3840,7 +3840,7 @@ impl SessionStore {
             // Never expose catalog entries using the raw storage tenant alone.
             if let Some(session) = self.get_session(&row.get_str("id")?).await? {
                 if session.parent_id.is_none() && crate::session_messaging::can_share(source, &session) {
-                    chats.push(json!({"session_id":session.id, "title":session.title.chars().take(200).collect::<String>(), "directory":(!session.is_neo()).then_some(&session.directory), "neo":session.is_neo()}));
+                    chats.push(session);
                 }
             }
         }

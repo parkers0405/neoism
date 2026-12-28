@@ -1,5 +1,4 @@
 //! Rank only the current authorized appointment metadata, never message history.
-use super::{AppState, SessionInfo};
 use neoism_agent_service_api::CabinetEntry;
 use serde_json::{Value, json};
 
@@ -44,16 +43,4 @@ pub(super) fn page(items: Vec<CabinetEntry>, input: &Value, limit: usize, out: &
     }
     out["cabinet"] = json!(page);
     Ok(())
-}
-
-/// Existing authorization is mandatory before this additional scope check. A stale
-/// Minister reference cannot silently turn into an ordinary Build delegation.
-pub(super) async fn check_assignment(state: &AppState, neo: &SessionInfo, target: &SessionInfo, directory: Option<&Value>) -> Result<(), String> {
-    let roster = state.inner.store.cabinet(Some(neo), Some(&target.directory)).await.map_err(|e| e.to_string())?;
-    let appointed = roster.items.iter().any(|item| item.session_id == target.id.as_str());
-    match directory {
-        Some(Value::String(path)) if appointed && *path == target.directory => Ok(()),
-        None if !appointed => Ok(()),
-        _ => Err("Minister assignment requires a current appointment and its exact directory; refresh the Cabinet".into()),
-    }
 }

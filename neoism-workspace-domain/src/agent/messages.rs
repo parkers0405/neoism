@@ -172,10 +172,64 @@ fn message_blocks_with_start(
         // it here so it's visible even from a reloaded snapshot (the live
         // `session.error` broadcast is lost if the SSE dropped when it fired).
         if let Some(text) = assistant.error.as_ref().and_then(assistant_error_message) {
-            blocks.push(agent_message_system("Agent error", text));
+            let mut row = agent_message_system("Agent error", text);
+            row.id = format!("agent-outcome:{}", assistant.id);
+            blocks.push(row);
+        } else if assistant.time.completed.is_some()
+            && assistant.error.as_ref().is_none_or(Value::is_null)
+            && assistant.provider_id != "external"
+            && assistant.mode != "neo"
+            && assistant.agent != "neo"
+            && empty_provider_reply(parts, assistant.finish.as_deref())
+        {
+            let mut row = agent_message_system("No reply", "The provider finished without returning a reply.");
+            row.id = format!("agent-outcome:{}", assistant.id);
+            blocks.push(row);
         }
     }
     blocks
+}
+
+// Only a complete envelope can establish this: message.updated can precede
+// the final text part, and idle alone says nothing about a provider response.
+fn empty_provider_reply(parts: &[Value], finish: Option<&str>) -> bool {
+    let reason = finish.or_else(|| parts.iter().rev()
+        .find(|p| p["type"] == "step-finish")
+        .and_then(|p| p["reason"].as_str()));
+    matches!(reason, Some("stop" | "length" | "content-filter"))
+        && parts.iter().all(|part| match part["type"].as_str() {
+            Some("reasoning" | "step-start" | "step-finish") => true,
+            Some("text") => part["text"].as_str().is_some_and(|s| s.trim().is_empty()),
+            _ => false,
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn provider_outcome_requires_a_completed_empty_response_or_terminal_error() {
+    let mut envelope = json!({
+        "info": {"role":"assistant", "id":"msg_response", "sessionId":"ses_chat", "parentId":"msg_request",
+            "mode":"build", "agent":"build", "modelId":"model", "providerId":"test",
+            "time":{"created":1}, "path":{"cwd":"/", "root":"/"}, "cost":0,
+            "tokens":{"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}},
+        "parts":[{"type":"step-finish","reason":"stop"}]
+    });
+    let outcome = |message: &Value| message_blocks(message).into_iter()
+        .find(|m| m.id == "agent-outcome:msg_response");
+    assert!(outcome(&envelope).is_none());
+    envelope["info"]["time"]["completed"] = json!(2);
+    assert_eq!(outcome(&envelope).unwrap().title, "No reply");
+    envelope["info"]["finish"] = json!("tool-calls");
+    assert!(outcome(&envelope).is_none());
+    envelope["info"]["finish"] = json!("stop");
+    envelope["parts"] = json!([{"type":"text", "text":"Answer"}]);
+    assert!(outcome(&envelope).is_none());
+    envelope["info"]["error"] = json!({"message":"Session aborted", "interrupted":true});
+    assert!(outcome(&envelope).is_none());
+    envelope["info"]["error"] = json!({"message":"Provider declined"});
+    let row = outcome(&envelope).unwrap();
+    assert_eq!(row.title, "Agent error");
+    assert_eq!(row.text, "Provider declined");
 }
 
 fn assistant_response_footer(
@@ -323,7 +377,9 @@ fn display_response_duration(milliseconds: u64) -> String {
 /// the shapes it can take: a plain string, `{message}`, `{data:{message}}`, or
 /// `{name, data:{message}}`. Returns `None` for an absent/empty error or cancellation.
 fn assistant_error_message(error: &Value) -> Option<String> {
-    if error.get("name").and_then(Value::as_str) == Some("MessageAbortedError") {
+    if error.get("name").and_then(Value::as_str) == Some("MessageAbortedError")
+        || error["interrupted"] == true
+    {
         return None;
     }
     [

@@ -498,7 +498,7 @@ impl ProviderRuntime for OpenAiRuntime {
             }
             let mut output_text = String::new();
             let mut tool_calls = BTreeMap::new();
-            let mut responses = ResponsesSseParser::default();
+            let mut responses = ResponsesSseParser::xai();
             let mut has_output = false;
 
             loop {
@@ -518,7 +518,7 @@ impl ProviderRuntime for OpenAiRuntime {
                                     ReasoningStart { .. } | ReasoningEnd { .. } | ReasoningDelta { .. }
                                     | ReasoningMetadata { .. } | ReplayItem { .. } => continue,
                                     Error { .. } => Err::<(), anyhow::Error>(anyhow::anyhow!("xAI reported an error during generation"))?,
-                                    TextDelta { delta, .. } if !delta.is_empty() => has_output = true,
+                                    TextDelta { delta, .. } if !delta.trim().is_empty() => has_output = true,
                                     ToolCall { .. } => has_output = true,
                                     FinishStep { total_tokens, input_tokens, output_tokens, reasoning_tokens, .. }
                                     | Finish { total_tokens, input_tokens, output_tokens, reasoning_tokens, .. } => {
@@ -617,7 +617,7 @@ impl ProviderRuntime for OpenAiRuntime {
             if xai_responses {
                 Err::<(), anyhow::Error>(anyhow::anyhow!("xAI Responses stream ended before completion"))?;
             }
-            if xai && ((!done && finish.is_none()) || (!text_started && tool_calls.is_empty())) {
+            if xai && ((!done && finish.is_none()) || (output_text.trim().is_empty() && tool_calls.is_empty())) {
                 Err::<(), anyhow::Error>(anyhow::anyhow!("Incomplete xAI stream: missing completion or output"))?;
             }
             if text_started {

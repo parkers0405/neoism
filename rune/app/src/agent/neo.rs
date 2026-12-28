@@ -413,6 +413,19 @@ impl App {
         self.neo.chat.as_ref().filter(|c| c.connected && self.personal_current()).map(|c| &c.client)
     }
 
+    // Keep the link identity while offline, but never substitute the Build link.
+    pub(super) fn image_link(&self, id: &str) -> Option<(&daemon::Daemon, bool, bool)> {
+        let main = self.daemon.as_ref()?;
+        if paired_workspace(&main.http_target()?) && self.is_neo_session(id) {
+            self.workspace_neo_target(id)?;
+            let chat = self.neo.chat.as_ref().filter(|_| self.personal_current())?;
+            Some((&chat.client, true, chat.connected))
+        } else {
+            if self.workspace_neo_target(id).is_some() { return None; }
+            Some((main, false, self.connection == Connection::Connected))
+        }
+    }
+
     pub(super) fn route_personal(&self, message: &Request) -> bool {
         let id = match message {
             Request::SwitchThread { session_id } | Request::ResumeStream { session_id }
@@ -486,6 +499,8 @@ impl App {
                 Inbound::Connected { .. } | Inbound::Woke => {
                     if !chat.connected { self.neo_profile.disconnect(); }
                     chat.connected = true;
+                    self.retry_personal_images();
+                    changed = true;
                     if let Some(id) = self.neo.id.clone().filter(|id| self.sessions.contains_key(id)) {
                         self.send_agent(Request::SwitchThread { session_id: id.clone() });
                         self.send_agent(Request::ResumeStream { session_id: id.clone() });
@@ -525,6 +540,11 @@ impl App {
                             self.cancel_paired_neo();
                             self.neo_error(CHAT_ACCESS.into());
                         }
+                        changed = true;
+                    }
+                    Reply::ChatImage { session_id, source, bytes, preview } if self.neo.id.as_ref() == Some(&session_id) && self.sessions.contains_key(&session_id) => {
+                        if preview { self.apply_chat_preview(&session_id, &source, bytes); }
+                        else { self.apply_chat_image(&session_id, &source, bytes); }
                         changed = true;
                     }
                     msg if personal_event(&msg).is_some_and(|id| self.neo.id.as_deref() == Some(id) && self.sessions.contains_key(id)) => {
@@ -769,6 +789,65 @@ mod tests {
         assert!(requests().iter().all(|(_, m)| !m.to_string().contains("personal")));
         app.open_conversation("build");
         assert_eq!(app.active_tab().draft.text, "unfinished");
+    }
+
+    #[test]
+    fn paired_images_follow_rendered_session_and_personal_reconnect() {
+        let mut app = App::new();
+        app.cwd = "/Users/viewer/other-project".into();
+        app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+        let target = Target { url: "wss://linux.test/mobile-device/workspace#pin".into(), auth_token: Some("fixture".into()), ..Default::default() };
+        let (main, build) = daemon::Daemon::capture_requests();
+        let (client, personal) = daemon::Daemon::capture_requests();
+        main.retarget(target.clone());
+        client.retarget(daemon::workspace_chat(&target).unwrap());
+        app.daemon = Some(main.clone());
+        app.connection = Connection::Connected;
+        app.open_conversation("build");
+        build();
+        app.neo.target = Some(target);
+        app.neo.workspace = app.workspace_id.clone();
+        app.neo.id = Some("neo".into());
+        app.sessions.entry("neo".into()).or_default();
+        app.neo.chat = Some(PersonalChat { client, inbox: Default::default(), connected: true });
+        let inbox = app.neo.chat.as_ref().unwrap().inbox.clone();
+        let receive = |event| inbox.lock().unwrap().push_back(event);
+        let relative = "art/door.png";
+        let absolute = "/home/linux/runtime/art/door.png";
+        let markdown = format!("![Red-door gnome cottage]({relative}) ![Second]({absolute})");
+        let load = |app: &App, id| app.session_images(id, "row", &markdown);
+        assert!(load(&app, "neo").is_empty());
+        assert!(build().is_empty());
+        let sent = personal();
+        assert_eq!(sent.len(), 2);
+        for ((_, msg), path) in sent.iter().zip([relative, absolute]) {
+            assert_eq!(msg["GetChatImage"]["session_id"], "neo");
+            assert_eq!(msg["GetChatImage"]["source"], format!("{path}#neoism-message=row"));
+        }
+        let reply = || Reply::ChatImage { session_id: "neo".into(), source: sent[0].1["GetChatImage"]["source"].as_str().unwrap().into(),
+            bytes: include_bytes!("../../assets/splash/neoism-wordmark.png").to_vec(), preview: false };
+        app.apply_agent(reply());
+        assert!(load(&app, "neo").is_empty(), "wrong socket");
+        receive(Inbound::Agent(Box::new(reply())));
+        assert!(app.poll_personal_chat());
+        assert!(load(&app, "neo")[relative].wait().is_ok());
+        assert!(load(&app, "build").is_empty());
+        assert_eq!(build().len(), 2);
+        receive(Inbound::Disconnected("lost".into()));
+        app.poll_personal_chat();
+        app.session_images("neo", "offline", &markdown);
+        assert!(personal().is_empty() && build().is_empty());
+        receive(Inbound::Connected { again: true });
+        app.poll_personal_chat();
+        assert!(load(&app, "neo")[relative].wait().is_ok());
+        let retry = personal().into_iter().filter(|(_, m)| m.get("GetChatImage").is_some()).collect::<Vec<_>>();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].1, sent[1].1);
+        load(&app, "build");
+        assert!(build().is_empty(), "personal reconnect must not evict Build requests");
+        main.retarget(Target { url: "wss://other.test/mobile-device/workspace".into(), ..Default::default() });
+        assert!(load(&app, "neo").is_empty());
+        assert!(build().is_empty() && personal().is_empty());
     }
 
     #[test]

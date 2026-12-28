@@ -94,6 +94,7 @@ type LocalAuth = Arc<Mutex<Option<(Publication, Option<String>)>>>;
 #[derive(Clone)]
 pub struct Daemon {
     pub(crate) link_number: u32,
+    target_epoch: Arc<std::sync::atomic::AtomicU64>,
     outbound: Sender<Outbound>,
     sequence: Arc<std::sync::atomic::AtomicU64>,
     /// Where the thread dials next (`retarget`); `None` is the published local daemon.
@@ -118,7 +119,7 @@ impl Daemon {
     // The offline shortcut fixture also uses this sender; it has no transport thread.
     pub(crate) fn capture_scoped_requests() -> (Self, impl Fn() -> Vec<(u64, Family, Value, Option<String>)>) {
         let (outbound, requests) = channel();
-        let daemon = Self { link_number: 0, outbound, sequence: Arc::new(1.into()), target: Default::default(), local_auth: Default::default(), _lifetime: Arc::new(()) };
+        let daemon = Self { link_number: 0, target_epoch: Default::default(), outbound, sequence: Arc::new(1.into()), target: Default::default(), local_auth: Default::default(), _lifetime: Arc::new(()) };
         (daemon, move || requests.try_iter().filter_map(|message| match message {
             Outbound::Request(id, family, value, scope) => Some((id, family, value, scope)),
             Outbound::Prompt(id, family, _, prompt, scope) => Some((id, family, serde_json::to_value(prompt).unwrap(), scope.map(|s| s.1))),
@@ -151,13 +152,23 @@ impl Daemon {
             .name("neoism-daemon".into())
             .spawn(move || run(rx, thread_inbox, wake, dial, alive, link_number, connected_auth))
             .expect("spawn daemon thread");
-        (Daemon { link_number, outbound, sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)), target, local_auth, _lifetime: lifetime }, inbox)
+        (Daemon { link_number, target_epoch: Default::default(), outbound, sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)), target, local_auth, _lifetime: lifetime }, inbox)
+    }
+
+    /// Opaque cache namespace; never put endpoint credentials into image keys.
+    pub(crate) fn target_epoch(&self) -> u64 {
+        self.target_epoch.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The server moved (an SSH tunnel dialed again lands on another local port): the next
     /// connection attempt goes to `target`.
     pub fn retarget(&self, target: Target) {
-        *self.target.lock().unwrap() = Some(target);
+        let mut current = self.target.lock().unwrap();
+        if current.as_ref() != Some(&target) {
+            self.target_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        *current = Some(target);
+        drop(current);
         *self.local_auth.lock().unwrap() = None;
     }
 

@@ -14,7 +14,9 @@ pub(super) async fn handle(inner: Arc<AgentInner>, session_id: String, source: S
         let (root, path) = tokio::task::spawn_blocking(move || {
             if !root.is_absolute() { return None; }
             let root = root.canonicalize().ok()?;
-            let path = image_path(&root, &requested)?;
+            // A request may name an alias of an explicitly shared file. Only
+            // the persisted reference below can grant access to its target.
+            let path = resolve_image(&root, &requested, false)?;
             Some((root, path))
         }).await.ok()??;
         {
@@ -39,7 +41,7 @@ pub(super) async fn handle(inner: Arc<AgentInner>, session_id: String, source: S
                 let references = assistant_images(items);
                 let base = root.clone();
                 let target = path.clone();
-                authorized = tokio::task::spawn_blocking(move || references.iter().any(|source| image_path(&base, source).as_ref() == Some(&target))).await.ok()?;
+                authorized = tokio::task::spawn_blocking(move || authorizes(&base, &target, &references)).await.ok()?;
                 if authorized || next.is_none() || next == cursor { break; }
                 cursor = next;
             }
@@ -110,7 +112,15 @@ fn assistant_images(messages: &[serde_json::Value]) -> Vec<String> {
     sources
 }
 
+fn authorizes(root: &Path, target: &Path, references: &[String]) -> bool {
+    references.iter().any(|source| image_path(root, source).as_deref() == Some(target))
+}
+
 fn image_path(root: &Path, source: &str) -> Option<PathBuf> {
+    resolve_image(root, source, true)
+}
+
+fn resolve_image(root: &Path, source: &str, history: bool) -> Option<PathBuf> {
     // A Windows drive letter looks like a URL scheme to join(). Only accept
     // absolute disk paths here, never UNC, device or drive-relative names.
     #[cfg(windows)]
@@ -123,7 +133,7 @@ fn image_path(root: &Path, source: &str) -> Option<PathBuf> {
             }
             let path = source.split('#').next()?;
             if path[prefix.as_os_str().len()..].contains(':') { return None; }
-            return Path::new(path).canonicalize().ok();
+            return canonical_image_path(root, Path::new(path), history && Path::new(path).starts_with(root));
         }
     }
     let base = url::Url::from_directory_path(root).ok()?;
@@ -131,7 +141,17 @@ fn image_path(root: &Path, source: &str) -> Option<PathBuf> {
     // This runs on the serving host, including remote Linux hosts. No network
     // fetches or foreign file authorities. Compare canonical targets, not prefixes.
     if url.scheme() != "file" || url.host_str().is_some_and(|host| host != "localhost") { return None; }
-    url.to_file_path().ok()?.canonicalize().ok()
+    let explicit = Path::new(source).is_absolute() || source.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("file:/"));
+    let path = url.to_file_path().ok()?;
+    canonical_image_path(root, &path, history && (!explicit || path.starts_with(root)))
+}
+
+fn canonical_image_path(root: &Path, path: &Path, confined: bool) -> Option<PathBuf> {
+    // An explicit external share is supported, but neither relative traversal
+    // nor a symlink beneath the session root may stand in for one.
+    let target = path.canonicalize().ok()?;
+    if confined && !target.starts_with(root) { return None; }
+    Some(target)
 }
 
 #[cfg(test)]
@@ -189,6 +209,63 @@ fn open_canonical(path: &Path) -> Option<std::fs::File> {
 mod tests {
     use super::*;
     use image_rs::ImageEncoder;
+
+    #[cfg(unix)]
+    #[test]
+    fn host_history_uses_session_directory_not_viewer_cwd() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = temp.path().join("home/build/project");
+        let viewer = temp.path().join("viewer/project");
+        let relative = "out/town.png";
+        for dir in [&host, &viewer] {
+            std::fs::create_dir_all(dir.join("out")).unwrap();
+        }
+        let root = host.canonicalize().unwrap();
+        let absolute = root.join(relative);
+        let mut png = Vec::new();
+        image_rs::codecs::png::PngEncoder::new(&mut png).write_image(&[1, 2, 3, 255], 1, 1, image_rs::ExtendedColorType::Rgba8).unwrap();
+        std::fs::write(&absolute, &png).unwrap();
+        std::fs::write(viewer.join(relative), b"viewer decoy").unwrap();
+        for shared in [relative, absolute.to_str().unwrap()] {
+            let items = [serde_json::json!({"info":{"id":"m","sessionId":"s","role":"assistant"},"parts":[
+                {"sessionId":"s","messageId":"m","type":"text","text":format!("![town](<{shared}>)")}
+            ]})];
+            let refs = assistant_images(&items);
+            for request in [relative, absolute.to_str().unwrap(), viewer.join(relative).to_str().unwrap()] {
+                let target = image_path(&root, request).unwrap();
+                let allowed = authorizes(&root, &target, &refs);
+                assert_eq!(allowed, target == absolute);
+                if allowed { assert_eq!(read_raster(&target).as_ref(), Some(&png)); }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_shares_cannot_escape_session_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let other = temp.path().join("other.png");
+        std::fs::write(&other, b"decoy").unwrap();
+        std::os::unix::fs::symlink(&other, root.join("link.png")).unwrap();
+        for source in ["../other.png", "%2e%2e/other.png", "link.png", root.join("link.png").to_str().unwrap()] {
+            assert!(image_path(&root, source).is_none(), "{source}");
+        }
+        assert_eq!(image_path(&root, other.to_str().unwrap()), other.canonicalize().ok());
+    }
+
+    #[test]
+    fn raster_byte_limit_is_inclusive() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap().join("limit.png");
+        let file = std::fs::File::create(&path).unwrap();
+        image_rs::codecs::png::PngEncoder::new(&file).write_image(&[1, 2, 3, 255], 1, 1, image_rs::ExtendedColorType::Rgba8).unwrap();
+        file.set_len(MAX_BYTES).unwrap();
+        assert_eq!(read_raster(&path).unwrap().len() as u64, MAX_BYTES);
+        file.set_len(MAX_BYTES + 1).unwrap();
+        assert!(read_raster(&path).is_none());
+    }
 
     #[test]
     fn only_assistant_media_references_authorize_external_files() {

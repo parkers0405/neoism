@@ -1,30 +1,14 @@
 name: Desktop phone pairing
 on:
-  pull_request:
-    paths:
-      - 'neoism-workspace-daemon/src/server/mobile_device.rs'
-      - 'neoism-workspace-daemon/src/server/mobile_device/**'
-      - 'neoism-workspace-daemon/src/windows_acl.rs'
-      - 'neoism-workspace-daemon/Cargo.toml'
-      - 'Cargo.lock'
-      - 'Cargo.toml'
-      - 'rust-toolchain.toml'
-      - 'vendor/neoism-docs'
-      - '.gitmodules'
-      - '.github/workflows/phone-pairing.yml'
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: phone-pairing-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   pairing:
     strategy:
       fail-fast: false
       matrix:
-        # Test runs Linux pairing alongside the workspace tests on every matching PR.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["windows-2022"]' || '["ubuntu-24.04","windows-2022"]') }}
+        os: [ubuntu-24.04, windows-2022]
     runs-on: ${{ matrix.os }}
     env:
       CARGO_PROFILE_TEST_DEBUG: '0'

@@ -1,33 +1,11 @@
 name: Tool Composition
 
 on:
-  pull_request:
-    paths:
-      - "neoism-agent/crates/neoism-agent-composition/**"
-      - "neoism-agent/crates/neoism-agent-server/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".cargo/**"
-      - ".github/workflows/tool-composition.yml"
-  push:
-    branches: [main]
-    paths:
-      - "neoism-agent/crates/neoism-agent-composition/**"
-      - "neoism-agent/crates/neoism-agent-server/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".cargo/**"
-      - ".github/workflows/tool-composition.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: tool-composition-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'

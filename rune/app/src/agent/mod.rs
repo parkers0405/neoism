@@ -16,6 +16,7 @@ mod question_policy;
 pub(crate) mod family;
 mod header;
 mod history;
+mod outcome;
 mod skeleton;
 mod projects;
 mod project_add;
@@ -1433,8 +1434,11 @@ impl App {
             AgentServerMessage::TodoUpdate { session_id, todos } => {
                 self.sessions.entry(session_id).or_default().todos = Some(todos);
             }
-            AgentServerMessage::ChatImage { session_id, source, bytes, preview: true } => self.apply_chat_preview(&session_id, &source, bytes),
-            AgentServerMessage::ChatImage { session_id, source, bytes, preview: false } => self.apply_chat_image(&session_id, &source, bytes),
+            AgentServerMessage::ChatImage { session_id, source, bytes, preview } => {
+                if self.workspace_neo_target(&session_id).is_some() { return false; }
+                if preview { self.apply_chat_preview(&session_id, &source, bytes); }
+                else { self.apply_chat_image(&session_id, &source, bytes); }
+            }
             AgentServerMessage::ChatImageBase64 { .. } => {} // Normalized on the socket thread.
             AgentServerMessage::ThreadForked { session_id, source_session_id } => {
                 self.refresh_threads();
@@ -1799,10 +1803,15 @@ impl App {
             AgentServerMessage::ProviderState { session_id, context_limit, .. } => {
                 if let Some(limit) = context_limit.filter(|l| *l > 0) { self.sessions.entry(session_id).or_default().context_limit = Some(limit); }
             }
-            AgentServerMessage::SessionEvent { session_id, kind, .. } if kind == "session.error" && self.instant_crafting()
+            AgentServerMessage::SessionEvent { session_id, kind, properties } if matches!(kind.as_str(), "session.error" | "message.updated")
                 && !self.is_neo_session(&session_id) && !self.sidebar_neo(&session_id) => {
-                if self.phone_crafting() { self.set_streaming(&session_id, false); }
-                else if let Some(session) = self.sessions.get_mut(&session_id) { session.crafting_wait = None; }
+                if kind == "session.error" {
+                    if self.phone_crafting() { self.set_streaming(&session_id, false); }
+                    else if let Some(session) = self.sessions.get_mut(&session_id) { session.crafting_wait = None; }
+                }
+                let shown = self.sessions.get_mut(&session_id)
+                    .is_some_and(|session| session.show_failure(&kind, &properties));
+                if kind == "message.updated" { return shown; }
             }
             AgentServerMessage::SessionEvent { session_id, kind, .. } if kind == "session.error" && (self.is_neo_session(&session_id) || self.sidebar_neo(&session_id)) => {
                 if self.sidebar_neo(&session_id) {
@@ -2065,6 +2074,11 @@ fn merge_head(messages: &mut Vec<HistoryMessage>, mut page: Vec<HistoryMessage>)
             None => slots.first().copied().unwrap_or(messages.len()),
         };
         messages.insert(at.min(messages.len()), message);
+    }
+    // A reconnect can recover a durable assistant error after only the
+    // ID-less queue error reached the live stream. Keep the durable row.
+    if messages.iter().any(|m| m.id.starts_with("session-error:")) {
+        moved |= outcome::remove_superseded_failures(messages);
     }
     moved
 }

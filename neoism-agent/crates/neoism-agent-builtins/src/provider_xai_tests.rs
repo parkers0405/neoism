@@ -59,6 +59,48 @@ async fn exchange_variant(model: &str, oauth: bool, status: u16, reply: &'static
 }
 
 #[tokio::test]
+async fn xai_198_final_assistant_output_is_visible_exactly_once() {
+    use ProviderStreamEvent::*;
+    for reply in [
+        concat!(r#"data: {"type":"response.output_text.done","text":"Hello!"}"#, "\n\n",
+            r#"data: {"type":"response.completed","response":{"status":"completed","output":[]}}"#),
+        r#"data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","content":[{"type":"output_text","text":"hidden"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello!"}]}]}}"#,
+        concat!(r#"data: {"type":"response.output_text.delta","delta":"Hello!"}"#, "\r\n\r\n",
+            r#"data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello!"}]}]}}"#),
+    ] {
+        let (_, events) = exchange_variant("grok-4.7", true, 200, reply, None).await;
+        let events = events.into_iter().collect::<anyhow::Result<Vec<_>>>().unwrap();
+        let text: String = events.iter().filter_map(|e| match e { TextDelta {delta,..} => Some(delta.as_str()), _ => None }).collect();
+        assert_eq!(text, "Hello!");
+        assert!(!format!("{events:?}").contains("hidden"));
+        assert!(matches!(events.last(), Some(Finish{..})));
+    }
+}
+
+#[tokio::test]
+async fn xai_198_whitespace_is_not_a_successful_turn() {
+    let (_, events) = exchange_variant("grok-4.7", true, 200, concat!(
+        r#"data: {"type":"response.output_text.delta","delta":"  \n"}"#, "\n\n",
+        r#"data: {"type":"response.completed","response":{"status":"completed","output":[]}}"#
+    ), None).await;
+    assert!(events.last().unwrap().is_err());
+}
+
+#[tokio::test]
+async fn xai_198_failed_status_and_untyped_errors_are_terminal() {
+    for reply in [
+        r#"data: {"error":"private-value","code":"permission_denied"}"#,
+        concat!(r#"data: {"type":"response.output_text.delta","delta":"partial"}"#, "\n\n",
+            r#"data: {"type":"response.completed","response":{"status":"failed","error":{"message":"private-value"}}}"#),
+    ] {
+        let (_, events) = exchange_variant("grok-4.7", true, 200, reply, None).await;
+        let err = events.last().unwrap().as_ref().unwrap_err().to_string();
+        assert!(err.contains("xAI reported"), "{err}");
+        assert!(!err.contains("private-value"));
+    }
+}
+
+#[tokio::test]
 async fn xai_oauth_default_and_explicit_off_are_distinct() {
     use ProviderStreamEvent::*;
     const DELTA: &str = r#"data: {"type":"response.output_text.delta","delta":"ok"}"#;
@@ -154,6 +196,8 @@ async fn xai_oauth_responses_tool_stream_filters_hidden_items() {
 #[tokio::test]
 async fn xai_errors_and_truncation_are_not_success_or_raw_payloads() {
     for (status, reply) in [
+        (400, r#"{"error":"private-value","code":"invalid_argument"}"#),
+        (403, r#"{"error":"private-value","code":"permission_denied"}"#),
         (429, r#"{"code":"rate_limit","error":"private-value"}"#),
         (401, r#"{"error":{"message":"private-value"}}"#),
         (200, "data: {\"error\":\"private-value\"}\n"),
@@ -169,6 +213,8 @@ async fn xai_errors_and_truncation_are_not_success_or_raw_payloads() {
         if status != 200 {
             let error = error.downcast_ref::<ProviderError>().unwrap();
             assert_eq!(error.status, Some(status));
+            assert!(error.to_string().contains(&status.to_string()));
+            assert!(error.body.is_none());
             assert_eq!(error.retryable, status == 429);
             assert_eq!(error.retry_after_ms, Some(2000));
         }

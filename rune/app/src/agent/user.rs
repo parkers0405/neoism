@@ -67,28 +67,29 @@ fn tail_patch(s: f32, color: Color, left: bool) -> El {
 
 /// The full-width row for one user message in a `width` point column.
 pub fn view(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32) -> El {
-    sent(app, entry, width, app.bubble_sender(&app.active_session().unwrap_or_default(), entry))
+    let sid = app.active_session().unwrap_or_default();
+    sent(app, entry, width, &sid, app.bubble_sender(&sid, entry))
 }
 
-pub(super) fn sent(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32, sender: BubbleSender<'_>) -> El {
-    bubble(app, entry, width, sender, None)
+pub(super) fn sent(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32, sid: &str, sender: BubbleSender<'_>) -> El {
+    bubble(app, entry, width, sid, sender, None)
 }
 
 pub(super) fn failed(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32, sid: &str, failure: super::delivery::Failure, sender: BubbleSender<'_>) -> El {
     let s = app.ty.scale();
     let lane = if app.is_neo() { crate::ui::neo::REPLY_LANE * s } else { avatar_lane(width, s) };
     let red = crate::ui::theme::rgb(if crate::ui::theme::is_dark(app.pal.bg) { 0xff625b } else { 0xc51f1a });
-    let (sid, id) = (sid.to_owned(), entry.id.clone());
+    let (session, id) = (sid.to_owned(), entry.id.clone());
     let alert = row().key(format!("delivery:{id}")).role("button").label(format!("{}. Message options", failure.label()))
         .w(44.0).h(44.0).center().cursor(rune::Cursor::Pointer)
         .child(row().w(21.0).h(21.0).radius(10.5).border(2.0, red).center()
             .child(text("!").font(app.ty.sans(15.0 / s, 700.0)).color(red)))
-        .on_press(move |a: &mut App| a.delivery_options(&sid, &id));
-    col().w_full().items_end().child(bubble(app, entry, width, sender, Some(alert)))
+        .on_press(move |a: &mut App| a.delivery_options(&session, &id));
+    col().w_full().items_end().child(bubble(app, entry, width, sid, sender, Some(alert)))
         .child(row().pr(lane).child(text(failure.label()).font(app.ty.sans(12.0, 600.0)).color(red)))
 }
 
-fn bubble(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32, sender: BubbleSender<'_>, alert: Option<El>) -> El {
+fn bubble(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32, sid: &str, sender: BubbleSender<'_>, alert: Option<El>) -> El {
     let neo = super::neo_message(entry);
     let (id, message, attachments) = (entry.id.as_str(), entry.text.as_str(), entry.attachments.as_slice());
     let s = app.ty.scale();
@@ -99,7 +100,7 @@ fn bubble(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32,
     } else { (avatar_lane(width, s), max_width(width, s)) };
     let pad = pad_x(width, s).min(max_w * 0.2);
     let radius = 22.0 * s;
-    let strip = super::attach::message_strip(app, id, attachments, max_w.max(1.0));
+    let strip = super::attach::message_strip(app, sid, id, attachments, max_w.max(1.0));
     let message = if strip.is_some() {
         super::attach::display_attachment_text(message, attachments.iter().any(|a| a.mime.starts_with("image/")), attachments.iter().any(super::pdf::is_pdf))
     } else { message.to_owned() };

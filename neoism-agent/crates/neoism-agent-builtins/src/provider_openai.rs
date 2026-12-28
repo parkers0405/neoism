@@ -467,7 +467,7 @@ impl ProviderRuntime for OpenAiRuntime {
                 let mut error = ProviderError::from_response(
                     if xai { "xAI" } else { "OpenAI-compatible" }, status, &headers, body);
                 if xai {
-                    error.body = None;
+                    let rejection = error.body.take();
                     error.message = match status.as_u16() {
                         _ if error.context_overflow => "Context length exceeded",
                         401 if matches!(auth, Some(AuthInfo::OAuth { .. })) => "OAuth token rejected; reconnect xAI or use an xAI API key",
@@ -475,7 +475,7 @@ impl ProviderRuntime for OpenAiRuntime {
                         402 | 403 => "Check xAI access, billing and model permissions for this connection",
                         404 => "Check the xAI model ID and access for this connection",
                         429 => "xAI rate limit or quota exceeded",
-                        400 | 422 => "xAI rejected the request; check model, tools and parameters",
+                        400 | 422 => xai_rejection_hint(rejection.as_deref().unwrap_or_default()),
                         _ => "xAI request failed",
                     }.into();
                 }
@@ -676,6 +676,33 @@ fn xai_output_tokens(total: Option<u64>, input: u64, output: u64, reasoning: u64
     }
 }
 
+// Even field paths and error codes can contain echoed user data. Emit only fixed hints.
+fn xai_rejection_hint(body: &str) -> &'static str {
+    let json = serde_json::from_str::<Value>(body).unwrap_or_default();
+    let field = ["/error/param", "/error/field", "/param", "/field"]
+        .iter()
+        .find_map(|path| json.pointer(path)?.as_str());
+    let message = json["error"]["message"].as_str()
+        .or_else(|| json["error"].as_str())
+        .or_else(|| json["message"].as_str())
+        .unwrap_or(body);
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("root") && lower.contains("anyof") && lower.contains("oneof") {
+        return "xAI rejected tools: function parameters must have an object root, not anyOf or oneOf";
+    }
+    let path = field.unwrap_or_else(|| message.split(':').next().unwrap_or_default());
+    match path.trim().trim_start_matches("$.").split(['.', '[']).next() {
+        Some("tools") => "xAI rejected tools; check function names and parameter schemas",
+        Some("tool_choice" | "parallel_tool_calls") => "xAI rejected tool settings; check tool_choice and parallel_tool_calls",
+        Some("model") => "xAI rejected model; check the model ID and access for this connection",
+        Some("reasoning" | "reasoning_effort") => "xAI rejected reasoning; check the model's supported effort levels",
+        Some("input" | "messages" | "instructions") => "xAI rejected input; check message types and attachments",
+        Some("max_output_tokens" | "max_completion_tokens" | "max_tokens") => "xAI rejected the output token limit; check model limits",
+        Some("temperature" | "top_p") => "xAI rejected sampling settings; check temperature and top_p",
+        _ => "xAI rejected the request; check model, tools and parameters",
+    }
+}
+
 fn xai_responses_body(request: &ProviderGenerationRequest, model: &str) -> (Value, bool) {
     // Reuse Responses message/tool encoding, not Codex's authentication,
     // replay items, summaries or GPT-specific generation parameters.
@@ -690,6 +717,25 @@ fn xai_responses_body(request: &ProviderGenerationRequest, model: &str) -> (Valu
         request.tools.as_slice()
     };
     let mut body = responses_request_body_with_text_verbosity(model, None, &messages, tools, None);
+    // xAI treats root unions as non-object tools even alongside type: object.
+    // Keep the constraints as conjuncts without touching nested or local schemas.
+    if let Some(tools) = body["tools"].as_array_mut() {
+        for tool in tools {
+            let Some(schema) = tool["parameters"].as_object_mut() else { continue };
+            if schema.get("type").and_then(Value::as_str) != Some("object")
+                || schema.get("allOf").is_some_and(|all| !all.is_array())
+            {
+                continue;
+            }
+            for key in ["oneOf", "anyOf"] {
+                if let Some(branches) = schema.remove(key) {
+                    if let Some(all) = schema.entry("allOf").or_insert_with(|| json!([])).as_array_mut() {
+                        all.push(json!({(key): branches}));
+                    }
+                }
+            }
+        }
+    }
     merge_provider_options(&mut body, &request.options);
     let thinking = configure_xai_chat(request, &mut body);
     let fields = body.as_object_mut().unwrap();
@@ -697,7 +743,9 @@ fn xai_responses_body(request: &ProviderGenerationRequest, model: &str) -> (Valu
     if let Some(effort) = fields.remove("reasoning_effort") {
         fields.insert("reasoning".into(), json!({"effort": effort}));
     }
-    if let Some(limit) = fields.remove("max_completion_tokens").or_else(|| fields.remove("max_tokens")) {
+    // Consume both Chat aliases even when the higher-priority limit is present.
+    let legacy_limit = fields.remove("max_tokens");
+    if let Some(limit) = fields.remove("max_completion_tokens").or(legacy_limit) {
         fields.entry("max_output_tokens").or_insert(limit);
     }
     (body, thinking)

@@ -695,11 +695,20 @@ pub(crate) async fn publish_prompt_queue_changed(
     ));
 }
 
+#[cfg(test)]
 pub(crate) async fn drain_queued_prompts_into_active_run(
     state: &AppState,
     session_id: &str,
 ) -> usize {
+    drain_with_last_prompt(state, session_id).await.0
+}
+
+pub(crate) async fn drain_with_last_prompt(
+    state: &AppState,
+    session_id: &str,
+) -> (usize, Option<neoism_agent_core::Id>) {
     let mut drained = 0;
+    let mut last = None;
     loop {
         if let Some(run) = state.inner.session_coordinator.active_run(session_id).await {
             crate::session_context::drain_manual_compaction_for_run(
@@ -739,6 +748,7 @@ pub(crate) async fn drain_queued_prompts_into_active_run(
             break; // Retain failed admission; never hot-loop it.
         }
         drained += 1;
+        last = request.message_id.clone();
         publish_prompt_queue_changed(
             state,
             session_id,
@@ -750,7 +760,7 @@ pub(crate) async fn drain_queued_prompts_into_active_run(
         .await;
         publish_prompt_queue_status(state, session_id, 0).await;
     }
-    drained
+    (drained, last)
 }
 
 async fn wait_until_session_not_running(state: &AppState, session_id: &str) {

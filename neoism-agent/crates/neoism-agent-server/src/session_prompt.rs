@@ -769,13 +769,18 @@ pub(crate) async fn append_prompt_admission(
     )
     .await?;
 
+    // Assistant steps retain the run's original parent even after steering.
+    let mut reply_to = (!restarting && peer_message).then_some(parent_message_id.clone());
     loop {
-        let steered =
-            Box::pin(crate::session_queue::drain_queued_prompts_into_active_run(
+        let (steered, last_prompt) =
+            Box::pin(crate::session_queue::drain_with_last_prompt(
                 state,
                 &session_id_text,
             ))
             .await;
+        if steered > 0 {
+            reply_to = last_prompt;
+        }
         // The step that just finished may have called `complete_goal` (or the
         // user may have paused/cleared the goal), which mutates the goal in the
         // store — not this in-flight `info`. Pull the latest goal back in before
@@ -881,6 +886,13 @@ pub(crate) async fn append_prompt_admission(
         .await?;
     }
 
+    if let Some(request) = reply_to.filter(|id| id.as_str().starts_with("msg_peer_neo_")) {
+        if let Err(error) = Box::pin(crate::session_messaging::reply_to_delegation(
+            state, &session_id_text, &run_id, &request, &final_assistant_message, &tool_permissions,
+        )).await {
+            tracing::warn!(%error, session_id = %session_id_text, "could not deliver Build result to Neo");
+        }
+    }
     finish_session_run(state, session_id.as_str(), &run_id).await;
     run_guard.disarm();
     // The final cleanup is useful but must not add user-visible latency:

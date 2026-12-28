@@ -33,7 +33,12 @@ fn image_tables_restore_relative_and_absolute_files_and_expand() {
     let root=tempfile::tempdir().unwrap();
     let path=root.path().join("sample.png");
     image::RgbImage::new(320,160).save(&path).unwrap();
-    let text=format!("Left | Right\n---|---\n![Local](sample.png) | ![Absolute]({})",path.display());
+    // Markdown consumes a Windows separator before punctuation such as the dot in \.tmp.
+    let absolute = path.to_str().unwrap();
+    let destination = absolute.replace('\\', "\\\\");
+    let text=format!("Left | Right\n---|---\n![Local](sample.png) | ![Absolute](<{destination}>)");
+    assert!(pulldown_cmark::Parser::new(&text).any(|event| matches!(event,
+        pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { dest_url, .. }) if dest_url.as_ref() == absolute)));
     let mut app=fixture(root.path().to_str().unwrap(),&text);
     app.cwd="/unrelated".into();
     app.catalog.cabinet.enabled=false;

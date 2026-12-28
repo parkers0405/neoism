@@ -20,6 +20,7 @@ class GhosttyTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.pin = json.loads(Path(__file__).resolve().parents[1].joinpath('packaging/ghostty-pin.json').read_text())
+        self.pin['arocc']['sha256'] = hashlib.sha256(b'archive').hexdigest()
         for release in self.pin['zig'].values():
             self.assertRegex(release['sha256'], '^[0-9a-f]{64}$')
             release['sha256'] = hashlib.sha256(b'archive').hexdigest()
@@ -55,8 +56,12 @@ class GhosttyTests(unittest.TestCase):
             (cwd / 'LICENSE').write_text('MIT')
         elif args[0] == 'tar':
             self.assertEqual(Path(args[2]).read_bytes(), b'archive')
-            (Path(args[-1]) / ('zig' + self.b.SUFFIX)).touch()
+            if Path(args[2]).name == 'arocc.tar.gz':
+                (Path(args[-1]) / 'build.zig.zon').touch()
+            else:
+                (Path(args[-1]) / ('zig' + self.b.SUFFIX)).touch()
         elif args[1] == 'build' and Path(args[0]).is_file():
+            self.assertTrue((cwd / 'zig-pkg' / self.pin['arocc']['package'] / 'build.zig.zon').is_file())
             self.assertIn('-Demit-lib-vt', args)
             self.assertIn('-Demit-xcframework=false', args)
             directory = cwd / 'zig-out' / ('bin' if self.b.SYSTEM == 'windows' else 'lib')

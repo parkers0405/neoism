@@ -687,11 +687,22 @@ pub struct CabinetCatalog {
     pub items: Vec<CabinetEntry>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CabinetFailure {
+    LocalOnly,
+    Unauthorized,
+    InvalidChange,
+    Incompatible,
+    Server,
+    Unavailable,
+}
+
 /// Outbound server messages — daemon agent session -> chrome.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AgentServerMessage {
     Cabinet(CabinetCatalog),
     CabinetUpdateFailed,
+    CabinetError(CabinetFailure),
     /// Negotiated on the authenticated mobile socket. Never infer support from HelloAck.
     MobilePromptReady,
     MobilePromptReceipt { session_id: String, message_id: String, accepted: bool, retryable: bool, error: Option<String> },

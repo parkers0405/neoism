@@ -4,6 +4,23 @@ pub(crate) async fn http_get_json(
     inner: &AgentInner,
     path: &str,
 ) -> Result<Value, String> {
+    let resp = get_json_response(inner, path).await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.bytes().await.unwrap_or_default();
+        return Err(get_error_message(path, status, &body));
+    }
+    let body = resp.bytes().await.map_err(|err| {
+        format!("agent-server GET {path}: body: {}", err.without_url())
+    })?;
+    if body.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&body)
+        .map_err(|err| format!("agent-server GET {path}: invalid JSON: {err}"))
+}
+
+pub(super) async fn get_json_response(inner: &AgentInner, path: &str) -> Result<reqwest::Response, String> {
     wait_for_local_agent_server(inner).await?;
     let url = format!("{}{}", inner.agent_server, path);
     let deadline = tokio::time::Instant::now() + AGENT_READ_TIMEOUT;
@@ -25,21 +42,7 @@ pub(crate) async fn http_get_json(
             tokio::time::sleep(Duration::from_millis(100 * (1 << attempt))).await;
             continue;
         }
-        let resp = response
-            .map_err(|err| format!("agent-server GET {path}: {}", err.without_url()))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.bytes().await.unwrap_or_default();
-            return Err(get_error_message(path, status, &body));
-        }
-        let body = resp.bytes().await.map_err(|err| {
-            format!("agent-server GET {path}: body: {}", err.without_url())
-        })?;
-        if body.is_empty() {
-            return Ok(Value::Null);
-        }
-        return serde_json::from_slice(&body)
-            .map_err(|err| format!("agent-server GET {path}: invalid JSON: {err}"));
+        return response.map_err(|err| format!("agent-server GET {path}: {}", err.without_url()));
     }
     Err(format!(
         "agent-server GET {path}: response deadline exceeded"

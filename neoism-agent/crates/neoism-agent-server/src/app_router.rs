@@ -1081,6 +1081,11 @@ async fn authenticate_request(
             return auth_error(StatusCode::UNAUTHORIZED, "auth.invalid_token", &message)
         }
     };
+    if claims.as_ref().is_some_and(|c| c.subject == neoism_agent_service_api::daemon_credential::CABINET_SUBJECT)
+        && (!signed_daemon || request.uri().path() != "/cabinet" || !matches!(*request.method(), Method::GET | Method::POST))
+    {
+        return auth_error(StatusCode::FORBIDDEN, "auth.cabinet_forbidden", "Operation outside Cabinet capability");
+    }
     if request.uri().path() == LOCAL_WORKFLOW_CATALOG_PATH || management
         || claims.as_ref().is_some_and(|claims| claims.is_local_workflow_catalog() || claims.is_local_prompt_workflow())
     {

@@ -49,7 +49,11 @@ fn cabinet_agents_toggle_requires_host_opt_in() {
         for _ in 0..12 { rt.frame(1.0 / 60.0); }
         assert_eq!(rt.state.cabinet_enabled(), !enabled);
         assert!(rt.state.agent_sent.borrow().iter().any(|s| s == &serde_json::json!({"SetCabinetEnabled":{"enabled":enabled}}).to_string()), "{enabled}: {:?}", rt.state.agent_sent);
+        rt.update(|app, _| { app.apply_agent(AgentServerMessage::CabinetError(neoism_protocol::agent::CabinetFailure::Unauthorized)); });
+        assert_eq!(rt.state.cabinet_enabled(), !enabled);
+        assert!(rt.state.catalog.cabinet_error.unwrap().contains("access denied"));
         rt.update(|app, _| { app.apply_agent(AgentServerMessage::Cabinet(CabinetCatalog { enabled, items: vec![] })); });
+        assert!(rt.state.catalog.cabinet_error.is_none());
         assert_eq!(rt.state.cabinet_enabled(), enabled);
     }
 }

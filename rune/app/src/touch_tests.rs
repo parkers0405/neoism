@@ -227,6 +227,140 @@ impl Rig {
     }
 }
 
+fn chat_hover(neo: bool) {
+    let mut rig = Rig::new(Surface::Prose);
+    if neo { rig.rt.update(|a, _| {
+        a.sessions.get_mut("touch").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+    }); }
+    rig.rt.frame(0.016);
+    assert_eq!(rig.rt.state.is_neo(), neo);
+    let (x, y) = rig.point();
+    let edge = |rig: &mut Rig, at| {
+        rig.rt.pointer_move(x, at);
+        for _ in 0..4 {
+            rig.rt.frame(0.016);
+            rig.rt.update(|a, tx| { a.timeline_edge_scroll(tx); tx.live_only(); });
+        }
+        rig.rt.frame(0.016);
+    };
+    let start = rig.offset();
+    edge(&mut rig, 1.0);
+    edge(&mut rig, 670.0);
+    assert_eq!(rig.offset(), start);
+    rig.rt.pointer_down(x, y);
+    rig.rt.frame(0.016);
+    rig.rt.pointer_move(x + 110.0, y + 30.0);
+    rig.rt.frame(0.016);
+    assert!(rig.rt.selected_text().is_some());
+    // Return to the anchor before releasing: no selected range remains.
+    rig.rt.pointer_move(x, y);
+    rig.rt.frame(0.016);
+    rig.rt.pointer_up(x, y);
+    rig.rt.frame(0.016);
+    assert!(rig.rt.selected_text().is_none());
+    edge(&mut rig, 670.0);
+    assert_eq!(rig.offset(), start, "hover after collapsed selection");
+
+    for cancel in [false, true] {
+        let (x, y) = rig.point();
+        rig.rt.pointer_down(x, y);
+        rig.rt.frame(0.016);
+        rig.rt.pointer_move(x + 110.0, y + 30.0);
+        rig.rt.frame(0.016);
+        let before = rig.offset();
+        edge(&mut rig, 670.0);
+        let dragged = rig.offset();
+        assert!(dragged > before, "held selection must scroll");
+        if cancel {
+            rig.rt.window_focus(false);
+            rig.rt.frame(0.016);
+            rig.rt.window_focus(true);
+        } else {
+            rig.rt.pointer_leave();
+            rig.rt.pointer_up(x, 710.0);
+        }
+        edge(&mut rig, 1.0);
+        assert_eq!(rig.offset(), dragged);
+        edge(&mut rig, 670.0);
+        assert_eq!(rig.offset(), dragged);
+    }
+
+    rig.rt.update(|a, _| { assert!(a.timeline_away_tick()); });
+    for _ in 0..60 { rig.rt.frame(0.016); }
+    let arrow = rig.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("jump-latest")).unwrap().rect;
+    let (ax, ay) = (arrow[0] + arrow[2] / 2.0, arrow[1] + arrow[3] / 2.0);
+    rig.rt.pointer_move(ax, ay);
+    rig.rt.pointer_down(ax, ay);
+    rig.rt.pointer_up(ax, ay);
+    for _ in 0..120 { rig.rt.frame(0.016); }
+    let session = &rig.rt.state.sessions["touch"];
+    assert_eq!(rig.offset(), session.scroll.get().1);
+    assert!(session.following_bottom.get());
+
+    let end = rig.offset();
+    rig.rt.update(|a, _| {
+        let s = a.sessions.get_mut("touch").unwrap();
+        s.messages[0].text.push_str(&"More streamed content.\n\n".repeat(8));
+        *s.message_versions.entry("touch-message".into()).or_default() += 1;
+    });
+    for _ in 0..120 { rig.rt.frame(0.016); }
+    assert!(rig.offset() > end);
+    assert_eq!(rig.offset(), rig.rt.state.sessions["touch"].scroll.get().1);
+}
+
+#[test] fn regular_chat_hover() { chat_hover(false); }
+#[test] fn neo_chat_hover() { chat_hover(true); }
+
+#[test]
+fn chat_hover_does_not_resume_after_tab_switch() {
+    let mut rig = Rig::new(Surface::Prose);
+    let (x, y) = rig.point();
+    rig.rt.pointer_down(x, y);
+    rig.rt.frame(0.016);
+    rig.rt.pointer_move(x + 110.0, y);
+    rig.rt.frame(0.016);
+    rig.rt.pointer_move(x, 670.0);
+    rig.rt.frame(0.016);
+    assert!(rig.rt.selected_text().is_some());
+    let tab = rig.rt.state.active;
+    let before = rig.offset();
+    rig.rt.update(|a, tx| {
+        a.open_tab(crate::tabs::TabKind::Home);
+        assert_ne!(a.active, tab);
+        a.timeline_edge_scroll(tx);
+    });
+    rig.rt.frame(0.016);
+    rig.rt.update(|a, tx| { a.active = tab; a.timeline_edge_scroll(tx); });
+    rig.rt.frame(0.016);
+    assert_eq!(rig.offset(), before);
+    rig.rt.pointer_up(x, 670.0);
+}
+
+#[test]
+fn chat_wheel_and_keyboard_still_move_the_transcript() {
+    let mut rig = Rig::new(Surface::Prose);
+    for precise in [false, true] {
+        let before = rig.offset();
+        let mut ev = rune::WheelEvent::default();
+        ev.precise = precise;
+        ev.dy = 24.0;
+        rig.rt.update(|a, tx| { a.timeline_wheel("touch", ev, 18.0, tx); });
+        for i in 0..90 {
+            rig.rt.update(|a, tx| {
+                a.scrollers.step(i as f64 * 0.016, tx);
+                a.place_conversations(tx);
+                tx.live_only();
+            });
+            rig.rt.frame(0.016);
+        }
+        assert!(rig.offset() < before, "precise={precise}");
+    }
+    let key = rune::KeyEvent { key: rune::Key::Command('d'), mods: rune::Mods { ctrl: true, ..Default::default() } };
+    rig.rt.update(|a, tx| assert!(a.timeline_jump_key(&key, tx)));
+    for _ in 0..120 { rig.rt.frame(0.016); }
+    assert_eq!(rig.offset(), rig.rt.state.sessions["touch"].scroll.get().1);
+}
+
 #[test] fn code_swipes_scroll_not_select() { Rig::new(Surface::Code).swipe(-100.0, false); }
 #[test] fn markdown_file_swipes_scroll_not_select() { Rig::new(Surface::MarkdownFile).swipe(-100.0, false); }
 #[test] fn agent_prose_swipes_scroll_not_select() { Rig::new(Surface::Prose).swipe(-100.0, false); }

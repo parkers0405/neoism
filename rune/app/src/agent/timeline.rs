@@ -175,7 +175,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         // The composer keeps the keyboard through a press here: refocusing it afterwards
         // would clear the selection being made.
         .preserve_focus_on_press(true)
-        .on_selection_change(|a: &mut App, change: &rune::SelectionChange, tx: &mut Tx| a.timeline_selection_changed(change, tx));
+        .on_selection_change(move |a: &mut App, change: &rune::SelectionChange, tx: &mut Tx| a.timeline_selection_changed(tab_id, change, tx));
     // A transcript coming on screen (opened, or come back to from another tab, a sub-agent or
     // another workspace) is as it stands, at once. Its rows otherwise open on the stack's
     // spring at a limited speed, which is how a reply streams in: everything that arrived
@@ -223,9 +223,9 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
             a.rects.insert(format!("timeline-view:{tab_id}"), r);
             if let Some(session) = a.sessions.get_mut(&view_id) { session.viewport_h = r[3]; }
         })
-        .on_pointer_move_local(|a: &mut App, p: rune::PointerEvent, tx: &mut Tx| {
+        .on_pointer_move_local(move |a: &mut App, p: rune::PointerEvent, tx: &mut Tx| {
             tx.live_only();
-            if a.selection.copy.dragging() { a.selection.pointer_y = Some(p.window_y); }
+            if tx.pointer_pressed() && a.selection.drag_tab == Some(tab_id) { a.selection.pointer_y = Some(p.window_y); }
         })
         .on_wheel(move |s: &mut App, e: WheelEvent, tx: &mut Tx| s.timeline_wheel(&wheel_id, e, line_h, tx))
         .child(rows);
@@ -639,24 +639,37 @@ const EDGE_STEP: f32 = 22.0;
 #[derive(Default)]
 pub struct Selecting {
     pub copy: crate::ui::selection::CopyOnRelease,
+    drag_tab: Option<u64>,
     /// Where the pointer is during a selecting drag, in window points.
-    pub pointer_y: Option<f32>,
+    pointer_y: Option<f32>,
 }
 
 impl App {
     /// A drag selecting in the transcript: remember it while it runs, and copy the selection
     /// when the press lets go (`end_selection`), as the original does.
-    pub fn timeline_selection_changed(&mut self, change: &rune::SelectionChange, tx: &mut Tx) {
+    fn timeline_selection_changed(&mut self, tab: u64, change: &rune::SelectionChange, tx: &mut Tx) {
+        // Rune stops notifying this watcher if the drag collapses back to its anchor.
+        if change.selection().is_none() {
+            self.selection = Selecting::default();
+            return;
+        }
         if let Some(text) = self.selection.copy.change(change, tx) { self.copied_selection = Some(text); }
-        if !self.selection.copy.dragging() { self.selection.pointer_y = None; }
+        let owner = (change.dragging() && tx.pointer_pressed()).then_some(tab);
+        if self.selection.drag_tab != owner { self.selection.pointer_y = None; }
+        self.selection.drag_tab = owner;
     }
 
     /// Keep scrolling while a selecting drag rests near the transcript's top or bottom edge.
     /// Returns whether it moved (the frame clock keeps running then).
     pub fn timeline_edge_scroll(&mut self, tx: &mut Tx) -> bool {
-        if !self.selection.copy.dragging() { return false; }
+        let Some(tab) = self.selection.drag_tab else { return false };
+        // A release or unmount can happen without another local pointer move.
+        if !tx.pointer_pressed() || tab != self.active_tab().id || tx.text_selection().is_none() {
+            self.selection.drag_tab = None;
+            self.selection.pointer_y = None;
+            return false;
+        }
         let Some(y) = self.selection.pointer_y else { return false };
-        let tab = self.active_tab().id;
         let crate::tabs::TabKind::Agent { session: Some(id) } = &self.active_tab().kind else { return false };
         let Some([_, top, _, h]) = self.rects.get(&format!("timeline-view:{tab}")).copied() else { return false };
         let Some(session) = self.sessions.get(id) else { return false };

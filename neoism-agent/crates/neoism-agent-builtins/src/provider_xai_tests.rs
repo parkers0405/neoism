@@ -21,6 +21,9 @@ async fn exchange_variant(model: &str, oauth: bool, status: u16, reply: &'static
             assert_ne!(socket.read_line(&mut headers).await.unwrap(), 0);
         }
         let headers = headers.to_ascii_lowercase();
+        assert!(headers.contains("accept: text/event-stream\r"));
+        assert!(headers.contains("content-type: application/json\r"));
+        assert_eq!(headers.matches("authorization:").count(), 1);
         assert!(headers.starts_with(if oauth { "post /v1/responses http" } else { "post /v1/chat/completions http" }));
         assert!(headers.contains(if oauth { "authorization: bearer fixture-oauth\r" }
             else { "authorization: bearer fixture-api\r" }));
@@ -47,9 +50,10 @@ async fn exchange_variant(model: &str, oauth: bool, status: u16, reply: &'static
     let mut request: ProviderGenerationRequest = serde_json::from_value(json!({
         "providerId":"xai", "modelId":"local-alias", "variant":variant, "messages":[],
         "api":{"id":model,"url":url,"npm":"@ai-sdk/xai"},
+        "headers":{"Authorization":"Bearer ignored-fixture"},
         "options":{"stop":["end"],"presence_penalty":1,"thinking":true}
     })).unwrap();
-    request.messages.push(ProviderMessage::text(ProviderRole::User, "test"));
+    request.messages.push(ProviderMessage::text(ProviderRole::User, "hello"));
     request.tools.push(ToolListItem { id:"lookup".into(), description:"test".into(),
         parameters:json!({"type":"object","properties":{"q":{"type":"string"}}}), output_schema:None });
     let stream = registry.stream(request).await.unwrap();
@@ -191,6 +195,60 @@ async fn xai_oauth_responses_tool_stream_filters_hidden_items() {
     assert!(!format!("{events:?}").contains("private-trace"));
     assert_eq!(events.iter().filter(|e| matches!(e, ToolCall{id, input, ..} if id == "call1" && input["q"] == "test")).count(), 1);
     assert!(matches!(events.last(), Some(Finish{output_tokens:6,reasoning_tokens:4,..})));
+}
+
+#[test]
+fn xai_responses_keeps_tool_unions_below_the_object_root() {
+    let mut request: ProviderGenerationRequest = serde_json::from_value(json!({
+        "providerId":"xai", "modelId":"grok-4.7", "messages":[]
+    })).unwrap();
+    for (name, key) in [("compose", "oneOf"), ("neo_task", "anyOf")] {
+        let parameters = json!({
+            "type":"object", "properties":{"a":{"oneOf":[{"type":"string"},{"type":"number"}]},"b":{"type":"string"}},
+            "allOf":[{"minProperties":1}], (key):[{"required":["a"]},{"required":["b"]}]
+        });
+        request.tools = vec![ToolListItem {
+            id: name.into(), description: name.into(), parameters: parameters.clone(), output_schema: None,
+        }];
+        let (body, _) = xai_responses_body(&request, "grok-4.7");
+        let wire = &body["tools"][0]["parameters"];
+        assert!(wire.get(key).is_none());
+        assert_eq!(wire["allOf"][0], parameters["allOf"][0]);
+        assert_eq!(wire["allOf"][1][key], parameters[key]);
+        assert_eq!(wire["properties"], parameters["properties"]);
+        assert_eq!(request.tools[0].parameters, parameters);
+    }
+}
+
+#[test]
+fn xai_responses_normalizes_both_chat_token_limits() {
+    let mut request: ProviderGenerationRequest = serde_json::from_value(json!({
+        "providerId":"xai", "modelId":"grok-4.7", "messages":[],
+        "options":{"max_tokens":100,"max_completion_tokens":200}
+    })).unwrap();
+    for expected in [200, 300] {
+        let (body, _) = xai_responses_body(&request, "grok-4.7");
+        assert_eq!(body["max_output_tokens"], expected);
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("max_completion_tokens").is_none());
+        request.options.insert("max_output_tokens".into(), json!(300));
+    }
+}
+
+#[tokio::test]
+async fn xai_rejections_identify_fields_without_echoing_values() {
+    for (status, reply, hint) in [
+        (400, r#"{"error":"private-value tool root must be object; root schema is anyOf/oneOf"}"#, "object root"),
+        (400, r#"{"error":{"param":"tools[0].parameters.properties.private-value","message":"private-value"}}"#, "parameter schemas"),
+        (422, r#"{"error":"reasoning.effort: private-value"}"#, "effort levels"),
+        (400, r#"{"param":"private-value","code":"private-value"}"#, "check model, tools and parameters"),
+    ] {
+        let (_, events) = exchange_variant("grok-4.7", true, status, reply, None).await;
+        let error = events.last().unwrap().as_ref().unwrap_err().downcast_ref::<ProviderError>().unwrap();
+        assert!(error.message.contains(hint));
+        assert!(error.body.is_none());
+        assert!(!format!("{error:?}").contains("private-value"));
+    }
 }
 
 #[tokio::test]

@@ -26,6 +26,7 @@ impl App {
     /// Show a tab (by id) in its pane and focus that pane.
     pub fn select_tab(&mut self, tab: u64) {
         if self.active_tab().id != tab {
+            self.minister_draft = None;
             self.discard_build_link();
             self.close_automations();
         }

@@ -35,6 +35,10 @@ impl App {
             return Some(&mut self.git_panel.message);
         }
         if self.project_add.is_some() { return self.project_add.as_mut().map(|add| &mut add.query); }
+        if self.minister_studio().is_some_and(|d| d.responsibility.focused || d.name.focused) {
+            let draft = self.minister_draft.as_mut()?;
+            return Some(if draft.name.focused { &mut draft.name } else { &mut draft.responsibility });
+        }
         if self.is_neo() && self.neo_lights.open
             && self.neo_lights.rename.as_ref().is_some_and(|edit| edit.focused) {
             return self.neo_lights.rename.as_mut();

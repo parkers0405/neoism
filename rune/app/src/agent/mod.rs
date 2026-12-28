@@ -24,6 +24,7 @@ pub(crate) mod prose;
 mod resync;
 pub(crate) mod delivery;
 mod catalog;
+mod cabinet;
 pub(crate) mod neo;
 pub(crate) mod sidebar;
 pub(crate) use sidebar::loader;
@@ -1447,6 +1448,14 @@ impl App {
                     self.open_conversation(&session_id);
                 }
             }
+            AgentServerMessage::Cabinet(snapshot) => {
+                self.catalog.cabinet_link = self.cabinet_link();
+                self.catalog.cabinet = snapshot;
+                self.minister_tip = None;
+                if self.minister_studio().is_none() { self.minister_draft = None; }
+                self.catalog.cabinet_failed = false;
+            }
+            AgentServerMessage::CabinetUpdateFailed => self.catalog.cabinet_failed = true,
             AgentServerMessage::SessionProjects { catalog_identity, items, pinned_sessions, .. } => self.apply_session_projects(&catalog_identity, items, pinned_sessions),
             AgentServerMessage::SessionProjectsChanged => if self.conversations_dashboard() { self.refresh_catalog(); },
             AgentServerMessage::ProjectSessionPage { catalog_identity, directory, requested_cursor, threads, next_cursor, .. } => self.apply_project_page(&catalog_identity, &directory, requested_cursor, threads, next_cursor),

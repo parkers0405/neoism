@@ -82,6 +82,7 @@ pub(crate) struct InnerState {
     pub(crate) workflow_notify: Arc<Notify>,
     pub(crate) workflow_scheduler_started: AtomicBool,
     events: EventBus,
+    pub(crate) cabinet_changes: tokio::sync::watch::Sender<()>,
     event_writer: std::sync::Mutex<Option<mpsc::UnboundedSender<EventPayload>>>,
     event_writer_handle: Mutex<Option<tokio::task::JoinHandle<Result<(), String>>>>,
     retired: AtomicBool,
@@ -192,6 +193,7 @@ pub(crate) use reviewed_intents::FirstAssociation;
 pub(crate) mod composition_checkpoints;
 #[path = "tool_composition_wait.rs"]
 pub(crate) mod composition_wait;
+pub(crate) mod cabinet;
 
 #[derive(Clone)]
 pub(crate) struct SessionStore {
@@ -1228,6 +1230,7 @@ impl AppState {
                 workflow_notify: Arc::new(Notify::new()),
                 workflow_scheduler_started: AtomicBool::new(false),
                 events,
+                cabinet_changes: tokio::sync::watch::channel(()).0,
                 event_writer: std::sync::Mutex::new(Some(event_writer)),
                 event_writer_handle: Mutex::new(None),
                 retired: AtomicBool::new(false),
@@ -2018,6 +2021,7 @@ impl AppState {
                         ],
                     ),
                     session_list_index_statement(info)?,
+                    cabinet::invalidate_moved(info),
                     conversation_search::dirty_session(info.id.as_str()),
                 ],
                 &event,
@@ -2803,6 +2807,7 @@ impl SessionStore {
             "CREATE TABLE IF NOT EXISTS session_messaging_settings (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, enabled INTEGER NOT NULL DEFAULT 0)",
             Vec::new(),
         ).await?;
+        self.init_cabinet().await?;
         // One row per ancestor request (session_message send or explicit task
         // follow-up). Each row authorizes exactly one upward reply from the child.
         self.db.execute(
@@ -4787,6 +4792,7 @@ impl SessionStore {
                     ],
                 ),
                 session_list_index_statement(info)?,
+                cabinet::invalidate_moved(info),
                 conversation_search::dirty_session(info.id.as_str()),
             ])
             .await?;
@@ -5590,6 +5596,7 @@ impl SessionStore {
             "mobile_prompt_receipts",
             "session_runs",
             "session_context_epochs",
+            "session_cabinet",
             "message_embeddings",
             "composition_checkpoints",
             "composition_detached_checkpoints",

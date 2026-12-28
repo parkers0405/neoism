@@ -146,8 +146,9 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     // under it has come to so far (`turn.rs`). No floor at all otherwise.
     let rows = match session.and_then(|s| s.turn_floor()) { Some(floor) => rows.min_h(floor), None => rows };
     let mut growth = rune::GrowthSpec::default();
-    // The stream mask otherwise fades the whole bottom edge, including Neo's face.
-    if app.is_neo() {
+    // A side portrait must stay opaque at the painted bottom of a growing reply.
+    let minister = app.minister(session_id).is_some();
+    if app.is_neo() || minister {
         growth.edge = rune::edge::NO_MASK;
         growth.edge.clip = true;
     }
@@ -195,6 +196,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
             && app.desktop_crafting() && !app.is_neo_session(session_id)
             && app.activity.as_ref().is_some_and(|a| a.state == super::activity::State::Generating)));
     let rows = if opening
+        || (minister && messages.last().is_some_and(|m| m.kind == HistoryMessageKind::Assistant))
         || (compact && (app.neo_lights.reduced || crate::glass_cursor::reduce_motion()))
         || session.is_none_or(|s| s.arriving() || ((appending || final_layout) && app.is_neo())) {
         rows.instant_changes()
@@ -1011,10 +1013,43 @@ pub(super) fn incoming(p: &crate::ui::theme::Palette) -> Incoming {
     }
 }
 
+fn build_reply(app: &App, session: &str, id: &str, minister: Option<(&str, u32)>, body: El) -> El {
+    let Some((name, avatar)) = minister else { return body.pt(24.0) };
+    let scale = app.ty.scale();
+    let size = crate::ui::neo::REPLY_AVATAR * scale;
+    let target = (session.to_owned(), id.to_owned());
+    let tap = target.clone();
+    let icon = el().key(format!("minister-reply:{id}")).label(name.to_owned()).w(size).h(size)
+        .child(crate::ui::context::minister_avatar(app, avatar, size))
+        .on_hover_change(move |a: &mut App, inside, _: &mut rune::Tx| {
+            if cfg!(target_os = "ios") || a.window[0] < 640.0 { return; }
+            if inside { a.minister_tip = Some(target.clone()); }
+            else if a.minister_tip.as_ref() == Some(&target) { a.minister_tip = None; }
+        })
+        .on_press(move |a: &mut App| {
+            if cfg!(target_os = "ios") || a.window[0] < 640.0 {
+                a.minister_tip = (a.minister_tip.as_ref() != Some(&tap)).then(|| tap.clone());
+            }
+        });
+    let mut reply = row().w_full().pt(24.0).items_end().gap(crate::ui::neo::REPLY_GAP * scale);
+    let mut body = body.key(format!("minister-body:{id}")).w(0.0).grow(1.0).min_w(0.0);
+    // Keep tracking the last reply through idle: image decodes may follow the final delta.
+    if !app.neo_lights.reduced && !crate::glass_cursor::reduce_motion()
+        && app.sessions.get(session).and_then(|s| s.messages.last()).is_some_and(|m| m.id == id) {
+        reply = reply.ease_appends(0.18).append_limit(app.window[1]);
+        body = body.growth_fill().clip_rounded(0.0);
+    }
+    reply.child(icon.growth_bottom()).child(body)
+}
+
+
 fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, streaming: bool, tasks: Vec<super::focus::Handoff>) -> El {
     use crate::shells::chat_first::NeoPlacement;
     let p = app.pal;
     let key = format!("msg:{}", message.id);
+    let minister = if message.kind == HistoryMessageKind::Assistant && !app.is_neo() && !app.is_neo_session(session_id) {
+        app.minister(session_id).map(|m| (m.name.as_str(), m.avatar))
+    } else { None };
     // Some providers project code parts as raw text plus a language, not a fence.
     // Their completion boundary is the stream state, rather than Markdown syntax.
     if matches!(message.kind, HistoryMessageKind::Assistant | HistoryMessageKind::Reasoning)
@@ -1028,7 +1063,7 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, streaming: b
         } else {
             crate::ui::mermaid::card(app, &key, &message.text, timeline_width(app))
         };
-        let row = col().key(key).w_full().pt(24.0).child(chart).child_meta(app, message);
+        let row = build_reply(app, session_id, &message.id, minister, col().w_full().child(chart)).key(key).child_meta(app, message);
         // Assistant rows normally report from their memo; this specialized frame bypasses it.
         return if message.kind == HistoryMessageKind::Assistant {
             let session = app.active_session().unwrap_or_default();
@@ -1098,7 +1133,7 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, streaming: b
             let host = task_state::host(app);
             let checks = app.reply_tasks.get(&host, &session_id, &message.id);
             let scope = (&host, &session_id, checks);
-            rune::memo(memo_key.clone(), (version, portrait, arriving, fade, placement, &tasks, scope), || tracked({
+            rune::memo(memo_key.clone(), (version, portrait, minister, arriving, fade, placement, &tasks, scope), || tracked({
             // Pipe tables render as the original's data grid; everything else as markdown.
             let neo = portrait.is_some();
             let incoming = incoming(app.pal);
@@ -1114,7 +1149,9 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, streaming: b
                 rgb(p.green), rgb(p.bg), Color::TRANSPARENT, rgb(p.dim));
             let pad = 12.0 * scale;
             let available = timeline_width(app);
-            let width = if neo { (super::user::neo_column(available, scale) - 2.0 * pad).max(1.0) } else { available };
+            let width = if neo { (super::user::neo_column(available, scale) - 2.0 * pad).max(1.0) }
+                else if minister.is_some() { (available - crate::ui::neo::REPLY_LANE * scale).max(1.0) }
+                else { available };
             let mut strip = super::attach::message_strip(app, &session_id, &message.id, &message.attachments, width);
             let (mut text, photos) = if neo && source.contains("![") {
                 super::gallery::separate_photos(source)
@@ -1146,7 +1183,7 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, streaming: b
                     let measured = rune::text::measure(plain, &[], app.ty.chat_body(), None).0;
                     bubble.w(measured.ceil().min(width) + 2.0 * pad)
                 } else { bubble.w(width + 2.0 * pad) }
-            } else { col().w_full().pt(24.0) }.gap(BLOCK_GAP);
+            } else { col().w_full() }.gap(BLOCK_GAP);
             // The row opens at once. Fade only appended glyphs, never the block or its layout.
             if streaming { body = body.instant_changes(); }
             // Leading newlines from the stream would open the reply with blank lines.
@@ -1155,7 +1192,7 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, streaming: b
             let look = (app.pal as *const _ as usize, app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits());
             for (n, segment) in segments.into_iter().enumerate() {
                 match segment {
-                    super::table::Segment::Table(rows) => body = body.child(super::table::view(app, &rows, width, &style, format!("table-x:{tab_id}:{}:{n}", message.id), foot, &session_id)),
+                    super::table::Segment::Table(rows) => body = body.child(super::table::view(app, &rows, width, &style, format!("table-x:{tab_id}:{}:{n}", message.id), foot, &session_id, &message.id)),
                     // Prose is drawn a heading's worth at a time, each piece cached by its own
                     // text: a reply still arriving builds its last piece only (`prose::chunks`).
                     super::table::Segment::Text(text) => {
@@ -1273,7 +1310,8 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, streaming: b
                 else if streaming { reply.instant_changes() } else { reply }
             } else {
                 if let Some(strip) = strip { body = body.child(row().w_full().child(strip.justify_start())); }
-                body.key(key).child_meta(app, message)
+                let reply = build_reply(app, &session_id, &message.id, minister, body);
+                reply.key(key).child_meta(app, message)
             }
             }, &session_id, &format!("msg:{}", message.id), tab_id))
         }

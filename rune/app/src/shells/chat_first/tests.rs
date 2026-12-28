@@ -10,10 +10,222 @@ mod phone_neo;
 
 #[path = "send_tests.rs"]
 mod send;
+mod image_tables;
+
+#[test]
+fn cabinet_agents_toggle_requires_host_opt_in() {
+    use neoism_protocol::agent::{AgentServerMessage, CabinetCatalog};
+    let mut app = App::new_surface("/example".into());
+    assert!(!app.cabinet_enabled());
+    app.window = [1120.0, 740.0];
+    let mut rt = chat_runtime(app, (1120.0, 740.0));
+    rt.on_key = Some(super::navigation::on_key);
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent { key: rune::Key::Text("p".into()), mods: rune::Mods { alt: true, ..Default::default() } });
+    rt.frame(1.0 / 60.0);
+    rt.key(rune::KeyEvent { key: rune::Key::Text("settings".into()), mods: Default::default() });
+    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+    for _ in 0..12 { rt.frame(1.0 / 60.0); }
+    assert!(rt.find("show-home").is_some() && rt.find("show-fps").is_some());
+    assert!(rt.find("cabinet").is_none());
+    for query in ["agents", "models", "provider", "minister", "cabinet"] {
+        rt.update(|app, _| app.settings.as_mut().unwrap().category_search = rune::TextEdit::new(query));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("mobile-settings-models").is_some(), "{query}");
+        assert!(rt.find("mobile-settings-system").is_none(), "{query}");
+    }
+    let (x, y) = rt.find("mobile-settings-models").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-default-model").is_some());
+    assert!(rt.find("settings-model-providers").is_some());
+    for enabled in [true, false] {
+        for _ in 0..12 { rt.frame(1.0 / 60.0); }
+        let (x,y) = rt.find("cabinet").unwrap();
+        rt.pointer_move(x,y);
+        rt.pointer_down(x,y);
+        rt.pointer_up(x,y);
+        for _ in 0..12 { rt.frame(1.0 / 60.0); }
+        assert_eq!(rt.state.cabinet_enabled(), !enabled);
+        assert!(rt.state.agent_sent.borrow().iter().any(|s| s == &serde_json::json!({"SetCabinetEnabled":{"enabled":enabled}}).to_string()), "{enabled}: {:?}", rt.state.agent_sent);
+        rt.update(|app, _| { app.apply_agent(AgentServerMessage::Cabinet(CabinetCatalog { enabled, items: vec![] })); });
+        assert_eq!(rt.state.cabinet_enabled(), enabled);
+    }
+}
 
 fn chat_runtime(app: App, size: (f32, f32)) -> rune::Runtime<App> {
     let text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
     rune::Runtime::with_text(app, root, size, rune::Env::default(), text)
+}
+
+#[test]
+fn minister_profile_opens_exact_chat_and_refreshes_from_host() {
+    use neoism_protocol::agent::{AgentServerMessage, AgentClientMessage};
+    for size in [(1120.0, 900.0), (320.0, 844.0)] {
+        let mut app = App::new_surface(String::new());
+        app.load_fixture("other", "Unrelated", "[]");
+        super::launch::minister_chat(&mut app, false);
+        app.chat_chrome.hide_chat_title = true;
+        let mut other = app.catalog.cabinet.items[0].clone();
+        other.session_id = "other".into();
+        other.directory = app.threads.iter().find(|t| t.session_id == "other").unwrap().directory.clone().unwrap();
+        app.catalog.cabinet.items.insert(0, other);
+        let mut rt = chat_runtime(app, size);
+        let settle = |rt: &mut rune::Runtime<App>| { for _ in 0..15 { rt.frame(0.016); } };
+        settle(&mut rt);
+        let press = |rt: &mut rune::Runtime<App>, key: &str, t: f64| {
+            let (x,y) = rt.find(key).unwrap_or_else(|| panic!("missing {key} at {size:?}"));
+            if size.0 < 640.0 {
+                rt.touch(1, rune::TouchPhase::Started, x, y, t);
+                rt.touch(1, rune::TouchPhase::Ended, x, y, t + 0.05);
+            } else {
+                rt.pointer_move(x,y);
+                rt.pointer_down(x,y);
+                rt.pointer_up(x,y);
+            }
+            settle(rt);
+        };
+        let neo = (rt.state.neo_lights.name.clone(), rt.state.neo_lights.look);
+        press(&mut rt, "minister-profile", 1.0);
+        assert!(rt.find("neo-studio").is_some() && rt.find("context-prompt").is_none());
+        assert!(rt.find("neo-rename").is_none() && rt.find("neo-name-input").is_none());
+        let name = rt.presented("minister-name").unwrap().0;
+        let role = rt.presented("minister-responsibility").unwrap().0;
+        assert_eq!((name[0], name[2]), (role[0], role[2]));
+        assert!(name[1] + name[3] < role[1]);
+        press(&mut rt, "minister-name", 1.2);
+        rt.key(rune::KeyEvent { key: rune::Key::Command('a'), mods: rune::Mods { ctrl: !cfg!(target_os = "macos"), cmd: true, ..Default::default() } });
+        rt.key(rune::Key::Text("Atlas".into()).into());
+        press(&mut rt, "neo-option-Molar", 2.0);
+        press(&mut rt, "minister-responsibility", 3.0);
+        rt.key(rune::KeyEvent { key: rune::Key::Command('a'), mods: rune::Mods { ctrl: !cfg!(target_os = "macos"), cmd: true, ..Default::default() } });
+        rt.key(rune::Key::Text("Check releases".into()).into());
+        press(&mut rt, "minister-save", 4.0);
+        assert!(rt.find("neo-studio").is_none());
+        assert_eq!((rt.state.neo_lights.name.clone(), rt.state.neo_lights.look), neo);
+        let saved = rt.state.agent_sent.borrow().iter().find_map(|raw| match serde_json::from_str(raw).ok()? {
+            AgentClientMessage::SetMinister { session_id, directory, minister: Some(m) } => {
+                assert_eq!(session_id, "preview-piper");
+                assert_eq!(directory, "/projects/studio");
+                Some(m)
+            }
+            _ => None,
+        }).unwrap();
+        assert_eq!(saved.name, "Atlas");
+        assert_ne!(saved.avatar, 5);
+        assert_eq!(saved.responsibility, "Check releases");
+        let mut catalog = rt.state.catalog.cabinet.clone();
+        catalog.items[1].minister = saved;
+        rt.update(|a,_| { a.apply_agent(AgentServerMessage::Cabinet(catalog.clone())); });
+        settle(&mut rt);
+        assert_eq!(rt.elements().iter().filter(|e| e.text.as_deref() == Some("Atlas")).count(), 1);
+        press(&mut rt, "minister-profile", 4.2);
+        press(&mut rt, "neo-option-Brain", 4.4);
+        press(&mut rt, "neo-close", 4.6);
+        assert!(rt.find("neo-studio").is_none());
+        assert_eq!(rt.state.minister("preview-piper"), Some(&catalog.items[1].minister));
+        press(&mut rt, "minister-profile", 4.8);
+        rt.update(|a, _| { a.open_conversation("other"); });
+        settle(&mut rt);
+        assert!(rt.find("neo-studio").is_none());
+        assert!(rt.state.minister_draft.is_none());
+        assert_eq!(rt.state.minister("other").unwrap().name, "Piper");
+        assert_eq!(rt.state.agent_sent.borrow().iter().filter(|raw| raw.contains("SetMinister")).count(), 1);
+        rt.update(|a,_| { a.server.link.current = Some(crate::servers::Selection::default()); });
+        settle(&mut rt);
+        press(&mut rt, "minister-profile", 5.0);
+        assert!(rt.find("neo-studio").is_none());
+        rt.update(|a,_| { catalog.enabled = false; a.apply_agent(AgentServerMessage::Cabinet(catalog)); });
+        settle(&mut rt);
+        assert!(rt.find("minister-profile").is_none());
+    }
+}
+
+#[test]
+fn minister_reply_reveals_without_reflow() {
+    for streaming in [false, true] {
+        for size in [(1120.0, 900.0), (430.0, 932.0)] {
+            let mut app = App::new_surface(String::new());
+            super::launch::minister_chat(&mut app, streaming);
+            let mut rt = chat_runtime(app, size);
+            for _ in 0..20 { rt.frame(0.016); }
+            let before = rt.presented("minister-body:a2").unwrap().0;
+            let (x,y) = rt.find("minister-reply:a2").unwrap();
+            for step in 0..=2 {
+                if step > 0 && size.0 < 640.0 {
+                    rt.touch(1, rune::TouchPhase::Started, x, y, step as f64);
+                    rt.touch(1, rune::TouchPhase::Ended, x, y, step as f64 + 0.05);
+                } else if step == 1 { rt.pointer_move(x,y); }
+                else { rt.pointer_move(0.0,0.0); }
+                for _ in 0..18 { rt.frame(0.016); }
+                assert_eq!(rt.presented("minister-body:a2").unwrap().0, before);
+                assert_eq!(rt.state.minister_tip.is_some(), step == 1, "hover state {size:?} step {step}");
+                let tip = rt.presented("minister-tip:a2");
+                assert_eq!(tip.is_some(), step == 1, "{size:?} step {step}");
+                if let Some(([x,y,w,h],_)) = tip {
+                    assert!(x >= 0.0 && y >= 0.0 && x+w <= size.0 && y+h <= size.1);
+                    assert!(y+h <= before[1] || y >= before[1]+before[3]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn minister_avatar_follows_stream_history_and_current_appointment() {
+    use neoism_protocol::agent::{AgentServerMessage as M, CabinetCatalog, CabinetEntry, Minister};
+    use serde_json::json;
+    for size in [(1120.0, 900.0), (320.0, 844.0)] {
+        let mut app = App::new_surface("/demo".into());
+        app.load_fixture("build", "Review", "[]");
+        let mut catalog = CabinetCatalog { enabled: true, items: vec![CabinetEntry {
+            session_id: "build".into(), directory: app.cwd.clone(),
+            minister: Minister { name: "Piper".into(), avatar: 5, responsibility: "Review".into() },
+        }] };
+        app.apply_agent(M::Cabinet(catalog.clone()));
+        let mut rt = chat_runtime(app, size);
+        let user = json!({"id":"u","kind":"User","role":"User","text":"Status?"});
+        let answer = |text: &str| json!({"id":"r","kind":"Assistant","role":"Assistant","text":text});
+        let complete = answer("Ready.\n\n```sh\ncargo test\n```\n\n| Target | Result |\n|---|---|\n| iOS | Pass |");
+        for stage in 0..7 {
+            rt.update(|a, tx| {
+                match stage {
+                    0 | 1 => {
+                        a.sessions.get_mut("build").unwrap().streaming = true;
+                        a.apply_agent(M::MessageUpdated { session_id: "build".into(), parent_message_id: None,
+                            message: serde_json::from_value(if stage == 0 { answer("Ready") } else { complete.clone() }).unwrap() });
+                    }
+                    2 => {
+                        a.apply_agent(M::SessionIdle { session_id: "build".into() });
+                        a.apply_agent(M::HistoryChunk { session_id: "build".into(), next_cursor: None,
+                            messages: serde_json::from_value(json!([user, complete])).unwrap() });
+                    }
+                    _ => {
+                        match stage {
+                            3 => catalog.items[0].minister.name = "Atlas".into(),
+                            4 => catalog.enabled = false,
+                            5 => catalog.enabled = true,
+                            _ => catalog.items.clear(),
+                        }
+                        a.apply_agent(M::Cabinet(catalog.clone()));
+                    }
+                }
+                tx.instant();
+            });
+            for _ in 0..15 { rt.frame(0.016); }
+            let avatars = rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("minister-reply:"))).count();
+            assert_eq!(avatars, usize::from(!matches!(stage, 4 | 6)), "stage {stage}, {size:?}");
+            if avatars == 1 {
+                let body = rt.presented("minister-body:r").unwrap().0;
+                let icon = rt.presented("minister-reply:r").unwrap().0;
+                assert!(icon[0] + icon[2] < body[0]);
+                assert!((icon[1] + icon[3] - body[1] - body[3]).abs() < 1.0);
+                assert!(rt.find("minister-tip:r").is_none());
+            }
+            assert!(rt.find("neo-reply-tail").is_none());
+        }
+    }
 }
 
 #[test]

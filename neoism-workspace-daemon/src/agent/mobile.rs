@@ -466,6 +466,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paired_cabinet_is_read_only_and_workspace_peers_get_no_roster() {
+        let app = Router::new()
+            .route("/v2/health", get(|| async { Json(json!({"healthy":true,"version":"test","providerCredentialStore":"test"})) }))
+            .route("/cabinet", get(|| async { Json(json!({"enabled":true,"items":[{
+                "session_id":"chat", "directory":"/project",
+                "minister":{"name":"Piper","responsibility":"Review","avatar":5}
+            }]})) }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let (tx, mut rx) = super::super::reply_queue::channel();
+        let mut agent = MobileAgent::new(endpoint, "Phone".into(), tx);
+        assert_eq!(agent.admit(Request::SetCabinetEnabled { enabled: true }), Err(DENIED));
+        assert_eq!(agent.admit(Request::SetMinister { session_id: "chat".into(), directory: "/project".into(), minister: None }), Err(DENIED));
+        super::super::handlers::handle_cabinet(agent.agent.inner.clone(), None).await;
+        assert!(matches!(rx.recv().await, Some(Reply::Cabinet(snapshot)) if snapshot.enabled && snapshot.items[0].minister.name == "Piper"));
+        agent.agent.authorize_as_peer(Some(("tenant".into(), "/project".into())));
+        super::super::handlers::handle_cabinet(agent.agent.inner.clone(), None).await;
+        assert!(matches!(rx.recv().await, Some(Reply::Cabinet(snapshot)) if !snapshot.enabled && snapshot.items.is_empty()));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn paired_chat_can_pin_and_unpin_on_the_host() {
         let app = Router::new()
             .route("/v2/health", get(|| async { Json(json!({"healthy":true,"version":"test","providerCredentialStore":"test"})) }))

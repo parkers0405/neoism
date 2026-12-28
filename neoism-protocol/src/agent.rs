@@ -36,6 +36,8 @@ use serde::{Deserialize, Serialize};
 /// Inbound client messages — chrome / web UI -> daemon agent session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AgentClientMessage {
+    SetCabinetEnabled { enabled: bool },
+    SetMinister { session_id: String, directory: String, minister: Option<Minister> },
     /// Resolve the paired host's persistent Neo chat. No client-selected scope or path.
     OpenNeo { request_id: u64 },
     /// Refresh a linked top-level Build without opening it or changing the sidebar scope.
@@ -655,9 +657,41 @@ impl Default for NeoLook {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Minister {
+    pub name: String,
+    pub responsibility: String,
+    pub avatar: u32,
+}
+
+impl Minister {
+    pub fn valid(&self) -> bool {
+        !self.name.trim().is_empty() && self.name.chars().count() <= 48
+            && self.responsibility.chars().count() <= 240
+            && !self.name.chars().chain(self.responsibility.chars()).any(char::is_control)
+            && NeoLook::valid_clay(self.avatar as usize)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CabinetEntry {
+    pub session_id: String,
+    pub directory: String,
+    pub minister: Minister,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CabinetCatalog {
+    pub enabled: bool,
+    pub items: Vec<CabinetEntry>,
+}
+
 /// Outbound server messages — daemon agent session -> chrome.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AgentServerMessage {
+    Cabinet(CabinetCatalog),
+    CabinetUpdateFailed,
     /// Negotiated on the authenticated mobile socket. Never infer support from HelloAck.
     MobilePromptReady,
     MobilePromptReceipt { session_id: String, message_id: String, accepted: bool, retryable: bool, error: Option<String> },

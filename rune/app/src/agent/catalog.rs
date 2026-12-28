@@ -25,6 +25,9 @@ struct Page {
 
 #[derive(Default)]
 pub struct Catalog {
+    pub(crate) cabinet: neoism_protocol::agent::CabinetCatalog,
+    pub(super) cabinet_link: Option<(u32, u64)>,
+    pub(crate) cabinet_failed: bool,
     generation: std::cell::Cell<u64>,
     /// Every project with chats, most recent first.
     projects: Vec<String>,

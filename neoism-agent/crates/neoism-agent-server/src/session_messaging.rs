@@ -82,7 +82,7 @@ pub(crate) async fn bind_direct_run(state: &AppState, source: &Id, prompt: &Id, 
     }
 }
 
-fn independent_recipient(neo: &SessionInfo, chat: &SessionInfo) -> bool {
+pub(crate) fn independent_recipient(neo: &SessionInfo, chat: &SessionInfo) -> bool {
     crate::neo::legacy_owned(chat) && chat.parent_id.is_none() && chat.task_parent_id().is_none()
         && !chat.is_neo() && !chat.extra.contains_key("externalAgent")
         && chat.extra.get("neoSessionId").is_none_or(|owner| owner == neo.id.as_str())
@@ -213,6 +213,8 @@ pub(crate) async fn grant_reply(state: &AppState, child: &str, requester: &str, 
     state.inner.store.grant_session_message_reply(child, requester, &format!("reply_request_{grant_id}")).await.map_err(|e| e.to_string())
 }
 
+mod cabinet_index;
+
 async fn enabled(state: &AppState, session: &SessionInfo) -> Result<bool, String> {
     state.inner.store.session_messaging_enabled(session.id.as_str()).await.map_err(|e| e.to_string())
 }
@@ -310,7 +312,17 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
         let others = if cross_enabled {
             state.inner.store.messaging_chats(&source_root, limit).await.map_err(|e| e.to_string())?
         } else { Vec::new() };
-        return result("Message recipients", json!({"session_id":session_id,"cross_chat_enabled":cross_enabled,"related":related,"chats":others}));
+        let mut recipients = json!({"session_id":session_id,"cross_chat_enabled":cross_enabled,"related":related,"chats":others});
+        if cross_enabled && crate::neo::personal(state, &source).await.map_err(|e| e.to_string())? {
+            let directory = match input.get("directory") {
+                None => None,
+                Some(Value::String(path)) if !path.is_empty() => Some(path.as_str()),
+                _ => return Err("directory must be an exact nonempty chat directory".into()),
+            };
+            let catalog = state.inner.store.cabinet(Some(&source), directory).await.map_err(|e| e.to_string())?;
+            if catalog.enabled { cabinet_index::page(catalog.items, input, limit, &mut recipients)?; }
+        }
+        return result("Message recipients", recipients);
     }
     if action != "send" { return Err("action must be send, read, list, or configure".into()); }
     let target_id = input.get("target").and_then(Value::as_str).or_else(|| source.parent_id.as_ref().map(Id::as_str)).ok_or("Root chats must specify target")?;
@@ -351,6 +363,7 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
     // receipt travels with the agent-written task description.
     let (prefix, key) = if delegate {
         let prompt = authorization(state, &source, &target, assistant).await?;
+        cabinet_index::check_assignment(state, &source, &target, input.get("directory")).await?;
         envelope["delegation"] = json!(true);
         ("msg_peer_neo_", prompt.to_string())
     } else { ("msg_peer_", key) };
@@ -512,6 +525,9 @@ mod tests {
         value
     }
 
+    #[path = "cabinet_tests.rs"]
+    mod cabinet_tests;
+
     async fn running(state: &AppState, session: &SessionInfo) {
         state.inner.session_coordinator.install_run(session.id.as_str(), crate::state::SessionRun {
             id: "messaging-test-run".into(), started_at: 0, cancel: Arc::new(AtomicBool::new(false)),
@@ -520,6 +536,15 @@ mod tests {
 
     #[tokio::test]
     async fn personal_neo_delegates_once_to_an_independent_build() {
+        check_build_delegation(false).await;
+    }
+
+    #[tokio::test]
+    async fn cabinet_minister_uses_existing_delegation_and_completion() {
+        check_build_delegation(true).await;
+    }
+
+    async fn check_build_delegation(appointed: bool) {
         use axum::{extract::{Path, State}, Json};
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::open_database(dir.path().join("agent.db")).await.unwrap();
@@ -549,6 +574,14 @@ mod tests {
             &neo.directory, crate::now_millis(), "primary".into(), "neo".into(), "model".into(), "provider".into(), true).await.unwrap();
         let aid = &step.assistant_id;
         let mut input = json!({"action":"send","target":tid,"wake":true,"delegate":true,"message":"Update examples after the API fix lands"});
+        if appointed {
+            cabinet_tests::request(&state, json!({"enabled":true}), true).await;
+            cabinet_tests::request(&state, cabinet_tests::assignment(&build), true).await;
+            assert!(execute_native(&state, sid, aid, &input, &rules).await.is_err());
+            input["directory"] = json!("/wrong-directory");
+            assert!(execute_native(&state, sid, aid, &input, &rules).await.is_err());
+            input["directory"] = json!(build.directory);
+        }
         let lookup = json!({"action":"list"});
         let resolved = execute_native(&state, sid, aid, &lookup, &rules).await.unwrap();
         assert!(resolved.metadata.unwrap()["chats"].as_array().unwrap().iter().any(|c| c["session_id"] == tid));

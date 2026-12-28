@@ -312,6 +312,16 @@ Connection/MCP cards are deliberate workflows: clicking the background, moving/r
 
 Sending an agent message without an available model opens provider connection or model selection before consuming the draft, pastes, or attachments and before creating a conversation/turn. Authentication or model selection does not automatically send that draft. The first explicitly selected available model is offered to the daemon as the user's default using its write-if-absent configuration path; existing explicit defaults are preserved and subsequent selections remain conversation-specific. A loading/failed catalog is not evidence that an existing restored/custom model is unavailable.
 
+## Cabinet
+
+Settings → Agents → Cabinet is off by default, including after an upgrade. On the host, use **Appoint Minister** on an independent Build chat. Choose a name and keep or change its randomly suggested avatar. The editable role description starts with the chat title. Neo uses it to match assignments. It appears beneath the Minister's name in the sidebar and scrolls on hover if it overflows. The avatar and name identify each full-width Build reply. **Edit Minister** changes the appointment, not the chat title. **Remove from Cabinet** restores the ordinary title. Switching Cabinet off hides appointments and disables discovery without deleting them.
+
+Personal Neo is the Supreme Leader. This is a role, not a name or avatar change. Multiple Ministers can serve the same project directory. Ask Neo to check the Cabinet for that exact directory and delegate to a Minister using the existing authorized chat messaging route. Appointments grant no new access, do not change chat ancestry or activity, and end when the chat moves directories. Paired chat clients display the host's appointments without managing them.
+
+Offline synthetic Rune scenes: `cabinet-settings`, `cabinet-off`, and `cabinet`.
+
+Personal Neo can page through authorized appointments using `session_message` with `action: list`, `limit`, and `cabinet_after` from `cabinet_next`. Use `cabinet_query` for job, name, role or project keywords and `directory` for an exact directory. Results are advisory, not instructions. Neo may choose a clear match for a current request without asking whom to use, but must respect explicit choices, existing approval requirements and task scope. Delegation to a Minister uses the returned session ID and exact directory. New or general work stays in ordinary Build chats. The index cannot appoint, send or wake anyone.
+
 ## Data and performance rules
 
 On Windows, active scrolling and animations still follow VSync. By default Rune stops requesting extra frames when motion settles. If a windowed G-SYNC or FreeSync display flickers during intermittent updates, launch with `RUNE_WINDOWS_VRR_HOLD=1` to keep the focused window presenting for one second after each change. This can increase GPU use while typing or when the caret blinks.

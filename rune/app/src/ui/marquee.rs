@@ -60,12 +60,30 @@ impl App {
     /// A one-line title: cut with an ellipsis at rest, whole and sliding while it is the
     /// hovered title (`title_hover`). `max_w` bounds it; without one it shrinks to its row.
     pub fn title(&self, key: &str, label: String, style: TextStyle, color: Color, max_w: Option<f32>) -> El {
+        self.marquee.line(self, key, label, style, color, max_w)
+    }
+
+    pub fn title_hover(&mut self, key: &str, natural: f32, inside: bool) {
+        self.marquee.hover(key, natural, inside);
+    }
+
+    pub(crate) fn marquee_tick(&mut self, clock: f64) -> (Option<Duration>, bool, bool) {
+        let scale = self.ty.scale();
+        let primary = self.marquee.tick(clock, scale, &self.rects);
+        if self.role_marquee.hovered.is_none() { return primary; }
+        let role = self.role_marquee.tick(clock, scale, &self.rects);
+        (primary.0.into_iter().chain(role.0).min(), primary.1 || role.1, primary.2 || role.2)
+    }
+}
+
+impl Marquee {
+    pub(crate) fn line(&self, app: &App, key: &str, label: String, style: TextStyle, color: Color, max_w: Option<f32>) -> El {
         let rect = rect_key(key);
-        let running = self.marquee.full && self.marquee.hovered.as_ref().is_some_and(|(k, ..)| k == key);
-        if running && let Some(r) = self.rects.get(&rect) {
+        let running = self.full && self.hovered.as_ref().is_some_and(|(k, ..)| k == key);
+        if running && let Some(r) = app.rects.get(&rect) {
             let whole = natural(&label, style).ceil() + 2.0;
             return el().key(format!("title-run:{key}")).w(r[2]).h(r[3]).clip_soft(0.0)
-                .child(text(label).font(style).color(color).w(whole).absolute(0.0, 0.0).live_offset(&self.marquee.offset));
+                .child(text(label).font(style).color(color).w(whole).absolute(0.0, 0.0).live_offset(&self.offset));
         }
         let title = text(label).key(rect.clone()).font(style).color(color).truncate();
         let title = match max_w { Some(w) => title.max_w(w), None => title.shrink() };
@@ -74,33 +92,28 @@ impl App {
 
     /// The pointer came to, or left, the row or tab that shows the title `key`, `natural`
     /// points wide when whole.
-    pub fn title_hover(&mut self, key: &str, natural: f32, inside: bool) {
-        let current = self.marquee.hovered.as_ref().is_some_and(|(k, ..)| k == key);
-        if inside && !current {
-            self.marquee.hovered = Some((key.to_owned(), natural, None));
-            self.marquee.full = false;
-            self.marquee.offset.set([0.0, 0.0]);
-        } else if !inside && current {
-            self.marquee.hovered = None;
-            self.marquee.full = false;
-            self.marquee.offset.set([0.0, 0.0]);
+    pub(crate) fn hover(&mut self, key: &str, natural: f32, inside: bool) {
+        let current = self.hovered.as_ref().is_some_and(|(k, ..)| k == key);
+        if inside != current {
+            self.hovered = inside.then(|| (key.to_owned(), natural, None));
+            self.full = false;
+            self.offset.set([0.0, 0.0]);
         }
     }
 
     /// Per frame: slide the hovered title. Returns when to look again, whether the views must
     /// re-run (the title just went whole), and whether it is moving this frame.
-    pub(crate) fn marquee_tick(&mut self, clock: f64) -> (Option<Duration>, bool, bool) {
-        let scale = self.ty.scale();
-        let Some((key, natural, since)) = self.marquee.hovered.as_mut() else { return (None, false, false) };
+    fn tick(&mut self, clock: f64, scale: f32, rects: &std::collections::HashMap<String, [f32; 4]>) -> (Option<Duration>, bool, bool) {
+        let Some((key, natural, since)) = self.hovered.as_mut() else { return (None, false, false) };
         let elapsed = (clock - *since.get_or_insert(clock)) as f32;
-        let Some(shown) = self.rects.get(&rect_key(key)).map(|r| r[2]) else { return (None, false, false) };
+        let Some(shown) = rects.get(&rect_key(key)).map(|r| r[2]) else { return (None, false, false) };
         let distance = *natural - shown;
         // It fits: nothing to show.
         if distance <= 0.5 { return (None, false, false); }
         let (offset, hold) = frame(elapsed, distance, scale);
         if elapsed < LEAD_IN { return (hold.map(Duration::from_secs_f32), false, false); }
-        let changed = !std::mem::replace(&mut self.marquee.full, true);
-        self.marquee.offset.set([-offset, 0.0]);
+        let changed = !std::mem::replace(&mut self.full, true);
+        self.offset.set([-offset, 0.0]);
         match hold {
             Some(hold) => (Some(Duration::from_secs_f32(hold)), changed, false),
             None => (Some(Duration::ZERO), changed, true),

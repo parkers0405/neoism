@@ -690,6 +690,7 @@ pub struct AgentSession {
 }
 
 pub(crate) struct AgentInner {
+    cabinet_sync: tokio::sync::Mutex<()>,
     authority: Mutex<AgentAuthority>,
     /// `None` when `NEOISM_AGENT_API_KEY` was unset at spawn time.
     api_key: Option<String>,
@@ -776,6 +777,7 @@ impl AgentSession {
             .unwrap_or_else(|_| http.clone());
         AgentSession {
             inner: Arc::new(AgentInner {
+                cabinet_sync: Default::default(),
                 authority: Mutex::new(AgentAuthority::Operator),
                 api_key: api_key.filter(|s| !s.is_empty()),
                 model,
@@ -868,10 +870,10 @@ impl AgentInner {
         let local = local_bind_target(&self.agent_server).is_some();
         let token = match authority {
             // Desktop account management belongs to the local agent, not a workflow.
-            AgentAuthority::Operator if local && path.starts_with("/v2/providers")
+            AgentAuthority::Operator if local && (path == "/cabinet" || path.starts_with("/v2/providers")
                 && reqwest::Url::parse(&format!("{}{path}", self.agent_server)).is_ok_and(|url| {
                     url.path() == "/v2/providers" || url.path().starts_with("/v2/providers/")
-                }) => Some(crate::server::mint_local_agent_credential().unwrap_or_else(|_| "invalid-local-agent-capability".into())),
+                })) => Some(crate::server::mint_local_agent_credential().unwrap_or_else(|_| "invalid-local-agent-capability".into())),
             AgentAuthority::Operator if local => crate::server::mint_system_agent_credential().ok()
                 .or_else(|| self.agent_server_token.clone()),
             // Never disclose a local operator capability to a remote server.

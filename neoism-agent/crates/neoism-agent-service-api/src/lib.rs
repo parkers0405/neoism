@@ -1,4 +1,5 @@
 pub mod service_envelope;
+pub use neoism_protocol::agent::{Minister, CabinetCatalog, CabinetEntry};
 pub mod fast_policy;
 pub mod browser_pages;
 pub mod server_registry;

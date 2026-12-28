@@ -498,6 +498,14 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
                 handle_set_title(inner, session_id, title).await;
             });
         }
+        AgentClientMessage::SetCabinetEnabled { enabled } => {
+            tokio::spawn(handle_cabinet(inner, Some(json!({"enabled": enabled}))));
+        }
+        AgentClientMessage::SetMinister { session_id, directory, minister } => {
+            tokio::spawn(handle_cabinet(inner, Some(json!({
+                "session_id": session_id, "directory": directory, "minister": minister,
+            }))));
+        }
         AgentClientMessage::SetPinned { session_id, pinned } => {
             tokio::spawn(async move {
                 handle_set_pinned(inner, session_id, pinned).await;

@@ -71,8 +71,8 @@ impl<S: 'static> Runtime<S> {
             let mut lag = track.lag * (1.0 - ((self.clock - track.start) / duration).clamp(0.0, 1.0) as f32).powi(2);
             if track.row != row.id || track.width != row.local.w || track.height != height {
                 let step = height - track.height;
-                lag = if track.row == row.id && track.width == row.local.w && (0.0..=80.0).contains(&step) {
-                    (lag + step).min(80.0)
+                lag = if track.row == row.id && track.width == row.local.w && (0.0..=row.vis.append_limit).contains(&step) {
+                    (lag + step).min(row.vis.append_limit)
                 } else { 0.0 };
                 *track = AppendMotion { row: row.id, width: row.local.w, height, start: self.clock, lag };
             }

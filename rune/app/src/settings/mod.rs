@@ -62,7 +62,7 @@ impl Category {
             Category::Editor => "Editor",
             Category::Markdown => "Markdown",
             Category::Terminal => "Terminal",
-            Category::Agent => "Agent",
+            Category::Agent => "Agents",
             Category::Presence => "Presence",
             Category::Ui => "System",
             Category::Platform => "Platform",

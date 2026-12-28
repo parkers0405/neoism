@@ -142,15 +142,21 @@ fn looks_like_file_ref(cell: &str) -> bool {
 /// `scroll_key` names its sideways scroll; `foot` is how far above the transcript viewport's
 /// bottom the composer's top sits (the scroll bar holds there while the table runs on
 /// underneath).
-pub fn view(app: &App, table: &Table, width: f32, style: &MarkdownStyle, scroll_key: String, _foot: f32, session: &str) -> El {
+pub fn view(app: &App, table: &Table, width: f32, style: &MarkdownStyle, scroll_key: String, _foot: f32, session: &str, message: &str) -> El {
     let p = app.pal;
     let s = app.ty.scale();
     let rows = &table.rows;
     let font = |r: usize| app.ty.sans(13.0, if r == 0 { 600.0 } else { 400.0 }).lh(18.0 * s);
     let mut widths = vec![48.0 * s; rows.iter().map(Vec::len).max().unwrap_or(1)];
+    let image_width = (width / widths.len() as f32 - 2.0 * CELL_PAD_X * s).clamp(152.0 * s, 320.0 * s);
+    let mut pictures = std::collections::HashMap::new();
     for (r, cells) in rows.iter().enumerate() {
         for (c, text) in cells.iter().enumerate() {
-            let w = rune::text::measure(text, &[], font(r), None).0.ceil() + 1.0;
+            let w = if text.contains("![") && pulldown_cmark::Parser::new(text).any(|e| matches!(e,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { .. }))) {
+                pictures.insert((r,c), app.session_images(session, message, text));
+                image_width
+            } else { rune::text::measure(text, &[], font(r), None).0.ceil() + 1.0 };
             widths[c] = widths[c].max(w + 2.0 * CELL_PAD_X * s);
         }
     }
@@ -176,13 +182,31 @@ pub fn view(app: &App, table: &Table, width: f32, style: &MarkdownStyle, scroll_
                 Some(rune::Align::Center) => cell.items_center(),
                 _ => cell.items_start(),
             };
-            let body = Markdown::new(text.clone()).highlights(super::prose::highlights(&text, p)).selectable(true)
+            let md = Markdown::new(text.clone()).highlights(super::prose::highlights(&text, p)).selectable(true)
                     // A link in a cell opens like one in prose: the browser, or the file.
-                    .on_link_tx(|a: &mut App, url: &str, _: &mut Tx| a.open_link(url))
-                    .render(&cell_style).selection_group(false);
+                    .on_link_tx(|a: &mut App, url: &str, _: &mut Tx| a.open_link(url));
+            let mut wrapper = col();
+            let md = if let Some(images) = pictures.remove(&(r,c)) {
+                let (sid, mid) = (session.to_owned(), message.to_owned());
+                let key = format!("{scroll_key}:image:{r}:{c}");
+                let max_w = *w + extra - 2.0 * CELL_PAD_X * s;
+                wrapper = wrapper.w(max_w);
+                md.images(move |src| images.get(src).cloned()).image_frame(move |image, frame| {
+                    let (session, message) = (sid.clone(), mid.clone());
+                    let src = frame.src.to_owned();
+                    let name = if frame.alt.is_empty() { "Image preview" } else { frame.alt }.to_owned();
+                    let width = frame.image.size().map_or(max_w, |[w,h]| {
+                        (w as f32).min(max_w).min(254.0 * s * w as f32 / h.max(1) as f32)
+                    });
+                    col().w(width).child(image.key(key.clone()).on_press(move |a: &mut App| {
+                        a.preview_session_image(&session, &message, &src, &name);
+                    }))
+                })
+            } else { md };
+            let body = md.render(&cell_style).selection_group(false);
             // Markdown fills its parent. Align an intrinsic-width wrapper so invisible
             // markup never offsets the shaped text within the shared column.
-            line = line.child(cell.child(col().child(body)));
+            line = line.child(cell.child(wrapper.child(body)));
         }
         grid = grid.child(line);
     }

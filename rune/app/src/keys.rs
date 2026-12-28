@@ -424,6 +424,7 @@ impl App {
         let covered = self.workflows.is_some() || self.project_add.is_some() || self.project_menu.is_some() || self.picker.is_some() || self.finder.is_some()
             || self.browser.is_some() || self.form.is_some() || self.modal.is_some() || self.menu.is_some() || self.settings.is_some()
             || self.context.is_some() || self.prompt.is_some()
+            || self.minister_studio().is_some_and(|d| d.name.focused || d.responsibility.focused)
             || (self.is_neo() && self.neo_lights.open
                 && (self.neo_lights.rename.is_some() || self.neo_lights.colour_edit.is_some()));
         let mut refocused = false;

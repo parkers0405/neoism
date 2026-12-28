@@ -1809,10 +1809,9 @@ impl App {
                     if self.phone_crafting() { self.set_streaming(&session_id, false); }
                     else if let Some(session) = self.sessions.get_mut(&session_id) { session.crafting_wait = None; }
                 }
-                if let Some(session) = self.sessions.get_mut(&session_id) {
-                    let shown = session.show_failure(&kind, &properties);
-                    if kind == "message.updated" { return shown; }
-                }
+                let shown = self.sessions.get_mut(&session_id)
+                    .is_some_and(|session| session.show_failure(&kind, &properties));
+                if kind == "message.updated" { return shown; }
             }
             AgentServerMessage::SessionEvent { session_id, kind, .. } if kind == "session.error" && (self.is_neo_session(&session_id) || self.sidebar_neo(&session_id)) => {
                 if self.sidebar_neo(&session_id) {

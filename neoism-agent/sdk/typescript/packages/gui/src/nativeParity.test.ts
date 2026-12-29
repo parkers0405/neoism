@@ -8,7 +8,7 @@ function mockClient(plugin: object = {}) {
     const client = {
         plugins: { use: vi.fn(async () => plugin) },
         sessions: { prompt: vi.fn(async () => ({})) },
-        interactions: { questions: { list: vi.fn(async () => [{ id: "q", questions: [{}, {}] }]), reply: vi.fn(async () => true) } },
+        interactions: { questions: { list: vi.fn(async () => [{ id: "q", sessionId: "s", questions: [{}, {}] }]), reply: vi.fn(async () => true) } },
     };
     return { raw: client, client: client as unknown as NeoismClient };
 }
@@ -44,9 +44,33 @@ describe("native command SDK operations", () => {
     });
     it("keeps semicolons for a single question", async () => {
         const {client, raw} = mockClient();
-        raw.interactions.questions.list.mockResolvedValue([{id: "q", questions: [{}]}]);
+        raw.interactions.questions.list.mockResolvedValue([{id: "q", sessionId: "s", questions: [{}]}]);
         await nativeCommand("answer", "a;b", {client, id: "s", directory: "", show: vi.fn()});
         expect(raw.interactions.questions.reply).toHaveBeenCalledWith("q", [["a;b"]]);
+    });
+    it("never chooses a first or foreign request, and confirms the lasting scope", async () => {
+        const p = {sessionId: "s", title: "Read", always: ["src/*"], patterns: ["src/main"]};
+        const permissions = {list: async () => [{...p, id: "one"}, {...p, id: "two"}, {...p, id: "other", sessionId: "t"}], reply: vi.fn()};
+        const questions = {list: async () => [{id: "a", sessionId: "s"}, {id: "b", sessionId: "s"}], reply: vi.fn(), reject: vi.fn()};
+        const client = {interactions: {permissions, questions}} as unknown as NeoismClient;
+        const run = (name: string, args: string) => nativeCommand(name, args, {client, id: "s", directory: "", show: vi.fn()});
+        await expect(run("answer", "ok")).rejects.toThrow(/Several/);
+        await expect(run("deny", "")).rejects.toThrow(/Several/);
+        await expect(run("permit", "once")).rejects.toThrow(/Several/);
+        await expect(run("permit", "once other")).rejects.toThrow(/No matching/);
+        await expect(run("permit", "maybe one")).rejects.toThrow(/Choose/);
+        expect(questions.reply).not.toHaveBeenCalled();
+        expect(questions.reject).not.toHaveBeenCalled();
+        const confirm = vi.fn(() => false);
+        vi.stubGlobal("confirm", confirm);
+        try {
+            await run("permit", "always two");
+            expect(confirm).toHaveBeenCalledWith("Always allow Read?\nsrc/*");
+            expect(permissions.reply).not.toHaveBeenCalled();
+            confirm.mockReturnValue(true);
+            await run("permit", "always two");
+            expect(permissions.reply).toHaveBeenCalledWith("two", "always");
+        } finally { vi.unstubAllGlobals(); }
     });
     it("opens the MCP GUI through the existing result title", async () => {
         const catalog = vi.fn(async () => ({})); const show = vi.fn();

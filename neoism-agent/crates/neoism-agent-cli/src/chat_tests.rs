@@ -1,11 +1,11 @@
 use serde_json::json;
 
-use crate::chat_blockers::{is_permission_reply, parse_permission_reply_and_id};
+use crate::chat_blockers::{choose_pending, parse_permission_reply_and_id, pending_choices, StreamBlocker};
 use crate::chat_commands::{command_matches_query, CHAT_COMMANDS};
 use crate::chat_header::should_attach_existing_stream;
 use crate::chat_session::context_usage_label;
 use crate::chat_status::{
-    first_pending_id, first_queue_preview, pending_id_or_first, permission_reply_alias,
+    first_queue_preview, permission_reply_alias,
     question_label, queue_count, session_items, status_queue_count,
 };
 
@@ -168,35 +168,34 @@ fn bootstrap_attach_waits_only_for_unblocked_active_streams() {
     assert!(!should_attach_existing_stream("busy", true, false, true));
 }
 
-#[test]
-fn pending_request_helpers_pick_session_items() {
+#[tokio::test]
+async fn pending_request_helpers_pick_session_items() {
     let permissions = json!([
-        { "id": "perm_1", "sessionId": "ses_a", "title": "Allow bash?" },
+        { "id": "perm_1", "sessionId": "ses_a", "title": "Allow bash?", "always": ["cargo test *"] },
         { "id": "perm_2", "sessionId": "ses_b", "title": "Ignore" }
     ]);
-    assert_eq!(
-        first_pending_id(&permissions, "ses_a").as_deref(),
-        Some("perm_1")
-    );
-    assert_eq!(
-        pending_id_or_first(&permissions, "ses_a", Some("perm_1")).as_deref(),
-        Some("perm_1")
-    );
-    assert_eq!(
-        pending_id_or_first(&permissions, "ses_a", Some("perm_2")),
-        None
-    );
-    assert_eq!(permission_reply_alias("a"), "always");
-    assert_eq!(permission_reply_alias("n"), "reject");
-    assert_eq!(permission_reply_alias("y"), "once");
-    assert_eq!(permission_reply_alias("Always"), "always");
-    assert!(is_permission_reply("yes"));
-    assert_eq!(
-        parse_permission_reply_and_id(Some("always"), Some("perm_1")),
-        ("always", Some("perm_1"))
-    );
-    assert_eq!(
-        parse_permission_reply_and_id(Some("perm_2"), None),
-        ("once", Some("perm_2"))
-    );
+    let questions = json!([{"id":"q", "sessionID":"ses_a", "questions":[{"question":"Which?"}]}]);
+    let choices = |target| pending_choices("ses_a", target, &permissions, &questions);
+    assert!(choices(Some("perm_2")).is_empty());
+    assert!(choices(Some("perm_1"))[0].status().contains("always: cargo test *"));
+    assert!(choose_pending(None, "Reject", choices(None)).await.unwrap().is_none());
+    assert!(matches!(choose_pending(None, "Reject", choices(Some("perm_1"))).await.unwrap(),
+        Some(StreamBlocker::Permission { id, .. }) if id == "perm_1"));
+}
+
+#[test]
+fn permission_replies_require_explicit_scope() {
+    for (input, expected) in [("a", "always"), ("n", "reject"), ("yes", "once"),
+        ("Always allow", "always"), ("Allow  once.", "once"), ("Do not allow", "reject")] {
+        assert_eq!(permission_reply_alias(input), Some(expected));
+    }
+    for input in ["", "maybe", "yes?", "not always", "yes but only if", "y n", "allow once or always"] {
+        assert_eq!(permission_reply_alias(input), None);
+    }
+    let parse = |s: &'static str| parse_permission_reply_and_id(s.split_whitespace());
+    assert_eq!(parse("always perm_1"), Some(("always", Some("perm_1"))));
+    assert_eq!(parse("perm_2"), Some(("once", Some("perm_2"))));
+    assert_eq!(parse(""), Some(("once", None)));
+    assert_eq!(parse("perm_1 perm_2"), None);
+    assert_eq!(parse("always perm_1 reject"), None);
 }

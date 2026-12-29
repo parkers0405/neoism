@@ -150,7 +150,7 @@ pub(crate) const CHAT_COMMANDS: &[ChatCommandSpec] = &[
         names: &["/answer"],
         usage: "/answer <text>",
         category: "Session",
-        description: "Answer the first pending question.",
+        description: "Answer the active question or choose a pending request.",
     },
     ChatCommandSpec {
         names: &["/reject", "/deny"],

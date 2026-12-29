@@ -8,7 +8,7 @@ export interface WorkflowChoiceProps {
     onChange(value: string): void;
     disabled?: boolean;
     optional?: boolean;
-    /** Account/variant IDs may not be discoverable on older servers. */
+    /** Allow custom timezones and model variants beyond the catalog. */
     allowCustom?: boolean;
 }
 /** Native keyboard/screen-reader selection with an explicit searchable catalog. */
@@ -20,7 +20,7 @@ export function WorkflowChoice({ label, value, options, onChange, disabled, opti
     const filtered = choices.filter(o => o.value === value || `${o.label ?? ""} ${o.value}`.toLowerCase().includes(search.toLowerCase()));
     return <div className="form-field workflow-choice">
         <label htmlFor={id}>{label}</label>
-        {allowCustom ? <><input id={id} disabled={disabled} list={`${id}-list`} value={value} placeholder="Default / search or enter ID" onChange={e => onChange(e.target.value)} /><datalist id={`${id}-list`}>{choices.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}</datalist></> : <>
+        {allowCustom ? <><input id={id} disabled={disabled} list={`${id}-list`} value={value} placeholder={`Choose or enter a ${label.toLowerCase()}`} onChange={e => onChange(e.target.value)} /><datalist id={`${id}-list`}>{choices.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}</datalist></> : <>
             <input type="search" aria-label={`Search ${label}`} disabled={disabled} value={search} placeholder={`Search ${label.toLowerCase()}…`} onChange={e => setSearch(e.target.value)} />
             <select id={id} disabled={disabled} value={value} onChange={e => onChange(e.target.value)}>
                 {optional && <option value="">Default / none</option>}

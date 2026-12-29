@@ -84,9 +84,11 @@ export function WorkflowDefinitionEditor({ value: d, onChange, onError, editing 
         if (client && providerId) void guard.run((async () => {
             // The account API expects workspace ID, not a filesystem directory.
             const workspaces = directory ? await client.management.workspaces.list() : [];
-            const workspace = workspaces.find(w => w.root === directory);
-            if (directory && !workspace) throw Error("Workspace account scope could not be resolved. Enter an account ID if needed.");
-            return client.catalog.providers.connections(providerId, workspace?.id);
+            const matches = workspaces.filter(w => w.root === directory);
+            if (directory && (matches.length !== 1 || !matches[0]?.id?.trim())) {
+                throw Error("Couldn't identify a unique workspace for this folder. Check the selected project and retry.");
+            }
+            return client.catalog.providers.connections(providerId, matches[0]?.id);
         })(), setAccounts, e => setAccountError(String(e)));
         return guard.cancel;
     }, [client, directory, providerId, reload]);
@@ -139,7 +141,7 @@ export function WorkflowDefinitionEditor({ value: d, onChange, onError, editing 
             <WorkflowChoice label="Skill" value={d.skill ?? ""} options={catalog?.skills.map(s => ({ value: s.name, label: s.name })) ?? []} disabled={disabled} onChange={skill => patch({ skill: skill || undefined })} />
             <WorkflowChoice label="Model provider" value={providerId ?? ""} options={catalog?.providers.map(p => ({ value: p.id, label: p.name })) ?? []} disabled={disabled} onChange={providerId => patch({ model: providerId ? { ...d.model, id: d.model?.id ?? "", providerId } : undefined })} />
             <WorkflowChoice label="Model ID" value={d.model?.id ?? ""} options={Object.values(provider?.models ?? {}).map(m => ({ value: m.id, label: m.name }))} disabled={disabled || !d.model} onChange={id => { if (d.model) patch({ model: { ...d.model, id } }); }} />
-            <WorkflowChoice label="Account / connection ID" value={d.model?.connectionId ?? ""} options={accounts.map(a => ({ value: a.connectionId, label: `${a.label}${a.isDefault ? " (default)" : ""}` }))} allowCustom disabled={disabled || !d.model} onChange={connectionId => { if (d.model) patch({ model: { ...d.model, connectionId: connectionId || undefined } }); }} />
+            <WorkflowChoice label="Account" value={d.model?.connectionId ?? ""} options={accounts.map(a => ({ value: a.connectionId, label: `${a.label}${a.isDefault ? " (default)" : ""}` }))} disabled={disabled || !d.model} onChange={connectionId => { if (d.model) patch({ model: { ...d.model, connectionId: connectionId || undefined } }); }} />
             <WorkflowChoice label="Model variant" value={d.model?.variant ?? ""} options={variants} allowCustom disabled={disabled || !d.model} onChange={variant => { if (d.model) patch({ model: { ...d.model, variant: variant || undefined } }); }} /></div>
             {accountError && <p className="muted" role="status">Accounts unavailable: {accountError}</p>}
             <p className="muted">Model IDs, accounts and variants already selected are kept even when absent from the catalog. Clear the provider to use the default model.</p>

@@ -375,7 +375,7 @@ pub(crate) fn bound_media_replay(
             }
             let name = attachment.filename.as_deref().unwrap_or("the attachment");
             message.content.push_str(&format!(
-                "\n[Attachment {name} was removed to reduce the request size and is no longer visible. Do not make claims about its contents from memory. If needed, retrieve it again with an available tool or ask the user to attach it again.]"
+                "\n[Attachment {name} was removed to reduce the request size and is no longer visible. Do not make claims about its contents from memory. If needed, first look for the original in this session with attachment list or another permitted tool. If several uploads match, clarify by name or context. Ask for a new upload only if the original cannot be recovered.]"
             ));
             false
         });
@@ -1193,6 +1193,8 @@ mod tests {
         assert!(messages[0].attachments.is_empty());
         assert!(messages[1].attachments.is_empty());
         assert!(messages[0].content.contains("no longer visible"));
+        assert!(messages[0].content.contains("first look for the original in this session"));
+        assert!(messages[0].content.contains("only if the original cannot be recovered"));
         assert_eq!(messages[2].attachments.len(), 1);
         assert_eq!(
             messages[2].attachments[0].filename.as_deref(),

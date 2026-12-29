@@ -271,11 +271,7 @@ pub(crate) async fn handle_search_threads(
 pub(crate) async fn handle_cabinet(inner: Arc<AgentInner>, edit: Option<Value>) {
     use neoism_protocol::agent::CabinetFailure as Failure;
     let _guard = inner.cabinet_sync.lock().await;
-    let permitted = local_bind_target(&inner.agent_server).is_some() && match &*inner.authority.lock() {
-        AgentAuthority::Operator => true,
-        AgentAuthority::LocalPeer => edit.is_none(),
-        AgentAuthority::Workspace(..) => false,
-    };
+    let permitted = inner.permits_cabinet(edit.is_some());
     if !permitted {
         let _ = inner.tx.send(if edit.is_some() {
             AgentServerMessage::CabinetError(Failure::LocalOnly)
@@ -1516,7 +1512,8 @@ pub(crate) async fn handle_get_config_defaults(
         None => "/v2/config/defaults".to_string(),
     };
     match http_get_json(&inner, &path).await {
-        Ok(value) => {
+        Ok(mut value) => {
+            apply_preferences(&inner, &directory, &mut value);
             let configured_model = value
                 .get("model")
                 .and_then(Value::as_str)
@@ -1561,68 +1558,6 @@ pub(crate) async fn handle_get_config_defaults(
     }
 }
 
-pub(crate) async fn handle_set_input_help_visible(inner: Arc<AgentInner>, visible: bool) {
-    if let Err(error) =
-        neoism_backend::config::write_setting("agent.input-hints", Value::Bool(visible))
-    {
-        emit_error(
-            &inner.tx,
-            format!("failed to persist agent input hints: {error}"),
-        );
-    }
-}
-
-pub(crate) async fn handle_set_sidebar_visible(inner: Arc<AgentInner>, visible: bool) {
-    if let Err(error) =
-        neoism_backend::config::write_setting("agent.sidebar", Value::Bool(visible))
-    {
-        emit_error(
-            &inner.tx,
-            format!("failed to persist agent sidebar preference: {error}"),
-        );
-    }
-}
-
-pub(crate) async fn handle_persist_config_choice(
-    inner: Arc<AgentInner>,
-    directory: Option<String>,
-    model: Option<String>,
-    thinking: Option<String>,
-) {
-    let path = match directory {
-        Some(dir) => format!("/v2/config?directory={}", percent_encode(&dir)),
-        None => "/v2/config".to_string(),
-    };
-    let Ok(current) = http_get_json(&inner, &path).await else {
-        return;
-    };
-    for (key, value) in [("agent.model", model), ("agent.variant", thinking)] {
-        let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
-            continue;
-        };
-        let already_set = match key {
-            "agent.model" => current
-                .get("model")
-                .and_then(Value::as_str)
-                .is_some_and(|value| !value.trim().is_empty()),
-            _ => current
-                .get("variant")
-                .and_then(Value::as_str)
-                .is_some_and(|value| !value.trim().is_empty()),
-        };
-        if already_set {
-            continue;
-        }
-        if let Err(error) =
-            neoism_backend::config::write_setting_if_absent(key, Value::String(value))
-        {
-            emit_error(
-                &inner.tx,
-                format!("failed to persist first-run agent preference {key}: {error}"),
-            );
-        }
-    }
-}
 
 pub(crate) fn provider_info_from_value(value: &Value) -> Option<ProviderInfo> {
     let id = value.get("id").and_then(Value::as_str)?.to_string();

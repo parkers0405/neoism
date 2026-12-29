@@ -1,0 +1,23 @@
+[package]
+name = "neoism-agent-bridge"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+neoism-protocol = { path = "../neoism-protocol" }
+neoism-workspace-domain = { path = "../neoism-workspace-domain" }
+futures = "0.3"
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "io-util"] }

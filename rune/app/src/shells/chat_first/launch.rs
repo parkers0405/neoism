@@ -44,6 +44,8 @@ pub(crate) fn window() -> rune::App<App> {
             ("composer-zoom-chat", |app| { fixture(app); app.ty.size = 40.0; app.tabs[app.active].draft.focused = true; }),
             ("pair", |app| app.mobile_pairing.gate = true),
             ("pair-add", |app| { fixture(app); open_history(app); app.mobile_pairing.adding = true; }),
+            ("connect-instance", |app| { fixture(app); app.mobile_pairing.adding = true; super::pairing::change_form(app, true); }),
+            ("instance-chats", |app| { fixture(app); open_history(app); super::pairing::preview_instance(app); }),
             ("splash-replay", |app| { app.replay_empty_wordmark(); }),
             ("settings", |app| { fixture(app); open_history(app); open_settings(app); }),
             ("cabinet-settings", |app| {
@@ -52,7 +54,18 @@ pub(crate) fn window() -> rune::App<App> {
                 app.settings.as_mut().unwrap().category = crate::settings::Category::Ui;
             }),
             ("cabinet-off", |app| { fixture(app); open_history(app); }),
+            ("minister-picker", |app| {
+                fixture(app);
+                app.catalog.cabinet.enabled = true;
+                app.run_slash("/minister", &mut rune::Tx::default());
+            }),
             ("minister-chat", |app| minister_chat(app, false)),
+            ("minister-shapes", |app| {
+                minister_chat(app, false);
+                app.edit_minister("preview-piper");
+                let look = neoism_protocol::agent::NeoLook { shape: 6, shape_rgb: Some([109, 190, 224]), ..Default::default() };
+                app.minister_draft.as_mut().unwrap().avatar = look.to_minister_avatar().unwrap();
+            }),
             ("minister-stream", |app| minister_chat(app, true)),
             ("cabinet", |app| {
                 use neoism_protocol::agent::{CabinetCatalog, CabinetEntry, Minister};

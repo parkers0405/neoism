@@ -1,33 +1,104 @@
-# Workspace worker packaging
+# Agent-only Docker image
+
+One image, two startup modes. **Worker is the default** and still requires signed provisioning. For one trusted, self-hosted Rune instance, explicitly select [standalone](#standalone-for-rune). Neither starts a GUI or workspace daemon.
+
+## Build from a Linux artifact
+
+From the repository root, stage just the Linux Agent binary (Bookworm-compatible glibc, matching Docker architecture). For example on Linux with the workspace build prerequisites:
+
+~~~sh
+cargo build --locked --release -p neoism-agent --bin neoism-agent
+mkdir -p worker-artifacts
+cp target/release/neoism-agent worker-artifacts/
+docker build -f packaging/cloud-worker/Dockerfile --target agent-worker -t neoism-agent-worker:local .
+sh packaging/cloud-worker/smoke.sh
+~~~
+
+Alternatively skip Cargo and copy an existing Linux release binary to the same staging path. Set --platform linux/amd64 on build/run for an x86-64 binary on ARM with emulation. AGENT_BINARY overrides the path relative to the repository root (target/ is ignored). Keep credentials and controller files outside the build context. The smoke test uses Docker and OpenSSL, publishes no ports and removes its temporary volumes.
+
+The image includes Bash, CA certificates, curl, Git, jq, OpenSSH client, tini and runtime libraries including GBM, Wayland client and xkbcommon. No display server, Neovim, browser, Node, Python, compiler or Bubblewrap is supplied. Add needed tools in a derived image. See [DEVELOPMENT.md](DEVELOPMENT.md) for the separate development build.
+
+## Standalone for Rune
+
+### Interactive first run
+
+After building the image, run these on the Docker host with a fresh state volume. The container waits without opening its Agent listener and health checks will not pass until setup completes. If you exit early, repeat the `docker exec` command.
+
+```sh
+docker run -d --name rune-agent --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --tmpfs /tmp -p 127.0.0.1:4096:4096 -v rune-project:/workspace -v rune-state:/var/lib/neoism \
+  -e NEOISM_AGENT_MODE=standalone -e NEOISM_FIRST_RUN=1 neoism-agent-worker:local
+docker exec -it rune-agent neoism-agent setup
+```
+
+Enter a name and confirm a password. Choose **Local** for the default port, **Private / SSH** for a forwarded laptop port or **Public HTTPS** for an existing endpoint. See [address examples](#choose-the-rune-address). These choices describe how to reach the instance; they do not configure networking. After the Agent starts, copy the URL (`Ctrl+Y`), show a URL-only QR (`Ctrl+G`), connect a provider or finish. The profile and derived credential persist under `/var/lib/neoism/state`. Later starts skip the wizard. Do not combine this mode with a bootstrap password. For a remapped local port, set `NEOISM_INSTANCE_URL` to the address Rune should use.
+
+### Unattended startup
+
+Run the following in **Bash on the Docker host** after building the image. On macOS, run `bash` first if your shell is zsh. Choose the port and optional display URL below before creating the container.
+
+~~~sh
+read -rs -p "Instance password: " NEOISM_INSTANCE_PASSWORD; printf "\n"
+export NEOISM_INSTANCE_PASSWORD
+docker run -d --name rune-agent --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --tmpfs /tmp --pids-limit 256 --memory 4g --cpus 2 \
+  -p 127.0.0.1:4096:4096 -v rune-project:/workspace -v rune-state:/var/lib/neoism \
+  -e NEOISM_AGENT_MODE=standalone -e NEOISM_INSTANCE_PASSWORD neoism-agent-worker:local
+unset NEOISM_INSTANCE_PASSWORD
+curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:4096/v2/health
+~~~
+
+In Rune choose **Pair > Instance**. Enter a name, **http://127.0.0.1:4096** (no /v2) and the instance password. Use a strong, unique password. Replace the old NEOISM_AGENT_TOKEN setting with NEOISM_INSTANCE_PASSWORD and pair again when migrating. Rune remembers a derived bearer credential, which grants access like the password itself. Docker operators can inspect environment variables. Provider credentials are separate. To use an existing checkout replace rune-project with an absolute bind path writable by UID/GID 10001:10001. Both named volumes survive container removal. For a remote machine use an SSH tunnel (ssh -N -L 4096:127.0.0.1:4096 user@host) or a trusted HTTPS proxy; never expose plain HTTP publicly.
+
+Standalone is local Agent authority, including tools and shell, not a multi-tenant sandbox. /workspace is the initial directory, **not a confinement boundary**. Do not share volumes with workers, mount host secrets or the Docker socket, or pass worker configuration. Missing passwords, mixed modes and unknown modes fail startup.
+
+### Choose the Rune address
+
+`localhost` means the computer running Rune. Run the setup command on the Docker host, but enter the address reachable from the Rune client. Use the base URL without `/v2` or `/session`.
+
+| Where Rune runs | Docker host | Address in Pair > Instance | Keep SSH open? |
+| --- | --- | --- | --- |
+| Same computer | Local Docker | `http://127.0.0.1:4096` | No |
+| Laptop with port forwarding | Private VM or home server | `http://127.0.0.1:14096` | Yes |
+| Laptop using HTTPS | Azure VM behind a TLS proxy | `https://agent.example.com` | No |
+
+**Local Docker:** Use the startup command above. If another app owns port 4096, replace the mapping with `-p 127.0.0.1:14096:4096`, add `-e NEOISM_INSTANCE_URL=http://127.0.0.1:14096` before the image name and use port 14096 for the health check and Rune. The container still listens on 4096.
+
+**Private VM over SSH:** Keep the default host mapping. On your laptop run the command below, replacing `user@host`. In the resulting remote shell, run `docker exec -it rune-agent neoism-agent setup`. Quit the menu but leave the SSH connection open while using Rune. If you prefer a separate tunnel without a shell, add `-N` to the SSH command. Set `-e NEOISM_INSTANCE_URL=http://127.0.0.1:14096` at container creation if you want Pairing to show this laptop address. Docker cannot detect a port chosen by an SSH client.
+
+```sh
+ssh -o ExitOnForwardFailure=yes -L 127.0.0.1:14096:127.0.0.1:4096 user@host
+```
+
+**Azure VM with HTTPS:** SSH to the VM, keep the Agent bound to host loopback, and add `-e NEOISM_INSTANCE_URL=https://agent.example.com` before the image name. Replace the example domain with your DNS name. Configure a trusted TLS reverse proxy on the VM to forward requests to `http://127.0.0.1:4096`, preserve Authorization headers and allow streaming responses without buffering. Allow HTTPS through the Azure network security group for intended clients only; do not expose port 4096. Check `curl -fsS https://agent.example.com/v2/health` from the laptop, then pair in Rune. SSH can close once setup is complete. Without HTTPS, use the private tunnel instead.
+
+For Communities, keep each workspace's VM and storage separate. These are manual standalone instructions, not automatic provisioning. The signed worker deployment below uses controller credentials, not the standalone password or setup menu.
+
+### Interactive setup
+
+See the [terminal guide](../../neoism-agent/setup-tui/README.md) for the Mac preview, menus, credentials and browser sign-in.
+
+**Pairing** shows the local address by default. Set `NEOISM_INSTANCE_URL` to the HTTPS address or local tunnel URL used by Rune if it differs. This display setting does not publish a port or configure a proxy. `Ctrl+Y` requests a clipboard copy. **Set new password** stages a derived credential in `/var/lib/neoism/state/instance-token.next`. Restart the container to activate it, then pair again. Keep `NEOISM_INSTANCE_PASSWORD` set for bootstrap; after rotation the persisted `instance-token` takes precedence. Protect the state volume like a password. To revert to the bootstrap password, stop the container and remove both credential files from its state volume before restarting.
+
+Over SSH, select a provider or MCP server and click **Open in browser** in your terminal (Cmd-click or Ctrl-click in some terminals). Device sign-in waits for approval automatically. `Ctrl+G` toggles a locally generated QR code, `Ctrl+Y` requests clipboard copy, `Ctrl+L` shows the full URL, and `Esc` cancels waiting. Terminal support varies. If an MCP login redirects to an unreachable localhost on your laptop, paste that complete callback URL into the masked field and press Enter. Treat sign-in links and callback URLs as secrets.
+
+After the standalone server is healthy, run from a terminal:
+
+~~~sh
+docker exec -it rune-agent neoism-agent setup
+~~~
+
+No arguments or additional environment settings are needed. Setup uses the same active credential as startup, removes the password before launching Bun and sends the bearer only to `http://127.0.0.1:4096`. Do not pass a token, host or proxy override. Secrets are not command arguments; Docker administrators and processes with access to the environment are trusted. Signed workers and the development worker image do not support setup.
+
+Rebuild **and restage the Linux binary** using the Cargo and copy commands above before rebuilding the image, then recreate the container with its existing volumes. An older binary lacks `setup` and fails the image build. The build installs the locked production dependencies including native OpenTUI for the target Linux architecture, and ships Bun 1.5.0, not Node or a web frontend. Launch never installs packages.
+
+For local development only, run `(cd neoism-agent/setup-tui && bun install --frozen-lockfile)` with Bun 1.5.0 on PATH. With a trusted standalone server already listening on that same loopback address and its `NEOISM_AGENT_TOKEN` exported, run `cargo run -p neoism-agent --bin neoism-agent -- setup`. The local launcher needs the source checkout at its build-time path; a copied binary alone doesn't contain the TUI.
+
+## Signed worker mode
 
 This is a thin **Agent-only container intended to run inside one isolated VM per workspace**. The VM contains the whole standalone Neoism Agent runtime; ordinary file, shell, Git, process, MCP and plugin operations run locally there, subject to Agent permissions and installed capabilities. Tools do not allocate machines. There is no per-tool cloud sandbox or fallback to the application host. The application manages VM lifecycle through the provider-neutral [cloud-runtime library](../../neoism-cloud-runtime/README.md), outside the tool runtime.
 
 This package does not deploy a cloud backend, application gateway, accounts or billing service. It is not a shipped or tested Boat deployment. The workspace daemon is an optional later addition, not part of this image. See [hosted architecture](../../neoism-agent/docs/hosted-control-plane.md).
-
-## Build from existing artifacts
-
-Run these commands from the repository root after obtaining Linux `neoism-agent` and `neoism-agent-lua-runner` artifacts from the existing release workflow. This Dockerfile does not invoke Cargo, build the workspace, or copy GUI assets. The binaries must include the paired worker startup flags; an older artifact will fail startup, not start a local server instead.
-
-```sh
-# Stage existing artifacts: the root .dockerignore excludes target/.
-mkdir -p worker-artifacts
-cp target/release/neoism-agent target/release/neoism-agent-lua-runner worker-artifacts/
-docker build --file packaging/cloud-worker/Dockerfile --target agent-worker \
-  --build-arg AGENT_BINARY=worker-artifacts/neoism-agent \
-  --build-arg LUA_RUNNER_BINARY=worker-artifacts/neoism-agent-lua-runner \
-  --tag neoism-agent-worker:local .
-```
-
-Both build arguments are **file paths relative to the repository-root build context**, not host absolute paths. They may point to another artifacts directory in that context. Check the root `.dockerignore` permits those files. Match Docker's target architecture to the binaries (e.g. add `--platform linux/amd64` for x86-64). Build artifacts against glibc compatible with Debian Bookworm (glibc 2.36); host-built binaries using newer symbols will not load in this image. Never put bootstrap files, signing keys, provider credentials or application secrets in the build context or image layers.
-
-Runtime packages are Bash, CA certificates, curl, Git, jq, OpenSSH client, tini, GBM and xkbcommon plus their Debian dependencies. GBM/xkbcommon are Agent computer-use link dependencies, not a promise of a display server. No daemon renderer/fontconfig, Neovim, GUI bundle, desktop, browser, language server, Node, Python, compiler toolchain or Bubblewrap is supplied. Add only the tools your workspace needs in a derived image. A linked-library audit and loader smoke test of your actual artifacts are required before publishing; dependencies can vary with artifact features. For example:
-
-```sh
-docker run --rm --entrypoint /bin/sh neoism-agent-worker:local -c \
-  'ldd /usr/local/bin/neoism-agent; ldd /usr/local/bin/neoism-agent-lua-runner; neoism-agent --version; neoism-agent-lua-runner --version; neoism-agent serve --help'
-```
-
-These are verification instructions for the **portable release image/artifact combination**, which has not been validated by the development-image run. A real development image build/run and manager/Docker end-to-end flow have passed; see [DEVELOPMENT.md](DEVELOPMENT.md) for the distinct image and opt-in integration command. Plugin-internal isolation requirements remain separate from whole-VM isolation; plugins requiring unavailable runtimes or OS facilities fail rather than gaining a fallback on the host.
 
 ## Controller provisioning
 

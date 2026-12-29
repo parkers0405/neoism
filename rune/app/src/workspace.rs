@@ -139,7 +139,7 @@ impl App {
     }
 
     pub(crate) fn remote_project_workspace(&self) -> bool {
-        !cfg!(target_os = "ios") && self.server.remote() && !self.paired_chat_device()
+        !cfg!(target_os = "ios") && self.server.remote() && !self.paired_chat_device() && !self.agent_instance()
     }
 
     pub(crate) fn waiting_for_remote_project(&self) -> bool {

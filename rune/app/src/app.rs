@@ -659,6 +659,12 @@ impl App {
                 self.agent_resync_due |= again;
                 self.server.link.answered();
                 self.server.link.verifying_reconnect = again && self.paired_chat_device();
+                if self.agent_instance() {
+                    self.workspace_ready = true;
+                    if !again { self.conv_all = true; }
+                    self.workspace_chat_ready();
+                    return;
+                }
                 if self.paired_chat_device() {
                     self.reset_paired_tree();
                     // The isolated chat socket does not register or switch daemon workspaces.

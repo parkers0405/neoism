@@ -14,7 +14,7 @@ use neoism_protocol::agent::AgentClientMessage;
 use rune::{Color, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 
 mod minister;
-pub(crate) use minister::{minister_avatar, Draft as MinisterDraft};
+pub(crate) use minister::Draft as MinisterDraft;
 
 const WIDTH: f32 = 196.0;
 const ITEM_H: f32 = 26.0;

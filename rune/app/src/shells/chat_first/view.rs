@@ -25,8 +25,9 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let chrome = cx.chrome_insets();
     let native_titlebar = chrome.height > 0.0 && (chrome.leading > 0.0 || chrome.trailing > 0.0);
     let history = app.sidebar == Some(Sidebar::Conversations);
-    let files = app.sidebar == Some(Sidebar::Files);
-    let notes = !cfg!(target_os = "ios") && app.sidebar == Some(Sidebar::Notes);
+    let filesystem = !app.agent_instance();
+    let files = filesystem && app.sidebar == Some(Sidebar::Files);
+    let notes = filesystem && !cfg!(target_os = "ios") && app.sidebar == Some(Sidebar::Notes);
     #[cfg(target_os = "ios")]
     let glass = native_header::update(app, history);
     #[cfg(not(target_os = "ios"))]
@@ -66,13 +67,13 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let sidebar_width = if resizable {
         crate::ui::sidebar::width(app, SIDEBAR_KEY, default_sidebar_width, min_sidebar_width, max_sidebar_width)
     } else { default_sidebar_width };
-    let studio = ((app.is_neo() && app.neo_lights.open) || app.minister_studio().is_some()) && !pairing && (!side_open || docked)
-        && app.workflows.is_none() && app.skills_page().is_none();
+    let studio = !pairing && (!side_open || docked) && (app.minister_studio().is_some()
+        || (app.is_neo() && app.neo_lights.open && app.workflows.is_none() && app.skills_page().is_none()));
     let room = available - if docked { sidebar_width } else { 0.0 };
     let studio_width = if !studio { 0.0 } else if compact || room < 600.0 { room } else {
         crate::ui::sidebar::width(app, SIDEBAR_KEY, default_sidebar_width, min_sidebar_width, max_sidebar_width).min(room - 280.0)
     };
-    let show_git = desktop_chrome && app.git_panel.open && !studio;
+    let show_git = filesystem && desktop_chrome && app.git_panel.open && !studio;
     let git_max = crate::ui::sidebar::chrome_max(app).min((available - if docked { sidebar_width } else { 0.0 } - 220.0).max(0.0));
     let git_default = crate::git::WIDTH * app.ty.scale();
     let git_width = if show_git { crate::ui::sidebar::width(app, "git", git_default, 180.0, git_max) } else { 0.0 };
@@ -104,18 +105,21 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
             crate::ui::sidebar::view(app, SIDEBAR_KEY, panel, default_sidebar_width, min_sidebar_width, max_sidebar_width, false)
         } else { panel.w(sidebar_width) }
     };
-    let heading = || col().min_w(0.0).px(12.0).items_center().gap(2.0)
+    let title_gap = if compact && minister.is_some() && !tabs_visible { 6.0 } else { 12.0 };
+    let heading = || col().min_w(0.0).px(title_gap).items_center().gap(2.0)
         .child_if(has_title, || {
             if let Some((id, profile)) = minister {
                 let control = row().key("minister-profile").min_w(0.0).shrink().gap(7.0).center_y()
                     .h(if compact && !show_link { 44.0 } else { 34.0 })
-                    .child(crate::ui::context::minister_avatar(app, profile.avatar, 34.0))
+                    .child(crate::ui::neo::chat_portrait(app, profile.avatar, 34.0, id, "header", None))
                     .child(text(profile.name.clone()).key("mobile-chat-title").font(app.ty.sans(15.0, 600.0))
-                        .color(rgb(header_colors.fg)).truncate().shrink());
-                if !app.can_manage_cabinet() { return control; }
+                        .color(rgb(header_colors.fg)).truncate().min_w(0.0).shrink());
+                // Center within the padded space left by the controls, not the intrinsic title width.
+                let slot = row().w_full().justify_center();
+                if !app.can_manage_cabinet() { return slot.child(control); }
                 let session = id.to_owned();
-                return control.label(format!("Edit Minister: {}", profile.name)).cursor(rune::Cursor::Pointer)
-                    .on_press(move |a: &mut App| a.edit_minister(&session));
+                return slot.child(control.label(format!("Edit Minister: {}", profile.name)).cursor(rune::Cursor::Pointer)
+                    .on_press(move |a: &mut App| a.edit_minister(&session)));
             }
             let title = text(if opening_neo { app.neo_lights.name.clone() } else { app.tab_title(app.active_tab()) }).key("mobile-chat-title")
                 .max_w(f32::INFINITY).font(app.ty.sans(15.0, 600.0)).color(rgb(header_colors.fg)).truncate();
@@ -132,7 +136,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
             } else { title }
         })
         .child_if(show_link, || text(link).font(app.ty.sans(11.0, 550.0)).color(rgb(header_colors.dim)));
-    let sidebar_switch = desktop_chrome && side_open;
+    let sidebar_switch = filesystem && desktop_chrome && side_open;
     let switch_gap = 6.0;
     let switch_width = if sidebar_switch { HEADER_BUTTON + switch_gap } else { 0.0 };
     let show_new_chat = !side_open && !glass;
@@ -146,7 +150,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(docked, || el().w(if desktop_chrome {
             (sidebar_width - HEADER_INSET - HEADER_BUTTON - switch_width).max(0.0)
         } else { (sidebar_width - switch_width).max(0.0) }))
-        .child_if(desktop_chrome && !content_tabs, || tab_arrows(app, header_colors).ml(12.0))
+        .child_if(desktop_chrome && !content_tabs, || tab_arrows(app, header_colors).ml(title_gap))
         .child(if tabs_visible {
             col().key("desktop-header-tabs").grow(1.0).shrink().min_w(0.0)
                 .child_if(workspace_tabs, || crate::ui::workspace_tabs::view(app, false))
@@ -154,7 +158,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
                     .child(tab_arrows(app, header_colors).ml(12.0))
                     .child(crate::panes::tab_row(app, app.layout.focused(), false).w(0.0).grow(1.0).min_w(0.0)))
         } else { heading().grow(1.0).shrink() })
-        .child_if(desktop_chrome, || button(app, "mobile-new-terminal", "New terminal tab", Icon::Terminal, true)
+        .child_if(filesystem && desktop_chrome, || button(app, "mobile-new-terminal", "New terminal tab", Icon::Terminal, true)
             .mr(if show_new_chat { 6.0 } else { 0.0 }).on_press(new_terminal_tab))
         .child_if(show_new_chat, || button(app, "mobile-new-chat", "New chat", Icon::Edit, desktop_chrome).on_press(new_chat))
         .child_if(!desktop_chrome && !show_new_chat, || el().w(HEADER_BUTTON));
@@ -187,7 +191,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let shell = col().key("app-shell").w_full().h_full().fill(rgb(p.bg))
         .pt(top).pr(right).pb(bottom).pl(left)
         .on_layout(|a: &mut App, [_, _, w, h]: [f32; 4]| a.window = [w, h]);
-    let shell = if app.is_neo() && std::env::var("NEOISM_REDUCED_MOTION").as_deref() != Ok("1") {
+    let shell = if !app.neo_lights.reduced && (app.is_neo() || app.cabinet_enabled() || app.minister_draft.is_some()) {
         shell.on_pointer_move_local(|a: &mut App, p, tx| {
             a.neo_pointer(p.window_x, p.window_y);
             tx.live_only();
@@ -206,13 +210,13 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
             .h(header_bottom).fill(header_fill)
             .corners(if !side_open && !title_below_tabs { [0.0, 0.0, 16.0, 16.0] } else { [0.0; 4] }))
         .child_if(titlebar_height > 0.0, || el().key("mobile-titlebar").w_full().h(titlebar_height).window_drag()
-            .child_if(desktop_chrome, || row().h(titlebar_height).gap(5.0).center_y()
+            .child_if(filesystem && desktop_chrome, || row().h(titlebar_height).gap(5.0).center_y()
                 .pin(None, Some(0.0), Some(chrome.trailing + 8.0), None)
                 .children(crate::collab::view::titlebar_peers(app))
                 .child(crate::ui::phone_share::button(app, titlebar_height))))
         .child_if(!pairing, || nav)
         .child(chat)
-        .child_if(desktop_chrome && app.chat_chrome.status_bar, || crate::ui::status::view(app))
+        .child_if(filesystem && desktop_chrome && app.chat_chrome.status_bar, || crate::ui::status::view(app))
         .child_if(desktop_chrome && !app.chat_chrome.status_bar && app.chat_chrome.show_fps && app.fps.is_some(), || {
             row().key("bottom-fps").pin(None, None, Some(8.0), Some(6.0)).center_y().px(6.0).h(20.0)
                 .radius(6.0).fill(rgb(app.pal.surface))

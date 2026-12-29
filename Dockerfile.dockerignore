@@ -6,8 +6,10 @@
 .stable-*
 **/*.tsbuildinfo
 
-# Independent desktop workspace and local screenshots, not daemon inputs.
+# Desktop and browser clients are not daemon build inputs.
 rune
+neoism-agent/sdk/typescript
+scripts/package-agent-gui.mjs
 /*.png
 
 target

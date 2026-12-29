@@ -42,7 +42,7 @@ pub(super) fn toggle_history(app: &mut App) {
 
 pub(super) fn toggle_sidebar(app: &mut App) {
     if app.sidebar.is_some() { close_history(app); }
-    else if app.chat_sidebar_last == Sidebar::Files { app.click_tree(Sidebar::Files); }
+    else if !app.agent_instance() && app.chat_sidebar_last == Sidebar::Files { app.click_tree(Sidebar::Files); }
     else { open_history(app); }
 }
 
@@ -126,6 +126,7 @@ pub(crate) fn desktop_shortcut(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> 
         }
     }
     let Some(action) = crate::settings::rebind::chat_binding(&app.keybindings, event, tx) else { return app.git_refresh_shortcut(event); };
+    if app.agent_instance() && matches!(action, "togglefiletree" | "toggleneoismnotes" | "togglegitdiffpanel" | "createworkspaceterminaltab") { return true; }
     if app.picker.is_some() && action != "opencommandpalette" { return false; }
     match action {
         "selectnexttab" | "selectprevtab" => {
@@ -238,9 +239,14 @@ pub(super) fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if app.settings.is_some() { crate::settings::mobile_back(app); return true; }
-        if app.mobile_pairing.adding { app.mobile_pairing.adding = false; return true; }
+        if app.mobile_pairing.adding || app.mobile_pairing.instance { super::pairing::back(app); return true; }
         if app.mobile_pairing.devices { app.mobile_pairing.devices = false; return true; }
-        if app.minister_tip.take().is_some() || app.minister_draft.take().is_some() { return true; }
+        if app.minister_tip.take().is_some() { return true; }
+        if app.minister_draft.is_some() {
+            if app.neo_lights.customizing.is_some() { super::studio::dismiss(app); }
+            else { app.minister_draft = None; }
+            return true;
+        }
         if app.neo_lights.open && app.neo_lights.rename.take().is_some() { return true; }
         if app.neo_lights.open && app.neo_lights.customizing.is_some() {
             super::studio::dismiss(app);

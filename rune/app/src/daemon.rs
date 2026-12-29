@@ -12,6 +12,8 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tungstenite::{Message, WebSocket};
+mod instance;
+pub(crate) use instance::probe_instance;
 
 /// Wire families the daemon multiplexes over one socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +82,21 @@ enum Outbound {
     Close(u64, String, Sender<()>),
 }
 
+#[derive(Clone)]
+enum Transport {
+    Workspace(Sender<Outbound>),
+    Instance(tokio::sync::mpsc::UnboundedSender<Outbound>),
+}
+
+impl Transport {
+    fn send(&self, request: Outbound) {
+        match self {
+            Self::Workspace(tx) => { let _ = tx.send(request); }
+            Self::Instance(tx) => { let _ = tx.send(request); }
+        }
+    }
+}
+
 #[derive(PartialEq, Eq, serde::Deserialize)]
 struct Publication {
     protocol: u8,
@@ -95,7 +112,7 @@ type LocalAuth = Arc<Mutex<Option<(Publication, Option<String>)>>>;
 pub struct Daemon {
     pub(crate) link_number: u32,
     target_epoch: Arc<std::sync::atomic::AtomicU64>,
-    outbound: Sender<Outbound>,
+    outbound: Transport,
     sequence: Arc<std::sync::atomic::AtomicU64>,
     /// Where the thread dials next (`retarget`); `None` is the published local daemon.
     target: Arc<Mutex<Option<Target>>>,
@@ -119,7 +136,7 @@ impl Daemon {
     // The offline shortcut fixture also uses this sender; it has no transport thread.
     pub(crate) fn capture_scoped_requests() -> (Self, impl Fn() -> Vec<(u64, Family, Value, Option<String>)>) {
         let (outbound, requests) = channel();
-        let daemon = Self { link_number: 0, target_epoch: Default::default(), outbound, sequence: Arc::new(1.into()), target: Default::default(), local_auth: Default::default(), _lifetime: Arc::new(()) };
+        let daemon = Self { link_number: 0, target_epoch: Default::default(), outbound: Transport::Workspace(outbound), sequence: Arc::new(1.into()), target: Default::default(), local_auth: Default::default(), _lifetime: Arc::new(()) };
         (daemon, move || requests.try_iter().filter_map(|message| match message {
             Outbound::Request(id, family, value, scope) => Some((id, family, value, scope)),
             Outbound::Prompt(id, family, _, prompt, scope) => Some((id, family, serde_json::to_value(prompt).unwrap(), scope.map(|s| s.1))),
@@ -138,8 +155,8 @@ impl Daemon {
     /// workspace owns one, so a window can hold workspaces on several servers at once.
     pub fn start_to(target: Option<Target>, wake: impl Fn() + Send + Sync + 'static) -> (Daemon, Inbox) {
         let inbox: Inbox = Arc::new(Mutex::new(VecDeque::new()));
-        let (outbound, rx) = channel();
         let thread_inbox = inbox.clone();
+        let instance = target.as_ref().filter(|t| t.is_instance()).cloned();
         let lifetime = Arc::new(());
         let alive = Arc::downgrade(&lifetime);
         let target = Arc::new(Mutex::new(target));
@@ -148,10 +165,16 @@ impl Daemon {
         let connected_auth = local_auth.clone();
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let link_number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        std::thread::Builder::new()
-            .name("neoism-daemon".into())
-            .spawn(move || run(rx, thread_inbox, wake, dial, alive, link_number, connected_auth))
-            .expect("spawn daemon thread");
+        let outbound = if let Some(instance) = instance {
+            instance::start(instance, thread_inbox, wake)
+        } else {
+            let (tx, rx) = channel();
+            std::thread::Builder::new()
+                .name("neoism-daemon".into())
+                .spawn(move || run(rx, thread_inbox, wake, dial, alive, link_number, connected_auth))
+                .expect("spawn daemon thread");
+            Transport::Workspace(tx)
+        };
         (Daemon { link_number, target_epoch: Default::default(), outbound, sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)), target, local_auth, _lifetime: lifetime }, inbox)
     }
 
@@ -198,7 +221,7 @@ impl Daemon {
 
     pub fn request(&self, family: Family, message: Value, scope: Option<String>) -> u64 {
         let id = self.sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.outbound.send(Outbound::Request(id, family, message, scope));
+        self.outbound.send(Outbound::Request(id, family, message, scope));
         id
     }
 
@@ -206,7 +229,7 @@ impl Daemon {
     pub fn close(&self, workspace: &str) -> Receiver<()> {
         let (done, rx) = channel();
         let id = self.sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.outbound.send(Outbound::Close(id, workspace.to_owned(), done));
+        self.outbound.send(Outbound::Close(id, workspace.to_owned(), done));
         rx
     }
 
@@ -218,12 +241,12 @@ impl Daemon {
 
     pub(crate) fn paired_prompt(&self, family: Family, target: Target, prompt: AgentClientMessage) {
         let id = self.sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.outbound.send(Outbound::Prompt(id, family, target, Box::new(prompt), None));
+        self.outbound.send(Outbound::Prompt(id, family, target, Box::new(prompt), None));
     }
 
     pub(crate) fn workspace_prompt(&self, target: Target, workspace: String, root: String, prompt: AgentClientMessage) {
         let id = self.sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.outbound.send(Outbound::Prompt(id, Family::Agent, target, Box::new(prompt), Some((workspace, root))));
+        self.outbound.send(Outbound::Prompt(id, Family::Agent, target, Box::new(prompt), Some((workspace, root))));
     }
 }
 
@@ -245,6 +268,12 @@ pub struct Target {
     pub pairing_token: Option<String>,
 }
 
+impl Target {
+    fn is_instance(&self) -> bool {
+        self.url.starts_with("https://") || self.url.starts_with("http://")
+    }
+}
+
 fn with_token(base: &str, token: Option<&str>) -> String {
     match token.filter(|t| !t.is_empty()) {
         Some(token) => {
@@ -256,7 +285,7 @@ fn with_token(base: &str, token: Option<&str>) -> String {
 }
 
 fn endpoint_for(target: &Target) -> Endpoint {
-    let device_session = crate::device_pair::is_session(&target.url);
+    let device_session = target.is_instance() || crate::device_pair::is_session(&target.url);
     Endpoint {
         publication: None,
         url: if device_session { target.url.clone() } else { with_token(&target.url, target.auth_token.as_deref()) },
@@ -432,6 +461,9 @@ fn scoped_agent_http_endpoint(target: Option<&Target>, workspace: Option<&str>) 
 
 fn agent_route(endpoint: Endpoint, workspace: Option<&str>) -> Result<(url::Url, Option<String>), String> {
     let mut url = url::Url::parse(&endpoint.url).map_err(|_| "Invalid daemon address")?;
+    if matches!(url.scheme(), "https" | "http") && endpoint.bearer.is_some() {
+        return Ok((url, endpoint.bearer));
+    }
     let scheme = match url.scheme() { "ws" => "http", "wss" => "https", _ => return Err("Unsupported daemon address".into()) };
     url.set_scheme(scheme).map_err(|_| "Invalid daemon address")?;
     let token = endpoint.pairing_token.filter(|s| !s.is_empty()).or_else(|| {

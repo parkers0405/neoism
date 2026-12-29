@@ -30,7 +30,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
 
         // -- Layer 2: agent-server proxy ---------------------------
         AgentClientMessage::ForkThread { session_id, message_id } => {
-            tokio::spawn(async move { handle_fork_thread(inner, session_id, message_id).await });
+            session.spawn_request(async move { handle_fork_thread(inner, session_id, message_id).await });
         }
         AgentClientMessage::CreateThread {
             title,
@@ -41,7 +41,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             thinking,
             external_provider,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_create_thread(
                     inner,
                     title,
@@ -57,12 +57,12 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             });
         }
         AgentClientMessage::SwitchThread { session_id } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_switch_thread(inner, session_id, true).await;
             });
         }
         AgentClientMessage::DeleteThread { session_id } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_delete_thread(inner, session_id).await;
             });
         }
@@ -71,7 +71,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             generation,
             directory,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_search_threads(inner, query, generation, directory).await;
             });
         }
@@ -79,7 +79,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             catalog_identity,
             generation,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 super::events::start_catalog_event_stream(&inner, None);
                 handle_session_projects(inner, catalog_identity, generation).await;
             });
@@ -90,7 +90,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             cursor,
             generation,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_project_sessions(
                     inner,
                     catalog_identity,
@@ -106,7 +106,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             limit,
             cursor,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_list_threads(inner, directory, limit, cursor).await;
             });
         }
@@ -114,7 +114,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             session_id,
             request_id,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_get_goal(inner, session_id, request_id).await;
             });
         }
@@ -123,7 +123,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             cursor,
             limit,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_get_history(inner, session_id, cursor, limit).await;
             });
         }
@@ -133,7 +133,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             // connection attempts. An idempotent resume still needs an explicit
             // baseline for the newly attached client of the existing stream.
             if !started {
-                tokio::spawn(async move {
+                session.spawn_request(async move {
                     tokio::join!(
                         push_session_running_state(inner.clone(), session_id.clone()),
                         push_runtime_snapshot(inner.clone(), session_id.clone()),
@@ -160,7 +160,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             thinking,
             delivery,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_submit_prompt(
                     inner,
                     session_id,
@@ -181,18 +181,18 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
         AgentClientMessage::CancelInflight { session_id } => {
             cancel_inflight(&inner, &session_id);
             let inner = inner.clone();
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 let _ = post_no_body(&inner, &format!("/v2/sessions/{session_id}/abort"))
                     .await;
             });
         }
         AgentClientMessage::ClearQueue { session_id } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_clear_queue(inner, session_id).await;
             });
         }
         AgentClientMessage::StopBackgroundTask { session_id, job_id } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 if let Err(err) = http_delete(
                     &inner,
                     &format!("/v2/sessions/{session_id}/jobs/{job_id}"),
@@ -204,17 +204,17 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             });
         }
         AgentClientMessage::RetryLast { session_id } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_retry_last(inner, session_id).await;
             });
         }
         AgentClientMessage::UndoSession { session_id } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_session_history(inner, session_id, "undo", "undo").await;
             });
         }
         AgentClientMessage::EditSessionHistory { session_id, redo } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 let action = if redo { "redo" } else { "undo" };
                 let error = post_no_body(&inner, &format!("/v2/sessions/{session_id}/{action}"))
                     .await.err().map(|err| err.to_string());
@@ -234,7 +234,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             });
         }
         AgentClientMessage::RedoSession { session_id } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_session_history(inner, session_id, "redo", "redo").await;
             });
         }
@@ -243,7 +243,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             session_id,
             decision,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_permission_reply(inner, session_id, request_id, decision).await;
             });
         }
@@ -251,7 +251,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             request_id,
             session_id,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_permission_reply(
                     inner,
                     session_id,
@@ -271,7 +271,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             // matching permission once it lands. Until then forward
             // it as a "once" approval keyed on the edit id so simple
             // gated edits resolve.
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_permission_reply(
                     inner,
                     session_id,
@@ -285,7 +285,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             session_id,
             edit_id,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_permission_reply(
                     inner,
                     session_id,
@@ -299,7 +299,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             session_id,
             provider_id,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_set_provider(inner, session_id, provider_id).await;
             });
         }
@@ -309,12 +309,12 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             connection_id,
             thinking,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_set_model(inner, session_id, model, connection_id, thinking).await;
             });
         }
         AgentClientMessage::SetAgent { session_id, agent } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_set_agent(inner, session_id, agent).await;
             });
         }
@@ -322,22 +322,22 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             session_id,
             thinking,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_set_thinking(inner, session_id, thinking).await;
             });
         }
         AgentClientMessage::ListModelCatalog { request_id, directory } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_model_catalog(inner, Some(request_id), directory).await;
             });
         }
         AgentClientMessage::ListProviders => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_list_providers(inner).await;
             });
         }
         AgentClientMessage::GetConfigDefaults { directory } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_get_config_defaults(inner, directory).await;
             });
         }
@@ -346,32 +346,32 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             model,
             thinking,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_persist_config_choice(inner, directory, model, thinking).await;
             });
         }
         AgentClientMessage::SetInputHelpVisible { visible } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_set_input_help_visible(inner, visible).await;
             });
         }
         AgentClientMessage::SetSidebarVisible { visible } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_set_sidebar_visible(inner, visible).await;
             });
         }
         AgentClientMessage::ListAgents { directory } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_list_agents(inner, directory).await;
             });
         }
         AgentClientMessage::ListSkills { directory } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_list_skills(inner, directory).await;
             });
         }
         AgentClientMessage::ShowMcp { directory } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_list_mcp(inner, directory).await;
             });
         }
@@ -380,7 +380,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             directory,
             redirect_uri,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_mcp_oauth_authorize(inner, name, directory, redirect_uri).await;
             });
         }
@@ -389,7 +389,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             enabled,
             directory,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_mcp_set_enabled(inner, name, enabled, directory).await;
             });
         }
@@ -398,32 +398,32 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             directory,
             redirect_uri,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_mcp_simple_action(inner, name, directory, "connect", redirect_uri)
                     .await;
             });
         }
         AgentClientMessage::McpDisconnect { name, directory } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_mcp_simple_action(inner, name, directory, "disconnect", None)
                     .await;
             });
         }
         AgentClientMessage::McpOauthCallback { name, code, state } => {
-            tokio::spawn(handle_mcp_callback(inner, name, code, state));
+            session.spawn_request(handle_mcp_callback(inner, name, code, state));
         }
         AgentClientMessage::McpRemoveAuth { name, directory } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_mcp_remove_auth(inner, name, directory).await;
             });
         }
         AgentClientMessage::ShowPermissions { session_id } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_show_permissions(inner, session_id).await;
             });
         }
         AgentClientMessage::ShowQuestions { session_id } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_show_questions(inner, session_id).await;
             });
         }
@@ -432,7 +432,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             agent,
             prompt,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_start_subagent(inner, session_id, agent, prompt).await;
             });
         }
@@ -440,17 +440,17 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             session_id,
             request_id,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_compact(inner, session_id, request_id).await;
             });
         }
         AgentClientMessage::SlashCommand { session_id, text } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_slash_command(inner, session_id, text).await;
             });
         }
         AgentClientMessage::HandleQueue { session_id, action } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_queue(inner, session_id, action).await;
             });
         }
@@ -459,12 +459,12 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             reply,
             request_id,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_permit(inner, session_id, reply, request_id).await;
             });
         }
         AgentClientMessage::HandleAnswer { session_id, answer } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_answer(inner, session_id, answer).await;
             });
         }
@@ -472,7 +472,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             session_id,
             request_id,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_reject(inner, session_id, request_id).await;
             });
         }
@@ -481,7 +481,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             session_id,
             answers,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_answer_question(inner, session_id, request_id, answers).await;
             });
         }
@@ -489,37 +489,37 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             request_id,
             session_id,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_reject_question(inner, session_id, request_id).await;
             });
         }
         AgentClientMessage::SetTitle { session_id, title } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_set_title(inner, session_id, title).await;
             });
         }
         AgentClientMessage::SetCabinetEnabled { enabled } => {
-            tokio::spawn(handle_cabinet(inner, Some(json!({"enabled": enabled}))));
+            session.spawn_request(handle_cabinet(inner, Some(json!({"enabled": enabled}))));
         }
         AgentClientMessage::SetMinister { session_id, directory, minister } => {
-            tokio::spawn(handle_cabinet(inner, Some(json!({
+            session.spawn_request(handle_cabinet(inner, Some(json!({
                 "session_id": session_id, "directory": directory, "minister": minister,
             }))));
         }
         AgentClientMessage::SetPinned { session_id, pinned } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_set_pinned(inner, session_id, pinned).await;
             });
         }
 
         // -- Provider connect / auth flow (`/connect` picker) ------
         AgentClientMessage::ConnectListProviders { directory, request_id } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_connect_list_providers(inner, directory, request_id).await;
             });
         }
         AgentClientMessage::ConnectListConnections { provider_id } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_connect_list_connections(inner, provider_id).await;
             });
         }
@@ -529,7 +529,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             label,
             connection_id,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_connect_store_api_key(
                     inner,
                     provider_id,
@@ -544,7 +544,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             provider_id,
             connection_id,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_connect_disconnect(inner, provider_id, connection_id).await;
             });
         }
@@ -553,7 +553,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             connection_id,
             label,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_connect_rename(inner, provider_id, connection_id, label).await;
             });
         }
@@ -561,7 +561,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             provider_id,
             connection_id,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_connect_set_default(inner, provider_id, connection_id).await;
             });
         }
@@ -571,7 +571,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             label,
             connection_id,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_connect_oauth_authorize(
                     inner,
                     provider_id,
@@ -588,7 +588,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             code,
             attempt_id,
         } => {
-            tokio::spawn(async move {
+            session.spawn_request(async move {
                 handle_connect_oauth_callback(
                     inner,
                     provider_id,
@@ -602,7 +602,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
 
         // Workspace peers must never resolve the host's root assistant.
         AgentClientMessage::GetNeoTaskActivity { session_id } => {
-            tokio::spawn(handle_neo_task_activity(inner, session_id));
+            session.spawn_request(handle_neo_task_activity(inner, session_id));
         }
         AgentClientMessage::OpenNeo { request_id } => {
             let _ = inner.tx.send(AgentServerMessage::NeoOpened { request_id, session_id: None });
@@ -611,7 +611,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             let _ = inner.tx.send(AgentServerMessage::Pong);
         }
         AgentClientMessage::GetChatImage { session_id, source, accept_base64, preview_first } => {
-            tokio::spawn(super::chat_image::handle(inner, session_id, source, accept_base64, preview_first));
+            session.spawn_request(super::chat_image::handle(inner, session_id, source, accept_base64, preview_first));
         }
     }
 }

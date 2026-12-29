@@ -11,7 +11,7 @@ pub(super) fn view(app: &App, composer: [f32; 4], top: f32, key: &str, title: St
     let [cx, cy, cw, _] = composer;
     let available = (cy - top - 6.0 * s).max(0.0);
     let header_h = (40.0 * s).min(available);
-    let footer_h = if available >= header_h + 60.0 * s { 26.0 * s } else { 0.0 };
+    let footer_h = if !footer.is_empty() && available >= header_h + 60.0 * s { 26.0 * s } else { 0.0 };
     let measure_key = format!("{key}-content:{}", tab.id);
     let content_h = app.rects.get(&measure_key).map_or(100.0 * s, |r| r[3]);
     let body_h = content_h.min((available - header_h - footer_h).max(0.0));

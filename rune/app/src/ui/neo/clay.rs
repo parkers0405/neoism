@@ -1,5 +1,5 @@
 //! One shared plate per sculpture. Only pupils and eyelids move inside the portrait pose.
-use super::{Lights, Look, Pose};
+use super::{Motion, Look, Pose};
 use rune::{El, Pixels, el};
 use std::{cell::RefCell, collections::HashMap, sync::LazyLock};
 mod shape_eyes;
@@ -217,7 +217,7 @@ thread_local! {
     static CUSTOM: RefCell<Option<([u8;3],Plate)>> = const { RefCell::new(None) };
 }
 
-pub(super) fn portrait(lights: &Lights, id: usize, look: Look, size: f32, pose: Option<&Pose>) -> El {
+pub(super) fn portrait(lights: &Motion, id: usize, look: Look, size: f32, pose: Option<&Pose>) -> El {
     let face = look.face;
     let index = slot(id);
     let moving = pose.is_some();

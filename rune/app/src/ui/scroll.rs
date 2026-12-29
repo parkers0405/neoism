@@ -171,7 +171,20 @@ pub struct Scrollers {
 
 impl Scrollers {
     pub fn wheel(&mut self, key: &str, e: &WheelEvent, notch_px: f32, source: Source) {
-        self.views.entry(key.to_owned()).or_default().wheel(e, notch_px, source);
+        let view = self.views.entry(key.to_owned()).or_default();
+        if !e.precise && e.dy > 0.0 && key.starts_with("conversation:") {
+            // An upward notch must not be spent braking a downward glide.
+            view.remaining = view.remaining.min(0.0);
+            view.vel = view.vel.min(0.0);
+            let (offset, max) = source();
+            if max - offset <= 1.0 && view.pending == 0.0 {
+                // Clear the bottom pin before streaming can absorb a subpixel spring step.
+                let lead = (e.dy / NOTCH * notch_px).min(3.0);
+                view.pending = -lead;
+                view.remaining += lead;
+            }
+        }
+        view.wheel(e, notch_px, source);
     }
 
     /// Hand this view's steps to its owner (`take_moves`) rather than placing them at an

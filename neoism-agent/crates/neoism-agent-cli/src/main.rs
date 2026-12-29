@@ -24,6 +24,7 @@ mod cli_commands;
 mod cli_direct_commands;
 mod cli_http;
 mod model_ref;
+mod setup;
 mod web_launcher;
 mod worker;
 
@@ -120,6 +121,8 @@ enum DbCommand {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Open standalone setup for the local Agent on 127.0.0.1:4096
+    Setup,
     /// Print the canonical V2 OpenAPI document without starting a server.
     Openapi,
     /// Agent database maintenance.
@@ -417,6 +420,7 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     match Cli::parse().command {
+        Command::Setup => setup::launch()?,
         Command::Db { command: DbCommand::Compact { path, retention_days, no_backup } } => {
             let path = path.unwrap_or_else(neoism_agent_server::db_maintenance::default_database_path);
             let retention = (retention_days > 0)

@@ -400,9 +400,9 @@ pub fn composer(app: &App, max_w: f32) -> El {
         .child(bar);
     let footer = row().key("composer-footer").grow(1.0).shrink().h(32.0).px(18.0).center_y().justify_between()
         .fill(rgb(p.surface).alpha(0.7)).corners([0.0, 0.0, 12.0, 12.0])
-        .child(row().gap(10.0).center_y()
+        .child(if app.agent_instance() { el() } else { row().gap(10.0).center_y()
             .child(icon(app, glyph::FOLDER, 0.85, rgb(p.dim)))
-            .child(text(format!("{}/", app.display_cwd())).font(app.ty.small()).color(rgb(p.fg)).truncate().shrink()).shrink())
+            .child(text(format!("{}/", app.display_cwd())).font(app.ty.small()).color(rgb(p.fg)).truncate().shrink()).shrink() })
         // The context label appears once a conversation reports usage; the group lands at once
         // so `/ commands` never slides to make room for it.
         .child(row().key("composer-footer-right").gap(10.0).center_y().instant_changes()
@@ -427,7 +427,7 @@ pub fn composer(app: &App, max_w: f32) -> El {
     if mobile_draft {
         column.child(row().w_full().px(12.0).child(row().w_full().h(36.0).px(10.0).gap(8.0).center_y()
             .fill(rgb(p.surface).alpha(0.7)).corners([0.0, 0.0, 12.0, 12.0])
-            .child(row().key("mobile-composer-folder").label("Choose a folder").h_full().px(4.0).gap(8.0).center_y().radius(6.0).hover(rgb(p.hover))
+            .child(if app.agent_instance() { el().grow(1.0) } else { row().key("mobile-composer-folder").label("Choose a folder").h_full().px(4.0).gap(8.0).center_y().radius(6.0).hover(rgb(p.hover))
                 .on_layout(|a: &mut App, rect| { a.rects.insert("mobile-composer-folder".into(), rect); })
                 .grow(1.0).shrink().min_w(0.0)
                 .child(icon(app, glyph::FOLDER, 0.85, rgb(p.dim)))
@@ -437,7 +437,7 @@ pub fn composer(app: &App, max_w: f32) -> El {
                     a.mobile_composer_menu = false;
                     a.tabs[a.active].draft.focused = false;
                     a.open_composer_project_menu();
-                }))
+                }) })
             .child(el().label("Agent commands").h_full().px(4.0).center().hover(rgb(p.hover))
                 .child(text("/ commands").font(app.ty.small()).color(rgb(p.dim)))
                 .on_press(App::open_mobile_commands))))

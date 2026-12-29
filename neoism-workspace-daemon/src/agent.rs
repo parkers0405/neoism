@@ -681,52 +681,23 @@ fn local_bind_target(server: &str) -> Option<(String, u16)> {
     Some((host, url.port_or_known_default()?))
 }
 
-/// Handle for a per-connection agent session. Cheap to clone via
-/// `Arc` — every clone manipulates the same task slot and turn
-/// history.
-#[derive(Clone)]
-pub struct AgentSession {
-    inner: Arc<AgentInner>,
-}
+include!("agent/session.rs");
 
-pub(crate) struct AgentInner {
-    cabinet_sync: tokio::sync::Mutex<()>,
+struct SessionHost {
     authority: Mutex<AgentAuthority>,
     /// `None` when `NEOISM_AGENT_API_KEY` was unset at spawn time.
     api_key: Option<String>,
     /// Model id (e.g. `"claude-opus-4-5-20250929"`). Empty string =
     /// fall back to the Anthropic default the SDK ships.
     model: String,
-    /// Outbound channel; cloned into the spawned task so it can
-    /// stream events back without holding the session lock.
-    tx: AgentReplySender,
     /// HTTP client for the direct provider proxy.
     http: reqwest::Client,
-    /// Shared agent pool; loopback traffic bypasses environment proxies.
-    agent_http: reqwest::Client,
     /// Conversation history accumulated across direct-proxy turns.
     history: Mutex<Vec<HistoryTurn>>,
     /// Handle to the most recently spawned direct-proxy turn.
     /// Replaced on every `send_message`; `cancel` aborts it via the
     /// join handle.
     current: Mutex<Option<JoinHandle<()>>>,
-    /// Base URL for the embedded agent-server (layer 2). Resolved
-    /// once on spawn so per-envelope dispatch doesn't re-read the
-    /// env var.
-    agent_server: String,
-    agent_server_token: Option<String>,
-    /// Per-agent-server-session SSE forwarder handles. Inserted by
-    /// `start_event_stream`, dropped on `stop_event_stream` /
-    /// session-shutdown.
-    stream_handles: Mutex<HashMap<String, JoinHandle<()>>>,
-    /// Orders status hydration against live evidence and overlapping polls.
-    status_evidence: events::SessionStatusEvidence,
-    /// Fences catalog list activity against events received during the read.
-    activity_evidence: events::CatalogActivityEvidence,
-    /// Per-session in-flight HTTP request handles (prompts, etc.).
-    /// `CancelInflight` / `Cancel` aborts the matching entry so the
-    /// request stops attempting retries.
-    inflight: Mutex<HashMap<String, JoinHandle<()>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -736,6 +707,10 @@ struct HistoryTurn {
 }
 
 impl AgentSession {
+    fn spawn_request(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
+        tokio::spawn(future);
+    }
+
     /// Spawn a new agent session. If `NEOISM_AGENT_API_KEY` is unset
     /// the session emits exactly one [`AgentServerMessage::Disabled`]
     /// on `tx` before parking; the chrome surfaces this as an inline
@@ -775,63 +750,52 @@ impl AgentSession {
         let agent_http = agent_http_client(&agent_server)
             .cloned()
             .unwrap_or_else(|_| http.clone());
-        AgentSession {
-            inner: Arc::new(AgentInner {
-                cabinet_sync: Default::default(),
-                authority: Mutex::new(AgentAuthority::Operator),
-                api_key: api_key.filter(|s| !s.is_empty()),
-                model,
-                tx,
-                http,
-                agent_http,
-                history: Mutex::new(Vec::new()),
-                current: Mutex::new(None),
-                agent_server,
-                agent_server_token: std::env::var("NEOISM_AGENT_TOKEN")
-                    .ok()
-                    .filter(|token| !token.trim().is_empty()),
-                stream_handles: Mutex::new(HashMap::new()),
-                status_evidence: events::SessionStatusEvidence::default(),
-                activity_evidence: events::CatalogActivityEvidence::default(),
-                inflight: Mutex::new(HashMap::new()),
-            }),
-        }
+        let host = SessionHost {
+            authority: Mutex::new(AgentAuthority::Operator),
+            api_key: api_key.filter(|s| !s.is_empty()),
+            model,
+            http,
+            history: Mutex::new(Vec::new()),
+            current: Mutex::new(None),
+        };
+        let token = std::env::var("NEOISM_AGENT_TOKEN").ok().filter(|token| !token.trim().is_empty());
+        Self::connect(host, tx, agent_http, agent_server, token)
     }
 
     /// Send a user prompt to the direct Claude proxy (layer 1).
     pub fn send_message(&self, text: String, _attachments: Vec<Attachment>) {
-        if self.inner.api_key.is_none() {
+        if self.inner.host.api_key.is_none() {
             tracing::warn!("agent send_message dropped: no API key");
             let _ = self.inner.tx.send(AgentServerMessage::Disabled {
                 reason: "set NEOISM_AGENT_API_KEY".to_string(),
             });
             return;
         }
-        if let Some(prev) = self.inner.current.lock().take() {
+        if let Some(prev) = self.inner.host.current.lock().take() {
             prev.abort();
         }
-        self.inner.history.lock().push(HistoryTurn {
+        self.inner.host.history.lock().push(HistoryTurn {
             role: "user",
             content: text,
         });
         let inner = self.inner.clone();
         let handle = tokio::spawn(async move { run_turn(inner).await });
-        *self.inner.current.lock() = Some(handle);
+        *self.inner.host.current.lock() = Some(handle);
     }
 
     /// Reset the direct-proxy conversation history.
     pub fn new_thread(&self) {
-        if let Some(prev) = self.inner.current.lock().take() {
+        if let Some(prev) = self.inner.host.current.lock().take() {
             prev.abort();
         }
-        self.inner.history.lock().clear();
+        self.inner.host.history.lock().clear();
     }
 
     /// Abort the in-flight direct-proxy request, if any. Does not
     /// touch agent-server sessions — those are cancelled via
     /// [`AgentClientMessage::CancelInflight`].
     pub fn cancel(&self) {
-        if let Some(prev) = self.inner.current.lock().take() {
+        if let Some(prev) = self.inner.host.current.lock().take() {
             prev.abort();
         }
     }
@@ -839,11 +803,11 @@ impl AgentSession {
 
 impl AgentSession {
     pub(crate) fn authorize_as_root(&self) {
-        *self.inner.authority.lock() = AgentAuthority::Operator;
+        *self.inner.host.authority.lock() = AgentAuthority::Operator;
     }
 
     pub(crate) fn authorize_as_peer(&self, workspace: Option<(String, std::path::PathBuf)>) {
-        *self.inner.authority.lock() = match workspace {
+        *self.inner.host.authority.lock() = match workspace {
             Some((id, root)) => AgentAuthority::Workspace(id, root),
             None => AgentAuthority::LocalPeer,
         };
@@ -858,15 +822,16 @@ enum AgentAuthority {
 }
 
 impl AgentInner {
-    pub(crate) fn authorize_agent_request(
-        &self,
-        request: reqwest::RequestBuilder,
-    ) -> reqwest::RequestBuilder {
-        self.authorize_agent_path("", request)
+    fn permits_cabinet(&self, editing: bool) -> bool {
+        local_bind_target(&self.agent_server).is_some() && match &*self.host.authority.lock() {
+            AgentAuthority::Operator => true,
+            AgentAuthority::LocalPeer => !editing,
+            AgentAuthority::Workspace(..) => false,
+        }
     }
 
     fn authorize_agent_path(&self, path: &str, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let authority = self.authority.lock().clone();
+        let authority = self.host.authority.lock().clone();
         let local = local_bind_target(&self.agent_server).is_some();
         let token = match authority {
             // Keep a failed mint in the signed verifier, even on hosts without a static bearer.
@@ -893,6 +858,12 @@ impl AgentInner {
     }
 }
 
+mod preferences;
+mod readiness;
+mod error;
+use preferences::*;
+pub(crate) use readiness::*;
+pub(crate) use error::emit_error;
 pub(crate) mod dispatcher;
 pub(crate) mod events;
 mod goals;

@@ -12,6 +12,7 @@ pub enum Kind {
     Usage,
     Tasks,
     Goals,
+    Minister,
     /// The context window meter, opened from the token count under the composer.
     Context,
     Model,
@@ -141,6 +142,8 @@ pub struct Picker {
     pub mention: Option<std::ops::Range<usize>>,
     pub goal_error: Option<String>,
     pub goal_request: Option<String>,
+    pub(super) appointment: Option<Box<super::minister::Appointment>>,
+    pub(super) typed_command: bool,
     pub goal_second: u64,
 }
 
@@ -158,6 +161,7 @@ impl Picker {
             usage_max_scroll: std::cell::Cell::new(0.0),
             mention: None,
             goal_error: None, goal_request: None, goal_second: 0,
+            appointment: None, typed_command: false,
         };
         picker.replace(rows);
         picker

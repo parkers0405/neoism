@@ -457,8 +457,8 @@ fn build_row(app: &App, session_id: &str, item: RowItem, tab_id: u64, activity_p
                     tool_row(app, session_id, session, tab_id, std::slice::from_ref(message), || tools::row(app, message)),
                 // A reply's memo reports itself (under its own key); the plain rows here.
                 HistoryMessageKind::Assistant if !(message.text.trim().is_empty() && message.attachments.is_empty()) =>
-                    reply_row(app, session_id, message, streaming, if app.is_neo() { super::focus::linked(session, app, index) } else { Vec::new() }),
-                _ => tracked(reply_row(app, session_id, message, streaming, Vec::new()), session_id, &format!("msg:{}", message.id), tab_id),
+                    reply_row(app, session_id, message, &messages[index + 1..], streaming, if app.is_neo() { super::focus::linked(session, app, index) } else { Vec::new() }),
+                _ => tracked(reply_row(app, session_id, message, &[], streaming, Vec::new()), session_id, &format!("msg:{}", message.id), tab_id),
             }
         }
     }
@@ -996,7 +996,7 @@ fn reasoning_row(app: &App, message: &HistoryMessage, streaming: bool, newest_on
 
 #[cfg(test)]
 fn message_row(app: &App, message: &HistoryMessage, streaming: bool) -> El {
-    reply_row(app, &app.active_session().unwrap_or_default(), message, streaming, Vec::new())
+    reply_row(app, &app.active_session().unwrap_or_default(), message, &[], streaming, Vec::new())
 }
 
 pub(super) struct Incoming {
@@ -1013,14 +1013,21 @@ pub(super) fn incoming(p: &crate::ui::theme::Palette) -> Incoming {
     }
 }
 
-fn build_reply(app: &App, session: &str, id: &str, minister: Option<(&str, u32)>, body: El) -> El {
-    let Some((name, avatar)) = minister else { return body.pt(24.0) };
+fn build_reply(app: &App, session: &str, message: &HistoryMessage, minister: Option<(&str, u32, bool)>, body: El) -> El {
+    let id = message.id.as_str();
+    let key = format!("msg:{id}");
+    let Some((name, avatar, continues)) = minister else { return body.pt(24.0).key(key).child_meta(app, message, None) };
     let scale = app.ty.scale();
+    let gutter = crate::ui::neo::REPLY_LANE * scale;
+    // Keep the footer out of the horizontal flex calculation, including when its actions are hidden.
+    let mut column = col().key(key).w_full();
+    let body = body.key(format!("minister-body:{id}"));
+    if continues { return column.pt(24.0).pl(gutter).child(body); }
     let size = crate::ui::neo::REPLY_AVATAR * scale;
     let target = (session.to_owned(), id.to_owned());
     let tap = target.clone();
     let icon = el().key(format!("minister-reply:{id}")).label(name.to_owned()).w(size).h(size)
-        .child(crate::ui::context::minister_avatar(app, avatar, size))
+        .child(crate::ui::neo::chat_portrait(app, avatar, size, session, &format!("reply:{id}"), None))
         .on_hover_change(move |a: &mut App, inside, _: &mut rune::Tx| {
             if cfg!(target_os = "ios") || a.window[0] < 640.0 { return; }
             if inside { a.minister_tip = Some(target.clone()); }
@@ -1031,24 +1038,29 @@ fn build_reply(app: &App, session: &str, id: &str, minister: Option<(&str, u32)>
                 a.minister_tip = (a.minister_tip.as_ref() != Some(&tap)).then(|| tap.clone());
             }
         });
-    let mut reply = row().w_full().pt(24.0).items_end().gap(crate::ui::neo::REPLY_GAP * scale);
-    let mut body = body.key(format!("minister-body:{id}")).w(0.0).grow(1.0).min_w(0.0);
-    // Keep tracking the last reply through idle: image decodes may follow the final delta.
+    if message.status.contains(" · ") {
+        return column.pt(24.0).child(col().w_full().pl(gutter).child(body))
+            .child_meta(app, message, Some(icon));
+    }
+    let reply = row().w_full().pt(24.0).items_end().gap(crate::ui::neo::REPLY_GAP * scale);
+    let mut body = body.w(0.0).grow(1.0).min_w(0.0);
+    // Rune tracks growth on the virtual row. A new footer isn't appended prose:
+    // easing its height would lift the avatar and clip already visible lines.
     if !app.neo_lights.reduced && !crate::glass_cursor::reduce_motion()
         && app.sessions.get(session).and_then(|s| s.messages.last()).is_some_and(|m| m.id == id) {
-        reply = reply.ease_appends(0.18).append_limit(app.window[1]);
+        column = column.ease_appends(0.18).append_limit(app.window[1]);
         body = body.growth_fill().clip_rounded(0.0);
     }
-    reply.child(icon.growth_bottom()).child(body)
+    column.child(reply.child(icon.growth_bottom()).child(body))
 }
 
 
-fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, streaming: bool, tasks: Vec<super::focus::Handoff>) -> El {
+fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, after: &[HistoryMessage], streaming: bool, tasks: Vec<super::focus::Handoff>) -> El {
     use crate::shells::chat_first::NeoPlacement;
     let p = app.pal;
     let key = format!("msg:{}", message.id);
     let minister = if message.kind == HistoryMessageKind::Assistant && !app.is_neo() && !app.is_neo_session(session_id) {
-        app.minister(session_id).map(|m| (m.name.as_str(), m.avatar))
+        app.minister(session_id).map(|m| (m.name.as_str(), m.avatar, super::focus::reply_continues(after)))
     } else { None };
     // Some providers project code parts as raw text plus a language, not a fence.
     // Their completion boundary is the stream state, rather than Markdown syntax.
@@ -1063,7 +1075,7 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, streaming: b
         } else {
             crate::ui::mermaid::card(app, &key, &message.text, timeline_width(app))
         };
-        let row = build_reply(app, session_id, &message.id, minister, col().w_full().child(chart)).key(key).child_meta(app, message);
+        let row = build_reply(app, session_id, message, minister, col().w_full().child(chart));
         // Assistant rows normally report from their memo; this specialized frame bypasses it.
         return if message.kind == HistoryMessageKind::Assistant {
             let session = app.active_session().unwrap_or_default();
@@ -1310,8 +1322,7 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, streaming: b
                 else if streaming { reply.instant_changes() } else { reply }
             } else {
                 if let Some(strip) = strip { body = body.child(row().w_full().child(strip.justify_start())); }
-                let reply = build_reply(app, &session_id, &message.id, minister, body);
-                reply.key(key).child_meta(app, message)
+                build_reply(app, &session_id, message, minister, body)
             }
             }, &session_id, &format!("msg:{}", message.id), tab_id))
         }
@@ -1369,12 +1380,12 @@ impl App {
 }
 
 trait Meta {
-    fn child_meta(self, app: &App, message: &HistoryMessage) -> Self;
+    fn child_meta(self, app: &App, message: &HistoryMessage, portrait: Option<El>) -> Self;
 }
 
 impl Meta for El {
     /// `Build · model · time · tok/s` under a finished answer (`reference/08`).
-    fn child_meta(self, app: &App, message: &HistoryMessage) -> El {
+    fn child_meta(self, app: &App, message: &HistoryMessage, portrait: Option<El>) -> El {
         // The daemon sends the finished footer in `status`: `Build · GPT-6.1 Sol · 1m 1s · 33.1 tok/s`.
         let Some((agent, rest)) = message.status.split_once(" · ") else { return self };
         let p = app.pal;
@@ -1387,10 +1398,18 @@ impl Meta for El {
         let session = match &app.active_tab().kind { crate::tabs::TabKind::Agent { session: Some(id) } => id.clone(), _ => String::new() };
         let (copied, replied, fork_session, fork_message, reply_session) = (message.text.clone(), message.text.clone(), session.clone(), message.id.clone(), session);
         // The actions show only while the pointer is on the answer.
-        self.hover_group().child(row().gap(0.0).mt(4.0)
-            .child(text(agent.to_owned()).font(app.ty.body()).color(rgb(p.blue)))
-            .child(text(format!(" · {rest}")).font(app.ty.body()).color(rgb(p.muted))))
-            .child(row().key(format!("reply-actions:{}", message.id)).gap(2.0 * s).mt(6.0 * s).ml(-7.0 * s).group_opacity(0.0, 1.0)
+        let details = text(format!(" · {rest}")).font(app.ty.body()).color(rgb(p.muted));
+        let label = text(agent.to_owned()).font(app.ty.body()).color(rgb(p.blue));
+        let meta = row().gap(0.0).mt(4.0);
+        let (meta, gutter) = if let Some(icon) = portrait {
+            // Only the first line owns the portrait, regardless of how far the model wraps.
+            let first = row().center_y().gap(crate::ui::neo::REPLY_GAP * s).child(icon).child(label);
+            let inset = (crate::ui::neo::REPLY_AVATAR * s - app.ty.body().line_height) * 0.5;
+            let details = details.mt(inset).w(0.0).grow(1.0).min_w(0.0).wrap_anywhere();
+            (meta.items_start().child(first).child(details), crate::ui::neo::REPLY_LANE * s)
+        } else { (meta.child(label).child(details), 0.0) };
+        self.hover_group().child(meta)
+            .child(row().key(format!("reply-actions:{}", message.id)).gap(2.0 * s).mt(6.0 * s).ml(gutter - 7.0 * s).group_opacity(0.0, 1.0)
                 .child(action("copy", "\u{f018f}", "Copy").on_press_tx(move |_: &mut App, tx: &mut rune::Tx| tx.copy(copied.clone())))
                 .child(action("fork", "\u{f062c}", "Fork").on_press(move |a: &mut App| a.fork_at(&fork_session, &fork_message)))
                 .child(action("reply", crate::ui::theme::glyph::REPLY, "Reply").on_press(move |a: &mut App| a.reply_to_message(&reply_session, &replied))))

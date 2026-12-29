@@ -1,29 +1,42 @@
 #!/bin/sh
 set -eu
 umask 077
-fail() { printf '%s\n' "worker startup: $*" >&2; exit 1; }
-[ "$#" -eq 0 ] || fail 'arguments are not accepted; this image only serves a workspace worker'
-: "${NEOISM_AGENT_WORKER_BOOTSTRAP:?controller must supply a bootstrap path}"
-: "${NEOISM_AGENT_WORKER_VERIFICATION_KEY_FILE:?controller must supply a public verification-key path}"
-
-# The CLI performs authoritative binding validation. These checks catch mount errors
-# early without logging the bootstrap contents or public verification key.
-for file in "$NEOISM_AGENT_WORKER_BOOTSTRAP" "$NEOISM_AGENT_WORKER_VERIFICATION_KEY_FILE"; do
-    case "$file" in /*) ;; *) fail 'bootstrap/key paths must be absolute' ;; esac
-    [ -f "$file" ] && [ -r "$file" ] || fail 'bootstrap/key must be readable regular files'
-    resolved=$(realpath -e "$file") || fail 'cannot resolve controller file'
-    case "$resolved" in /workspace|/workspace/*) fail 'controller files must be outside /workspace' ;; esac
-    [ ! -w "$file" ] || fail 'controller files must be read-only to the worker'
-done
-[ "$(wc -c < "$NEOISM_AGENT_WORKER_VERIFICATION_KEY_FILE")" -eq 32 ] || fail 'public verification key must contain exactly 32 raw public bytes'
+fail() { printf '%s\n' "agent startup: $*" >&2; exit 1; }
+[ "$#" -eq 0 ] || fail 'arguments are not accepted'
 [ -d /workspace ] && [ "$(realpath -e /workspace)" = /workspace ] || fail '/workspace must be an existing canonical directory'
 [ -w /workspace ] || fail '/workspace must be writable by uid 10001'
-jq -e --argjson now "$(date +%s)" '
-    .version == 1 and .root == "/workspace" and
-    ([.tenantId, .workspaceId, .runtimeId] | all(type == "string" and test("\\S"))) and
-    (.runtimeGeneration | type == "number" and . > 0 and floor == .) and
-    (.expiresAt | type == "number" and . > $now and floor == .)
-' "$NEOISM_AGENT_WORKER_BOOTSTRAP" >/dev/null || fail 'invalid or expired bootstrap'
+cd /workspace
+
+validate_worker() {
+    : "${NEOISM_AGENT_WORKER_BOOTSTRAP:?controller must supply a bootstrap path}"
+    : "${NEOISM_AGENT_WORKER_VERIFICATION_KEY_FILE:?controller must supply a public verification-key path}"
+
+    # The CLI performs authoritative binding validation. These checks catch mount errors
+    # early without logging the bootstrap contents or public verification key.
+    for file in "$NEOISM_AGENT_WORKER_BOOTSTRAP" "$NEOISM_AGENT_WORKER_VERIFICATION_KEY_FILE"; do
+        case "$file" in /*) ;; *) fail 'bootstrap/key paths must be absolute' ;; esac
+        [ -f "$file" ] && [ -r "$file" ] || fail 'bootstrap/key must be readable regular files'
+        resolved=$(realpath -e "$file") || fail 'cannot resolve controller file'
+        case "$resolved" in /workspace|/workspace/*) fail 'controller files must be outside /workspace' ;; esac
+        [ ! -w "$file" ] || fail 'controller files must be read-only to the worker'
+    done
+    [ "$(wc -c < "$NEOISM_AGENT_WORKER_VERIFICATION_KEY_FILE")" -eq 32 ] || fail 'public verification key must contain exactly 32 raw public bytes'
+    jq -e --argjson now "$(date +%s)" '
+        .version == 1 and .root == "/workspace" and
+        ([.tenantId, .workspaceId, .runtimeId] | all(type == "string" and test("\\S"))) and
+        (.runtimeGeneration | type == "number" and . > 0 and floor == .) and
+        (.expiresAt | type == "number" and . > $now and floor == .)
+    ' "$NEOISM_AGENT_WORKER_BOOTSTRAP" >/dev/null || fail 'invalid or expired bootstrap'
+}
+
+case ${NEOISM_AGENT_MODE-worker} in
+    worker) validate_worker ;;
+    standalone)
+        [ -z "${NEOISM_AGENT_WORKER_BOOTSTRAP+x}${NEOISM_AGENT_WORKER_VERIFICATION_KEY_FILE+x}" ] || fail 'standalone rejects worker configuration'
+        [ -z "${NEOISM_AGENT_ALLOW_UNAUTHENTICATED_REMOTE+x}${NEOISM_AGENT_AUTH_CONFIG+x}${NEOISM_DAEMON_TOKEN+x}" ] || fail 'standalone requires local bearer auth only'
+        ;;
+    *) fail 'invalid NEOISM_AGENT_MODE' ;;
+esac
 
 # Keep persistence and provider credentials out of the working tree. These path
 # guards are not OS isolation between agents sharing the workspace computer.
@@ -40,7 +53,19 @@ for dir in "$HOME" "$XDG_CONFIG_HOME/agent" "$NEOISM_AGENT_STATE_DIR" "$XDG_CACH
     [ -w "$dir" ] || fail 'persistent directories must be writable by uid 10001'
 done
 
-# No web launcher, GUI assets, alternate local server or authentication bypass.
+if [ "${NEOISM_AGENT_MODE-worker}" = standalone ]; then
+    if [ -f /var/lib/neoism/state/instance-token.next ]; then
+        mv -fT /var/lib/neoism/state/instance-token.next /var/lib/neoism/state/instance-token
+    fi
+    if [ "${NEOISM_FIRST_RUN-}" = 1 ] && [ ! -f /var/lib/neoism/state/instance-token ]; then
+        [ -z "${NEOISM_INSTANCE_PASSWORD+x}${NEOISM_AGENT_TOKEN+x}" ] || fail 'choose interactive setup or a bootstrap password, not both'
+        printf '%s\n' 'Waiting for setup: docker exec -it <container> neoism-agent setup'
+        while [ ! -s /var/lib/neoism/state/instance-token ]; do sleep 1; done
+    fi
+    . /opt/neoism/setup-tui/credential.sh
+    exec neoism-agent serve --hostname 0.0.0.0 --port 4096
+fi
+
 exec neoism-agent serve --hostname 0.0.0.0 --port 4096 \
     --worker-bootstrap "$NEOISM_AGENT_WORKER_BOOTSTRAP" \
     --worker-verification-key-file "$NEOISM_AGENT_WORKER_VERIFICATION_KEY_FILE"

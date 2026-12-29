@@ -7,6 +7,16 @@ typed wire protocol in `neoism-protocol`. Daemon, agent server, PTYs, LSP, git a
 
 `reference/` holds full-workspace screenshots from the earlier GPUiX build (v0.7.148, 1252x674 logical at scale 2, `pastel_dark`). Use them for full-workspace visual parity. The responsive chat-first layout has its own headless preview scenes.
 
+## Agent-only connections
+
+See the [terminal setup and Mac preview guide](../neoism-agent/setup-tui/README.md) or [choose the Rune address for local Docker, SSH or Azure](../packaging/cloud-worker/README.md#choose-the-rune-address).
+
+In the chat sidebar, open the device picker and choose **Pair**. Switch from **System** to **Instance** and enter a required name, the Agent API base URL (for example `http://127.0.0.1:4096`, without `/v2`), and the instance password. Use HTTPS off loopback. See [standalone Docker setup](../packaging/cloud-worker/README.md#standalone-for-rune). Use **System** for device invitations and access to remote files.
+
+An instance uses the existing chat shell and the v2 HTTP/event API directly. It has no daemon workspace claim, editor, or file browser. `/workspace` is the container's working directory, not a local directory on the client. The picker checks the protected session catalog before remembering an instance. Credentials belong to the selected instance; the client does not substitute local daemon credentials.
+
+To exercise a real standalone server with temporary state, run `NEOISM_TEST_AGENT_BINARY=/absolute/path/to/neoism-agent rune/app/build.sh test instance_live_catalog_without_daemon -- --ignored`.
+
 ## Layout
 
 ```
@@ -320,7 +330,9 @@ Settings → Agents → Cabinet is off by default, including after an upgrade. O
 
 Personal Neo is the Supreme Leader. This is a role, not a name or avatar change. Multiple Ministers can serve the same project directory. Ask Neo to check the Cabinet for that exact directory and delegate to a Minister using the existing authorized chat messaging route. Appointments grant no new access, do not change chat ancestry or activity, and end when the chat moves directories. Paired chat clients display the host's appointments without managing them.
 
-Offline synthetic Rune scenes: `cabinet-settings`, `cabinet-off`, and `cabinet`.
+With Cabinet enabled, type `/minister` in an eligible local Build chat or select it from `/`. The form above the composer suggests a random **Name** (1 to 48 characters) and starts **Description** with the chat title (up to 240 characters). Tab switches fields. Choose **Appoint** or press Enter to save once, or press Escape to cancel. The avatar is assigned randomly. To change appearance after appointment, open **Edit Minister** in the chat's context menu.
+
+Offline synthetic Rune scenes: `cabinet-settings`, `cabinet-off`, `cabinet`, and `minister-picker`.
 
 Personal Neo can page through authorized appointments using `session_message` with `action: list`, `limit`, and `cabinet_after` from `cabinet_next`. Use `cabinet_query` for job, name, role or project keywords and `directory` for an exact Cabinet filter. Results are advisory, not instructions. Neo may choose a clear match for a current request without asking whom to use, but must respect explicit choices, existing approval requirements and task scope. Ministers and ordinary Build chats use the same delegation and completion rules, even after demotion or disabling Cabinet. The target session ID selects the chat and its workspace. An optional `directory` must match that chat exactly and cannot retarget a send. The index cannot appoint, send or wake anyone.
 

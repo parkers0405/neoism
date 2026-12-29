@@ -314,7 +314,7 @@ Sending an agent message without an available model opens provider connection or
 
 ## Cabinet
 
-Ask personal Neo in your own words to turn Cabinet on. Once enabled, identify an existing Build chat by its work or title. When the intended chat is clear, Neo saves the appointment immediately. Neo can choose a suitable name or use yours. Ask to change a Minister's name or responsibilities the same way. Only unclear matches need clarification by chat or project. No command syntax, session ID or confirmation step is required.
+Ask personal Neo in your own words to enable Cabinet. Once enabled, choose an existing Build chat in conversation. Neo resolves the chat, asks by chat and project only if the choice is unclear, and can suggest a fitting role or use yours. A clear request saves the appointment immediately, without command syntax, IDs or routine confirmation. You can ask to edit a Minister or retry a failed save the same way. Neo does not retry automatically. The host checks the active direct turn, permissions, local chat and exact directory, not your wording.
 
 Settings → Agents → Cabinet is off by default, including after an upgrade. On the host, use **Appoint Minister** on an independent Build chat. Choose a name and keep or change its randomly suggested avatar. The editable role description starts with the chat title. Neo uses it to match assignments. It appears beneath the Minister's name in the sidebar and scrolls on hover if it overflows. The avatar and name identify each full-width Build reply. **Edit Minister** changes the appointment, not the chat title. **Remove from Cabinet** restores the ordinary title. Switching Cabinet off hides appointments and disables discovery without deleting them.
 

@@ -4,8 +4,8 @@ use anyhow::Context;
 use serde_json::{json, Value};
 
 use crate::chat_blockers::{
-    parse_permission_reply_and_id, submit_permission_reply, submit_question_answer,
-    submit_question_reject,
+    choose_pending, parse_permission_reply_and_id, pending_choices, submit_permission_reply,
+    submit_question_answer, submit_question_reject, StreamBlocker,
 };
 use crate::chat_commands::print_chat_command_menu;
 use crate::chat_markdown::MarkdownStreamRenderer;
@@ -22,7 +22,7 @@ use crate::chat_session::{
     undo_cursor_message_id, user_model_from_cli_model,
 };
 use crate::chat_status::{
-    first_pending_id, pending_id_or_first, print_pending_permissions,
+    print_pending_permissions,
     print_pending_questions, print_queue_mutation, print_session_queue,
 };
 use crate::chat_ui::BottomPrompt;
@@ -583,14 +583,16 @@ pub(crate) async fn handle_chat_command(
             print_pending_permissions(&value, session_id)?;
         }
         "/permit" => {
-            let (reply, id_arg) =
-                parse_permission_reply_and_id(parts.next(), parts.next());
+            let Some((reply, target)) = parse_permission_reply_and_id(parts) else {
+                println!("usage: /permit [once|always|reject] [id]");
+                return Ok(CommandOutcome::Continue);
+            };
             let permissions = fetch_permission_requests(client, server).await?;
-            let Some(id) = id_arg
-                .map(ToString::to_string)
-                .or_else(|| first_pending_id(&permissions, session_id))
+            let choices = pending_choices(session_id, target, &permissions, &Value::Null);
+            let Some(StreamBlocker::Permission { id, .. }) =
+                choose_pending(ui, &format!("Permission: {reply}"), choices).await?
             else {
-                println!("no pending permissions");
+                println!("No unique permission selected. Use /permissions to review.");
                 return Ok(CommandOutcome::Continue);
             };
             submit_permission_reply(client, server, &id, reply).await?;
@@ -602,39 +604,45 @@ pub(crate) async fn handle_chat_command(
             print_pending_questions(&value, session_id)?;
         }
         "/answer" => {
-            let answer = parts.collect::<Vec<_>>().join(" ");
+            let answer = input.trim_start()[command.len()..].trim();
             if answer.trim().is_empty() {
                 println!("usage: /answer <text>");
                 return Ok(CommandOutcome::Continue);
             }
             let questions = fetch_question_requests(client, server).await?;
-            let Some(id) = first_pending_id(&questions, session_id) else {
-                println!("no pending questions");
-                return Ok(CommandOutcome::Continue);
+            let choices = pending_choices(session_id, None, &Value::Null, &questions);
+            let Some(StreamBlocker::Question { id, count, .. }) =
+                choose_pending(ui, "Answer question", choices).await?
+            else {
+                println!("No unique question selected. Use /questions to review.");
+                return Ok(CommandOutcome::Prefill(input.to_string()));
             };
-            submit_question_answer(client, server, &id, &answer, 0).await?;
+            submit_question_answer(client, server, &id, answer, count).await?;
             println!("answered {id}");
             return Ok(CommandOutcome::Attach);
         }
         "/reject" | "/deny" => {
-            let id_arg = parts.next().map(ToString::to_string);
+            let target = parts.next();
+            if parts.next().is_some() {
+                println!("usage: /reject [id]");
+                return Ok(CommandOutcome::Continue);
+            }
             let questions = fetch_question_requests(client, server).await?;
-            if let Some(id) =
-                pending_id_or_first(&questions, session_id, id_arg.as_deref())
-            {
-                submit_question_reject(client, server, &id).await?;
-                println!("rejected question {id}");
-                return Ok(CommandOutcome::Attach);
-            }
             let permissions = fetch_permission_requests(client, server).await?;
-            if let Some(id) =
-                pending_id_or_first(&permissions, session_id, id_arg.as_deref())
-            {
-                submit_permission_reply(client, server, &id, "reject").await?;
-                println!("permission {id}: reject");
-                return Ok(CommandOutcome::Attach);
+            let choices = pending_choices(session_id, target, &permissions, &questions);
+            match choose_pending(ui, "Reject request", choices).await? {
+                Some(StreamBlocker::Permission { id, .. }) => {
+                    submit_permission_reply(client, server, &id, "reject").await?;
+                }
+                Some(StreamBlocker::Question { id, .. }) => {
+                    submit_question_reject(client, server, &id).await?;
+                }
+                None => {
+                    println!("No unique request selected. Review /questions or /permissions.");
+                    return Ok(CommandOutcome::Continue);
+                }
             }
-            println!("no pending permissions or questions");
+            return Ok(CommandOutcome::Attach);
         }
         _ => {
             println!("unknown command: {command}. Try / or /help");

@@ -86,6 +86,25 @@ describe("friendly workflow definition form", () => {
         expect(connections).toHaveBeenCalledWith("provider", undefined);
         expect(host.textContent).toContain("The definition stays global.");
     });
+    it.each([[], ["one", "two"], [" "]].map(ids => ({ ids })))("does not guess an account scope for $ids", async ({ ids }) => {
+        const connections = vi.fn(), change = vi.fn();
+        const list = async () => ids.map(id => ({ id, root: "/storage" }));
+        const client = { management: { workspaces: { list } }, catalog: { providers: { connections } } } as unknown as NeoismClient;
+        await mount(<WorkflowDefinitionEditor value={{ ...definition, model: { providerId: "provider", id: "model", connectionId: "saved" } }} directory="/storage" client={client} onChange={change} />);
+        expect(connections).not.toHaveBeenCalled();
+        expect(host.textContent).toContain("unique workspace");
+        expect(select("Account").value).toBe("saved");
+        expect(change).not.toHaveBeenCalled();
+    });
+    it("selects an account by label and submits its opaque connection", async () => {
+        const connections = async () => [{ connectionId: "opaque", label: "Team account" }];
+        const client = { catalog: { providers: { connections } } } as unknown as NeoismClient;
+        const change = vi.fn();
+        await mount(<WorkflowDefinitionEditor value={{ ...definition, model: { providerId: "provider", id: "model" } }} client={client} onChange={change} />);
+        const option = [...select("Account").options].find(o => o.textContent === "Team account")!;
+        await choose("Account", option.value);
+        expect(change.mock.lastCall?.[0].model.connectionId).toBe("opaque");
+    });
     it("resolves account workspace IDs from the storage root, even when read-only", async () => {
         const connections = vi.fn().mockResolvedValue([{ connectionId: "account", label: "Team account", isDefault: true }]);
         const change = vi.fn();

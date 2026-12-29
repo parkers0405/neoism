@@ -131,7 +131,7 @@ async fn fetch_model_options(
     Ok(entries)
 }
 
-async fn pick_with_search(
+pub(crate) async fn pick_with_search(
     ui: &mut BottomPrompt,
     title: &str,
     items: Vec<(String, String)>,

@@ -53,8 +53,7 @@ pub(crate) struct DirectPrompt {
     prompt: Id,
     digest: [u8; 32],
     run: Option<String>,
-    proposed: Option<appointment::Proposal>,
-    confirming: Option<appointment::Proposal>,
+    previous_direct: Option<Id>,
     appointed: bool,
 }
 
@@ -71,10 +70,9 @@ pub(crate) fn record_direct(slot: &mut Option<DirectPrompt>, source: Id, request
     }
     let Some(prompt) = request.message_id.clone() else { return };
     if slot.as_ref().is_some_and(|d| d.prompt == prompt) { return; }
-    // A proposal can cross exactly one direct admission, never a restart.
-    let confirming = slot.take().filter(|d| d.source == source).and_then(|d| d.proposed);
+    let previous_direct = slot.as_ref().filter(|d| d.source == source && d.run.is_some()).map(|d| d.prompt.clone());
     *slot = Some(DirectPrompt {
-        proposed: None, confirming, appointed: false,
+        previous_direct, appointed: false,
         source, prompt, digest: Sha256::digest(serde_json::to_vec(&request.parts).expect("prompt parts")).into(), run: None,
     });
 }

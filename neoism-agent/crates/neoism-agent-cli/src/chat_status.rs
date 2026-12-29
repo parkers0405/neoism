@@ -119,40 +119,13 @@ pub(crate) fn print_pending_questions(
     Ok(())
 }
 
-pub(crate) fn first_pending_id(value: &Value, session_id: &str) -> Option<String> {
-    session_items(value, session_id)
-        .into_iter()
-        .find_map(|item| {
-            item.get("id")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-        })
-}
-
-pub(crate) fn pending_id_or_first(
-    value: &Value,
-    session_id: &str,
-    requested: Option<&str>,
-) -> Option<String> {
-    let items = session_items(value, session_id);
-    if let Some(requested) = requested {
-        return items.into_iter().find_map(|item| {
-            let id = item.get("id").and_then(Value::as_str)?;
-            (id == requested).then(|| id.to_string())
-        });
-    }
-    items.into_iter().find_map(|item| {
-        item.get("id")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-    })
-}
-
-pub(crate) fn permission_reply_alias(value: &str) -> &'static str {
-    match value.to_ascii_lowercase().as_str() {
-        "a" | "always" => "always",
-        "n" | "no" | "reject" => "reject",
-        _ => "once",
+pub(crate) fn permission_reply_alias(value: &str) -> Option<&'static str> {
+    let reply = value.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    match reply.trim_end_matches(['.', '!']) {
+        "y" | "yes" | "once" | "allow once" | "just this once" => Some("once"),
+        "a" | "always" | "always allow" | "allow always" => Some("always"),
+        "n" | "no" | "reject" | "deny" | "don't allow" | "do not allow" => Some("reject"),
+        _ => None,
     }
 }
 

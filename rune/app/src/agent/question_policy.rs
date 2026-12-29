@@ -68,9 +68,8 @@ impl NeoismAgentPendingQuestion {
     }
 
     /// Rows the prompt picker shows for the current question: options
-    /// matching the typed filter, plus a trailing custom-answer row
-    /// whenever something is typed (so a free answer is always one
-    /// Enter away, even when options exist).
+    /// matching the typed filter, with the typed answer first. A substring
+    /// match (even in a description) must not replace the user's words on Enter.
     pub fn visible_rows(&self) -> Vec<QuestionRow> {
         let Some(item) = self.current_item() else {
             return Vec::new();
@@ -91,7 +90,7 @@ impl NeoismAgentPendingQuestion {
             })
             .collect();
         if !self.typed.trim().is_empty() {
-            rows.push(QuestionRow {
+            rows.insert(0, QuestionRow {
                 label: format!("Answer: {}", self.typed.trim()),
                 description: "Send your typed answer".to_string(),
                 is_custom: true,
@@ -132,16 +131,10 @@ impl NeoismAgentPendingQuestion {
     /// questions) as the current question's answer.
     pub fn commit_selected(&mut self) -> QuestionCommit {
         let rows = self.visible_rows();
-        let answer = match rows.get(self.selected.min(rows.len().saturating_sub(1))) {
+        let answer = match rows.get(self.selected) {
             Some(row) if row.is_custom => self.typed.trim().to_string(),
             Some(row) => row.label.clone(),
-            None => {
-                let typed = self.typed.trim();
-                if typed.is_empty() {
-                    return QuestionCommit::Nothing;
-                }
-                typed.to_string()
-            }
+            None => return QuestionCommit::Nothing,
         };
         self.answers.push(vec![answer]);
         self.current += 1;
@@ -290,8 +283,27 @@ mod tests {
         pending.type_str("al");
         let rows = pending.visible_rows();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].label, "Alpha");
-        assert!(rows[1].is_custom);
+        assert!(rows[0].is_custom);
+        assert_eq!(rows[1].label, "Alpha");
+        pending.move_selection(1);
+        assert_eq!(pending.commit_selected(), QuestionCommit::Finished(vec![vec!["Alpha".into()]]));
+    }
+
+    #[test]
+    fn typed_refusal_is_not_replaced_by_matching_option() {
+        let mut pending = question(&["Deploy now", "No"]);
+        pending.type_str("no");
+        assert_eq!(pending.commit_selected(), QuestionCommit::Finished(vec![vec!["no".into()]]));
+    }
+
+    #[test]
+    fn stale_filtered_selection_does_not_commit_another_option() {
+        let mut pending = question(&["Deploy now"]);
+        pending.type_str("no");
+        pending.selected = 2;
+        assert_eq!(pending.commit_selected(), QuestionCommit::Nothing);
+        assert_eq!(pending.typed, "no");
+        assert!(pending.answers.is_empty());
     }
 
     #[test]

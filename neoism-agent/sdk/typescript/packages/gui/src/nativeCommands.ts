@@ -77,8 +77,9 @@ export async function nativeCommand(
         show("Goal", result);
         return true;
     }
+    const ambiguous = "Several requests are pending. Choose the specific request in the chat instead.";
     if (name === "permit") {
-        const [first = "once", second] = args.split(/\s+/).filter(Boolean);
+        const [first = "once", second, extra] = args.split(/\s+/).filter(Boolean);
         const aliases: Record<string, "once" | "always" | "reject"> = {
             once: "once",
             allow: "once",
@@ -89,26 +90,29 @@ export async function nativeCommand(
             deny: "reject",
             no: "reject",
         };
-        const reply = aliases[first] || "once";
-        const requested = second || (!aliases[first] ? first : undefined);
-        const pending = await client.interactions.permissions.list(id);
-        const permission = requested
-            ? pending.find((p) => p.id === requested)
-            : pending[0];
+        const alias = Object.hasOwn(aliases, first) ? aliases[first] : undefined;
+        if (extra || (!alias && second)) throw new Error("Choose once, always or reject for one permission.");
+        const reply = alias ?? "once";
+        const requested = alias ? second : first;
+        const pending = (await client.interactions.permissions.list(id))
+            .filter(p => p.sessionId === id && (!requested || p.id === requested));
+        if (pending.length > 1) throw new Error(ambiguous);
+        const [permission] = pending;
         if (!permission) throw new Error("No matching pending permission.");
         if (
             reply === "always" &&
-            !confirm("Always allow this permission pattern?")
+            !confirm(`Always allow ${permission.title || permission.permission}?\n${(permission.always.length ? permission.always : permission.patterns).join("\n")}`)
         )
             return true;
         await client.interactions.permissions.reply(permission.id, reply);
-        show("Permission", `${permission.id}: ${reply}`);
+        show("Permission", `${permission.title || permission.permission}: ${reply}`);
         return true;
     }
-    const questions = await client.interactions.questions.list(id);
+    const questions = (await client.interactions.questions.list(id)).filter(q => q.sessionId === id);
     if (name === "answer") {
         if (!args) throw new Error("Usage: /answer <text>");
-        const question = questions[0];
+        if (questions.length > 1) throw new Error(ambiguous);
+        const [question] = questions;
         if (!question) throw new Error("No pending questions.");
         await client.interactions.questions.reply(
             question.id,
@@ -119,16 +123,17 @@ export async function nativeCommand(
         show("Question", "Answer submitted.");
         return true;
     }
-    const question = args ? questions.find((q) => q.id === args) : questions[0];
+    const matches = questions.filter(q => !args || q.id === args);
+    const permissions = (await client.interactions.permissions.list(id))
+        .filter(p => p.sessionId === id && (!args || p.id === args));
+    if (matches.length + permissions.length > 1) throw new Error(ambiguous);
+    const [question] = matches;
     if (question) {
         await client.interactions.questions.reject(question.id);
         show("Question", "Rejected.");
         return true;
     }
-    const permissions = await client.interactions.permissions.list(id);
-    const permission = args
-        ? permissions.find((p) => p.id === args)
-        : permissions[0];
+    const [permission] = permissions;
     if (!permission) throw new Error("No matching pending interaction.");
     await client.interactions.permissions.reply(permission.id, "reject");
     show("Permission", "Rejected.");

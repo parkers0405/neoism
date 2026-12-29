@@ -56,18 +56,18 @@ async fn idle_build_receipt() {
     tokio::time::timeout(Duration::from_secs(15), release_chat_routing(&state, &neo, &token, dir.path())).await.unwrap();
     let mut selected = store_test_session(&neoism_agent_core::new_session_id(), now_millis());
     selected.directory = dir.path().join("Neoism").to_string_lossy().into_owned();
-    selected.title = "Release".into();
+    selected.title = "Launch the iOS-Optimized Neoism Desktop App".into();
     selected.agent = Some("build".into());
     selected.model = model_ref_from_config("neoism/stub");
     state.inner.store.insert_session(&selected).await.unwrap();
-    let rules = ["enable_cabinet", "appoint", selected.id.as_str(), "list"].map(|pattern| PermissionRule {
+    let rules = ["appoint", selected.id.as_str(), "list"].map(|pattern| PermissionRule {
         permission: "session_message".into(), pattern: pattern.into(), action: PermissionAction::Allow,
     });
+    let setup = app(state.clone()).oneshot(request(Method::POST, "/cabinet", Some(json!({"enabled":true})))).await.unwrap();
+    assert!(setup.status().is_success());
+    assert!(state.inner.store.cabinet(None, None).await.unwrap().items.is_empty());
     let mut saved = Value::Null;
-    for (text, input) in [
-        ("Enable Cabinet".to_owned(), json!({"action":"enable_cabinet"})),
-        ("Appoint the Neoism release chat as Minister of Releases".to_owned(), json!({"action":"appoint"})),
-    ] {
+    for (n, text) in ["whats up we are back and updated", "make the IOS optimized chat our first thing"].into_iter().enumerate() {
         let id = Id::ascending(IdKind::Message);
         let mut req = request(Method::POST, &format!("/v2/sessions/{sid}/prompt"), Some(json!({
             "messageId":id,"agent":"neo","delivery":"steer","parts":[{"type":"text","text":text}]
@@ -75,15 +75,26 @@ async fn idle_build_receipt() {
         req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
         assert!(app(state.clone()).oneshot(req).await.unwrap().status().is_success());
         assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(&state, sid).await, 1);
-        let aid = crate::provider_stream_message::start_assistant_step(&state, &neo.id, sid, &id,
-            &neo.directory, now_millis(), "primary".into(), "neo".into(), "model".into(), "provider".into(), true).await.unwrap().assistant_id;
-        let result = crate::tool_runtime::execute_tool_call_with_permission_wait(&state, &neo.id, &aid,
+        let step = crate::provider_stream_message::start_assistant_step(&state, &neo.id, sid, &id,
+            &neo.directory, now_millis(), "primary".into(), "neo".into(), "model".into(), "provider".into(), true).await.unwrap();
+        if n == 0 {
+            let mut answer = step.live_message.lock().await.clone();
+            let MessageInfo::Assistant(a) = &mut answer.info else { panic!() };
+            a.time.completed = Some(now_millis());
+            a.finish = Some("stop".into());
+            let Part::Text(t) = answer.parts.last_mut().unwrap() else { panic!() };
+            t.text = format!("Cabinet is enabled. The release chat is {} in Neoism.", selected.title);
+            assert!(state.inner.store.update_message(sid, &answer).await.unwrap());
+            continue;
+        }
+        let input = json!({"action":"appoint","target":selected.id,"directory":selected.directory,"role":"Minister of Releases"});
+        let result = crate::tool_runtime::execute_tool_call_with_permission_wait(&state, &neo.id, &step.assistant_id,
             &neo.directory, rules.to_vec(), "cabinet", "session_message", input).await.unwrap();
         saved = serde_json::from_str(&result.output).unwrap();
     }
     assert_eq!(saved["session_id"], selected.id.as_str());
     assert_eq!(saved["minister"]["name"], "Minister of Releases");
-    assert_eq!(saved["minister"]["responsibility"], "Release");
+    assert_eq!(saved["minister"]["responsibility"], selected.title);
     drop(state);
     let state = AppState::open_database_with_services(dir.path().join("agent.db"), services).await.unwrap();
     assert!(state.inner.direct_prompt.lock().await.is_none());
@@ -286,5 +297,6 @@ async fn release_chat_routing(state: &AppState, neo: &SessionInfo, token: &str, 
         assert_eq!(envelope["delegation"], true);
         assert!(envelope.get("user_authorization").is_none());
     }
+    assert!(change(json!({"session_id":tid,"directory":chat.directory,"minister":null})).await.unwrap().status().is_success());
     assert!(change(json!({"enabled":false})).await.unwrap().status().is_success());
 }

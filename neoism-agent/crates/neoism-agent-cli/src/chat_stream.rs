@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use neoism_agent_core::{PromptRequest, UserModel};
+use serde_json::Value;
 
 use crate::chat_blockers::{
     parse_permission_reply_and_id, submit_permission_reply, submit_question_answer,
@@ -18,7 +19,7 @@ use crate::chat_session::{
     fetch_question_requests, latest_assistant_text,
 };
 use crate::chat_sse::handle_chat_sse_event;
-use crate::chat_status::{first_pending_id, pending_id_or_first};
+use crate::chat_blockers::{choose_pending, pending_choices};
 use crate::chat_ui::BottomPrompt;
 use crate::{BOLD, RESET};
 
@@ -364,8 +365,12 @@ async fn drain_streaming_input(
                     if !handled && blocker.is_none() {
                         queued.push_back(text);
                     }
-                } else if let Some(active) = blocker.take() {
-                    submit_stream_blocker(client, server, active, trimmed).await?;
+                } else if let Some(active) = blocker.as_ref() {
+                    if submit_stream_blocker(client, server, active, trimmed).await? {
+                        *blocker = None;
+                    } else {
+                        *input = text;
+                    }
                 } else if !trimmed.is_empty() {
                     let handled = handle_stream_control_command(
                         client,
@@ -480,18 +485,20 @@ async fn handle_stream_control_command(
             _ => Ok(false),
         },
         Some("/permit") => {
-            let first = parts.next();
-            let (reply, id_arg) = parse_permission_reply_and_id(first, parts.next());
-            let id = if let Some(id) = id_arg {
-                Some(id.to_string())
-            } else if let Some(StreamBlocker::Permission { id, .. }) = blocker.as_ref() {
-                Some(id.clone())
+            let Some((reply, target)) = parse_permission_reply_and_id(parts) else {
+                return Ok(true);
+            };
+            let id = if let Some(StreamBlocker::Permission { id, .. }) = blocker.as_ref()
+                .filter(|_| target.is_none())
+            {
+                id.clone()
             } else {
                 let permissions = fetch_permission_requests(client, server).await?;
-                first_pending_id(&permissions, session_id)
-            };
-            let Some(id) = id else {
-                return Ok(true);
+                let choices = pending_choices(session_id, target, &permissions, &Value::Null);
+                let Some(StreamBlocker::Permission { id, .. }) = choose_pending(None, reply, choices).await? else {
+                    return Ok(true);
+                };
+                id
             };
             submit_permission_reply(client, server, &id, reply).await?;
             if matches!(blocker.as_ref(), Some(StreamBlocker::Permission { id: active, .. }) if active == &id)
@@ -501,23 +508,27 @@ async fn handle_stream_control_command(
             Ok(true)
         }
         Some("/answer") => {
-            let answer = parts.collect::<Vec<_>>().join(" ");
+            let answer = trimmed["/answer".len()..].trim();
             if answer.trim().is_empty() {
                 return Ok(true);
             }
-            if let Some(StreamBlocker::Question { id, count, .. }) = blocker.take() {
-                submit_question_answer(client, server, &id, &answer, count).await?;
+            if let Some(StreamBlocker::Question { id, count, .. }) = blocker.as_ref() {
+                submit_question_answer(client, server, id, answer, *count).await?;
+                *blocker = None;
                 return Ok(true);
             }
             let questions = fetch_question_requests(client, server).await?;
-            let Some(id) = first_pending_id(&questions, session_id) else {
-                return Ok(true);
-            };
-            submit_question_answer(client, server, &id, &answer, 0).await?;
+            let choices = pending_choices(session_id, None, &Value::Null, &questions);
+            if let Some(StreamBlocker::Question { id, count, .. }) = choose_pending(None, "Answer", choices).await? {
+                submit_question_answer(client, server, &id, answer, count).await?;
+            }
             Ok(true)
         }
         Some("/reject") | Some("/deny") => {
             let id_arg = parts.next();
+            if parts.next().is_some() {
+                return Ok(true);
+            }
             if id_arg.is_none() {
                 if let Some(active) = blocker.take() {
                     match active {
@@ -533,13 +544,12 @@ async fn handle_stream_control_command(
                 }
             }
             let questions = fetch_question_requests(client, server).await?;
-            if let Some(id) = pending_id_or_first(&questions, session_id, id_arg) {
-                submit_question_reject(client, server, &id).await?;
-                return Ok(true);
-            }
             let permissions = fetch_permission_requests(client, server).await?;
-            if let Some(id) = pending_id_or_first(&permissions, session_id, id_arg) {
-                submit_permission_reply(client, server, &id, "reject").await?;
+            let choices = pending_choices(session_id, id_arg, &permissions, &questions);
+            match choose_pending(None, "Reject", choices).await? {
+                Some(StreamBlocker::Permission { id, .. }) => submit_permission_reply(client, server, &id, "reject").await?,
+                Some(StreamBlocker::Question { id, .. }) => submit_question_reject(client, server, &id).await?,
+                None => {}
             }
             Ok(true)
         }

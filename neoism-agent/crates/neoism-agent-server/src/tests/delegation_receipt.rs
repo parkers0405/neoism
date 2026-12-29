@@ -55,7 +55,8 @@ async fn idle_build_receipt() {
     }).await;
     tokio::time::timeout(Duration::from_secs(15), release_chat_routing(&state, &neo, &token, dir.path())).await.unwrap();
     let mut selected = store_test_session(&neoism_agent_core::new_session_id(), now_millis());
-    selected.directory = dir.path().to_string_lossy().into_owned();
+    selected.directory = dir.path().join("Neoism").to_string_lossy().into_owned();
+    selected.title = "Release".into();
     selected.agent = Some("build".into());
     selected.model = model_ref_from_config("neoism/stub");
     state.inner.store.insert_session(&selected).await.unwrap();
@@ -65,8 +66,7 @@ async fn idle_build_receipt() {
     let mut saved = Value::Null;
     for (text, input) in [
         ("Enable Cabinet".to_owned(), json!({"action":"enable_cabinet"})),
-        (format!("Appoint {} as Editor | Update examples", selected.id),
-            json!({"action":"appoint","target":selected.id,"directory":selected.directory})),
+        ("Appoint the Neoism release chat as Minister of Releases".to_owned(), json!({"action":"appoint"})),
     ] {
         let id = Id::ascending(IdKind::Message);
         let mut req = request(Method::POST, &format!("/v2/sessions/{sid}/prompt"), Some(json!({
@@ -82,8 +82,8 @@ async fn idle_build_receipt() {
         saved = serde_json::from_str(&result.output).unwrap();
     }
     assert_eq!(saved["session_id"], selected.id.as_str());
-    assert_eq!(saved["minister"]["name"], "Editor");
-    assert_eq!(saved["minister"]["responsibility"], "Update examples");
+    assert_eq!(saved["minister"]["name"], "Minister of Releases");
+    assert_eq!(saved["minister"]["responsibility"], "Release");
     drop(state);
     let state = AppState::open_database_with_services(dir.path().join("agent.db"), services).await.unwrap();
     assert!(state.inner.direct_prompt.lock().await.is_none());

@@ -20,6 +20,10 @@ pub(super) enum ToolOwner {
     Interactions,
 }
 
+#[cfg(test)]
+#[path = "xai_oauth_smoke.rs"]
+mod xai_oauth_smoke;
+
 pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
     vec![
         tool(

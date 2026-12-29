@@ -18,6 +18,9 @@ pub(crate) struct Pairing {
     pub(super) local_name: Option<String>,
     pub(super) gate: bool,
     pub(super) adding: bool,
+    pub(super) instance: bool,
+    instance_name: rune::TextEdit,
+    probe: Option<crate::device_pair::Reply<Device>>,
     pub(crate) devices: bool,
     pub(crate) forgetting: Option<String>,
     invite: rune::TextEdit,
@@ -45,7 +48,15 @@ struct ClaimReply { token: String, workspace_root: Option<String> }
 
 struct PendingClaim { reply: crate::device_pair::Reply<ClaimReply>, name: String, endpoint: String, profile: Option<ChatProfile> }
 
+fn is_instance(endpoint: &str) -> bool {
+    endpoint.starts_with("https://") || endpoint.starts_with("http://")
+}
+
 impl App {
+    pub(crate) fn agent_instance(&self) -> bool {
+        self.server.link.current.as_ref().is_some_and(|s| is_instance(&s.endpoint))
+    }
+
     /// The selected host's palette is scoped to its credential, not the sender's identity.
     fn paired_device_index(&self) -> Option<usize> {
         let current = self.server.link.current.as_ref()?;
@@ -63,14 +74,16 @@ impl App {
 
 impl Device {
     fn selection(&self) -> crate::servers::Selection {
-        let device = crate::device_pair::is_session(&self.endpoint);
+        let instance = is_instance(&self.endpoint);
+        let device = instance || crate::device_pair::is_session(&self.endpoint);
         crate::servers::Selection { id: format!("mobile:{}", self.endpoint), name: self.name.clone(), endpoint: self.endpoint.clone(),
-            paired_workspace: self.workspace_root.clone(),
+            paired_workspace: if instance { Some("/workspace".into()) } else { self.workspace_root.clone() },
             pairing_token: (!device).then(|| self.token.clone()), auth_token: Some(self.token.clone()), temporary: true, ..Default::default() }
     }
 }
 
 pub(crate) fn accept_scanned_invite(app: &mut App, value: &str) {
+    if app.mobile_pairing.instance { return; }
     if !(app.mobile_pairing.gate || app.mobile_pairing.adding) || app.mobile_pairing.pending.is_some() || app.mobile_pairing.claim.is_some() { return; }
     let device = crate::device_pair::parse(value);
     if device.is_err() && normalize_invite(value, "").is_err() {
@@ -144,7 +157,8 @@ fn select_device(app: &mut App, device: Device) {
     app.mobile_pairing.adding = false;
     let history_open = app.sidebar == Some(Sidebar::Conversations);
     let selection = device.selection();
-    if !new_tab && let Some(index) = app.workspaces.iter().position(|entry| entry.server.as_deref() == Some(&selection.id)) {
+    let replaced = is_instance(&device.endpoint) && app.mobile_pairing.saved.iter().any(|old| old.endpoint == device.endpoint && old != &device);
+    if !new_tab && !replaced && let Some(index) = app.workspaces.iter().position(|entry| entry.server.as_deref() == Some(&selection.id)) {
         app.select_workspace(index);
     } else {
         let target = crate::daemon::Target { url: selection.endpoint.clone(), auth_token: selection.auth_token.clone(), pairing_token: selection.pairing_token.clone() };
@@ -154,6 +168,7 @@ fn select_device(app: &mut App, device: Device) {
         let cwd = selection.paired_workspace.unwrap_or_else(|| "~".into());
         app.open_workspace(crate::workspace::Opening { id: crate::workspace::new_id(), title: selection.name.clone(), cwd, target: Some(target),
             link });
+        if replaced { drop_parked(app, &selection.id); }
     }
     if history_open { app.sidebar = Some(Sidebar::Conversations); }
     if app.paired_chat_device() {
@@ -168,7 +183,7 @@ fn ask_forget(app: &mut App, endpoint: &str) {
     app.mobile_pairing.forgetting = Some(endpoint.to_owned());
     app.mobile_pairing.devices = false;
     app.modal = Some(Modal { title: "Forget system?".into(),
-        body: format!("Remove {} from this phone? Its chats and files stay on the host. You can pair again later.", device.name),
+        body: format!("Remove {} from this device? Its chats stay on the host. You can reconnect later.", device.name),
         buttons: vec![Button { label: "Cancel".into(), key: "Esc".into(), action: Action::Close },
             Button { label: "Forget system".into(), key: String::new(), action: Action::ForgetDevice }], selected: 0 });
 }
@@ -198,9 +213,13 @@ fn forget_at(app: &mut App, path: &std::path::Path) {
             else { app.mobile_pairing.gate = true; }
         }
     }
-    // Drop the phone's parked socket and reconnect target, not the remote workspace.
+    drop_parked(app, &id);
+}
+
+// Drop parked sockets and reconnect targets, not the remote workspace.
+fn drop_parked(app: &mut App, id: &str) {
     for i in (0..app.workspaces.len()).rev() {
-        if i != app.workspace_active && app.workspaces[i].server.as_deref() == Some(&id) {
+        if i != app.workspace_active && app.workspaces[i].server.as_deref() == Some(id) {
             app.workspaces.remove(i);
             if i < app.workspace_active { app.workspace_active -= 1; }
         }
@@ -224,8 +243,82 @@ fn remember_device_at(saved: &mut Vec<Device>, device: Device, path: &std::path:
     Ok(())
 }
 
+pub(super) fn change_form(app: &mut App, instance: bool) {
+    let state = &mut app.mobile_pairing;
+    if state.pending.is_some() || state.claim.is_some() { return; }
+    state.devices = false;
+    state.instance = instance;
+    state.probe = None;
+    state.invite = Default::default();
+    state.password = Default::default();
+    state.instance_name = Default::default();
+}
+
+pub(super) fn back(app: &mut App) {
+    change_form(app, false);
+    if app.mobile_pairing.pending.is_none() && app.mobile_pairing.claim.is_none() {
+        app.mobile_pairing.adding = false;
+    }
+}
+
+// Matches the standalone Docker entrypoint. Run off the UI thread.
+fn instance_credential(password: &str) -> String {
+    use ring::pbkdf2;
+    let mut key = [0u8; 32];
+    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, std::num::NonZeroU32::new(600_000).unwrap(), b"Neoism01", password.as_bytes(), &mut key);
+    key.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+fn parse_instance(input: &str, password: &str, name: &str) -> Result<Device, &'static str> {
+    let name = name.trim();
+    if name.is_empty() { return Err("Enter an instance name."); }
+    let input = input.trim();
+    let url = url::Url::parse(input).map_err(|_| "Enter the instance URL, including https://.")?;
+    let loopback = match url.host() {
+        Some(url::Host::Domain(host)) => host == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => return Err("Enter an instance hostname."),
+    };
+    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+        return Err("Use HTTPS. HTTP is only allowed for localhost or a loopback address.");
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
+        || input.chars().any(char::is_control) {
+        return Err("Remove credentials, query parameters and fragments from the URL.");
+    }
+    if password.trim().is_empty() { return Err("Enter the instance password."); }
+    Ok(Device { name: name.into(), endpoint: url.as_str().trim_end_matches('/').into(), token: String::new(),
+        workspace_root: None, profile: None, neo_look: None })
+}
+
 fn pair_device(app: &mut App) {
     if app.server.progress().is_some() || app.mobile_pairing.pending.is_some() || app.mobile_pairing.claim.is_some() { return; }
+    if app.mobile_pairing.instance {
+        let state = &mut app.mobile_pairing;
+        if state.probe.is_some() { return; }
+        match parse_instance(&state.invite.text, &state.password.text, &state.instance_name.text) {
+            Ok(mut device) => {
+                let password = state.password.text.clone();
+                let reply: crate::device_pair::Reply<Device> = Default::default();
+                state.probe = Some(reply.clone());
+                state.invite.focused = false;
+                state.password.focused = false;
+                state.instance_name.focused = false;
+                let wake = app.waker.clone();
+                std::thread::spawn(move || {
+                    device.token = instance_credential(&password);
+                    let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
+                        .map_err(|_| "Could not start connection".to_owned())
+                        .and_then(|rt| rt.block_on(crate::daemon::probe_instance(&device.endpoint, &device.token)));
+                    *reply.lock().unwrap() = Some(result.map(|_| device));
+                    if let Some(wake) = wake { wake(); }
+                });
+            }
+            Err(error) => app.modal = Some(crate::ui::modal::Modal::notice("Could not connect to instance", error)),
+        }
+        return;
+    }
     if crate::device_pair::is_device_link(&app.mobile_pairing.invite.text) {
         match crate::device_pair::parse(&app.mobile_pairing.invite.text) {
             Ok(invite) if invite.scan_only || !app.mobile_pairing.password.text.is_empty() => {
@@ -290,6 +383,18 @@ fn parse_invite(input: &str, password: &str) -> Result<Device, String> {
 }
 
 pub(crate) fn poll_pairing(app: &mut App) -> bool {
+    if let Some(result) = app.mobile_pairing.probe.as_ref().and_then(|reply| reply.lock().unwrap().take()) {
+        app.mobile_pairing.probe = None;
+        match result {
+            Ok(device) => {
+                app.mobile_pairing.gate = false;
+                back(app);
+                select_device(app, device);
+            }
+            Err(error) => app.modal = Some(crate::ui::modal::Modal::notice("Could not connect to instance", &error)),
+        }
+        return true;
+    }
     if let Some(result) = app.mobile_pairing.claim.as_ref().and_then(|claim| claim.reply.lock().unwrap().take()) {
         let claim = app.mobile_pairing.claim.take().unwrap();
         match result {
@@ -317,10 +422,7 @@ pub(crate) fn poll_pairing(app: &mut App) -> bool {
     let device = app.mobile_pairing.pending.take().unwrap();
     if current {
         app.mobile_pairing.gate = false;
-        app.mobile_pairing.adding = false;
-        app.mobile_pairing.devices = false;
-        app.mobile_pairing.invite = Default::default();
-        app.mobile_pairing.password = Default::default();
+        back(app);
         remember_device(app, device);
     }
     true
@@ -335,6 +437,17 @@ fn open_systems(app: &mut App) {
     app.close_project_menu();
     app.conv_query.focused = false;
     app.mobile_pairing.devices = !app.mobile_pairing.devices;
+}
+
+pub(super) fn preview_instance(app: &mut App) {
+    let device = parse_instance("https://studio.invalid", "preview", "Studio").unwrap();
+    let selection = device.selection();
+    let entry = &mut app.workspaces[app.workspace_active];
+    entry.server = Some(selection.id.clone());
+    entry.title = selection.name.clone();
+    app.server.link.current = Some(selection);
+    app.mobile_pairing.saved.push(device);
+    app.cwd = "/workspace".into();
 }
 
 pub(super) fn preview_system(app: &mut App) {

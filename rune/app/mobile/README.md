@@ -1,6 +1,6 @@
 # Neoism Mobile
 
-To pair another desktop, open the computer dropdown in Chats and click the copy icon beside **This computer**. On the other desktop, choose **Pair another device** and paste the link into **Pairing link**. Both devices need to be on the same Tailscale network. The single-use link grants access to chats on the host, not just the open project or the full Workspace interface.
+To pair another desktop, open the computer dropdown in Chats and click the copy icon beside **This computer**. On the other desktop, choose **Pair**, leave **System** selected and paste the link into **Pairing link**. Both devices need to be on the same Tailscale network. The single-use link grants access to chats on the host, not just the open project or the full Workspace interface.
 
 ## Mac nightly candidate (local only)
 

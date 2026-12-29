@@ -565,6 +565,8 @@ pub enum AgentClientMessage {
 
 #[path = "neo_profile.rs"]
 mod neo_profile;
+#[path = "minister_avatar.rs"]
+mod minister_avatar;
 pub use neo_profile::*;
 
 /// Public presentation settings only, never the rest of the host configuration.
@@ -670,7 +672,7 @@ impl Minister {
         !self.name.trim().is_empty() && self.name.chars().count() <= 48
             && self.responsibility.chars().count() <= 240
             && !self.name.chars().chain(self.responsibility.chars()).any(char::is_control)
-            && NeoLook::valid_clay(self.avatar as usize)
+            && NeoLook::from_minister_avatar(self.avatar).is_some()
     }
 }
 

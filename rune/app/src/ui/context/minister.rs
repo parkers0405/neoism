@@ -1,18 +1,10 @@
 //! A private draft for the captured conversation. Rendering never rolls an avatar or writes metadata.
-use super::{App, Command, El, Prompt, Target, TextEdit};
+use super::{App, Command, Prompt, Target, TextEdit};
 use neoism_protocol::agent::{Minister, NeoLook};
 
-fn choices() -> impl Iterator<Item = usize> {
-    NeoLook::CLAY_IDS.into_iter().filter(|&id| NeoLook::clay_group(id).is_some())
-}
-
-pub(crate) fn minister_avatar(app: &App, avatar: u32, size: f32) -> El {
-    let id = avatar as usize;
-    let look = NeoLook { clay: NeoLook::valid_clay(id).then_some(id), ..NeoLook::default() };
-    crate::ui::neo::portrait(app, size, look, false)
-}
-
 pub(crate) struct Draft {
+    // A sidebar menu can target a different chat without selecting it.
+    owner_tab: u64,
     session: String,
     directory: String,
     original: Option<Minister>,
@@ -22,21 +14,27 @@ pub(crate) struct Draft {
 }
 
 impl Draft {
-    fn new(session: String, directory: String, title: &str, original: Option<Minister>) -> Self {
-        let (name, responsibility, avatar) = match &original {
-            Some(c) => (c.name.clone(), c.responsibility.as_str(), c.avatar),
-            None => {
-                let index = uuid::Uuid::new_v4().as_u128() as usize % choices().count();
-                let name = title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(48).collect();
-                (name, "", choices().nth(index).unwrap() as u32)
-            }
-        };
-        let role: String = if responsibility.trim().is_empty() {
+    pub(crate) fn suggestion(title: &str) -> Minister {
+        const NAMES: &[&str] = &["Clover", "Milo", "Piper", "Basil", "Sunny", "Juno", "Maple", "Kit",
+            "Robin", "Juniper", "Nico", "Olive", "Sage", "Wren", "Poppy", "Finn"];
+        let seed = uuid::Uuid::new_v4().as_u128();
+        let names: Vec<_> = NAMES.iter().copied().filter(|name| !name.eq_ignore_ascii_case(title.trim())).collect();
+        let avatars: Vec<_> = NeoLook::minister_avatar_choices().collect();
+        Minister {
+            name: names[seed as usize % names.len()].into(),
+            avatar: avatars[(seed >> 64) as usize % avatars.len()],
+            responsibility: title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect(),
+        }
+    }
+
+    fn new(owner_tab: u64, session: String, directory: String, title: &str, original: Option<Minister>) -> Self {
+        let Minister { name, responsibility, avatar } = original.clone().unwrap_or_else(|| Self::suggestion(title));
+        let role = if responsibility.trim().is_empty() {
             title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect()
-        } else { responsibility.to_owned() };
+        } else { responsibility };
         let mut name = TextEdit::new(&name);
         name.anchor = 0;
-        Self { session, directory, name, responsibility: TextEdit::new(&role), avatar, original }
+        Self { owner_tab, session, directory, name, responsibility: TextEdit::new(&role), avatar, original }
     }
 
     pub(crate) fn appointing(&self) -> bool { self.original.is_none() }
@@ -51,7 +49,7 @@ impl App {
         let draft = self.minister_draft.as_ref()?;
         let id = draft.session.as_str();
         (self.cabinet_enabled() && self.can_manage_cabinet()
-            && self.active_session().as_deref() == Some(id)
+            && self.active_tab().id == draft.owner_tab
             && self.threads.iter().any(|t| t.session_id == id && t.directory.as_ref() == Some(&draft.directory))
             && self.minister(id) == draft.original.as_ref()
             && (!draft.appointing() || self.can_promote(id))).then_some(draft)
@@ -63,9 +61,11 @@ impl App {
         if appoint != current.is_none() || (appoint && !self.can_promote(session)) { return; }
         let Some(thread) = self.threads.iter().find(|t| t.session_id == session) else { return };
         let Some(directory) = thread.directory.clone() else { return };
-        let draft = Draft::new(session.into(), directory, &thread.title, current);
-        if self.active_session().as_deref() != Some(session) { self.open_conversation(session); }
-        crate::shells::chat_first::close_history(self);
+        let draft = Draft::new(self.active_tab().id, session.into(), directory, &thread.title, current);
+        if crate::shells::chat_first::drawer_covers_chat(self)
+            && (cfg!(target_os = "ios") || matches!(self.active_tab().kind, crate::tabs::TabKind::Agent { .. })) {
+            crate::shells::chat_first::close_history(self);
+        }
         self.tabs[self.active].draft.focused = false;
         self.minister_draft = Some(draft);
     }
@@ -130,7 +130,7 @@ mod tests {
         app.run_context(2);
         let avatar = editing(&mut app).avatar;
         assert_eq!(editing(&mut app).value().responsibility, "Original title");
-        assert!(choices().any(|id| id == avatar as usize));
+        assert!(NeoLook::minister_avatar_choices().any(|id| id == avatar));
         editing(&mut app).name.replace_text("   ");
         app.save_minister_studio();
         assert_eq!(editing(&mut app).avatar, avatar);
@@ -191,11 +191,14 @@ mod tests {
             let mut app = fixture();
             appoint_fixture(&mut app);
             app.neo_lights.reduced = reduced;
+            app.tools.icons.load(&rune::ImageCache::new(std::sync::Arc::new(|| {})));
             app.catalog.cabinet.items[0].minister.responsibility = role.into();
             let fonts = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
             let mut rt = rune::Runtime::with_text(app, |a, _| crate::agent::sidebar::conversations(a), (280.0, 800.0), rune::Env::default(), fonts);
             for _ in 0..15 { rt.frame(0.016); }
             let (x, y) = rt.find("thread:build").unwrap();
+            let mark = rt.presented("thread-mark:build").unwrap().0;
+            let subtitle = rt.presented("title:minister-role:build").unwrap().0;
             rt.pointer_move(x, y);
             rt.frame(0.016);
             rt.update(|a, _| {
@@ -204,6 +207,8 @@ mod tests {
             });
             for _ in 0..15 { rt.frame(0.016); }
             assert_eq!(rt.find("title-run:minister-role:build").is_some(), scrolls, "{role}, reduced={reduced}");
+            assert_eq!(rt.presented("thread-mark:build").unwrap().0, mark);
+            if scrolls { assert_eq!(rt.presented("title-run:minister-role:build").unwrap().0, subtitle); }
             assert!(rt.find("title-run:thread:build").is_none());
             rt.pointer_move(275.0, 780.0);
             for _ in 0..15 { rt.frame(0.016); }
@@ -219,6 +224,7 @@ mod tests {
             let order = |a: &App| a.conversation_order().into_iter().map(|t| t.session_id.clone()).collect::<Vec<_>>();
             let before = order(&app);
             appoint_fixture(&mut app);
+            app.tools.icons.load(&rune::ImageCache::new(std::sync::Arc::new(|| {})));
             let mut rt = rune::Runtime::new(app, |a, _| crate::agent::sidebar::conversations(a), (width, 800.0), rune::Env::default());
             let mut position = None;
             for (enabled, role) in [(false, "Shipping"), (true, " "), (true, "Shipping")] {
@@ -229,6 +235,12 @@ mod tests {
                 for _ in 0..30 { rt.frame(0.016); }
                 let bounds = rt.presented("thread:build").unwrap().0;
                 let has_role = enabled && !role.trim().is_empty();
+                let mark = rt.presented("thread-mark:build").unwrap().0;
+                let line = rt.presented(if has_role { "title:minister-role:build" } else { "title:thread:build" }).unwrap().0;
+                let center_y = |r: [f32; 4]| r[1] + r[3] * 0.5;
+                assert!((center_y(mark) - center_y(line)).abs() <= 0.5);
+                assert!(line[0] + line[2] <= mark[0]);
+                assert!((bounds[0] + bounds[2] - mark[0] - mark[2] - 12.0 * rt.state.ty.scale()).abs() <= 0.5);
                 let compact = *position.get_or_insert(bounds);
                 if has_role {
                     assert_eq!(bounds[..3], compact[..3]);

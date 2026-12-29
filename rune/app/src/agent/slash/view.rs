@@ -161,6 +161,7 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
     if picker.kind == Kind::Tasks { return super::tasks::view(app, anchored, top); }
     if picker.kind == Kind::Context { return super::context::view(app, anchored, top); }
     if picker.kind == Kind::Goals { return super::goals::view(app, anchored, top); }
+    if picker.kind == Kind::Minister { return super::minister::view(app, picker, anchored, top); }
     let rail_w = if show_rail && !directory { model_rail::width(s) } else { 0.0 };
     let cw = (card_w - rail_w).max(1.0);
     let cy = if !strip && show_rail && !directory && !modal && cy - top < 175.0 * s { app.window[1] - safe_bottom - 6.0 } else { cy };

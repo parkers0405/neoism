@@ -59,6 +59,11 @@ fn written(message: &HistoryMessage) -> bool {
     message.kind == Kind::Assistant && !(message.text.trim().is_empty() && message.attachments.is_empty())
 }
 
+/// Tools and empty stream placeholders don't end or take ownership of a reply.
+pub(super) fn reply_continues(after: &[HistoryMessage]) -> bool {
+    after.iter().take_while(|m| !starts_turn(m)).any(|m| written(m) && tools::visible(m, 0, 0))
+}
+
 /// The transcript's rows with each turn folded, except those in `open` (by the id of the
 /// turn's first message). `live_from` and `activity` are as for `timeline::row_items`.
 pub fn row_items(messages: &[HistoryMessage], live_from: usize, activity: bool, running: bool, open: &HashSet<String>) -> Vec<RowItem> {

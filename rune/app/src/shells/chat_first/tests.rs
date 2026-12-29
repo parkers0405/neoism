@@ -64,6 +64,90 @@ fn chat_runtime(app: App, size: (f32, f32)) -> rune::Runtime<App> {
 }
 
 #[test]
+fn minister_profile_preserves_workspace() {
+    use crate::app::Sidebar::{Conversations, Files};
+    for side in [Some(Conversations), Some(Files), None] {
+        let mut app = App::new_surface(String::new());
+        super::launch::minister_chat(&mut app, false);
+        for i in 0..40 {
+            let mut thread = app.threads[0].clone();
+            thread.session_id = format!("other-{i}");
+            thread.title = format!("Build {i}");
+            app.threads.push(thread);
+        }
+        app.sidebar = side;
+        app.sidebar_widths.insert("chat-shell", 314.0);
+        app.conv_query = rune::TextEdit::new("Build");
+        app.tree.query = rune::TextEdit::new("src");
+        let tab = app.active_tab().id;
+        let mut rt = chat_runtime(app, (1120.0, 800.0));
+        rt.on_key = Some(super::navigation::on_key);
+        let settle = |rt: &mut rune::Runtime<App>| { for _ in 0..15 { rt.frame(0.016); } };
+        settle(&mut rt);
+        if side == Some(Conversations) {
+            rt.update(|a, tx| tx.scroll_to_instant(a.conversation_list_key(), 0.0, 120.0));
+            settle(&mut rt);
+            assert!(rt.state.conv_follow.scroll.get().0 > 0.0);
+        }
+        let scroll = rt.state.conv_follow.scroll.get().0;
+        let check = |rt: &rune::Runtime<App>, open| {
+            assert_eq!(rt.state.active_tab().id, tab);
+            assert_eq!(rt.state.sidebar, side);
+            assert_eq!(rt.state.sidebar_widths["chat-shell"], 314.0);
+            assert_eq!(rt.state.conv_query.text, "Build");
+            assert_eq!(rt.state.tree.query.text, "src");
+            assert_eq!(rt.state.conv_follow.scroll.get().0, scroll);
+            for (key, panel) in [("mobile-chat-sidebar", Conversations), ("file-tree", Files)] {
+                assert_eq!(rt.find(key).is_some(), side == Some(panel));
+                if side == Some(panel) { assert_eq!(rt.presented(key).unwrap().0[2], 314.0); }
+            }
+            assert_eq!(rt.state.minister_studio().is_some(), open);
+            assert_eq!(rt.find("minister-name").is_some(), open);
+        };
+        check(&rt, false);
+        for key in ["minister-profile", "Escape", "neo-close", "minister-save"] {
+            for (action, open) in [("minister-profile", true), (key, false)] {
+                if action == "Escape" { rt.key(rune::Key::Escape.into()); } else {
+                    let (x,y) = rt.find(action).unwrap();
+                    rt.pointer_move(x,y);
+                    rt.pointer_down(x,y);
+                    rt.pointer_up(x,y);
+                }
+                settle(&mut rt);
+                check(&rt, open);
+            }
+        }
+    }
+}
+
+#[test]
+fn minister_profile_menu_keeps_selected_chat_and_yields_compact_drawer() {
+    for width in [1120.0, 320.0] {
+        let mut app = App::new_surface(String::new());
+        super::launch::minister_chat(&mut app, false);
+        app.load_fixture("other", "Other chat", "[]");
+        app.open_conversation("other");
+        open_history(&mut app);
+        let tab = app.active_tab().id;
+        let mut rt = chat_runtime(app, (width, 844.0));
+        rt.frame(0.016);
+        rt.update(|a,_| a.open_chat_context("preview-piper", [10.0, 100.0]));
+        for key in ["context-row:2", "neo-close"] {
+            for _ in 0..15 { rt.frame(0.016); }
+            let (x,y) = rt.find(key).unwrap();
+            rt.pointer_move(x,y);
+            rt.pointer_down(x,y);
+            rt.pointer_up(x,y);
+            for _ in 0..15 { rt.frame(0.016); }
+            assert_eq!(rt.state.active_tab().id, tab);
+            assert_eq!(rt.state.active_session().as_deref(), Some("other"));
+            assert_eq!(rt.state.sidebar, (width > 640.0).then_some(crate::app::Sidebar::Conversations));
+            assert_eq!(rt.find("minister-name").is_some(), key != "neo-close");
+        }
+    }
+}
+
+#[test]
 fn minister_profile_opens_exact_chat_and_refreshes_from_host() {
     use neoism_protocol::agent::{AgentServerMessage, AgentClientMessage};
     for size in [(1120.0, 900.0), (320.0, 844.0)] {
@@ -175,6 +259,8 @@ fn minister_reply_reveals_without_reflow() {
         }
     }
 }
+
+mod minister_reply;
 
 #[test]
 fn minister_avatar_follows_stream_history_and_current_appointment() {
@@ -2984,9 +3070,32 @@ fn chat_scroll_to_bottom_arrow_is_above_composer_and_resumes_following() {
         app.load_fixture("mobile-preview", "Scroll to latest", &serde_json::to_string(&messages).unwrap());
         let mut rt = rune::Runtime::with_text(app, root, (width, 674.0), rune::Env::new(true, 1.0),
             rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO)));
-        rt.poll = Some(|a, _, _| a.timeline_away_tick());
+        rt.poll = Some(|a, clock, tx| {
+            let moving = a.scrollers.step(clock, tx);
+            a.place_conversations(tx);
+            moving | a.timeline_away_tick()
+        });
         let settle = |rt: &mut rune::Runtime<App>| for _ in 0..120 { rt.frame(1.0 / 60.0); };
         settle(&mut rt);
+        if width > 1000.0 {
+            // Reversing at the live edge must escape even within one display frame.
+            assert!(rt.state.sessions["mobile-preview"].following_bottom.get());
+            for dy in [-120.0, 40.0] {
+                let mut e = rune::WheelEvent::new(0.0, dy).precise(false);
+                e.x = 800.0;
+                e.y = 330.0;
+                rt.wheel_event(e);
+            }
+            for _ in 0..3 { rt.frame(1.0 / 120.0); }
+            assert!(!rt.state.sessions["mobile-preview"].following_bottom.get());
+            rt.update(|a, _| {
+                let s = a.sessions.get_mut("mobile-preview").unwrap();
+                s.messages.last_mut().unwrap().text.push_str(&"\nMore output".repeat(10));
+                s.structure += 1;
+            });
+            settle(&mut rt);
+            assert!(rt.state.sessions["mobile-preview"].away);
+        }
         rt.update(|_, tx| tx.scroll_to_instant("conversation:mobile-preview", 0.0, 0.0));
         settle(&mut rt);
         let session = &rt.state.sessions["mobile-preview"];

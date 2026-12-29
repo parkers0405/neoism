@@ -1,17 +1,4 @@
 # syntax=docker/dockerfile:1.20
-# Build the standalone agent GUI without requiring Node in the runtime image.
-FROM node:22-bookworm-slim AS agent-gui
-WORKDIR /src
-COPY --parents neoism-agent/sdk/typescript/package*.json neoism-agent/sdk/typescript/packages/*/package.json ./
-RUN npm --prefix neoism-agent/sdk/typescript ci
-COPY neoism-agent/sdk/typescript/ neoism-agent/sdk/typescript/
-COPY assets/fonts/native/browser/ assets/fonts/native/browser/
-COPY assets/fonts/native/PressStart2P/ assets/fonts/native/PressStart2P/
-COPY neoism-frontend/shared/assets/illuminated/fonts/google-ofl/ neoism-frontend/shared/assets/illuminated/fonts/google-ofl/
-COPY scripts/package-agent-gui.mjs scripts/package-agent-gui.mjs
-RUN npm --prefix neoism-agent/sdk/typescript run gui:build \
-    && node scripts/package-agent-gui.mjs neoism-agent/sdk/typescript/packages/gui/dist /gui
-
 # Match rust-toolchain.toml. Blaze cannot lower the scheduler's async state machine.
 FROM rust:1.92.0-slim-bookworm AS builder
 ENV RUSTUP_TOOLCHAIN=1.92.0
@@ -24,8 +11,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
-# The GUI is loaded from the runtime filesystem, not embedded by Cargo.
-COPY --exclude=neoism-agent/sdk/typescript --exclude=scripts/package-agent-gui.mjs . .
+COPY . .
 # Initialize submodules on the host before docker build; .git is not in context.
 # Fail clearly rather than fetching an unpinned latest docs revision in the image.
 RUN test -f vendor/neoism-docs/manifest.json \
@@ -74,7 +60,6 @@ RUN useradd --system --create-home --home-dir /var/lib/neoism --shell /usr/sbin/
     && chown -R neoism:neoism /var/lib/neoism
 
 COPY --from=builder /src/target/release/neoism-workspace-daemon /usr/local/bin/neoism-workspace-daemon
-COPY --from=agent-gui /gui /usr/local/bin/web/agent-gui
 COPY --from=builder /src/target/release/neoism-agent /usr/local/bin/neoism-agent
 # Exercise the runtime loader in the slim image before publishing it. A builder
 # dependency alone does not provide the shared libraries needed at startup.

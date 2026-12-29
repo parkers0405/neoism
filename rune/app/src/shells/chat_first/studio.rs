@@ -4,6 +4,13 @@ use rune::{El, col, el, row, text};
 use neoism_protocol::agent::NeoProfileChange;
 
 fn update(app: &mut App, change: impl FnOnce(&mut Look)) {
+    if let Some(draft) = &mut app.minister_draft {
+        let Some(mut look) = Look::from_minister_avatar(draft.avatar) else { return };
+        change(&mut look);
+        if let Some(id) = look.to_minister_avatar() { draft.avatar = id; }
+        app.neo_lights.colour_edit = None;
+        return;
+    }
     if app.neo_profile.saving() { return; }
     let mut look = app.neo_lights.look;
     change(&mut look);
@@ -64,9 +71,9 @@ fn options(app: &App, group: &str, names: &[&str], selected: usize, set: impl Fn
             line = line.child(cell(app, name, selected == i, (group != "Speed").then(|| portrait(app, 42.0, look, false)))
                 .on_press(move |a: &mut App| {
                     if minister {
-                        if let (Some(draft), Some(id)) = (&mut a.minister_draft, look.clay) {
-                            draft.avatar = id as u32;
-                        }
+                        if a.minister_studio().is_none() { return; }
+                        update(a, |v| set(v, i));
+                        if identity { a.neo_lights.customizing = sheet_target; }
                         return;
                     }
                     if identity {
@@ -128,7 +135,10 @@ fn body_colour(app: &App, look: Look) -> El {
             .child(text(hex.clone()).font(font).color(rgb(p.dim))).child(feather::view(app,Icon::Edit,15.0,p.fg))
             .on_press(move |a: &mut App| {
                 a.tabs[a.active].draft.focused=false;
-                a.neo_lights.rename=None;
+                if let Some(draft) = &mut a.minister_draft {
+                    draft.name.focused = false;
+                    draft.responsibility.focused = false;
+                } else { a.neo_lights.rename=None; }
                 let mut edit=rune::TextEdit::new(&hex);
                 edit.focused=true; edit.anchor=0; edit.focus=hex.len();
                 a.neo_lights.colour_edit=Some(edit);
@@ -196,7 +206,7 @@ fn swatches(app: &App, look: Look) -> El {
 
 fn profile_look(app: &App) -> Look {
     if let Some(draft) = app.minister_studio() {
-        Look { clay: Some(draft.avatar as usize), ..Look::default() }
+        Look::from_minister_avatar(draft.avatar).unwrap_or_default()
     } else { app.neo_profile.preview().unwrap_or(app.neo_lights.look) }
 }
 
@@ -210,7 +220,7 @@ pub(super) fn panel(app: &App, width: f32) -> El {
     let body = col().key("neo-look")
         .w_full().grow(1.0).min_h(0.0).shrink().scroll(rune::ScrollSpec { stick_bottom: false }).pb(24.0);
     let selected = if look.clay.is_none() { look.shape } else { usize::MAX };
-    let mut body = if let Some(d) = draft {
+    let body = if let Some(d) = draft {
         let field = |title: &'static str, key: &'static str, edit: &rune::TextEdit, name: bool| {
             col().w_full().px(14.0).gap(6.0).pb(10.0)
                 .child(label(app, title, true))
@@ -225,9 +235,10 @@ pub(super) fn panel(app: &App, width: f32) -> El {
         };
         body.child(field("Name", "minister-name", &d.name, true))
             .child(field("Role description", "minister-responsibility", &d.responsibility, false))
-    } else { body.child(options(app,"Shapes",&SHAPES,selected,|v,i| {
+    } else { body };
+    let mut body = body.child(options(app,"Shapes",&SHAPES,selected,|v,i| {
         v.clay = None; v.shape = i;
-    })) };
+    }));
     // Display order is independent of the stable IDs and dense atlas slots.
     for group in ["Curios","People","Objects"] {
         let choices = move || Look::CLAY_IDS.into_iter().zip(CLAY).filter(move |&(id,_)| Look::clay_group(id) == Some(group));
@@ -236,16 +247,16 @@ pub(super) fn panel(app: &App, width: f32) -> El {
         body = body.child(options(app,group,&names,selected,move |v,i| v.clay=Some(choices().nth(i).unwrap().0)));
     }
     if !minister {
-    body = body.child(options(app,"Face",&FACES,look.face,|v,i| v.face=i))
-            .child(options(app,"Speed",&SPEEDS,look.speed,|v,i| v.speed=i));
+        body = body.child(options(app,"Face",&FACES,look.face,|v,i| v.face=i));
+    }
+    body = body.child(options(app,"Speed",&SPEEDS,look.speed,|v,i| v.speed=i));
     for (name,on) in [("Follow cursor",look.follow),("Blink",look.blink)] {
-        body = body.child(row().label(name).w_full().h(48.0).px(14.0).center_y().justify_between().hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
+        body = body.child(row().key(format!("neo-toggle-{name}")).label(name).w_full().h(48.0).px(14.0).center_y().justify_between().hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
             .child(label(app,name,true)).child(row().w(42.0).h(24.0).radius(12.0).fill(rgb(if on {p.blue} else {p.dim}))
                 .child(el().absolute(if on {21.0} else {3.0},3.0).w(18.0).h(18.0).radius(9.0).fill(rune::Color::WHITE)))
             .on_press(move |a: &mut App| update(a, |v| if name=="Blink" {v.blink=!v.blink} else {v.follow=!v.follow})));
     }
     if state.reduced { body = body.child(label(app,"Reduced motion is on",false)); }
-    }
     let font = app.ty.sans(14.0,600.0);
     let paired = !minister && (app.paired_profile_device() || state.follows_host());
     let rename = &state.rename;
@@ -277,13 +288,15 @@ pub(super) fn panel(app: &App, width: f32) -> El {
                 a.neo_lights.rename = Some(edit);
             })
     };
-    let title = state.customizing.filter(|&name| !minister && Some(name)==target(look));
+    let title = state.customizing.filter(|&name| Some(name)==target(look));
     let compact = title.is_some() || short;
     col().key("neo-studio").w(width).h_full().fill(rgb(p.bg)).border(1.0,rgb(p.border))
         .child((if compact {row().px(52.0)} else {col()}).w_full().h(if short {62.0} else if compact {98.0} else if minister {146.0} else {186.0}).center().gap(8.0)
             .child({
                 let size = if short {48.0} else if compact {66.0} else {118.0};
-                if minister || look != state.look { portrait(app,size,picker_look(look),false) } else { navigation_avatar(app,size,app.activity.is_some(),"neo-preview") }
+                if minister { crate::ui::neo::minister_portrait(app, size, picker_look(look), "minister-studio-preview") }
+                else if look != state.look { portrait(app,size,picker_look(look),false) }
+                else { navigation_avatar(app,size,app.activity.is_some(),"neo-preview") }
             }.key("neo-preview"))
             // Replace the pencil row immediately: its outgoing hit target must not sit over the editor.
             .children((!minister).then(|| (if compact { row().w(if rename.is_some() {width-170.0} else {96.0}).shrink() } else { row().w_full().px(16.0) }).key("neo-name-slot").instant_changes().transition(rune::Transition::none()).h(44.0).center().child(name())))
@@ -291,8 +304,8 @@ pub(super) fn panel(app: &App, width: f32) -> El {
             .child(row().key("neo-close").label(if !minister && rename.is_some() { "Cancel rename" } else { "Close studio" }).center().w(44.0).h(44.0).cursor(rune::Cursor::Pointer)
                 .absolute(width - 58.0, 3.0)
                 .child(feather::view(app,Icon::Close,18.0,p.fg)).on_press(move |a: &mut App| {
-                    if minister { a.minister_draft = None; return; }
                     dismiss(a);
+                    if minister { a.minister_draft = None; return; }
                     if a.neo_lights.rename.take().is_none() { a.neo_lights.open=false; }
                 })))
         .child(body)
@@ -301,10 +314,82 @@ pub(super) fn panel(app: &App, width: f32) -> El {
             let valid = d.value().valid();
             row().w_full().h(52.0).px(16.0).justify_between().center_y()
                 .child(row().key("minister-cancel").h(44.0).center().cursor(rune::Cursor::Pointer)
-                    .child(text("Cancel").font(font).color(rgb(p.dim))).on_press(|a: &mut App| a.minister_draft = None))
+                    .child(text("Cancel").font(font).color(rgb(p.dim))).on_press(|a: &mut App| { dismiss(a); a.minister_draft = None; }))
                 .child(row().key("minister-save").h(44.0).center().cursor(rune::Cursor::Pointer)
                     .child(text(action).font(font).color(rgb(if valid { p.blue } else { p.dim })))
-                    .on_press(move |a: &mut App| if valid { a.save_minister_studio(); }))
+                    .on_press(move |a: &mut App| if valid { dismiss(a); a.save_minister_studio(); }))
         }))
         .children(title.map(|name| sheet(app,look,name,short)))
+}
+
+#[test]
+fn minister_shape_preview_cancel_and_save() {
+    use neoism_protocol::agent::AgentClientMessage;
+    for size in [(1120., 900.), (320., 844.)] {
+        let mut app = App::new_surface(String::new());
+        super::launch::minister_chat(&mut app, false);
+        let neo = app.neo_lights.look;
+        let original = app.catalog.cabinet.clone();
+        let fonts = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
+        let mut rt = rune::Runtime::with_text(app, super::root, size, rune::Env::default(), fonts);
+        let mut time = 0.;
+        let mut press = |rt: &mut rune::Runtime<App>, key: &str| {
+            for _ in 0..18 { rt.frame(0.016); }
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key} at {size:?}"));
+            if size.0 < 640. {
+                time += 0.5;
+                rt.touch(1, rune::TouchPhase::Started, x, y, time);
+                rt.touch(1, rune::TouchPhase::Ended, x, y, time + 0.05);
+            } else {
+                rt.pointer_move(x, y);
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+            }
+            rt.frame(0.016);
+        };
+        let sent = |app: &App| app.agent_sent.borrow().iter().filter_map(|raw| match serde_json::from_str(raw).ok()? {
+            AgentClientMessage::SetMinister { minister: Some(m), .. } => Some(m.avatar),
+            _ => None,
+        }).collect::<Vec<_>>();
+        for action in ["minister-cancel", "minister-save"] {
+            press(&mut rt, "minister-profile");
+            rt.update(|_, tx| tx.scroll_to_instant("neo-look", 0., 0.));
+            let old = profile_look(&rt.state);
+            assert_eq!((old.clay, old.speed, old.follow, old.blink), (Some(5), 1, true, true));
+            press(&mut rt, "neo-option-Cloud");
+            assert!(profile_look(&rt.state).clay_style());
+            press(&mut rt, "neo-style-Smooth");
+            assert!(rt.find("neo-style-Textured").unwrap().0 < rt.find("neo-style-Smooth").unwrap().0);
+            press(&mut rt, "neo-custom-colour");
+            rt.state.neo_lights.colour_edit.as_mut().unwrap_or_else(|| panic!("colour edit {size:?} {action}")).replace_text("#017FFF");
+            press(&mut rt, "neo-apply-colour");
+            press(&mut rt, "neo-done");
+            rt.update(|_, tx| tx.scroll_to_instant("neo-look", 0., 4000.));
+            press(&mut rt, "neo-option-Fast");
+            press(&mut rt, "neo-toggle-Follow cursor");
+            press(&mut rt, "neo-toggle-Blink");
+            let preview = profile_look(&rt.state);
+            assert_eq!((preview.speed, preview.follow, preview.blink), (2, false, false));
+            assert_eq!((preview.shape, preview.clay_style(), shape_colour(preview)), (6, false, 0x017fff));
+            assert_eq!(rt.state.catalog.cabinet, original);
+            assert!(sent(&rt.state).is_empty());
+            press(&mut rt, action);
+            assert!(rt.state.minister_draft.is_none());
+            assert_eq!(rt.state.neo_lights.look, neo);
+            if action == "minister-save" {
+                assert_eq!(sent(&rt.state), [preview.to_minister_avatar().unwrap()]);
+                let mut catalog = original.clone();
+                catalog.items[0].minister.avatar = sent(&rt.state)[0];
+                let reply = neoism_protocol::agent::AgentServerMessage::Cabinet(catalog);
+                let bytes = serde_json::to_vec(&reply).unwrap();
+                rt.state.apply_agent(serde_json::from_slice(&bytes).unwrap());
+                press(&mut rt, "minister-profile");
+                assert_eq!(profile_look(&rt.state), preview);
+                assert_eq!(rt.state.neo_lights.look, neo);
+            } else {
+                assert!(sent(&rt.state).is_empty());
+                assert_eq!(rt.state.catalog.cabinet, original);
+            }
+        }
+    }
 }

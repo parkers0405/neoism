@@ -13,28 +13,41 @@ pub(in super::super) fn pairing_view(app: &App, width: f32, height: f32) -> El {
     let p = app.pal;
     let state = &app.mobile_pairing;
     let field = |edit: &rune::TextEdit, key, placeholder| rune::text_input(edit, app.ty.sans(15.0, 450.0))
-        .key(key).label(placeholder).w_full().single_line().secure().color(rgb(p.fg))
+        .key(key).label(placeholder).w_full().single_line().color(rgb(p.fg))
         .placeholder(placeholder, rgb(p.dim)).caret(rgb(p.fg), crate::ui::cursor::selection(app))
         .on_submit(|a: &mut App, _| pair_device(a));
     let surface = |child| row().w_full().h(48.0).px(14.0).center_y().radius(14.0)
         .fill(rgb(p.surface)).border(1.0, rgb(p.border)).child(child);
-    let needs_password = if crate::device_pair::is_device_link(&state.invite.text) {
+    let needs_password = if state.instance { true } else if crate::device_pair::is_device_link(&state.invite.text) {
         crate::device_pair::parse(&state.invite.text).is_ok_and(|invite| !invite.scan_only)
     } else { normalize_invite(&state.invite.text, "").is_ok_and(|invite| invite.token.is_none()) };
-    let ready = !state.invite.text.trim().is_empty() && state.pending.is_none() && state.claim.is_none()
-        && (!needs_password || !state.password.text.is_empty());
+    let ready = !state.invite.text.trim().is_empty() && state.pending.is_none() && state.claim.is_none() && state.probe.is_none()
+        && (!needs_password || !state.password.text.is_empty())
+        && (!state.instance || (!state.instance_name.text.trim().is_empty() && !state.password.text.trim().is_empty()));
     let wordmark = crate::wordmark::view(app, &pairing_wordmark(app).expect("pairing view is visible"), splash_width(width));
+    let tab = |key: &'static str, title: &'static str, instance: bool| {
+        let selected = state.instance == instance;
+        col().key(key).label(title).w(100.0).h(44.0).items_center()
+            .child(el().h(41.0).center().child(text(title).font(app.ty.sans(18.0, 600.0)).color(rgb(if selected { p.fg } else { p.dim }))))
+            .child_if(selected, || el().w(if instance { 78.0 } else { 66.0 }).h(3.0).radius(1.5).fill(rune::Color::WHITE))
+            .on_press(move |a: &mut App| if !selected { super::change_form(a, instance) })
+    };
     let form = col().w_full().max_w(450.0).px(26.0).gap(14.0).items_center()
-            .child(text("Pair a device").font(app.ty.sans(28.0, 650.0)).color(rgb(p.fg)))
-            .child(text(if cfg!(target_os = "ios") {
-                "Connect to Tailscale, then scan the QR code from desktop Neoism or paste an invite link. Older invites may ask for a password."
-            } else { "Scan the host’s QR code or paste its pairing link to open the full workspace over Tailscale. Fast Server invites also work." })
-                .font(app.ty.sans(14.0, 450.0).lh(21.0)).color(rgb(p.dim)).w_full().wrap())
-            .child_if(state.adding, || text("To sync or refresh your chat profile, scan a fresh pairing code from the same desktop. You don’t need to forget it first.")
-                .font(app.ty.sans(14.0, 450.0).lh(21.0)).color(rgb(p.dim)).w_full().wrap())
-            .child(surface(field(&state.invite, "pair-invite", "Pairing link").on_edit(|a: &mut App| &mut a.mobile_pairing.invite)))
+        .child(row().key("pair-switch").w_full().justify_center().gap(24.0)
+            .child(tab("pair-system", "System", false))
+            .child(tab("pair-instance", "Instance", true)));
+    let form = if state.instance {
+        form
+            .child(surface(field(&state.instance_name, "instance-name", "Name").on_edit(|a: &mut App| &mut a.mobile_pairing.instance_name).on_input_change(cancel_probe)))
+            .child(surface(field(&state.invite, "instance-url", "Instance URL").on_edit(|a: &mut App| &mut a.mobile_pairing.invite).on_input_change(cancel_probe)))
+            .child(surface(field(&state.password, "instance-password", "Password").secure().on_edit(|a: &mut App| &mut a.mobile_pairing.password).on_input_change(cancel_probe)))
+            .child(pair_button(app, "instance-submit", if state.probe.is_some() { "Connecting…" } else { "Connect" }, ready).w_full()
+                .on_press(move |a: &mut App| if ready { pair_device(a) }))
+    } else {
+        form
+            .child(surface(field(&state.invite, "pair-invite", "Pairing link").secure().on_edit(|a: &mut App| &mut a.mobile_pairing.invite)))
             .child_if(needs_password, || {
-                surface(field(&state.password, "pair-password", "Host password").on_edit(|a: &mut App| &mut a.mobile_pairing.password))
+                surface(field(&state.password, "pair-password", "Host password").secure().on_edit(|a: &mut App| &mut a.mobile_pairing.password))
             })
             .child(row().w_full().gap(8.0)
                 .child(pair_button(app, "pair-scan", "Scan QR Code", !ready).grow(1.0)
@@ -44,13 +57,18 @@ pub(in super::super) fn pairing_view(app: &App, width: f32, height: f32) -> El {
                         if a.mobile_pairing.pending.is_none() && a.mobile_pairing.claim.is_none() { crate::mobile_qr::scan(a, tx); }
                     }))
                 .child(pair_button(app, "pair-submit", if state.pending.is_some() || state.claim.is_some() { "Pairing..." } else { "Pair device" }, ready).grow(1.0)
-                    .on_press(move |a: &mut App| if ready { pair_device(a) })));
+                    .on_press(move |a: &mut App| if ready { pair_device(a) })))
+    };
     col().key("mobile-pair").w_full().h_full()
         .child(col().w_full().grow(1.0).shrink().min_h(0.0).items_center().scroll(rune::ScrollSpec { stick_bottom: false })
             .child(col().key("pair-content").w_full().min_h(height.max(0.0)).py(if state.adding { 56.0 } else { 20.0 })
                 .justify_center().items_center().gap(22.0).child(wordmark).child(form)))
         .child_if(state.adding, || button(app, "pair-back", "Back to chats", Icon::Close, false).absolute(12.0, 6.0)
-            .on_press(|a: &mut App| a.mobile_pairing.adding = false))
+            .on_press(super::back))
+}
+
+fn cancel_probe(app: &mut App, _: &mut rune::Tx) {
+    app.mobile_pairing.probe = None;
 }
 
 fn pair_button(app: &App, key: &'static str, title: &'static str, primary: bool) -> El {
@@ -138,10 +156,10 @@ pub(in super::super) fn device_picker(app: &App, top: f32, bottom: f32) -> El {
             .child(text("Devices").font(app.ty.sans(13.0, 600.0)).color(rgb(p.dim))))
         .child(el().h(1.0).mx(4.0).mb(4.0).fill(rgb(p.blue).alpha(0.75)))
         .child(devices)
-        .child(row().key("mobile-pair-another").label("Pair another device").w_full().h(44.0).px(10.0).gap(9.0).center_y().radius(7.0).hover(rgb(p.hover))
+        .child(row().key("mobile-pair-another").label("Pair").w_full().h(44.0).px(10.0).gap(9.0).center_y().radius(7.0).hover(rgb(p.hover))
             .child(text("+").font(app.ty.sans(19.0, 500.0)).color(rgb(p.blue)))
-            .child(text("Pair another device").font(app.ty.sans(13.0, 550.0)).color(rgb(p.fg)))
-            .on_press(|a: &mut App| { a.mobile_pairing.devices = false; a.mobile_pairing.adding = true; }));
+            .child(text("Pair").font(app.ty.sans(13.0, 550.0)).color(rgb(p.fg)))
+            .on_press(|a: &mut App| { super::change_form(a, false); a.mobile_pairing.adding = true; }));
     el().key("mobile-devices-scrim").transition(rune::Transition::none()).pin(Some(0.0), Some(top), Some(0.0), Some(0.0))
         .on_press(|a: &mut App| a.mobile_pairing.devices = false).child(panel)
 }

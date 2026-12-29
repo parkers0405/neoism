@@ -109,7 +109,7 @@ impl App {
                 rows.push(ConvRow::Child { member, root: &thread.session_id, nested, last: !runs_on(i, member.depth), through });
             }
         };
-        if !self.conversations_dashboard() {
+        if self.agent_instance() || !self.conversations_dashboard() {
             let mut rows = Vec::new();
             for thread in pinned.into_iter().chain(recent) { with_children(&mut rows, thread, false); }
             return rows;
@@ -379,13 +379,16 @@ pub fn conversations(app: &App) -> El {
         let role = minister.map(|m| m.responsibility.trim()).filter(|s| !s.is_empty());
         let mut role_hover = None;
         let name = app.title(&title_key, title.clone(), title_font, rgb(p.fg), None);
-        let label = if let Some(description) = role {
+        let mark = framework_mark(app, t, 14.0 * s);
+        let (label, trailing) = if let Some(description) = role {
             let key = format!("minister-role:{id}");
             let subtitle = app.role_marquee.line(app, &key, description.into(), meta, rgb(p.muted), None);
             role_hover = Some((key, rune::text::measure(description, &[], meta, None).0));
-            col().w(0.0).grow(1.0).min_w(0.0).gap(2.0 * s)
-                .child(name.w_full()).child(subtitle.w_full())
-        } else { name.grow(1.0) };
+            let line = row().w_full().center_y().gap(8.0 * s)
+                .child(subtitle.w(0.0).grow(1.0).min_w(0.0)).child(mark);
+            (col().w(0.0).grow(1.0).min_w(0.0).gap(2.0 * s)
+                .child(name.w_full()).child(line), None)
+        } else { (name.grow(1.0), Some(mark)) };
         let open = app.workflows.is_none() && app.skills_page().is_none() && matches!(&app.active_tab().kind, TabKind::Agent { session: Some(s) }
             if *s == t.session_id || app.families.root_of(s) == t.session_id);
         let directory = t.directory.as_deref().unwrap_or_default().trim_end_matches('/');
@@ -400,16 +403,19 @@ pub fn conversations(app: &App) -> El {
         let item = item.fill(if open { rgb(p.surface).alpha(0.45) } else { Color::TRANSPARENT })
             .hover(if open { rgb(p.surface).alpha(0.45) } else { rgb(p.hover).alpha(0.7) })
             .child(row().w_full().center_y().gap(6.0 * s)
-                .child(text(project.unwrap_or_else(|| "No project".into())).font(meta).color(rgb(p.muted)).truncate().shrink().grow(1.0))
+                .child(if app.agent_instance() { el().grow(1.0) } else {
+                    text(project.unwrap_or_else(|| "No project".into())).font(meta).color(rgb(p.muted)).truncate().shrink().grow(1.0)
+                })
                 .children(t.pinned.then(|| text(glyph::PIN).font(app.ty.icon_sized(12.0)).color(rgb(p.muted))))
                 // At work (or waiting on you) the mark takes the age's place.
                 .child(if status == Status::Idle { text(ago(t.updated_at)).font(meta).color(rgb(p.muted)) } else { status_mark(app, status) }))
             .child(row().w_full().center_y().gap(8.0 * s)
                 .children(minister.map(|c| row().w(20.0 * s).h(14.0 * s).center()
-                    .child(crate::ui::context::minister_avatar(app, c.avatar, 20.0 * s)
+                    .child(crate::ui::neo::chat_portrait(app, c.avatar, 20.0 * s, &t.session_id, "sidebar",
+                        Some(if app.has_direct_prompt(&t.session_id) { Status::NeedsYou } else { status }))
                         .key(format!("minister-avatar:{id}")))))
                 .child(label)
-                .child(framework_mark(app, t, 14.0 * s)))
+                .children(trailing))
             .on_hover_change(move |a: &mut App, inside: bool, _: &mut rune::Tx| {
                 let animate = inside && (role_hover.is_none() || (!a.neo_lights.reduced && !crate::glass_cursor::reduce_motion()
                     && std::env::var("NEOISM_REDUCED_MOTION").as_deref() != Ok("1")));
@@ -518,14 +524,14 @@ pub fn conversations(app: &App) -> El {
     let header = row().key("sidebar-heading").w_full().h(48.0).pl(16.0 * s).pr(10.0 * s).center_y().gap(2.0 * s)
         .child(text(glyph::SEARCH_LINE).font(app.ty.icon_sized(13.0)).color(rgb(p.muted)).mr(8.0 * s))
         .child(search);
-    let header = header
+    let header = if app.agent_instance() { header } else { header
         .child(header_button(app, ConvHeader::Projects, glyph::FILTER, 15.0, app.project_menu.is_some()).key("project-directory")
             .on_press(|s: &mut App| {
                 s.conv_query.focused = false;
                 if s.project_menu.is_some() { s.close_project_menu(); } else { s.open_project_menu(); }
             }))
         .child(header_button(app, ConvHeader::AddProject, glyph::FOLDER_PLUS_LINE, 14.5, app.project_add.is_some()).key("add-project").label("Add project")
-            .on_press(|s: &mut App| { s.conv_query.focused = false; s.open_project_add(); }));
+            .on_press(|s: &mut App| { s.conv_query.focused = false; s.open_project_add(); })) };
     let header = header
         .child(header_button(app, ConvHeader::NewChat, glyph::COMPOSE, 12.5, false).key("new-chat")
             .on_press(|s: &mut App| {

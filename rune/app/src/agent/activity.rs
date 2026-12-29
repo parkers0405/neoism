@@ -568,9 +568,10 @@ impl App {
             }
         }
         let lights = self.is_neo() && self.tick_neo_lights(clock, self.neo_typing());
+        let ministers = self.tick_ministers(clock);
         let (greeting, redraw) = self.neo.greeting.tick(clock, self.neo_lights.look, self.neo_lights.reduced);
         let wait = if busy { Some(std::time::Duration::ZERO) }
-            else if lights || greeting { Some(std::time::Duration::from_millis(16)) } else { None };
+            else if lights || ministers || greeting { Some(std::time::Duration::from_millis(16)) } else { None };
         (wait, changed || redraw)
     }
 

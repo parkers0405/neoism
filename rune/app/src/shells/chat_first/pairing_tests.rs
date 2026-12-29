@@ -7,6 +7,52 @@ use super::{
 use crate::app::Sidebar;
 
 #[test]
+fn instance_requires_a_name_safe_url_and_password() {
+    use super::parse_instance;
+    for url in ["http://localhost:3000", "http://127.0.0.1", "http://[::1]:8000"] {
+        assert!(parse_instance(url, "test", "Studio").is_ok());
+    }
+    for url in ["http://example.invalid", "http://localhost.example.invalid", "http://192.168.1.1",
+        "wss://example.invalid", "https://user:pass@example.invalid", "https://example.invalid?key=oops", "https://example.invalid/#token"] {
+        assert!(parse_instance(url, "test", "Studio").is_err());
+    }
+    assert!(parse_instance("https://example.invalid", "  ", "Studio").is_err());
+    assert!(parse_instance("https://example.invalid", "test", "  ").is_err());
+    let device = parse_instance(" https://Example.invalid:8443/base/ ", " test ", " Studio ").unwrap();
+    assert_eq!(device.name, "Studio");
+    assert_eq!(device.endpoint, "https://example.invalid:8443/base");
+    assert_eq!(super::instance_credential("test password !"), "71FAB8C8D07A16BB975319FC4095430BE3BB6A095F90F7937C911DB8EF5FA10B");
+}
+
+#[test]
+fn instance_restores_reselects_and_forgets_without_adopt_or_pairing_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("mobile-devices.json");
+    let mut device = super::parse_instance("https://example.invalid", "test", " Studio ").unwrap();
+    device.token = super::instance_credential("test");
+    save_devices_at(std::slice::from_ref(&device), &path).unwrap();
+    let mut app = App::new_surface(String::new());
+    app.mobile_pairing.local_name = None;
+    restore_devices_at(&mut app, &path);
+    assert!(app.agent_instance());
+    let current = app.server.link.current.as_ref().unwrap();
+    assert_eq!(current.name, "Studio");
+    assert_eq!(current.endpoint, device.endpoint);
+    assert_eq!(current.auth_token.as_deref(), Some(device.token.as_str()));
+    assert!(current.pairing_token.is_none());
+    assert!(app.server.link.adopt.is_none());
+    assert_eq!(app.cwd, "/workspace");
+    select_local_device(&mut app);
+    assert!(!app.agent_instance());
+    select_device(&mut app, device.clone());
+    assert!(app.agent_instance());
+    ask_forget(&mut app, &device.endpoint);
+    forget_at(&mut app, &path);
+    assert!(!app.agent_instance());
+    assert_eq!(std::fs::read(path).unwrap(), b"[]");
+}
+
+#[test]
 fn desktop_launches_locally_and_switching_systems_keeps_history_visible() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mobile-devices.json");

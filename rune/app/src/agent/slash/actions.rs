@@ -110,6 +110,7 @@ impl App {
             None if typing_command && !self.composer.slash_dismissed => {
                 let rows = COMMANDS.iter().map(|c| Row::new(c.title, c.description, c.footer, c.title)).collect();
                 let mut picker = Picker::new(Kind::Slash, "Commands", rows);
+                picker.typed_command = true;
                 picker.set_query(text.trim_start_matches('/'));
                 self.composer.picker = Some(picker);
             }
@@ -166,9 +167,10 @@ impl App {
         let i = self.active;
         if !self.tabs[i].draft.text.trim().starts_with('/') { return false; }
         let text = self.expanded_composer_text(i).trim().to_owned();
-        if matches!(plan(&text), SlashAction::SetGoal(_) | SlashAction::ResumeGoal) && self.gate_agent_send() { return true; }
+        let action = plan(&text);
+        if matches!(action, SlashAction::SetGoal(_) | SlashAction::ResumeGoal) && self.gate_agent_send() { return true; }
         self.tabs[i].draft.clear();
-        self.tabs[i].pastes.clear();
+        if !matches!(action, SlashAction::OpenMinisterPicker) { self.tabs[i].pastes.clear(); }
         self.composer.picker = None;
         self.run_slash(&text, tx);
         true
@@ -266,6 +268,7 @@ impl App {
             SlashAction::OpenUsagePicker => self.open_usage(),
             SlashAction::OpenTasksPicker => self.open_tasks(),
             SlashAction::OpenGoalsPicker => self.open_goals(),
+            SlashAction::OpenMinisterPicker => self.open_minister_picker(),
             SlashAction::OpenDirectoryPicker => self.open_directory_picker(),
             SlashAction::ToggleInputHelp => {
                 self.composer.hints_hidden = !self.composer.hints_hidden;
@@ -655,6 +658,7 @@ impl App {
         if picker.connected() { return self.finish_connection(); }
         if let Some(index) = index { picker.selected = index; }
         let kind = picker.kind;
+        if kind == Kind::Minister { return self.appoint_from_picker(); }
         if kind == Kind::Usage { self.open_usage(); return; }
         if kind.is_entry() {
             let text = picker.query.text.trim().to_owned();
@@ -668,12 +672,13 @@ impl App {
         match kind {
             Kind::Slash => {
                 let i = self.active;
+                let consume = row.value != "/minister" || picker.typed_command;
                 self.composer.picker = None;
                 if row.value == "/goal" {
                     self.tabs[i].draft.replace_text("/goal ");
                     return;
                 }
-                self.tabs[i].draft.clear();
+                if consume { self.tabs[i].draft.clear(); }
                 let original = self.active_session();
                 self.run_slash(&row.value, tx);
                 // A picker can dismiss the keyboard and resize the transcript. Keep the
@@ -723,7 +728,7 @@ impl App {
                 None => { self.close_prompt_picker(); self.open_conversation(&row.value); }
             },
             Kind::Usage => { if row.value == "refresh" { self.open_usage(); } },
-            Kind::Tasks | Kind::Goals | Kind::Context => {},
+            Kind::Tasks | Kind::Goals | Kind::Context | Kind::Minister => {},
             Kind::Subagent => { self.close_prompt_picker(); self.view_session(&row.value); }
             Kind::Skill => {
                 let inline = picker.mention.is_some();
@@ -814,6 +819,7 @@ impl App {
         let kind = picker.kind;
         // A menu opened out as a modal folds back first.
         if self.composer.card_modal && kind != Kind::Slash { self.composer.card_modal = false; return true; }
+        if kind == Kind::Minister { return false; }
         if kind == Kind::Model {
             if !picker.query.text.is_empty() { picker.set_query(""); return true; }
             return false;
@@ -858,6 +864,15 @@ impl App {
             return true;
         }
         let Some(picker) = self.composer.picker.as_mut() else { return false };
+        if event.key == Key::Tab && let Some(draft) = &mut picker.appointment {
+            let to_description = picker.query.focused;
+            picker.query.focused = !to_description;
+            draft.description.focused = to_description;
+            let field = if to_description { &mut draft.description } else { &mut picker.query };
+            field.anchor = 0;
+            field.focus = field.text.len();
+            return true;
+        }
         if picker.skill_form.is_some() {
             if event.key == Key::Escape { self.cancel_skill_form(); return true; }
             return false;

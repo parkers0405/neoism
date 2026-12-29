@@ -5,11 +5,11 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 pub(crate) async fn run_turn(inner: Arc<AgentInner>) {
-    let Some(api_key) = inner.api_key.clone() else {
+    let Some(api_key) = inner.host.api_key.clone() else {
         return;
     };
 
-    let history = inner.history.lock().clone();
+    let history = inner.host.history.lock().clone();
     let messages: Vec<serde_json::Value> = history
         .iter()
         .map(|t| json!({ "role": t.role, "content": t.content }))
@@ -20,14 +20,14 @@ pub(crate) async fn run_turn(inner: Arc<AgentInner>) {
         "max_tokens": DEFAULT_MAX_TOKENS,
         "stream": true,
     });
-    if !inner.model.is_empty() {
-        body["model"] = json!(inner.model);
+    if !inner.host.model.is_empty() {
+        body["model"] = json!(inner.host.model);
     } else {
         body["model"] = json!("claude-opus-4-7");
     }
 
     let request = inner
-        .http
+        .host.http
         .post(ANTHROPIC_URL)
         .header("x-api-key", api_key)
         .header("anthropic-version", ANTHROPIC_VERSION)
@@ -88,7 +88,7 @@ pub(crate) async fn run_turn(inner: Arc<AgentInner>) {
     }
 
     if !assistant_accum.is_empty() {
-        inner.history.lock().push(HistoryTurn {
+        inner.host.history.lock().push(HistoryTurn {
             role: "assistant",
             content: assistant_accum,
         });
@@ -275,12 +275,3 @@ pub(crate) fn forward_sse_event(
 // ---------------------------------------------------------------------------
 // Layer 2: agent-server HTTP/SSE proxy.
 // ---------------------------------------------------------------------------
-
-pub(crate) fn emit_error(
-    tx: &AgentReplySender,
-    message: impl Into<String>,
-) {
-    let _ = tx.send(AgentServerMessage::Error {
-        message: message.into(),
-    });
-}

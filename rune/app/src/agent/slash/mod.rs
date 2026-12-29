@@ -9,6 +9,7 @@ mod usage;
 mod tasks;
 mod context;
 mod goals;
+mod minister;
 mod panel;
 mod catalog;
 mod agent_connections;

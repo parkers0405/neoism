@@ -12,6 +12,7 @@ pub enum SlashAction {
     OpenUsagePicker,
     OpenTasksPicker,
     OpenGoalsPicker,
+    OpenMinisterPicker,
     ApplyThinking(String),
     OpenThinkingPicker,
     ApplyAgent(String),
@@ -68,6 +69,7 @@ pub fn plan(text: &str) -> SlashAction {
         "/usage" => OpenUsagePicker,
         "/tasks" => OpenTasksPicker,
         "/goals" => OpenGoalsPicker,
+        "/minister" => OpenMinisterPicker,
         "/think" | "/reasoning" => first().map_or(OpenThinkingPicker, ApplyThinking),
         "/agent" | "/agents" => first().map_or(OpenAgentPicker, ApplyAgent),
         "/sessions" | "/session" => first().map_or(OpenSessionsPicker, SwitchSession),
@@ -134,6 +136,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("/usage", "View Codex account usage and reset times", "modal"),
     cmd("/tasks", "View this conversation's task list", "modal"),
     cmd("/goals", "View the current goal and elapsed time", "modal"),
+    cmd("/minister", "Appoint this Build chat as a Cabinet Minister", "picker"),
     cmd("/think", "Set reasoning effort", "modal"),
     cmd("/agent", "Switch agent", "modal"),
     cmd("/compact", "Compact session context", "server"),
@@ -185,6 +188,7 @@ mod tests {
         assert_eq!(plan("/goal ship it"), SlashAction::SetGoal("ship it".into()));
         assert_eq!(plan("/tasks"), SlashAction::OpenTasksPicker);
         assert_eq!(plan("/goals"), SlashAction::OpenGoalsPicker);
+        assert_eq!(plan("/minister"), SlashAction::OpenMinisterPicker);
         assert_eq!(plan("/comapction"), SlashAction::CompactSession);
         assert_eq!(plan("/amen"), SlashAction::Effect(Effect::Praise));
         assert_eq!(plan("/review a b"), SlashAction::RunServerCommand { command: "review".into(), args: "a b".into() });
@@ -196,6 +200,6 @@ mod tests {
         for row in COMMANDS {
             assert!(!matches!(plan(row.title), SlashAction::RunServerCommand { .. } | SlashAction::Noop), "{}", row.title);
         }
-        assert_eq!(COMMANDS.len(), 36);
+        assert_eq!(COMMANDS.len(), 37);
     }
 }

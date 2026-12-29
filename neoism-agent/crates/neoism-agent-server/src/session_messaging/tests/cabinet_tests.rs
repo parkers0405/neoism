@@ -218,6 +218,36 @@ async fn cabinet_search_is_current_paged_scoped_and_read_only() {
 }
 
 #[tokio::test]
+async fn minister_avatar_database_reopen() {
+    use neoism_agent_service_api::NeoLook;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.db");
+    let state = AppState::open_database(path.clone()).await.unwrap();
+    request(&state, json!({"enabled":true}), true).await;
+    let mut expected = Vec::new();
+    for (i, avatar) in [40u32, 51, 0x10040706, 0x11010028, 0xea0180ff, 0xeb00ff40].into_iter().enumerate() {
+        let chat = build(&state, dir.path().to_str().unwrap(), 10 + i as u64).await;
+        let mut change = assignment(&chat);
+        change["minister"]["avatar"] = json!(avatar);
+        request(&state, change.clone(), true).await;
+        expected.push(change);
+    }
+    let mut bad = expected[0].clone();
+    bad["minister"]["avatar"] = json!(0x10000008);
+    request(&state, bad, false).await;
+    state.shutdown().await.unwrap();
+    drop(state);
+    let state = AppState::open_database(path).await.unwrap();
+    let saved = request(&state, Value::Null, true).await;
+    expected.reverse();
+    assert_eq!(saved["items"], json!(expected));
+    let look = NeoLook::from_minister_avatar(saved["items"][1]["minister"]["avatar"].as_u64().unwrap() as u32).unwrap();
+    assert_eq!((look.shape, look.clay_style(), look.shape_rgb), (7, false, Some([1, 128, 255])));
+    assert_eq!((look.speed, look.follow, look.blink), (2, false, false));
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn persistent_opt_in_exact_routing_and_order() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("agent.db");

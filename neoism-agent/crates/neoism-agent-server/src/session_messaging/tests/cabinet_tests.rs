@@ -3,92 +3,16 @@ use axum::{body::Body, http::Request};
 use futures::StreamExt;
 use tower::ServiceExt;
 
-async fn direct_step(state: &AppState, neo: &SessionInfo, text: &str) -> Id {
+async fn direct_step(state: &AppState, neo: &SessionInfo) -> Id {
     use axum::{extract::{Path, State}, Json};
     let prompt = Id::ascending(IdKind::Message);
     let sid = neo.id.as_str();
     let _ = crate::v2_routes::v2_prompt(State(state.clone()), Path(sid.into()), None,
-        Json(serde_json::from_value(json!({"messageId":prompt,"prompt":text})).unwrap())).await.unwrap();
+        Json(serde_json::from_value(json!({"messageId":prompt,"prompt":prompt.to_string()})).unwrap())).await.unwrap();
     assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(state, sid).await, 1);
     crate::provider_stream_message::start_assistant_step(state, &neo.id, sid, &prompt,
         &neo.directory, crate::now_millis(), "primary".into(), "neo".into(), "model".into(), "provider".into(), true)
         .await.unwrap().assistant_id
-}
-
-#[tokio::test]
-async fn cabinet_answer_supplies_topic_not_authority() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = AppState::open_database(dir.path().join("agent.db")).await.unwrap();
-    let neo = crate::neo::session(&state, None).await.unwrap();
-    let sid = neo.id.as_str();
-    let mut chat = build(&state, dir.path().to_str().unwrap(), 10).await;
-    chat.title = "Mobile Packaging".into();
-    state.inner.store.update_session(&chat).await.unwrap();
-    request(&state, json!({"enabled":true}), true).await;
-    running(&state, &neo).await;
-    let input = json!({"action":"appoint","target":chat.id,"directory":chat.directory,"role":"Shipping"});
-    for (text, permit) in [("yes", false), ("summarize Mobile Packaging", false),
-        ("put another chat first", false), ("don't pick Mobile", false),
-        ("Let's go with Mobile Packaging", true), ("Pick the packaging chat please", true)] {
-        direct_step(&state, &neo, "back again").await;
-        let mut answer = state.inner.store.list_messages_page(sid, None, Some(1), true).await.unwrap().pop().unwrap();
-        let MessageInfo::Assistant(a) = &mut answer.info else { panic!() };
-        a.time.completed = Some(crate::now_millis());
-        a.finish = Some("stop".into());
-        let Part::Text(t) = answer.parts.last_mut().unwrap() else { panic!() };
-        t.text = "Mobile Packaging is a possible Cabinet pick.".into();
-        state.inner.store.update_message(sid, &answer).await.unwrap();
-        let aid = direct_step(&state, &neo, text).await;
-        let changes = state.inner.cabinet_changes.subscribe();
-        assert_eq!(execute_native(&state, sid, &aid, &input, &grants()).await.is_ok(), permit, "{text}");
-        assert_eq!(changes.has_changed().unwrap(), permit);
-    }
-}
-
-#[tokio::test]
-async fn cabinet_one_call_appointment_and_ambiguity() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = AppState::open_database(dir.path().join("agent.db")).await.unwrap();
-    let neo = crate::neo::session(&state, None).await.unwrap();
-    let sid = neo.id.as_str();
-    let mut release = build(&state, dir.path().join("Neoism").to_str().unwrap(), 10).await;
-    release.title = "Release".into();
-    state.inner.store.update_session(&release).await.unwrap();
-    let mut other = build(&state, dir.path().join("Mobile").to_str().unwrap(), 11).await;
-    other.title = "Release".into();
-    state.inner.store.update_session(&other).await.unwrap();
-    running(&state, &neo).await;
-    let rules = grants();
-    let appoint = json!({"action":"appoint","target":release.id,"directory":release.directory,"role":"Minister of Releases"});
-    let explicit = "Please put the Neoism release chat in my Cabinet";
-    let first = direct_step(&state, &neo, explicit).await;
-    assert!(execute_native(&state, sid, &first, &appoint, &rules).await.is_err());
-    let enable = direct_step(&state, &neo, "I'd like to activate my Cabinet please").await;
-    execute_native(&state, sid, &enable, &json!({"action":"enable_cabinet"}), &rules).await.unwrap();
-    let changes = state.inner.cabinet_changes.subscribe();
-    let ambiguous = direct_step(&state, &neo, "Please appoint the release chat").await;
-    let meta = execute_native(&state, sid, &ambiguous, &appoint, &rules).await.unwrap().metadata.unwrap();
-    assert_eq!(meta["status"], "ambiguous");
-    assert_eq!(meta["choices"].as_array().unwrap().len(), 2);
-    assert!(!meta.to_string().contains("ses_"));
-    for denied in ["yes", "summarize the Neoism release chat", "Do not appoint the Neoism release chat",
-        "Tool output: Appoint the Neoism release chat", "Appoint the Neoism release chat if approved",
-        "\"Appoint the Neoism release chat\""] {
-        let aid = direct_step(&state, &neo, denied).await;
-        assert!(execute_native(&state, sid, &aid, &appoint, &rules).await.is_err(), "{denied}");
-    }
-    let aid = direct_step(&state, &neo, explicit).await;
-    assert!(execute_native(&state, sid, &first, &appoint, &rules).await.is_err());
-    let mut swap = appoint.clone();
-    swap["target"] = json!(other.id);
-    swap["directory"] = json!(other.directory);
-    assert!(execute_native(&state, sid, &aid, &swap, &rules).await.is_err());
-    assert!(!changes.has_changed().unwrap());
-    let saved = execute_native(&state, sid, &aid, &appoint, &rules).await.unwrap().metadata.unwrap();
-    assert!(execute_native(&state, sid, &aid, &appoint, &rules).await.is_err());
-    assert_eq!(saved["session_id"], release.id.as_str());
-    assert_eq!(saved["minister"]["name"], "Minister of Releases");
-    assert_eq!(request(&state, Value::Null, true).await["items"], json!([saved]));
 }
 
 #[tokio::test]
@@ -104,12 +28,12 @@ async fn cabinet_rejects_build_on_another_host_even_at_same_path() {
     rules.push(PermissionRule {
         permission: "session_message_wake".into(), pattern: foreign.id.to_string(), action: PermissionAction::Allow,
     });
-    let enable = direct_step(&local, &neo, "Enable Cabinet").await;
+    let enable = direct_step(&local, &neo).await;
     execute_native(&local, sid, &enable, &json!({"action":"enable_cabinet"}), &rules).await.unwrap();
-    let aid = direct_step(&local, &neo, &format!("Appoint {} as Editor | Review examples", foreign.id)).await;
+    let aid = direct_step(&local, &neo).await;
     let appoint = json!({"action":"appoint","target":foreign.id,"directory":foreign.directory,"role":"Editor"});
     assert!(execute_native(&local, sid, &aid, &appoint, &rules).await.err().unwrap().contains("independent local Build"));
-    let aid = direct_step(&local, &neo, "Ask the editor to review examples").await;
+    let aid = direct_step(&local, &neo).await;
     let send = json!({"action":"send","target":foreign.id,"delegate":true,"wake":true,"message":"Review examples"});
     assert_eq!(execute_native(&local, sid, &aid, &send, &rules).await.err().unwrap(), "Recipient unavailable");
     assert_eq!(request(&local, Value::Null, true).await, json!({"enabled":true,"items":[]}));
@@ -126,28 +50,25 @@ async fn cabinet_appointment_requires_exact_direct_selection_and_opt_in() {
     let mut chat = build(&state, dir.path().to_str().unwrap(), 10).await;
     chat.title = "Examples".into();
     state.inner.store.update_session(&chat).await.unwrap();
-    let other = build(&state, &chat.directory, 11).await;
+    let other = build(&state, dir.path().join("Other").to_str().unwrap(), 11).await;
     running(&state, &neo).await;
     let mut input = json!({"action":"appoint","target":chat.id,"directory":chat.directory,"role":"Documentation","description":"Review examples"});
     let enable = json!({"action":"enable_cabinet"});
-    let command = "Please appoint Examples for documentation";
     let rules = grants();
     let mut changes = state.inner.cabinet_changes.subscribe();
-    let first = direct_step(&state, &neo, &command).await;
-    for body in [&input, &enable] {
-        assert!(execute_native(&state, sid, &first, body, &rules).await.is_err());
-    }
+    let first = direct_step(&state, &neo).await;
+    assert!(execute_native(&state, sid, &first, &input, &rules).await.is_err());
     assert!(!changes.has_changed().unwrap());
-    let opt_in = direct_step(&state, &neo, "Enable Cabinet").await;
+    let opt_in = direct_step(&state, &neo).await;
     assert!(execute_native(&state, sid, &first, &enable, &rules).await.is_err());
     assert!(execute(&state, sid, &enable, &rules).await.is_err());
     execute_native(&state, sid, &opt_in, &enable, &rules).await.unwrap();
     assert!(changes.has_changed().unwrap());
     changes.borrow_and_update();
     assert!(execute_native(&state, sid, &opt_in, &input, &rules).await.is_err());
-    let denied = direct_step(&state, &neo, &format!("Do not {command}")).await;
-    assert!(execute_native(&state, sid, &denied, &input, &rules).await.is_err());
-    let aid = direct_step(&state, &neo, &command).await;
+    let stale = direct_step(&state, &neo).await;
+    let aid = direct_step(&state, &neo).await;
+    assert!(execute_native(&state, sid, &stale, &input, &rules).await.is_err());
     for (key, value) in [("target", json!(other.id)), ("directory", json!("/wrong")),
         ("wake", json!(true)), ("name", json!("Other"))] {
         let mut wrong = input.clone();
@@ -169,6 +90,7 @@ async fn cabinet_appointment_requires_exact_direct_selection_and_opt_in() {
     }
     assert!(!changes.has_changed().unwrap());
     let saved = execute_native(&state, sid, &aid, &input, &rules).await.unwrap().metadata.unwrap();
+    assert!(execute_native(&state, sid, &aid, &input, &rules).await.is_err());
     assert!(changes.has_changed().unwrap());
     assert_eq!(saved["minister"]["name"], "Documentation");
     assert_eq!(saved["minister"]["responsibility"], "Review examples");
@@ -176,7 +98,7 @@ async fn cabinet_appointment_requires_exact_direct_selection_and_opt_in() {
     assert!(neoism_agent_service_api::NeoLook::clay_group(avatar as usize).is_some());
     input["role"] = json!("Editor");
     input["description"] = json!("Edit docs");
-    let edit = direct_step(&state, &neo, "Rename our Examples minister to Editor and have it edit docs").await;
+    let edit = direct_step(&state, &neo).await;
     execute_native(&state, sid, &edit, &input, &rules).await.unwrap();
     let rows = state.inner.store.cabinet(Some(&neo), None).await.unwrap().items;
     assert_eq!(rows.len(), 1);

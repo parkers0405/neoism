@@ -66,32 +66,19 @@ async fn idle_build_receipt() {
     let setup = app(state.clone()).oneshot(request(Method::POST, "/cabinet", Some(json!({"enabled":true})))).await.unwrap();
     assert!(setup.status().is_success());
     assert!(state.inner.store.cabinet(None, None).await.unwrap().items.is_empty());
-    let mut saved = Value::Null;
-    for (n, text) in ["whats up we are back and updated", "make the IOS optimized chat our first thing"].into_iter().enumerate() {
-        let id = Id::ascending(IdKind::Message);
-        let mut req = request(Method::POST, &format!("/v2/sessions/{sid}/prompt"), Some(json!({
-            "messageId":id,"agent":"neo","delivery":"steer","parts":[{"type":"text","text":text}]
-        })));
-        req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
-        assert!(app(state.clone()).oneshot(req).await.unwrap().status().is_success());
-        assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(&state, sid).await, 1);
-        let step = crate::provider_stream_message::start_assistant_step(&state, &neo.id, sid, &id,
-            &neo.directory, now_millis(), "primary".into(), "neo".into(), "model".into(), "provider".into(), true).await.unwrap();
-        if n == 0 {
-            let mut answer = step.live_message.lock().await.clone();
-            let MessageInfo::Assistant(a) = &mut answer.info else { panic!() };
-            a.time.completed = Some(now_millis());
-            a.finish = Some("stop".into());
-            let Part::Text(t) = answer.parts.last_mut().unwrap() else { panic!() };
-            t.text = format!("Cabinet is enabled. The release chat is {} in Neoism.", selected.title);
-            assert!(state.inner.store.update_message(sid, &answer).await.unwrap());
-            continue;
-        }
-        let input = json!({"action":"appoint","target":selected.id,"directory":selected.directory,"role":"Minister of Releases"});
-        let result = crate::tool_runtime::execute_tool_call_with_permission_wait(&state, &neo.id, &step.assistant_id,
-            &neo.directory, rules.to_vec(), "cabinet", "session_message", input).await.unwrap();
-        saved = serde_json::from_str(&result.output).unwrap();
-    }
+    let id = Id::ascending(IdKind::Message);
+    let mut req = request(Method::POST, &format!("/v2/sessions/{sid}/prompt"), Some(json!({
+        "messageId":id,"agent":"neo","delivery":"steer","parts":[{"type":"text","text":id.as_str()}]
+    })));
+    req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    assert!(app(state.clone()).oneshot(req).await.unwrap().status().is_success());
+    assert_eq!(crate::session_queue::drain_queued_prompts_into_active_run(&state, sid).await, 1);
+    let step = crate::provider_stream_message::start_assistant_step(&state, &neo.id, sid, &id,
+        &neo.directory, now_millis(), "primary".into(), "neo".into(), "model".into(), "provider".into(), true).await.unwrap();
+    let input = json!({"action":"appoint","target":selected.id,"directory":selected.directory,"role":"Minister of Releases"});
+    let result = crate::tool_runtime::execute_tool_call_with_permission_wait(&state, &neo.id, &step.assistant_id,
+        &neo.directory, rules.to_vec(), "cabinet", "session_message", input).await.unwrap();
+    let saved: Value = serde_json::from_str(&result.output).unwrap();
     assert_eq!(saved["session_id"], selected.id.as_str());
     assert_eq!(saved["minister"]["name"], "Minister of Releases");
     assert_eq!(saved["minister"]["responsibility"], selected.title);

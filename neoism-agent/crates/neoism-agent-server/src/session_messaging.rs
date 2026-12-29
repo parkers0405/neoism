@@ -53,7 +53,6 @@ pub(crate) struct DirectPrompt {
     prompt: Id,
     digest: [u8; 32],
     run: Option<String>,
-    previous_direct: Option<Id>,
     appointed: bool,
 }
 
@@ -70,9 +69,8 @@ pub(crate) fn record_direct(slot: &mut Option<DirectPrompt>, source: Id, request
     }
     let Some(prompt) = request.message_id.clone() else { return };
     if slot.as_ref().is_some_and(|d| d.prompt == prompt) { return; }
-    let previous_direct = slot.as_ref().filter(|d| d.source == source && d.run.is_some()).map(|d| d.prompt.clone());
     *slot = Some(DirectPrompt {
-        previous_direct, appointed: false,
+        appointed: false,
         source, prompt, digest: Sha256::digest(serde_json::to_vec(&request.parts).expect("prompt parts")).into(), run: None,
     });
 }

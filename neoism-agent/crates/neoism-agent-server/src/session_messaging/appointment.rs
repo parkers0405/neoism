@@ -23,10 +23,6 @@ enum Request {
 #[serde(rename_all = "snake_case")]
 enum Office { #[default] Minister, Governor }
 
-fn eligible(source: &SessionInfo, chat: &SessionInfo) -> bool {
-    !chat.directory.is_empty() && cabinet::eligible(chat) && can_share(source, chat)
-}
-
 fn avatar() -> u32 {
     NeoLook::CLAY_IDS.into_iter()
         .filter(|&id| NeoLook::clay_group(id).is_some())
@@ -34,8 +30,8 @@ fn avatar() -> u32 {
         .expect("nonempty avatar picker") as u32
 }
 
-fn local_owner(chat: &SessionInfo) -> bool {
-    if !chat.is_neo() { return cabinet::eligible(chat); }
+async fn local_owner(state: &AppState, chat: &SessionInfo) -> bool {
+    if !chat.is_neo() { return cabinet::check(state, chat).await.is_ok(); }
     chat.workspace_id.is_none()
         && chat.extra.get(crate::caller::TENANT_EXTRA_KEY).is_none_or(|v| v == "local")
         && chat.extra.get(crate::caller::CREATED_BY_EXTRA_KEY).is_none_or(|v| v == crate::neo::OWNER)
@@ -51,7 +47,7 @@ pub(super) async fn execute(
     let request: Request = serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
     let action = input["action"].as_str().ok_or(INVALID)?;
     ensure_tool_permission(permissions, "session_message", action).map_err(|e| e.to_string())?;
-    if assistant.is_none() || source.parent_id.is_some() || !local_owner(source)
+    if assistant.is_none() || source.parent_id.is_some() || !local_owner(state, source).await
         || !cabinet::can_receive_invalidation(state, None) {
         return Err("Requires personal Neo or a directory Governor".into());
     }
@@ -72,16 +68,17 @@ pub(super) async fn execute(
             if scope.is_some_and(|path| path != directory) { return Err(INVALID.into()); }
             let target = match (target, target_title) {
                 (Some(id), None) => id,
-                (None, Some(title)) if scope.is_some() && !title.trim().is_empty() => state.inner.store.appointment_target(source, &title).await.map_err(|_| INVALID)?.ok_or(INVALID)?,
+                (None, Some(title)) if scope.is_some() && !title.trim().is_empty() => state.appointment_target(source, &title).await.map_err(|_| INVALID)?.ok_or(INVALID)?,
                 _ => return Err(INVALID.into()),
             };
             if target == source.id.as_str() { return Err(INVALID.into()); }
             ensure_tool_permission(permissions, "session_message", &target).map_err(|e| e.to_string())?;
             let chat = state.inner.store.get_session(&target).await.map_err(|e| e.to_string())?.ok_or(INVALID)?;
-            if chat.id.as_str() != target || chat.directory != directory || !eligible(source, &chat) || !enabled(state, &chat).await? {
+            if chat.id.as_str() != target || directory.is_empty() || chat.directory != directory || !can_share(source, &chat) || !enabled(state, &chat).await? {
                 return Err(INVALID.into());
             }
-            let catalog = state.inner.store.cabinet(Some(source), scope).await.map_err(|e| e.to_string())?;
+            cabinet::check(state, &chat).await.map_err(|reason| reason.guidance().to_owned())?;
+            let catalog = state.cabinet(Some(source), scope).await.map_err(|e| e.to_string())?;
             let profiles = if is_governor { catalog.governors } else { catalog.items };
             let existing = profiles.into_iter().find(|e| e.session_id == target).map(|e| e.minister);
             let minister = Minister {
@@ -105,9 +102,9 @@ pub(super) async fn execute(
     // Recheck cancellation and the active native step immediately before committing.
     direct_turn(state, source, assistant, Some(direct)).await?;
     direct.appointed = true;
-    state.inner.store.change_cabinet(change).await.map_err(|e| e.to_string())?;
+    state.change_cabinet(change).await.map_err(|e| e.to_string())?;
     state.inner.cabinet_changes.send_replace(());
-    let catalog = state.inner.store.cabinet(Some(source), scope).await.map_err(|e| e.to_string())?;
+    let catalog = state.cabinet(Some(source), scope).await.map_err(|e| e.to_string())?;
     let profiles = if is_governor { catalog.governors } else { catalog.items };
     let entry = profiles.into_iter().find(|e| selected.as_str() == e.session_id)
         .ok_or("Appointment unavailable after save")?;

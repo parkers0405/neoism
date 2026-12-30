@@ -49,6 +49,7 @@ async fn cabinet_appointment_requires_exact_direct_selection() {
     let mut chat = build(&state, dir.path().to_str().unwrap(), 10).await;
     chat.title = "Examples".into();
     desktop_creator(&mut chat);
+    chat.extra.insert(crate::caller::CREATED_BY_EXTRA_KEY.into(), json!(neoism_agent_service_api::daemon_credential::LOCAL_AGENT_SUBJECT));
     state.inner.store.update_session(&chat).await.unwrap();
     let other = build(&state, dir.path().join("Other").to_str().unwrap(), 11).await;
     running(&state, &neo).await;
@@ -93,7 +94,7 @@ async fn cabinet_appointment_requires_exact_direct_selection() {
     input["description"] = json!("Edit docs");
     let edit = direct_step(&state, &neo).await;
     execute_native(&state, sid, &edit, &input, &rules).await.unwrap();
-    let rows = state.inner.store.cabinet(Some(&neo), None).await.unwrap().items;
+    let rows = state.cabinet(Some(&neo), None).await.unwrap().items;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].minister.avatar as u64, avatar);
     assert_eq!(rows[0].minister.responsibility, "Edit docs");
@@ -246,7 +247,7 @@ async fn cabinet_governors_are_independent_and_never_discover_across_boundaries(
     moved.directory = "/work2".into();
     state.inner.store.update_session(&moved).await.unwrap();
     state.inner.store.update_session(&two).await.unwrap();
-    assert!(state.inner.store.cabinet(None,None).await.unwrap().governors.is_empty());
+    assert!(state.cabinet(None,None).await.unwrap().governors.is_empty());
     state.shutdown().await.unwrap();
 }
 
@@ -568,6 +569,29 @@ async fn scoped_and_hosted_credentials_cannot_manage_or_subscribe() {
 }
 
 #[tokio::test]
+async fn cabinet_reopens_legacy_default_without_rewriting_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let state = AppState::open_database(&path).await.unwrap();
+    let mut chat = session(&state, dir.path().to_str().unwrap(), None).await;
+    chat.agent = None;
+    state.inner.store.update_session(&chat).await.unwrap();
+    state.shutdown().await.unwrap();
+    drop(state);
+    let state = AppState::open_database(&path).await.unwrap();
+    let edit = assignment(&chat);
+    request(&state, edit.clone(), true).await;
+    state.shutdown().await.unwrap();
+    drop(state);
+    let state = AppState::open_database(&path).await.unwrap();
+    assert_eq!(request(&state, Value::Null, true).await["items"], json!([edit]));
+    let stored = state.inner.store.get_session(chat.id.as_str()).await.unwrap().unwrap();
+    assert!(stored.agent.is_none());
+    assert!(crate::state::cabinet::profile_context(&state, &stored).await.is_some());
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn cabinet_signed_creator_and_exact_windows_directory() {
     use crate::caller::{CREATED_BY_EXTRA_KEY, DIRECTORY_PREFIXES_EXTRA_KEY, TENANT_EXTRA_KEY};
     use neoism_agent_service_api::daemon_credential::LOCAL_AGENT_SUBJECT;
@@ -576,7 +600,11 @@ async fn cabinet_signed_creator_and_exact_windows_directory() {
     let here = r"\\?\C:\Parker's projects\Land of Oo";
     let mut chat = build(&state, here, 10).await;
     desktop_creator(&mut chat);
+    chat.extra.insert(CREATED_BY_EXTRA_KEY.into(), json!(LOCAL_AGENT_SUBJECT));
     state.inner.store.update_session(&chat).await.unwrap();
+    state.shutdown().await.unwrap();
+    drop(state);
+    let state = AppState::open_database(dir.path().join("agent.db")).await.unwrap();
     let mut change = assignment(&chat);
     change["minister"] = json!({"name":"Minister of NPCs'", "responsibility":"Making all NPCs' in the Land of Oo", "avatar":2});
     assert_eq!(request(&state, change.clone(), true).await["items"], json!([change]));
@@ -586,20 +614,20 @@ async fn cabinet_signed_creator_and_exact_windows_directory() {
         request(&state, stale, false).await;
     }
     for (key, value) in [
-        (CREATED_BY_EXTRA_KEY, json!(LOCAL_AGENT_SUBJECT)), (CREATED_BY_EXTRA_KEY, json!("another")),
+        (CREATED_BY_EXTRA_KEY, json!("daemon:local-agent-other")), (CREATED_BY_EXTRA_KEY, json!("another")),
         (CREATED_BY_EXTRA_KEY, Value::Null), (DIRECTORY_PREFIXES_EXTRA_KEY, json!([here])),
         (TENANT_EXTRA_KEY, json!("foreign")), ("neoSessionId", json!("other")),
     ] {
         let mut invalid = chat.clone();
         invalid.extra.insert(key.into(), value);
-        assert!(!crate::state::cabinet::eligible(&invalid));
+        assert!(crate::state::cabinet::check(&state, &invalid).await.is_err());
     }
     for key in [TENANT_EXTRA_KEY, DIRECTORY_PREFIXES_EXTRA_KEY] {
         let mut incomplete = chat.clone();
         incomplete.extra.remove(key);
-        assert!(!crate::state::cabinet::eligible(&incomplete));
+        assert!(crate::state::cabinet::check(&state, &incomplete).await.is_err());
     }
-    chat.agent = None;
+    chat.agent = Some("plan".into());
     state.inner.store.update_session(&chat).await.unwrap();
     request(&state, change, false).await;
     state.shutdown().await.unwrap();

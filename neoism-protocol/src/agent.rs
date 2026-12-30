@@ -725,12 +725,37 @@ pub enum CabinetFailure {
     Unavailable,
 }
 
+/// Only these host-confirmed reasons may be displayed for a particular save.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CabinetRejection {
+    Scope, Owner, Child, Neo, External, Archived, Agent, Unresolved, Directory, Profile, Conflict,
+}
+
+impl CabinetRejection {
+    pub fn guidance(self) -> &'static str {
+        match self {
+            Self::Scope => "This chat is scoped to a workspace or tenant. Choose an unscoped local chat.",
+            Self::Owner => "The host could not verify local ownership. Check which host owns this chat.",
+            Self::Child => "This is a task chat. Open its parent chat instead.",
+            Self::Neo => "Neo cannot hold a Cabinet office. Choose a project chat.",
+            Self::External => "External agents cannot hold office. Choose a native chat.",
+            Self::Archived => "Restore this archived chat before appointing it.",
+            Self::Agent => "This chat uses a non-Build agent. Check its agent settings.",
+            Self::Unresolved => "The host could not resolve this chat's agent. Check the project's agent configuration.",
+            Self::Directory => "The host could not match this chat and directory. Refresh the project list.",
+            Self::Profile => "Check the profile name, description length and portrait.",
+            Self::Conflict => "The host declined this change. Refresh Cabinet and review the current appointment.",
+        }
+    }
+}
+
 /// Outbound server messages — daemon agent session -> chrome.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AgentServerMessage {
     Cabinet(CabinetCatalog),
     CabinetUpdateFailed,
     CabinetError(CabinetFailure),
+    CabinetRejected { session_id: String, directory: String, reason: CabinetRejection },
     /// Negotiated on the authenticated mobile socket. Never infer support from HelloAck.
     MobilePromptReady,
     MobilePromptReceipt { session_id: String, message_id: String, accepted: bool, retryable: bool, error: Option<String> },

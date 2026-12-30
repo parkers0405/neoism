@@ -253,8 +253,8 @@ struct Route {
 }
 
 async fn minister(state: &AppState, governor: &SessionInfo, worker: &SessionInfo) -> Result<bool, String> {
-    if !cabinet::eligible(worker) || governor.directory != worker.directory || governor.id == worker.id { return Ok(false); }
-    Ok(state.inner.store.cabinet(Some(governor), Some(&governor.directory)).await.map_err(|e| e.to_string())?
+    if governor.directory != worker.directory || governor.id == worker.id || cabinet::check(state, worker).await.is_err() { return Ok(false); }
+    Ok(state.cabinet(Some(governor), Some(&governor.directory)).await.map_err(|e| e.to_string())?
         .items.iter().any(|entry| entry.session_id == worker.id.as_str()))
 }
 
@@ -396,7 +396,7 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
             let cross = enabled(state, &source).await?;
             let mut out = json!({"session_id":session_id,"cross_chat_enabled":cross,"related":[],"chats":[]});
             if cross {
-                let items = state.inner.store.cabinet(Some(&source), Some(&source.directory)).await.map_err(|e| e.to_string())?.items;
+                let items = state.cabinet(Some(&source), Some(&source.directory)).await.map_err(|e| e.to_string())?.items;
                 cabinet_index::page(items, input, limit, &mut out, &generation)?;
                 out["cabinet_status"] = json!(if out["cabinet"].as_array().is_some_and(Vec::is_empty) { "no_matches" } else { "matches" });
             }
@@ -426,7 +426,7 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
                 _ => return Err("directory must be an exact nonempty chat directory".into()),
             };
             // A search miss or another page must not reclassify a Minister.
-            let mut catalog = state.inner.store.cabinet(Some(&source), None).await.map_err(|e| e.to_string())?;
+            let mut catalog = state.cabinet(Some(&source), None).await.map_err(|e| e.to_string())?;
             ministers.extend(catalog.items.iter().map(|item| item.session_id.clone()));
             governors.extend(catalog.governors.iter().map(|item| item.session_id.clone()));
             if let Some(path) = directory {
@@ -469,7 +469,7 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
     if completion_run.is_none() {
         if generation.is_some() {
             let allowed = if delegate {
-                state.inner.store.cabinet(Some(&source), Some(&source.directory)).await.map_err(|e| e.to_string())?
+                state.cabinet(Some(&source), Some(&source.directory)).await.map_err(|e| e.to_string())?
                     .items.iter().any(|entry| entry.session_id == target_id)
             } else {
                 state.inner.store.get_session(target_id).await.map_err(|_| "Recipient unavailable")?.is_some_and(|chat|

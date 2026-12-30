@@ -84,14 +84,14 @@ async fn signed_conversation() {
     let idle = turn(&state, &neo, &token).await;
     let fresh = turn(&state, &neo, &token).await;
     assert!(dispatch(&state, &neo, &idle, &input, &rules).await.is_err());
-    let catalog = state.inner.store.cabinet(None, None).await.unwrap();
+    let catalog = state.cabinet(None, None).await.unwrap();
     assert!(catalog.enabled && catalog.items.is_empty());
     dispatch(&state, &neo, &fresh, &input, &rules).await.unwrap();
     assert!(dispatch(&state, &neo, &fresh, &input, &rules).await.is_err());
     drop(state);
 
     let state = AppState::open_database_with_services(&db, services.clone()).await.unwrap();
-    let catalog = state.inner.store.cabinet(None, None).await.unwrap();
+    let catalog = state.cabinet(None, None).await.unwrap();
     let [saved] = catalog.items.as_slice() else { panic!("expected one appointment") };
     assert_eq!(saved.session_id, selected.id.as_str());
     assert_eq!(saved.directory, selected.directory);
@@ -106,7 +106,7 @@ async fn signed_conversation() {
     let state = AppState::open_database_with_services(&db, services).await.unwrap();
     let mut expected = saved.clone();
     expected.minister.name = "Publisher".into();
-    assert_eq!(state.inner.store.cabinet(None, None).await.unwrap().items, vec![expected]);
+    assert_eq!(state.cabinet(None, None).await.unwrap().items, vec![expected]);
     governor_conversation(&state, &neo, &other, &selected, &token).await;
 }
 
@@ -114,7 +114,7 @@ async fn governor_conversation(state: &AppState, neo: &SessionInfo, gov: &Sessio
     use crate::state::cabinet::Change;
     let store = &state.inner.store;
     let assignment = |profile| Change::Governor { session_id:gov.id.to_string(), directory:gov.directory.clone(), governor:profile };
-    let profile = store.cabinet(None,None).await.unwrap().items.remove(0).minister;
+    let profile = state.cabinet(None,None).await.unwrap().items.remove(0).minister;
     let rules = ["session_message", "session_message_wake"].map(|permission| PermissionRule { permission:permission.into(),pattern:"*".into(),action:PermissionAction::Allow });
     run(state,neo.id.as_str(),"personal").await;
     let mut another = gov.clone();
@@ -127,7 +127,7 @@ async fn governor_conversation(state: &AppState, neo: &SessionInfo, gov: &Sessio
         if chat.id == another.id { input["role"] = json!("Governor of Second"); }
         dispatch(state,neo,&step,&input,&rules).await.unwrap();
     }
-    let roster = store.cabinet(Some(neo),None).await.unwrap().governors;
+    let roster = state.cabinet(Some(neo),None).await.unwrap().governors;
     assert_eq!(roster.len(),2);
     assert!(roster.iter().any(|g| g.session_id == gov.id.as_str() && g.minister.name == "Governor of Neoism"));
     assert!(roster.iter().any(|g| g.session_id == another.id.as_str() && g.minister.name == "Governor of Second"));
@@ -140,7 +140,7 @@ async fn governor_conversation(state: &AppState, neo: &SessionInfo, gov: &Sessio
     foreign.directory.push_str("/sub");
     foreign.title = "DO NOT EXPOSE".into();
     store.insert_session(&foreign).await.unwrap();
-    store.change_cabinet(Change::Assignment { session_id:foreign.id.to_string(), directory:foreign.directory.clone(), minister:Some(profile.clone()) }).await.unwrap();
+    state.change_cabinet(Change::Assignment { session_id:foreign.id.to_string(), directory:foreign.directory.clone(), minister:Some(profile.clone()) }).await.unwrap();
     run(state, gov.id.as_str(), "governor").await;
     let aid = turn(state, gov, token).await;
     let call = async |input: Value| crate::tool_runtime::execute_tool_call_with_permission_wait(state, &gov.id, &aid, &gov.directory, rules.to_vec(), "governor", "session_message", input).await;
@@ -168,10 +168,10 @@ async fn governor_conversation(state: &AppState, neo: &SessionInfo, gov: &Sessio
     assert!(call(send(neo)).await.is_err());
     run(state, local.id.as_str(), "minister").await;
     call(send(local)).await.unwrap();
-    store.change_cabinet(assignment(None)).await.unwrap();
+    state.change_cabinet(assignment(None)).await.unwrap();
     assert!(call(send(&candidate)).await.is_err());
     assert!(call(next.clone()).await.is_err());
-    store.change_cabinet(assignment(Some(profile))).await.unwrap();
+    state.change_cabinet(assignment(Some(profile))).await.unwrap();
     assert!(call(next).await.is_err());
     assert!(call(send(&candidate)).await.is_err());
     let step = prompt_step(state,neo,token,"Have the release Governor coordinate the checklist").await;

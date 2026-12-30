@@ -142,7 +142,9 @@ fn short_fences_resize_and_scroll_independently() {
 fn fence_bar_pins() {
     let mut capture = captures();
     let (mut rt,key) = fixture(72, 1200.);
-    wheel(&mut rt, &key, WheelEvent::new(0.,500.).precise(true).phase(GesturePhase::Began));
+    // Use wheel notches: precise events add a coast outside macOS and can move
+    // the entire fence below the viewport before the pinning check.
+    wheel(&mut rt, &key, WheelEvent::new(0., 8. * 40.));
     tick(&mut rt, 60);
     capture(&mut rt,"mid");
     let bar = rt.presented(&format!("{key}:bar")).expect("wide fence scrollbar").0;
@@ -155,7 +157,7 @@ fn fence_bar_pins() {
     rt.pointer_up(x+w/2.+80.,y+2.);
     tick(&mut rt,30);
     let moved = rt.presented(&thumb).unwrap().0;
-    wheel(&mut rt, &key, WheelEvent::new(0.,-800.).precise(true).phase(GesturePhase::Began));
+    wheel(&mut rt, &key, WheelEvent::new(0., -12. * 40.));
     tick(&mut rt,60);
     capture(&mut rt,"bottom");
     let bottom = rt.presented(&format!("{key}:bar")).unwrap().0;

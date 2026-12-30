@@ -18,6 +18,13 @@ pub(crate) mod flames;
 const SCRAMBLE: &[u8] = b"|/-\\+!?>?<%#=@*~&^$";
 const LINE_H: f32 = 26.0;
 
+pub(super) fn queued_line(app: &App, count: u32, has_background: bool) -> El {
+    let label = if count == 1 { "Queued".into() } else { format!("Queued x{count}") };
+    let branch = if has_background { "├─" } else { "╰─" };
+    text(format!("{branch} {label}")).key("activity-queued").font(app.ty.sized(13.0).italic())
+        .color(rgb(app.pal.accent)).h(LINE_H * app.ty.scale()).pl(3.3 * app.ty.scale())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Compacting,
@@ -345,10 +352,7 @@ impl Activity {
         });
         let neo_typing = !self.state.composer_status() && app.is_neo_session(&self.session);
         let queued = (self.queued > 0).then(|| {
-            let label = if self.queued == 1 { "Queued".into() } else { format!("Queued x{}", self.queued) };
-            let branch = if self.has_background_line() { "\u{251c}\u{2500}" } else { "\u{2570}\u{2500}" };
-            let label = text(format!("{branch} {label}")).key("activity-queued").font(app.ty.sized(13.0).italic()).color(rgb(p.accent))
-                .h(LINE_H * s).pl(3.3 * s);
+            let label = queued_line(app, self.queued, self.has_background_line());
             if let Some(entry) = app.neo_lights.queued.as_ref().filter(|q| q.id == self.session && neo_typing) {
                 label.live_offset(&entry.offset).live_opacity(&entry.opacity)
             } else { label }

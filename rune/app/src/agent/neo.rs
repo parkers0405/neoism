@@ -22,6 +22,8 @@ pub(crate) struct State {
     pending: Option<oneshot::Receiver<Result<Value, String>>>,
     paired_pending: Option<PairedOpen>,
     chat: Option<PersonalChat>,
+    pub(super) defaults: Option<super::slash::Selection>,
+    rejected: std::collections::VecDeque<(u64, String, Vec<super::attach::Attached>)>,
     watches: std::cell::RefCell<std::collections::HashMap<String, (std::rc::Weak<()>, Option<Instant>)>>,
     workspace: String,
 }
@@ -41,6 +43,8 @@ struct PersonalChat {
 
 #[cfg(test)]
 mod switch_cost;
+#[cfg(test)]
+mod next_send;
 
 impl State {
     pub(crate) fn personal_backlog(&self) -> usize {
@@ -82,8 +86,7 @@ impl App {
         if self.families.is_child(id) { return; }
         self.neo.catalog_id = Some(id.to_owned());
         if let Some(activity) = activity {
-            self.set_streaming(id, activity == "running");
-            self.note_activity(id, activity, false);
+            self.apply_catalog_activity(id, activity, false);
         }
     }
 
@@ -306,7 +309,37 @@ impl App {
         let loading = self.neo.paired_pending.take().unwrap().loading;
         self.neo.id = Some(id.clone());
         self.open_neo_session(&id);
+        if let Some(client) = self.personal_client() {
+            client.agent(&Request::GetConfigDefaults { directory: None });
+        }
         self.continue_neo_loading(&id, loading);
+    }
+
+    pub(crate) fn refresh_personal_selection(&self) {
+        let Some(id) = self.neo.id.as_ref().filter(|id| self.workspace_neo_target(id).is_some() && self.sessions.contains_key(*id)) else { return };
+        if let Some(client) = self.personal_client() {
+            client.agent(&Request::GetConfigDefaults { directory: None });
+            client.agent(&Request::SwitchThread { session_id: id.clone() });
+        }
+    }
+
+    // Never merge two drafts or replay a rejection. If the user has already
+    // started another message, restore this one after they send that draft.
+    pub(super) fn recover_personal_draft(&mut self, id: &str, rejected: Option<(u64, String, Vec<super::attach::Attached>)>) {
+        if self.workspace_neo_target(id).is_none() || !self.personal_current() { return; }
+        let Some(tab) = self.tabs.iter_mut().find(|tab| matches!(&tab.kind,
+            crate::tabs::TabKind::Agent { session: Some(s) } if s == id)) else { return };
+        if let Some(draft) = rejected.filter(|draft| draft.0 == tab.id) { self.neo.rejected.push_back(draft); }
+        if !tab.draft.text.is_empty() || self.attach.pending.get(&tab.id).is_some_and(|v| !v.is_empty()) { return; }
+        let Some(at) = self.neo.rejected.iter().position(|draft| draft.0 == tab.id) else { return };
+        let (_, text, files) = self.neo.rejected.remove(at).unwrap();
+        tab.draft.replace_text(&text);
+        for file in &files {
+            if let Some(start) = text.find(&file.token) {
+                tab.draft.replace_with_pill(start..start + file.token.len(), format!("attachment:{}", file.token), &file.token);
+            }
+        }
+        if !files.is_empty() { self.attach.pending.insert(tab.id, files); }
     }
 
     // Like the sidebar spinner, a watch lives only as long as its mounted link.
@@ -505,13 +538,27 @@ impl App {
                     self.retry_personal_images();
                     changed = true;
                     if let Some(id) = self.neo.id.clone().filter(|id| self.sessions.contains_key(id)) {
-                        self.send_agent(Request::SwitchThread { session_id: id.clone() });
+                        self.refresh_personal_selection();
                         self.send_agent(Request::ResumeStream { session_id: id.clone() });
                         self.refresh_transcript(&id);
                     }
                     self.flush_chat_prompts();
                 }
                 Inbound::Agent(reply) if chat.connected => match *reply {
+                    Reply::ConfigDefaults { model, thinking, .. } if self.neo.id.is_some() => {
+                        // Host-wide defaults on the personal socket are not Build's directory defaults.
+                        self.neo.defaults = Some(super::slash::Selection {
+                            model: model.unwrap_or_default(), thinking: thinking.unwrap_or_default(), ..Default::default()
+                        });
+                        if self.is_neo() { self.sync_chips(); changed = true; }
+                    }
+                    msg @ Reply::ProviderState { authoritative: true, .. } => {
+                        if let Reply::ProviderState { session_id, .. } = &msg
+                            && self.neo.id.as_ref() == Some(session_id) && self.sessions.contains_key(session_id) {
+                            self.apply_agent(msg);
+                            changed = true;
+                        }
+                    }
                     Reply::NeoProfile { session, avatar, request_id, error } => {
                         changed |= self.accept_neo_profile(session, avatar, request_id, error);
                     }
@@ -854,6 +901,95 @@ mod tests {
     }
 
     #[test]
+    fn workspace_neo_park_refresh_reject_and_reconnect() {
+        use serde_json::json;
+        let mut app = App::new();
+        let target = Target { url: "wss://fixture.test/mobile-device/workspace#pin".into(), auth_token: Some("fixture".into()), ..Default::default() };
+        let (main, build) = daemon::Daemon::capture_requests();
+        let (client, personal) = daemon::Daemon::capture_requests();
+        main.retarget(target.clone());
+        client.retarget(daemon::workspace_chat(&target).unwrap());
+        app.daemon = Some(main);
+        app.connection = Connection::Connected;
+        app.workspace_ready = true;
+        app.neo.target = Some(target);
+        app.neo.workspace = app.workspace_id.clone();
+        app.neo.id = Some("personal".into());
+        app.neo.chat = Some(PersonalChat { client, inbox: Default::default(), connected: true });
+        app.open_neo_session("personal");
+        let inbox = app.neo.chat.as_ref().unwrap().inbox.clone();
+        let receive = |msg| inbox.lock().unwrap().push_back(Inbound::Agent(Box::new(serde_json::from_value(msg).unwrap())));
+        let defaults = |model| receive(json!({"ConfigDefaults":{"model":model,"thinking":"low"}}));
+        defaults("fixture/old");
+        app.poll_personal_chat();
+        assert_eq!(app.composer.selection.model, "fixture/old");
+        personal();
+        app.new_workspace();
+        assert_ne!(app.workspace_active, 0);
+        app.update_default_model(Some("other/unrelated"));
+        app.select_workspace(0);
+        let refresh = personal();
+        assert!(refresh.iter().any(|(_, m)| m.get("GetConfigDefaults").is_some()));
+        assert!(refresh.iter().any(|(_, m)| m["SwitchThread"]["session_id"] == "personal"));
+        defaults("fixture/current");
+        app.poll_personal_chat();
+        let tab = app.active_tab().id;
+        assert!(app.attach_bytes("fixture.png", "image/png", vec![1, 2, 3]));
+        app.tabs[app.active].draft.paste("fixture");
+        app.submit();
+        let prompt = || {
+            let mut prompts: Vec<_> = personal().into_iter().filter_map(|(_, m)| m.get("SubmitPrompt").cloned()).collect();
+            assert_eq!(prompts.len(), 1);
+            prompts.pop().unwrap()
+        };
+        let first = prompt();
+        assert_eq!(first["model"], "fixture/current");
+        assert_eq!(first["thinking"], "low");
+        let reject = || receive(json!({"SessionEvent":{"session_id":"personal","kind":"prompt.rejected","properties":{"messageId":first["message_id"],"message":"fixture"}}}));
+        reject();
+        app.poll_personal_chat();
+        assert_eq!(app.active_tab().draft.text, first["text"]);
+        assert_eq!(app.attach.pending[&tab][0].bytes.as_ref(), &[1, 2, 3]);
+        app.modal = None;
+        let state = || receive(json!({"ProviderState":{"session_id":"personal","authoritative":true,"model":"fixture/saved","connection_id":"saved","thinking":"medium"}}));
+        state();
+        app.poll_personal_chat();
+        assert_eq!(app.composer.selection.model, "fixture/saved");
+        assert_eq!(app.composer.selection.connection_id.as_deref(), Some("saved"));
+        build();
+        app.set_model_account("fixture/pinned".into(), Some("mine".into()));
+        app.set_thinking("high".into());
+        inbox.lock().unwrap().push_back(Inbound::Disconnected("fixture".into()));
+        app.poll_personal_chat();
+        app.submit();
+        assert!(personal().is_empty());
+        inbox.lock().unwrap().push_back(Inbound::Connected { again: true });
+        defaults("fixture/new");
+        state();
+        reject();
+        app.poll_personal_chat();
+        let next = prompt();
+        assert_ne!(first["message_id"], next["message_id"]);
+        assert_eq!(first["attachments"], next["attachments"]);
+        assert_eq!(next["model"], "fixture/pinned");
+        assert_eq!(next["connection_id"], "mine");
+        assert_eq!(next["thinking"], "high");
+        assert_eq!(app.composer.selection.model, "fixture/pinned");
+        assert_eq!(app.composer.selection.thinking, "high");
+        assert!(app.modal.is_none() && app.active_tab().draft.text.is_empty());
+        app.tabs[app.active].draft.paste("newer");
+        receive(json!({"SessionEvent":{"session_id":"personal","kind":"prompt.rejected","properties":{"messageId":next["message_id"]}}}));
+        app.poll_personal_chat();
+        assert_eq!(app.active_tab().draft.text, "newer");
+        app.modal = None;
+        app.submit();
+        assert_eq!(prompt()["text"], "newer");
+        assert_eq!(app.active_tab().draft.text, first["text"]);
+        assert_eq!(app.attach.pending[&tab][0].bytes.as_ref(), &[1, 2, 3]);
+        assert!(build().iter().all(|(_, m)| !m.to_string().contains("personal")));
+    }
+
+    #[test]
     fn workspace_neo_keeps_personal_requests_off_project_socket() {
         let mut app = App::new();
         let (daemon, requests) = daemon::Daemon::capture_requests();
@@ -917,6 +1053,9 @@ mod tests {
         assert!(requests().is_empty() && personal().is_empty(), "chat pairing cannot approve tools");
         receive(Reply::PermissionRemoved { session_id: "personal".into(), request_id: "perm".into() });
         assert!(app.poll_personal_chat() && !app.has_prompt());
+        app.update_default_model(Some("fixture/old"));
+        app.update_default_model(Some("fixture/current"));
+        assert_eq!(app.composer.selection.model, "fixture/current");
         app.submit_prompt("personal", "Unavailable model".into());
         let rejected = personal().into_iter().find_map(|(_, m)| m["SubmitPrompt"]["message_id"].as_str().map(str::to_owned)).unwrap();
         receive(Reply::SessionEvent { session_id: "personal".into(), kind: "prompt.rejected".into(),
@@ -924,6 +1063,8 @@ mod tests {
         assert!(app.poll_personal_chat());
         assert!(app.sessions["personal"].neo_waiting.is_none() && app.modal.is_some());
         assert!(!app.sessions["personal"].messages.iter().any(|m| m.id == rejected));
+        assert_eq!(app.tabs[app.active].draft.text, "Unavailable model");
+        assert_eq!(app.composer.selection.model, "fixture/current");
         app.modal = None;
         daemon.retarget(Target { url: "wss://other.test/mobile-device/workspace".into(), ..Default::default() });
         app.submit_prompt("personal", "private".into());

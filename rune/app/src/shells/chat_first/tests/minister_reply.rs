@@ -18,7 +18,7 @@ fn multipart_minister_reply() {
         app.focused_view = true;
         if w == 430 { app.chat_chrome.chat_width_percent = Some(90); }
         app.load_fixture("build", "Release checks", "[]");
-        app.apply_agent(M::Cabinet(CabinetCatalog { enabled: true, items: vec![CabinetEntry {
+        app.apply_agent(M::Cabinet(CabinetCatalog { governors: vec![], enabled: true, items: vec![CabinetEntry {
             session_id: "build".into(), directory: app.cwd.clone(),
             minister: Minister { name: "Minister of Releases".into(), avatar: 12, responsibility: "Release checks".into() },
         }] }));

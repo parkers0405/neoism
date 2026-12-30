@@ -25,6 +25,7 @@ mod resync;
 pub(crate) mod delivery;
 mod catalog;
 mod cabinet;
+pub(crate) use cabinet::CabinetRole;
 pub(crate) mod neo;
 pub(crate) mod sidebar;
 pub(crate) use sidebar::loader;
@@ -193,6 +194,7 @@ pub struct Session {
     message_positions: Option<(usize, std::collections::HashMap<String, usize>)>,
     /// Unconfirmed echoes, retained for queued admission and server-echo reconciliation.
     pub pending_prompts: std::collections::HashMap<String, HistoryMessage>,
+    personal_drafts: std::collections::HashMap<String, (u64, Vec<attach::Attached>)>,
     /// An idle send's bubble must reach the viewport before its activity line is revealed.
     pub activity_reveal: Option<(String, Option<std::time::Instant>)>,
     // Visual bridge only; never mark the agent busy from an optimistic send.
@@ -202,6 +204,7 @@ pub struct Session {
     neo_waiting: Option<(String, std::time::Instant)>,
     neo_stopped: bool,
     neo_settled_prompt: Option<String>,
+    neo_started_at: Option<u64>,
     // Resume status and history race. An execution belongs to the family;
     // only its matching root prompt can recover a paired foreground turn.
     neo_join_prompt: Option<String>,
@@ -234,6 +237,7 @@ pub struct Session {
     pub selection: Option<slash::Selection>,
     /// A local Neo effort choice includes the empty Off/None slider stop.
     pub neo_effort_chosen: bool,
+    pub personal_model_chosen: bool,
     /// First message of a turn that streamed while open here; its tool and thinking rows stay
     /// visible. Reloaded history shows finished turns as prompt, answer and footer only.
     pub live_from: Option<usize>,
@@ -247,6 +251,17 @@ pub struct Session {
 }
 
 impl Session {
+    // Peer prompts are normalized to system messages before reaching the timeline.
+    fn neo_turn_prompt(&self) -> Option<&String> {
+        self.messages.iter().rev().find(|m| m.kind == HistoryMessageKind::User
+            || (m.kind == HistoryMessageKind::System && m.id.starts_with("msg_peer_"))).map(|m| &m.id)
+    }
+
+    fn neo_turn_settled(&self) -> bool {
+        !self.streaming && self.neo_waiting.is_none() && self.neo_settled_prompt.is_some()
+            && self.neo_turn_prompt() == self.neo_settled_prompt.as_ref()
+    }
+
     fn set_compacting(&mut self, active: bool) {
         if self.compacting != active {
             self.compacting = active;
@@ -327,6 +342,7 @@ impl Session {
     // The user echo (including a refreshed head) can beat dequeue. Retire its
     // connector in the insertion layout, not a second layout one line later.
     fn consume_echo(&mut self, message: &HistoryMessage, immediate: bool) -> bool {
+        if message.kind == HistoryMessageKind::User { self.personal_drafts.remove(&message.id); }
         if message.kind != HistoryMessageKind::User || self.pending_prompts.remove(&message.id).is_none()
             || self.message_position(&message.id).is_some() { return false; }
         if immediate && !self.streaming { self.crafting_wait = Some((message.id.clone(), std::time::Instant::now())); }
@@ -981,6 +997,31 @@ impl App {
         self.set_streaming(id, true);
     }
 
+    // Personal Neo may have no catalog row. Settle both sources of foreground
+    // activity on an explicit end, without replacing permission or background work.
+    fn finish_session_turn(&mut self, id: &str) {
+        if self.sidebar_neo(id) && self.thread_activity.get(id)
+            .map_or_else(|| self.sessions.get(id).is_some_and(|s| s.streaming), |v| v == "running") {
+            self.note_activity(id, "idle", false);
+        }
+        if let Some(s) = self.sessions.get_mut(id) { s.neo_waiting = None; }
+        self.set_streaming(id, false);
+    }
+
+    // Catalog pushes and refreshed summaries can both trail the session stream.
+    fn apply_catalog_activity(&mut self, id: &str, activity: &str, completed: bool) {
+        if activity == "running" && self.sessions.get(id).is_some_and(Session::neo_turn_settled) { return; }
+        if activity != "running" && let Some(s) = self.sessions.get_mut(id) {
+            if activity == "idle" { s.set_compacting(false); }
+            s.neo_waiting = None;
+        }
+        if self.sessions.contains_key(id) { self.set_streaming(id, activity == "running"); }
+        if activity == "permission" && let Some(s) = self.sessions.get_mut(id) {
+            s.neo_settled_prompt = None;
+        }
+        self.note_activity(id, activity, completed);
+    }
+
     /// A turn starts or ends. The live turn keeps its trace rows (`live_from`); when it ends the
     /// head page is fetched again for the server-composed footer and settled rows.
     fn set_streaming(&mut self, session_id: &str, streaming: bool) {
@@ -996,8 +1037,7 @@ impl App {
             session.neo_work_after = None;
             if ending_neo && session.streaming {
                 session.neo_final_layout.set(true);
-                session.neo_settled_prompt = session.messages.iter().rev()
-                    .find(|m| m.kind == HistoryMessageKind::User).map(|m| m.id.clone());
+                session.neo_settled_prompt = session.neo_turn_prompt().cloned();
             }
             session.activity_reveal = None;
             session.set_retry_warning(None);
@@ -1064,6 +1104,8 @@ impl App {
         if self.workspace_profile_device() && self.remote_project_workspace()
             && let Some(daemon) = &self.daemon && let Some(target) = daemon.http_target() {
             if self.server.link.current.as_ref().is_some_and(|s| s.endpoint == target.url && s.auth_token == target.auth_token) {
+                // Socket admission checks the confirmed workspace, not the chat directory.
+                // CreateThread carries that directory; subsequent prompts address its session ID.
                 daemon.workspace_prompt(target, self.workspace_id.clone(), self.cwd.clone(), message);
             } else {
                 self.modal = Some(crate::ui::modal::Modal::notice("Message not sent", "The paired system changed. Retry in the original conversation."));
@@ -1084,9 +1126,10 @@ impl App {
         self.tabs[index].creating_since = (self.instant_crafting() && !text.starts_with('/')
             && (self.phone_crafting() || self.composer.selection.agent != "neo")).then(std::time::Instant::now);
         self.tabs[index].pending_prompt = Some(text);
+        let directory = self.begin_chat_directory(index);
         self.send_or_queue_prompt(AgentClientMessage::CreateThread {
             title: None,
-            directory: self.new_chat_directory(),
+            directory,
             agent: Some(self.composer.selection.agent.clone()).filter(|a| !a.is_empty()),
             model: Some(self.composer.selection.model.clone()).filter(|m| !m.is_empty()),
             connection_id: self.composer.selection.connection_id.clone(),
@@ -1098,6 +1141,9 @@ impl App {
     pub(crate) fn submit_prompt(&mut self, session_id: &str, text: String) {
         let mode = if self.is_neo_session(session_id) { Some("neo".to_owned()) }
             else { Some(self.composer.selection.agent.clone()).filter(|a| !a.is_empty()) };
+        let draft = self.workspace_neo_target(session_id).and_then(|_| self.tabs.iter().find(|t|
+            matches!(&t.kind, TabKind::Agent { session: Some(id) } if id == session_id)))
+            .map(|t| (t.id, self.attach.pending.get(&t.id).cloned().unwrap_or_default()));
         let (attachments, echo) = self.take_attachments(session_id);
         let author = self.local_name.clone();
         let sender = self.local_sender_profile();
@@ -1184,8 +1230,10 @@ impl App {
                 session.upsert_message(echo);
             }
         } else {
+            if let Some(draft) = draft { session.personal_drafts.insert(echo.id.clone(), draft); }
             session.pending_prompts.insert(echo.id.clone(), echo);
             self.send_or_queue_prompt(prompt);
+            self.recover_personal_draft(session_id, None);
         }
     }
 
@@ -1284,8 +1332,25 @@ impl App {
                 let started = started_at.and_then(activity::instant_from_epoch_millis);
                 // Attach hydration carries a live run's start time, not another StreamingState.
                 // A queue count alone is only waiting work and must not start a loader.
-                if started.is_some() {
-                    self.sessions.entry(session_id.clone()).or_default();
+                if let (Some(_), Some(epoch)) = (started, *started_at) {
+                    let personal = self.sidebar_neo(session_id);
+                    let session = self.sessions.entry(session_id.clone()).or_default();
+                    if personal {
+                        // A replayed attach snapshot cannot restart the run it describes.
+                        if session.neo_started_at.is_some_and(|old| old > epoch || (old == epoch && !session.streaming)) {
+                            // Its final empty queue can arrive after idle. Accept just the
+                            // correction, never an older run's count or a local send's removal.
+                            if session.neo_started_at == Some(epoch) && *count == 0
+                                && session.queued_prompts > 0 && session.pending_prompts.is_empty() {
+                                session.queued_prompts = 0;
+                                session.structure += 1;
+                                return true;
+                            }
+                            return false;
+                        }
+                        session.neo_started_at = Some(epoch);
+                        session.neo_settled_prompt = None;
+                    }
                     self.set_streaming(session_id, true);
                 }
                 let session = self.sessions.entry(session_id.clone()).or_default();
@@ -1332,6 +1397,7 @@ impl App {
                 match properties["action"].as_str() {
                     Some("dequeue") => {
                         if let Some(prompt) = id.and_then(|id| session.pending_prompts.remove(id)) {
+                            session.personal_drafts.remove(&prompt.id);
                             self.mobile_outbox.reconcile(session_id, std::slice::from_ref(&prompt));
                             if session.message_position(&prompt.id).is_none() {
                                 if animate { self.neo_lights.direct_send(&prompt.id); }
@@ -1348,6 +1414,7 @@ impl App {
                     Some("clear") => {
                         session.hide_pending_prompts(|id| Some(id) != primary);
                         session.pending_prompts.retain(|id, _| Some(id.as_str()) == primary);
+                        session.personal_drafts.retain(|id, _| Some(id.as_str()) == primary);
                     }
                     _ => {},
                 }
@@ -1463,7 +1530,7 @@ impl App {
                 self.minister_save_failed(match reason {
                     LocalOnly => "Manage the Cabinet from the local desktop.",
                     Unauthorized => "Cabinet access denied. Reconnect to your local desktop host.",
-                    InvalidChange => "Check that Cabinet is enabled and the Minister is a local Build chat with a valid profile.",
+                    InvalidChange => "Check the local Build chat, directory and profile.",
                     Incompatible => "Cabinet needs a compatible host. Update and restart the local host.",
                     Server => "The local host could not load or save the Cabinet. Check host storage and retry.",
                     Unavailable => "Cannot reach the local agent. Restart your local host and retry.",
@@ -1507,9 +1574,10 @@ impl App {
                 }
                 self.refresh_sessions_menu();
             }
-            AgentServerMessage::ThreadCreated { session_id, .. } => {
-                if let Some(index) = self.tabs.iter().position(|t| t.kind == TabKind::Agent { session: None } && t.pending_prompt.is_some()) {
+            AgentServerMessage::ThreadCreated { session_id, directory, .. } => {
+                if let Some(index) = self.pending_chat(directory.as_deref()) {
                     self.tabs[index].kind = TabKind::Agent { session: Some(session_id.clone()) };
+                    self.tabs[index].project = None;
                     let prompt = self.tabs[index].pending_prompt.take().unwrap_or_default();
                     self.tabs[index].creating_since = None;
                     let session = self.sessions.entry(session_id.clone()).or_default();
@@ -1735,32 +1803,35 @@ impl App {
                 session.set_compacting(!ended);
                 if ended {
                     if run_continues == Some(false) {
-                        session.neo_waiting = None;
-                        self.set_streaming(&session_id, false);
+                        self.finish_session_turn(&session_id);
                     }
                     self.send_agent(AgentClientMessage::GetHistory { session_id, cursor: None, limit: Some(HEAD_PAGE) });
                 }
             }
             AgentServerMessage::StreamingState { session_id, state, label } => {
+                if !matches!(state, StreamingState::Idle | StreamingState::Compacting)
+                    && self.sessions.get(&session_id).is_some_and(Session::neo_turn_settled) { return false; }
                 if matches!(state, StreamingState::Thinking | StreamingState::Working)
                     && self.paired_neo_stream(&session_id)
                     && let Some(s) = self.sessions.get_mut(&session_id) {
                     s.paired_work_resumed();
                 }
-                if matches!(state, StreamingState::Idle) && let Some(s) = self.sessions.get_mut(&session_id) {
-                    s.neo_waiting = None;
-                }
                 // Tool/reasoning parts can emit a derived streaming verb after the turn
                 // ended. They describe its timeline, not whether the catalog is at work.
                 let streaming = !matches!(state, StreamingState::Idle)
-                    && self.thread_activity.get(&session_id).is_none_or(|activity| activity == "running" && self.session_live(&session_id));
+                    && self.thread_activity.get(&session_id).is_none_or(|activity| {
+                        // A confirmed queue start or recovered runtime can lead Neo's catalog.
+                        (activity == "running" || (activity == "idle" && self.sidebar_neo(&session_id)))
+                            && self.session_live(&session_id)
+                    });
                 if matches!(state, StreamingState::Compacting) {
                     self.sessions.entry(session_id.clone()).or_default().set_compacting(true);
                 } else if let Some(session) = self.sessions.get_mut(&session_id) {
                     session.set_compacting(false);
                 }
                 // Compaction can run without a model turn. Preserve the underlying state.
-                if !matches!(state, StreamingState::Compacting) { self.set_streaming(&session_id, streaming); }
+                if matches!(state, StreamingState::Idle) { self.finish_session_turn(&session_id); }
+                else if !matches!(state, StreamingState::Compacting) { self.set_streaming(&session_id, streaming); }
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     session.thinking_phase = streaming && matches!(state, StreamingState::Thinking);
                     session.status = label;
@@ -1768,15 +1839,7 @@ impl App {
             }
             // The daemon reports a conversation's turn as catalog activity (`running` / `idle`).
             AgentServerMessage::CatalogActivity { session_id, activity, neo_completed } => {
-                if activity == "idle" && let Some(session) = self.sessions.get_mut(&session_id) {
-                    session.set_compacting(false);
-                }
-                if activity != "running" && let Some(s) = self.sessions.get_mut(&session_id) {
-                    s.neo_waiting = None;
-                }
-                if self.sessions.contains_key(&session_id) { self.set_streaming(&session_id, activity == "running"); }
-                // Every conversation's, loaded or not: the sidebar shows which are at work.
-                self.note_activity(&session_id, &activity, neo_completed);
+                self.apply_catalog_activity(&session_id, &activity, neo_completed);
             }
             // A part was withdrawn (a retried step): its row goes.
             AgentServerMessage::PartRemoved { session_id, part_id } => {
@@ -1789,12 +1852,8 @@ impl App {
                 }
             }
             AgentServerMessage::SessionIdle { session_id, .. } => {
-                if self.sidebar_neo(&session_id) && self.thread_activity.get(&session_id).is_some_and(|v| v == "running") {
-                    self.note_activity(&session_id, "idle", false);
-                }
-                if let Some(s) = self.sessions.get_mut(&session_id) { s.neo_waiting = None; s.neo_stopped = false; }
-                if let Some(session) = self.sessions.get_mut(&session_id) { session.set_compacting(false); }
-                self.set_streaming(&session_id, false);
+                if let Some(s) = self.sessions.get_mut(&session_id) { s.neo_stopped = false; s.set_compacting(false); }
+                self.finish_session_turn(&session_id);
                 // The session stream and whole-family catalog are independent. Recover a
                 // missed catalog idle event without hiding genuinely active background work.
                 self.refresh_threads();
@@ -1848,7 +1907,8 @@ impl App {
             AgentServerMessage::SessionEvent { session_id, kind, properties } if kind == "prompt.rejected" => {
                 let Some(id) = properties["messageId"].as_str() else { return false };
                 let Some(session) = self.sessions.get_mut(&session_id) else { return false };
-                if session.pending_prompts.remove(id).is_none() { return false; }
+                let Some(prompt) = session.pending_prompts.remove(id) else { return false };
+                let draft = session.personal_drafts.remove(id);
                 if let Some(at) = session.message_position(id) {
                     session.messages.remove(at);
                     session.invalidate_message_positions();
@@ -1858,6 +1918,9 @@ impl App {
                 session.activity_reveal = session.activity_reveal.take().filter(|(message, _)| message != id);
                 session.neo_waiting.take_if(|(message, _)| message == id);
                 session.crafting_wait.take_if(|(message, _)| message == id);
+                if let Some((tab_id, files)) = draft {
+                    self.recover_personal_draft(&session_id, Some((tab_id, prompt.text, files)));
+                }
                 let reason = properties["message"].as_str().unwrap_or("The agent server rejected the prompt.");
                 self.modal = Some(crate::ui::modal::Modal::notice("Message not sent", reason));
             }

@@ -87,6 +87,7 @@ pub struct Tab {
     pub pastes: std::collections::HashMap<String, String>,
     /// Prompt waiting for `ThreadCreated` on a new conversation.
     pub pending_prompt: Option<String>,
+    pub(crate) project: Option<DraftProject>,
     pub creating_since: Option<std::time::Instant>,
     pub selection: Option<crate::agent::slash::Selection>,
 }
@@ -101,7 +102,15 @@ pub(crate) struct ChatNavigation {
     pub(crate) drafts: std::collections::BTreeMap<Option<String>, ChatDraft>,
 }
 
+#[derive(Clone)]
+pub(crate) struct DraftProject {
+    pub host: String,
+    /// None explicitly selects the host default, not the workspace.
+    pub path: Option<String>,
+}
+
 pub(crate) struct ChatDraft {
+    pub(crate) project: Option<DraftProject>,
     pub(crate) edit: TextEdit,
     pub(crate) pastes: std::collections::HashMap<String, String>,
     pub(crate) selection: Option<crate::agent::slash::Selection>,
@@ -203,6 +212,7 @@ impl App {
             tab.draft.focused = focused;
             tab.pastes = draft.pastes;
             tab.selection = draft.selection;
+            tab.project = draft.project;
             if !draft.attachments.is_empty() { self.attach.pending.insert(tab.id, draft.attachments); }
             self.composer.selection_owner = None;
             self.restore_composer_selection();
@@ -225,8 +235,9 @@ impl App {
         let TabKind::Agent { session } = &tab.kind else { return };
         let key = session.as_deref().map(|id| self.families.root_of(id).to_owned());
         let attachments = self.attach.pending.remove(&id).unwrap_or_default();
-        if !tab.draft.text.is_empty() || !attachments.is_empty() || tab.selection.is_some() {
+        if !tab.draft.text.is_empty() || !attachments.is_empty() || tab.selection.is_some() || tab.project.is_some() {
             self.chat_navigation.drafts.insert(key, ChatDraft {
+                project: tab.project.take(),
                 edit: std::mem::replace(&mut tab.draft, TextEdit::new("")),
                 pastes: std::mem::take(&mut tab.pastes),
                 selection: tab.selection.take(), attachments,
@@ -248,7 +259,7 @@ impl App {
         self.discard_build_link();
         self.next_tab += 1;
         let terminal = matches!(kind, TabKind::Home | TabKind::Terminal);
-        self.tabs.push(Tab { id, kind, draft: TextEdit::new(""), pastes: Default::default(), pending_prompt: None, creating_since: None, selection: None });
+        self.tabs.push(Tab { id, kind, draft: TextEdit::new(""), pastes: Default::default(), pending_prompt: None, project: None, creating_since: None, selection: None });
         self.active = self.tabs.len() - 1;
         self.focus_active_draft();
         self.layout.open(id);
@@ -356,6 +367,7 @@ impl App {
             TabKind::Image { path } => crate::image_viewer::title(path).to_owned(),
             TabKind::Agent { session: None } => "Neoism".into(),
             TabKind::Agent { session: Some(id) } if self.is_neo_session(id) => self.neo_lights.name.clone(),
+            TabKind::Agent { session: Some(id) } if let Some(profile) = self.cabinet_profile(id) => profile.name.clone(),
             TabKind::Agent { session: Some(id) } => self.threads.iter().find(|t| &t.session_id == id)
                 .map(|t| t.title.clone())
                 .or_else(|| self.families.member(id).map(|m| m.title.clone()))

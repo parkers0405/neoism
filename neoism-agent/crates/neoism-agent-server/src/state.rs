@@ -53,7 +53,7 @@ pub(crate) struct InnerState {
     pub(crate) statuses: RwLock<HashMap<String, SessionStatus>>,
     pub(crate) session_coordinator: crate::session_coordinator::SessionCoordinator,
     pub(crate) session_messaging: Mutex<crate::session_messaging::Traffic>,
-    pub(crate) direct_prompt: Mutex<Option<crate::session_messaging::DirectPrompt>>,
+    pub(crate) direct_prompt: Mutex<std::collections::HashMap<neoism_agent_core::Id, crate::session_messaging::DirectPrompt>>,
     pub(crate) composition_pauses: crate::tool_composition::ActivePauses,
     pub(crate) composition_background: crate::tool_composition::background::BackgroundRuns,
     pub(crate) pending_session_moves:

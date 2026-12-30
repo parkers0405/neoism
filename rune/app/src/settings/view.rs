@@ -62,7 +62,6 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
     let sidebar_w = if wide { 240.0 } else { 0.0 };
     let subpage = is_mobile_subpage(category);
     let body = if category == Category::Agent {
-        let manage_cabinet = app.can_manage_cabinet();
         col().key("settings-models-scroll").w_full().h(0.0).grow(1.0).scroll(ScrollSpec { stick_bottom: false })
             .child(col().w_full().padding(24.0).gap(10.0)
             .child(text("Models").font(app.ty.sans(16.0, 600.0)).color(rgb(p.fg)))
@@ -79,11 +78,7 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
                 .radius(9.0).border(1.0, rgb(p.border)).hover(rgb(p.hover))
                 .child(text("Connect or manage accounts").font(app.ty.sans(14.0, 500.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
                 .child(crate::ui::feather::view(app, crate::ui::feather::Icon::Right, 15.0, p.dim))
-                .on_press(App::open_connect))
-            .child_if(manage_cabinet, || mobile_toggle(app, s, "cabinet", "Cabinet", app.cabinet_enabled()).mt(20.0)
-                .on_press(|a: &mut App| a.toggle_cabinet()))
-            .child_if(manage_cabinet, || text("Appoint Build chats as Ministers from their menus. As Supreme Leader, your personal Neo can delegate to them in their project directory. Turning this off keeps your appointments.").font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap())
-            .child_if(manage_cabinet && app.catalog.cabinet_error.is_some(), || text(app.catalog.cabinet_error.unwrap_or_default()).font(app.ty.chat_sized(13.0)).color(rgb(p.fg)).wrap()))
+                .on_press(App::open_connect)))
     } else if category == Category::Ui && !cfg!(target_os = "ios") {
         col().key("system-options").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false })
             .child(col().w_full().padding(20.0).gap(10.0)
@@ -160,7 +155,7 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
     if wide {
         let sections = [
             ("Chat", Category::Layout, "Layout", "mobile-settings-top-chrome", "header style show chat title chat width input bar neo activity delegated sessions bubble footer window show content tabs show workspace tabs show status bar show skills show automations"),
-            ("Chat", Category::Agent, Category::Agent.label(), "mobile-settings-models", "models default model providers connect manage accounts cabinet ministers neo delegation"),
+            ("Chat", Category::Agent, Category::Agent.label(), "mobile-settings-models", "models default model providers connect manage accounts"),
             ("Appearance", Category::Themes, "Themes", "mobile-settings-themes", "colors light dark"),
             ("Appearance", Category::Backgrounds, "Backgrounds", "mobile-settings-backgrounds", "wallpaper image"),
             ("Editing", Category::Vi, "Vim & Cursor", "mobile-settings-vi", "editor glass"),

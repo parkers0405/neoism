@@ -87,16 +87,23 @@ impl App {
     /// grouped by folder.
     pub fn conversations_dashboard(&self) -> bool { self.conversation_directory().is_none() }
 
-    /// The panel's rows in order. In a project: pinned, then recent. On the dashboard: pinned
-    /// from every project, then a folder per project (`~` first, then most recent activity), each
-    /// expanded to its chats unless collapsed (`session_rows`).
+    /// Within each project: Governors, pins, then recent chats. The dashboard groups
+    /// all three under their folder (`~` first, then most recent activity).
     pub fn conversation_rows<'a>(&'a self) -> Vec<ConvRow<'a>> {
         // The search field keeps the chats whose title or project contains it.
         let needle = self.conv_query.text.trim().to_lowercase();
         let matches = |t: &&ThreadSummary| needle.is_empty() || t.title.to_lowercase().contains(&needle)
-            || self.minister(&t.session_id).is_some_and(|c| c.name.to_lowercase().contains(&needle))
+            || self.cabinet_profile(&t.session_id).is_some_and(|c| c.name.to_lowercase().contains(&needle))
             || t.directory.as_deref().is_some_and(|d| project_name(d).to_lowercase().contains(&needle));
-        let (pinned, recent): (Vec<&ThreadSummary>, Vec<&ThreadSummary>) = self.threads.iter().filter(matches).partition(|t| t.pinned);
+        let available = self.cabinet_available();
+        let governors: std::collections::HashSet<_> = self.catalog.cabinet.governors.iter()
+            .filter(|g| available && !g.directory.is_empty())
+            .map(|g| (g.session_id.as_str(), g.directory.as_str())).collect();
+        let rank = |t: &ThreadSummary| {
+            if governors.contains(&(t.session_id.as_str(), t.directory.as_deref().unwrap_or_default())) { 0 }
+            else if t.pinned { 1 } else { 2 }
+        };
+        let threads = self.threads.iter().filter(matches);
         // A conversation's sub-agents follow it, in the family's order.
         let with_children = |rows: &mut Vec<ConvRow<'a>>, thread: &'a ThreadSummary, nested: bool| {
             rows.push(ConvRow::Thread { thread, nested });
@@ -111,14 +118,16 @@ impl App {
         };
         if self.agent_instance() || !self.conversations_dashboard() {
             let mut rows = Vec::new();
-            for thread in pinned.into_iter().chain(recent) { with_children(&mut rows, thread, false); }
+            let mut entries: Vec<_> = threads.collect();
+            entries.sort_by_key(|t| rank(t));
+            for thread in entries { with_children(&mut rows, thread, false); }
             return rows;
         }
         let home = crate::startup::home();
         let home = home.trim_end_matches('/').to_owned();
         let mut groups: Vec<(String, Vec<&ThreadSummary>)> = Vec::new();
-        for thread in recent {
-            let directory = thread.directory.clone().unwrap_or_default().trim_end_matches('/').to_owned();
+        for thread in threads {
+            let directory = thread.directory.clone().unwrap_or_default();
             match groups.iter_mut().find(|(d, _)| *d == directory) {
                 Some((_, entries)) => entries.push(thread),
                 None => groups.push((directory, vec![thread])),
@@ -129,7 +138,6 @@ impl App {
         let mut names: std::collections::HashMap<String, usize> = Default::default();
         for (directory, _) in &groups { *names.entry(project_name(directory)).or_default() += 1; }
         let mut rows: Vec<ConvRow> = Vec::new();
-        for thread in pinned { with_children(&mut rows, thread, false); }
         for (directory, mut entries) in groups {
             let open = !self.collapsed_projects.contains(&directory);
             let label = if !home.is_empty() && directory == home { "~".to_owned() }
@@ -137,9 +145,14 @@ impl App {
                 else { project_name(&directory) };
             rows.push(ConvRow::Project { directory: directory.clone(), label, open });
             if open {
-                entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                // Stable sort keeps manual pin order; project pages are ordered by recency.
+                entries.sort_by_cached_key(|t| {
+                    let group = rank(t);
+                    (group, std::cmp::Reverse(if group == 1 { 0 } else { t.updated_at }))
+                });
                 for thread in entries { with_children(&mut rows, thread, true); }
-                if needle.is_empty() && self.catalog.more_in(&directory) { rows.push(ConvRow::More { directory }); }
+                let page = directory.trim_end_matches('/');
+                if needle.is_empty() && self.catalog.more_in(page) { rows.push(ConvRow::More { directory: page.into() }); }
             }
         }
         rows
@@ -374,10 +387,11 @@ pub fn conversations(app: &App) -> El {
     let row_for = |index: usize, t: &ThreadSummary| {
         let id = t.session_id.clone();
         // A title cut short slides to show the rest while the pointer is on its row.
-        let minister = app.minister(&id);
+        let minister = app.cabinet_profile(&id);
         let title = minister.map_or(&t.title, |c| &c.name);
         let (title_key, title_w) = (format!("thread:{}", t.session_id), crate::ui::marquee::natural(title, title_font) * 0.86);
-        let role = minister.map(|m| m.responsibility.trim()).filter(|s| !s.is_empty());
+        let role = minister.map(|m| m.responsibility.trim())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(title.trim()));
         let mut role_hover = None;
         let name = app.title(&title_key, title.clone(), title_font, rgb(p.fg), None);
         let mark = framework_mark(app, t, 14.0 * s);
@@ -500,7 +514,6 @@ pub fn conversations(app: &App) -> El {
     let notch = 3.0 * crate::editor::view::line_height(app);
     let mut list = col().w_full().px(8.0 * s).pt(4.0 * s).pb(12.0 * s).gap(ROW_GAP * s);
     let rows = app.conversation_rows();
-        // Pinned conversations lead the list, marked by a pin on their card rather than a heading.
     for (index, entry) in rows.iter().enumerate() {
         list = list.child(match entry {
             ConvRow::Project { directory, label, open } => project_row(index, directory, label, *open),
@@ -555,7 +568,10 @@ pub fn conversations(app: &App) -> El {
             crate::shells::chat_first::neo_sidebar_entry(
                 app,
                 crate::ui::neo::sidebar_avatar(app, 28.0 * s),
-                text(app.neo_lights.name.clone()).font(app.ty.sans(15.0, 600.0)).color(rgb(p.fg)).shrink().truncate(),
+                col().min_w(0.0).shrink().gap(2.0 * s)
+                    .child(text(app.neo_lights.name.clone()).font(app.ty.sans(15.0, 600.0)).color(rgb(p.fg)).truncate())
+                    .children((!app.neo_lights.name.trim().eq_ignore_ascii_case("Supreme Leader")).then(||
+                        text("Supreme Leader").font(meta).color(rgb(p.muted)).truncate())),
             ).key("open-neo").label(app.neo_lights.name.clone()).w_full()
                 .cursor(rune::Cursor::Pointer)
                 .on_press_tx(|a: &mut App, tx| a.press_neo(tx.clock(),false))
@@ -685,6 +701,65 @@ impl App {
 mod family_tests {
     use super::*;
     use neoism_protocol::agent::AgentServerMessage as M;
+
+    #[test]
+    fn personal_turn_idle_rejects_late_tool_activity_but_not_another_run() {
+        use neoism_protocol::agent::StreamingState;
+        let mut app = App::new_surface(String::new());
+        app.load_fixture("root", "Personal", r#"[{"id":"first","kind":"User","role":"User","text":"Delegate"}]"#);
+        app.sessions.get_mut("root").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+        let tab = TabKind::Agent { session: Some("root".into()) };
+        let verb = |state| M::StreamingState { session_id: "root".into(), state, label: None };
+        let busy = |start| M::QueueUpdate { session_id: "root".into(), count: 0, preview: None, started_at: Some(start) };
+        app.apply_agent(M::SessionIdle { session_id: "root".into() });
+        assert_eq!(Status::for_neo(&app), Status::Idle);
+        app.apply_agent(verb(StreamingState::Thinking));
+        assert_eq!(Status::for_neo(&app), Status::Running);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        app.apply_agent(busy(now - 1));
+        app.apply_agent(family(1, ["running", "running", "completed", "completed"]));
+        assert_eq!(Status::for_neo(&app), Status::Running);
+        app.apply_agent(M::SessionIdle { session_id: "root".into() });
+        app.apply_agent(verb(StreamingState::Working));
+        assert!(!Status::for_neo(&app).animated());
+        assert!(!Status::for_tab(&app, &tab).animated());
+        assert!(!app.session_live("root") && app.session_live("a"));
+        app.apply_agent(busy(now - 1));
+        assert!(!app.session_live("root"));
+        app.apply_agent(busy(now));
+        app.apply_agent(busy(now - 1));
+        app.apply_agent(verb(StreamingState::Thinking));
+        assert_eq!(Status::for_neo(&app), Status::Running);
+        assert_eq!(Status::for_tab(&app, &tab), Status::Running);
+        app.stop("root");
+        app.apply_agent(M::SessionIdle { session_id: "root".into() });
+        assert!(!Status::for_neo(&app).animated());
+    }
+
+    #[test]
+    fn personal_turn_late_catalog_does_not_revive_a_settled_prompt() {
+        let mut app = App::new_surface(String::new());
+        app.load_fixture("root", "Personal", r#"[{"id":"first","kind":"User","role":"User","text":"Delegate"}]"#);
+        app.sessions.get_mut("root").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
+        let running = || M::CatalogActivity { session_id: "root".into(), activity: "running".into(), neo_completed: false };
+        app.apply_agent(running());
+        app.apply_agent(M::SessionIdle { session_id: "root".into() });
+        app.apply_agent(running());
+        assert!(!Status::for_neo(&app).animated());
+        assert!(!app.session_live("root"));
+        app.note_neo_summary("root", Some("running"));
+        assert!(!app.session_live("root"));
+        app.apply_agent(M::MessageUpdated { session_id: "root".into(), parent_message_id: None,
+            message: serde_json::from_value(serde_json::json!({"id":"msg_peer_next","kind":"User","role":"User","text":"{}"})).unwrap() });
+        app.apply_agent(running());
+        assert_eq!(Status::for_neo(&app), Status::Running);
+        app.note_neo_summary("root", Some("permission"));
+        assert_eq!(Status::for_neo(&app), Status::NeedsYou);
+        app.apply_agent(running());
+        assert_eq!(Status::for_neo(&app), Status::Running);
+        app.apply_agent(M::StreamingState { session_id: "root".into(), state: neoism_protocol::agent::StreamingState::Idle, label: None });
+        assert!(!Status::for_neo(&app).animated());
+    }
 
     fn family(revision: u64, statuses: [&str; 4]) -> M {
         let branch = |id: &str, parent: &str, status: &str| serde_json::json!({"sessionId": id, "parentSessionId": parent, "status": status, "title": id, "agent": "explore"});

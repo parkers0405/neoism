@@ -9,7 +9,7 @@ fn fixture(dir: &str, source: &str) -> App {
         {"id":"request","kind":"User","role":"User","text":"Show the desktop and phone previews."},
         {"id":"result","kind":"Assistant","role":"Assistant","text":source}
     ]).to_string());
-    app.apply_agent(M::Cabinet(CabinetCatalog { enabled:true,items:vec![CabinetEntry {
+    app.apply_agent(M::Cabinet(CabinetCatalog { governors: vec![], enabled:true,items:vec![CabinetEntry {
         directory:app.cwd.clone(),session_id:"studio".into(),minister:Minister { name:"Piper".into(),avatar:5,responsibility:"Verify builds".into() }
     }] }));
     app

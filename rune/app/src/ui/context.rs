@@ -33,8 +33,10 @@ pub enum Target {
     Spelling(crate::editor::markdown::spelling::WordTarget),
 }
 
+use crate::agent::CabinetRole;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Command { Open, NewFile, NewFolder, Rename, Delete, Pin, RenameChat, DeleteChat, Appoint, EditMinister, RemoveMinister, SpellingReplace(usize), SpellingIgnore, SpellingLearn, Automation(crate::workflows::Operation) }
+pub enum Command { Open, NewFile, NewFolder, Rename, Delete, Pin, RenameChat, DeleteChat, Appoint(CabinetRole), EditProfile(CabinetRole), RemoveProfile(CabinetRole), SpellingReplace(usize), SpellingIgnore, SpellingLearn, Automation(crate::workflows::Operation) }
 
 impl Command {
     fn label(self, target: &Target) -> &str {
@@ -48,9 +50,11 @@ impl Command {
             Command::Pin => if matches!(target, Target::Chat { pinned: true, .. }) { "Unpin Chat" } else { "Pin Chat" },
             Command::RenameChat => "Rename Chat",
             Command::DeleteChat => "Delete Chat",
-            Command::Appoint => "Appoint Minister",
-            Command::EditMinister => "Edit Minister",
-            Command::RemoveMinister => "Remove from Cabinet",
+            Command::Appoint(CabinetRole::Minister) => "Appoint Minister",
+            Command::Appoint(CabinetRole::Governor) => "Appoint Governor",
+            Command::EditProfile(CabinetRole::Minister) => "Edit Minister",
+            Command::EditProfile(CabinetRole::Governor) => "Edit Governor",
+            Command::RemoveProfile(_) => "Remove from Cabinet",
             Command::SpellingReplace(index) => match target { Target::Spelling(word) => word.suggestions.get(index).map_or("", String::as_str), _ => "" },
             Command::SpellingIgnore => "Ignore Word",
             Command::SpellingLearn => "Add to Dictionary",
@@ -66,9 +70,10 @@ impl Command {
             Command::Rename | Command::RenameChat => 'r',
             Command::Delete | Command::DeleteChat => 'd',
             Command::Pin => 'p',
-            Command::Appoint => 'a',
-            Command::EditMinister => 'e',
-            Command::RemoveMinister => 'c',
+            Command::Appoint(CabinetRole::Minister) => 'a',
+            Command::Appoint(CabinetRole::Governor) => 'g',
+            Command::EditProfile(_) => 'e',
+            Command::RemoveProfile(_) => 'c',
             Command::SpellingReplace(index) => char::from_digit(index as u32 + 1, 10).unwrap_or(' '),
             Command::SpellingIgnore => 'i',
             Command::SpellingLearn => 'a',
@@ -167,17 +172,19 @@ impl App {
     pub(crate) fn edit_minister(&mut self, session: &str) {
         if self.active_session().as_deref() != Some(session) { return; }
         if self.minister_studio().is_some() { self.close_minister_studio(); }
-        else { self.open_minister_studio(session, false); }
+        else if let Some((role, _)) = self.appointment(session) { self.open_minister_studio(session, role, false); }
     }
 
     pub fn open_chat_context(&mut self, session: &str, at: [f32; 2]) {
         let Some(target) = self.chat_target(session) else { return };
         let mut items = vec![Command::Pin, Command::RenameChat];
-        if self.cabinet_enabled() && self.can_manage_cabinet() {
-            if self.minister(session).is_some() {
-                items.extend([Command::EditMinister, Command::RemoveMinister]);
-            } else if self.can_promote(session) {
-                items.push(Command::Appoint);
+        if self.cabinet_available() && self.can_manage_cabinet() {
+            if let Some((role, _)) = self.appointment(session) {
+                items.extend([Command::EditProfile(role), Command::RemoveProfile(role)]);
+            } else {
+                for role in [CabinetRole::Minister, CabinetRole::Governor] {
+                    if self.can_appoint(session, role) { items.push(Command::Appoint(role)); }
+                }
             }
         }
         items.push(Command::DeleteChat);
@@ -231,13 +238,13 @@ impl App {
             (Target::Chat { title, .. }, Command::RenameChat) => Some(Prompt {
                 title: "Rename Chat".into(), body: format!("Rename \u{201c}{title}\u{201d}."), meta: "Changes the conversation title everywhere.".into(),
                 accept: "Rename", input: field(title), minister: None, target, command }),
-            (Target::Chat { session, directory, link, .. }, Command::Appoint | Command::EditMinister) => {
+            (Target::Chat { session, directory, link, .. }, Command::Appoint(role) | Command::EditProfile(role)) => {
                 if *link == self.catalog.cabinet_link && self.threads.iter().any(|t| t.session_id == *session && t.directory == *directory) {
-                    self.open_minister_studio(session, command == Command::Appoint);
+                    self.open_minister_studio(session, role, command == Command::Appoint(role));
                 }
                 None
             }
-            (Target::Chat { .. }, Command::RemoveMinister) => minister::removal(self, target),
+            (Target::Chat { .. }, Command::RemoveProfile(role)) => minister::removal(self, target, role),
             (Target::Chat { title, .. }, Command::DeleteChat) => Some(Prompt {
                 title: "Delete Chat?".into(), body: format!("Delete \u{201c}{title}\u{201d} and its conversation history?"),
                 meta: "This cannot be undone.".into(), accept: "Delete", input: None, minister: None, target, command }),
@@ -286,8 +293,11 @@ impl App {
                     daemon.send_scoped(Family::Files, serde_json::json!({"Delete": {"path": path}}), &root);
                 }
             }
-            (Target::Chat { session, .. }, Command::RemoveMinister) => {
-                if self.minister(session) == prompt.minister.as_ref() { self.set_minister(session, None); }
+            (Target::Chat { session, directory, link, .. }, Command::RemoveProfile(role)) => {
+                if *link == self.catalog.cabinet_link && self.threads.iter().any(|t| t.session_id == *session && t.directory == *directory)
+                    && self.appointment(session) == prompt.minister.as_ref().map(|m| (role, m)) {
+                    self.set_appointment(session, role, None);
+                }
             }
             (Target::Chat { session, .. }, Command::RenameChat) => {
                 if value.is_empty() { self.prompt = Some(prompt); return; }

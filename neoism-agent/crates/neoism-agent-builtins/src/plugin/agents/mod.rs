@@ -11,6 +11,7 @@ use neoism_agent_plugin_api::{
 
 mod catalog;
 mod native;
+pub use native::governor_guidance;
 
 pub use catalog::AgentCatalog;
 

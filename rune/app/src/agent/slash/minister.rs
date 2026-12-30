@@ -32,7 +32,7 @@ impl App {
         let Some(session) = self.active_session().filter(|id| self.can_promote(id)) else { return };
         let Some(thread) = self.threads.iter().find(|t| t.session_id == session) else { return };
         let Some(directory) = thread.directory.clone() else { return };
-        let Minister { name, responsibility, avatar } = MinisterDraft::suggestion(&thread.title);
+        let Minister { name, responsibility, avatar } = MinisterDraft::suggestion(crate::agent::CabinetRole::Minister, &directory, &thread.title);
         let mut picker = Picker::new(Kind::Minister, "Appoint Minister", Vec::new());
         picker.query.replace_text(&name);
         picker.query.anchor = 0;
@@ -59,7 +59,7 @@ impl App {
         if !value.valid() { return; }
         let session = draft.session.clone();
         self.close_prompt_picker();
-        self.set_minister(&session, Some(value));
+        self.set_appointment(&session, crate::agent::CabinetRole::Minister, Some(value));
     }
 }
 
@@ -139,6 +139,10 @@ mod tests {
         assert!(app.agent_composer_key(&key(Key::Enter), &mut tx));
         assert!(app.active_tab().draft.text.is_empty());
         assert_eq!(preview(&app).responsibility, "Ship the release");
+        let initial = preview(&app);
+        assert_eq!(initial.name, "Minister of General Affairs");
+        app.open_minister_picker();
+        assert_eq!(preview(&app), initial);
         assert!(app.picker_key(&key(Key::Escape), &mut tx));
         assert!(app.composer.picker.is_none());
         app.tabs[app.active].draft.replace_text("/minister ");
@@ -243,8 +247,9 @@ mod tests {
     }
 
     #[test]
-    fn disabled_paired_appointed_and_stale_targets_never_write() {
-        let changes: [fn(&mut App); 5] = [
+    fn unavailable_paired_appointed_and_stale_targets_never_write() {
+        let changes: [fn(&mut App); 6] = [
+            |a| a.catalog.cabinet.governors.push(CabinetEntry { session_id: "build".into(), directory: "/example".into(), minister: preview(a) }),
             |a| a.catalog.cabinet.enabled = false,
             |a| a.server.link.current = Some(crate::servers::Selection::default()),
             |a| a.catalog.cabinet.items.push(CabinetEntry { session_id: "build".into(), directory: "/example".into(), minister: preview(a) }),

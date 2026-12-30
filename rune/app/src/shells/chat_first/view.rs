@@ -90,7 +90,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let resolving = app.resolving_neo_view(chat_width);
     let opening_neo = resolving.is_some();
     let minister = session.as_deref().filter(|_| !opening_neo && !app.is_neo())
-        .and_then(|id| app.minister(id).map(|profile| (id, profile)));
+        .and_then(|id| app.appointment(id).map(|(role, profile)| (id, role, profile)));
     let has_title = chat_visible && (session.is_some() || opening_neo) && (!history || docked) && (opening_neo || app.is_neo() || minister.is_some() || !(desktop_chrome && app.chat_chrome.hide_chat_title));
     let show_link = !link.is_empty();
     let title_below_tabs = tabs_visible && (has_title || show_link);
@@ -108,7 +108,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let title_gap = if compact && minister.is_some() && !tabs_visible { 6.0 } else { 12.0 };
     let heading = || col().min_w(0.0).px(title_gap).items_center().gap(2.0)
         .child_if(has_title, || {
-            if let Some((id, profile)) = minister {
+            if let Some((id, role, profile)) = minister {
                 let control = row().key("minister-profile").min_w(0.0).shrink().gap(7.0).center_y()
                     .h(if compact && !show_link { 44.0 } else { 34.0 })
                     .child(crate::ui::neo::chat_portrait(app, profile.avatar, 34.0, id, "header", None))
@@ -118,7 +118,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
                 let slot = row().w_full().justify_center();
                 if !app.can_manage_cabinet() { return slot.child(control); }
                 let session = id.to_owned();
-                return slot.child(control.label(format!("Edit Minister: {}", profile.name)).cursor(rune::Cursor::Pointer)
+                return slot.child(control.label(format!("Edit {role:?}: {}", profile.name)).cursor(rune::Cursor::Pointer)
                     .on_press(move |a: &mut App| a.edit_minister(&session)));
             }
             let title = text(if opening_neo { app.neo_lights.name.clone() } else { app.tab_title(app.active_tab()) }).key("mobile-chat-title")
@@ -191,7 +191,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let shell = col().key("app-shell").w_full().h_full().fill(rgb(p.bg))
         .pt(top).pr(right).pb(bottom).pl(left)
         .on_layout(|a: &mut App, [_, _, w, h]: [f32; 4]| a.window = [w, h]);
-    let shell = if !app.neo_lights.reduced && (app.is_neo() || app.cabinet_enabled() || app.minister_draft.is_some()) {
+    let shell = if !app.neo_lights.reduced && (app.is_neo() || app.cabinet_available() || app.minister_draft.is_some()) {
         shell.on_pointer_move_local(|a: &mut App, p, tx| {
             a.neo_pointer(p.window_x, p.window_y);
             tx.live_only();
@@ -237,7 +237,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(app.picker.is_some(), || crate::palette::view(app))
         .child_if(desktop_chrome && app.picker.is_some() && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::window_cursor::cursor_quad(app))
         .children(app.minister_tip.as_ref().and_then(|(chat, id)| {
-            let (_, profile) = minister.filter(|(active, _)| *active == chat && !studio && (!history || docked))?;
+            let (_, _, profile) = minister.filter(|(active, ..)| *active == chat && !studio && (!history || docked))?;
             let scale = app.ty.scale();
             Some(row().key(format!("minister-tip:{id}")).instant_changes().transition(rune::Transition::none())
                 .anchored(format!("minister-reply:{id}"), rune::Side::Bottom, rune::Align::Start, 3.0 * scale)

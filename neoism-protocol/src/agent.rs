@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 pub enum AgentClientMessage {
     SetCabinetEnabled { enabled: bool },
     SetMinister { session_id: String, directory: String, minister: Option<Minister> },
+    SetGovernor { session_id: String, directory: String, governor: Option<Minister> },
     /// Resolve the paired host's persistent Neo chat. No client-selected scope or path.
     OpenNeo { request_id: u64 },
     /// Refresh a linked top-level Build without opening it or changing the sidebar scope.
@@ -668,6 +669,28 @@ pub struct Minister {
 }
 
 impl Minister {
+    pub fn governor_title(directory: &str) -> String {
+        let basename = directory.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next()
+            .unwrap_or_default().trim().replace(char::is_control, " ");
+        let name = if basename.is_empty() { "Root" } else { &basename };
+        format!("Governor of {name}").chars().take(48).collect::<String>().trim_end().to_owned()
+    }
+
+    /// Use an explicit office heading, never turn an arbitrary chat prompt into a title.
+    pub fn suggested_title(hint: &str) -> String {
+        let hint = hint.trim();
+        let portfolio = hint.strip_prefix("Minister of ").or_else(|| hint.strip_prefix("Portfolio:"));
+        if let Some(portfolio) = portfolio {
+            let portfolio = portfolio.split(':').next().unwrap_or_default().trim();
+            if !portfolio.is_empty() && portfolio.chars().count() <= 36 && portfolio.split_whitespace().count() <= 4
+                && !portfolio.starts_with("Minister of ")
+                && portfolio.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '&' | '\'')) {
+                return format!("Minister of {portfolio}");
+            }
+        }
+        "Minister of General Affairs".into()
+    }
+
     pub fn valid(&self) -> bool {
         !self.name.trim().is_empty() && self.name.chars().count() <= 48
             && self.responsibility.chars().count() <= 240
@@ -687,6 +710,8 @@ pub struct CabinetEntry {
 pub struct CabinetCatalog {
     pub enabled: bool,
     pub items: Vec<CabinetEntry>,
+    #[serde(default)]
+    pub governors: Vec<CabinetEntry>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

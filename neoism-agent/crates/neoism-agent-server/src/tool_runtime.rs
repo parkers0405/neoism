@@ -526,6 +526,10 @@ async fn execute_stateful_tool_call(
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("session {session_id} not found"))?;
+            let scope_session = if crate::state::cabinet::governor(state, &session).await.map_err(|e| e.to_string())?.is_some() {
+                if scope_session.is_some_and(|s| s != session_id.as_str()) { return Err("Search is limited to this chat".into()); }
+                Some(session_id.as_str())
+            } else { scope_session };
             let tenant = crate::caller::session_tenant(&session);
             let scope = if tenant == "local" {
                 crate::state::TenantQueryScope::LocalAll
@@ -655,6 +659,15 @@ async fn execute_stateful_tool_call(
             crate::plugins::subagents::start_task_tool(state, snapshot.clone(), session_id, input, cancel.clone()).await.map(Some)
         }
         "task" => {
+            let mut input = input;
+            let parent = state.inner.store.get_session(session_id.as_str()).await.map_err(|e| e.to_string())?.ok_or("Missing parent")?;
+            if crate::session_messaging::governor_task(state, &parent, message_id).await? {
+                if input.get("directory").is_some_and(|path| path != &parent.directory)
+                    || input.get("workspace_id").is_some() || input.get("session_id").is_some() { return Err("Invalid Governor task scope".into()); }
+                if input.get("subagent_type").and_then(Value::as_str).is_none_or(|name| matches!(name, "" | "default")) {
+                    input["subagent_type"] = json!("build");
+                }
+            }
             let agent_name = crate::plugins::subagents::task_agent_name(snapshot.config().default_subagent_harness.as_deref(), &input)?;
             ensure_tool_permission(permissions, "task", &agent_name)?;
             crate::plugins::subagents::start_task_tool(
@@ -1215,6 +1228,9 @@ pub(crate) async fn ensure_child_task_belongs_to_parent(
     parent: &SessionInfo,
     child: &SessionInfo,
 ) -> Result<(), String> {
+    if crate::state::cabinet::governor(state, parent).await.map_err(|e| e.to_string())?.is_some()
+        && (parent.directory != child.directory || !crate::session_messaging::can_share(parent, child)
+            || !crate::neo::legacy_owned(child)) { return Err("Task is outside this directory".into()); }
     let mut ancestor = child.task_parent_id();
     let mut hops = 0usize;
     while let Some(id) = ancestor {

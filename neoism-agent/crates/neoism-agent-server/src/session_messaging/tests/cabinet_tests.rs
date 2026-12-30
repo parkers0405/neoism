@@ -28,21 +28,20 @@ async fn cabinet_rejects_build_on_another_host_even_at_same_path() {
     rules.push(PermissionRule {
         permission: "session_message_wake".into(), pattern: foreign.id.to_string(), action: PermissionAction::Allow,
     });
-    let enable = direct_step(&local, &neo).await;
-    execute_native(&local, sid, &enable, &json!({"action":"enable_cabinet"}), &rules).await.unwrap();
     let aid = direct_step(&local, &neo).await;
     let appoint = json!({"action":"appoint","target":foreign.id,"directory":foreign.directory,"role":"Editor"});
     assert!(execute_native(&local, sid, &aid, &appoint, &rules).await.err().unwrap().contains("independent local Build"));
     let aid = direct_step(&local, &neo).await;
     let send = json!({"action":"send","target":foreign.id,"delegate":true,"wake":true,"message":"Review examples"});
     assert_eq!(execute_native(&local, sid, &aid, &send, &rules).await.err().unwrap(), "Recipient unavailable");
-    assert_eq!(request(&local, Value::Null, true).await, json!({"enabled":true,"items":[]}));
-    assert_eq!(request(&other, Value::Null, true).await, json!({"enabled":false,"items":[]}));
+    for host in [&local, &other] {
+        assert_eq!(request(host, Value::Null, true).await, json!({"enabled":true,"items":[],"governors":[]}));
+    }
     assert_eq!(other.inner.store.queued_prompt_count(foreign.id.as_str()).await.unwrap(), 0);
 }
 
 #[tokio::test]
-async fn cabinet_appointment_requires_exact_direct_selection_and_opt_in() {
+async fn cabinet_appointment_requires_exact_direct_selection() {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::open_database(dir.path().join("agent.db")).await.unwrap();
     let neo = crate::neo::session(&state, None).await.unwrap();
@@ -55,17 +54,10 @@ async fn cabinet_appointment_requires_exact_direct_selection_and_opt_in() {
     let mut input = json!({"action":"appoint","target":chat.id,"directory":chat.directory,"role":"Documentation","description":"Review examples"});
     let enable = json!({"action":"enable_cabinet"});
     let rules = grants();
-    let mut changes = state.inner.cabinet_changes.subscribe();
+    let changes = state.inner.cabinet_changes.subscribe();
     let first = direct_step(&state, &neo).await;
-    assert!(execute_native(&state, sid, &first, &input, &rules).await.is_err());
-    assert!(!changes.has_changed().unwrap());
-    let opt_in = direct_step(&state, &neo).await;
     assert!(execute_native(&state, sid, &first, &enable, &rules).await.is_err());
     assert!(execute(&state, sid, &enable, &rules).await.is_err());
-    execute_native(&state, sid, &opt_in, &enable, &rules).await.unwrap();
-    assert!(changes.has_changed().unwrap());
-    changes.borrow_and_update();
-    assert!(execute_native(&state, sid, &opt_in, &input, &rules).await.is_err());
     let stale = direct_step(&state, &neo).await;
     let aid = direct_step(&state, &neo).await;
     assert!(execute_native(&state, sid, &stale, &input, &rules).await.is_err());
@@ -104,6 +96,17 @@ async fn cabinet_appointment_requires_exact_direct_selection_and_opt_in() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].minister.avatar as u64, avatar);
     assert_eq!(rows[0].minister.responsibility, "Edit docs");
+    let mut unnamed = json!({"action":"appoint","target":other.id,"directory":other.directory,"description":"Verify installers"});
+    let aid = direct_step(&state,&neo).await;
+    let saved = execute_native(&state,sid,&aid,&unnamed,&rules).await.unwrap().metadata.unwrap();
+    let name = saved["minister"]["name"].as_str().unwrap();
+    assert_eq!(name, "Minister of General Affairs");
+    assert_eq!(saved["minister"]["responsibility"],"Verify installers");
+    unnamed["description"] = json!("Prepare packages");
+    let aid = direct_step(&state,&neo).await;
+    let changed = execute_native(&state,sid,&aid,&unnamed,&rules).await.unwrap().metadata.unwrap();
+    assert_eq!(changed["minister"]["name"],name);
+    assert_eq!(changed["minister"]["responsibility"],"Prepare packages");
     assert_eq!(state.inner.store.get_session(chat.id.as_str()).await.unwrap().unwrap().time.updated, chat.time.updated);
 }
 
@@ -143,6 +146,97 @@ async fn build(state: &AppState, directory: &str, updated: u64) -> SessionInfo {
     chat.time.updated = updated as _;
     state.inner.store.update_session(&chat).await.unwrap();
     chat
+}
+
+fn governor(chat: &SessionInfo, name: &str, avatar: u32) -> Value {
+    json!({"session_id":chat.id,"directory":chat.directory,"governor":{"name":name,"responsibility":"Coordinate","avatar":avatar}})
+}
+
+#[tokio::test]
+async fn cabinet_governors_are_independent_and_never_discover_across_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local.db");
+    let state = AppState::open_database(&path).await.unwrap();
+    let neo = crate::neo::session(&state, None).await.unwrap();
+    let one = build(&state,"/work",1).await;
+    let two = build(&state,"/work",2).await;
+    let first = governor(&one,"Release",40);
+    let second = governor(&two,"Documentation",5);
+    request(&state,first.clone(),true).await;
+    request(&state,second.clone(),true).await;
+    request(&state,assignment(&one),false).await;
+    let a = build(&state,"/work",3).await;
+    let b = build(&state,"/work",4).await;
+    for chat in [&a,&b] { request(&state,assignment(chat),true).await; }
+    request(&state,governor(&a,"Wrong",40),false).await;
+    let mut hidden = Vec::new();
+    for path in ["/work2","/work/sub","/elsewhere/work","/Work","/work/"] {
+        let mut foreign = build(&state,path,100).await;
+        foreign.title = "PrivateTitle".into();
+        state.inner.store.update_session(&foreign).await.unwrap();
+        let mut entry = assignment(&foreign);
+        entry["minister"]["name"] = json!("Forbidden");
+        request(&state,entry,true).await;
+        hidden.push(foreign.id);
+    }
+    let remote = AppState::open_database(dir.path().join("remote.db")).await.unwrap();
+    let other = build(&remote,"/work",12).await;
+    request(&remote,assignment(&other),true).await;
+    hidden.push(other.id);
+    remote.shutdown().await.unwrap();
+    state.shutdown().await.unwrap();
+    drop(state);
+    let state = AppState::open_database(&path).await.unwrap();
+    let tool = async |s: &SessionInfo, input: Value| execute(&state,s.id.as_str(),&input,&grants()).await.map(|r| r.metadata.unwrap());
+    let list = json!({"action":"list","directory":"/work"});
+    let roster = tool(&neo,list.clone()).await.unwrap();
+    assert_eq!(roster["governors"].as_array().unwrap().len(),2);
+    for expected in [&first,&second] {
+        assert!(roster["governors"].as_array().unwrap().iter().any(|r| r["session_id"] == expected["session_id"] && r["minister"] == expected["governor"]));
+    }
+    let mut cursor = Value::Null;
+    for gov in [&one,&two] {
+        let all = tool(gov,list.clone()).await.unwrap();
+        assert_eq!(all["cabinet"],by_id(vec![assignment(&a),assignment(&b)]));
+        assert!(all.get("governors").is_none());
+        assert_eq!(all["chats"],json!([]));
+        assert!(hidden.iter().all(|id| !all.to_string().contains(id.as_str())));
+        assert!(!all.to_string().contains("PrivateTitle"));
+        assert_eq!(tool(gov,json!({"action":"list","cabinet_query":"Forbidden"})).await.unwrap()["cabinet"],json!([]));
+        assert!(tool(gov,json!({"action":"list","directory":"/work2"})).await.is_err());
+        let mut page = json!({"action":"list","limit":1,"cabinet_query":"Docs"});
+        let row = tool(gov,page.clone()).await.unwrap();
+        if !cursor.is_null() {
+            page["cabinet_after"] = cursor;
+            assert!(tool(gov,page.clone()).await.is_err());
+        }
+        cursor = row["cabinet_next"].clone();
+        page["cabinet_after"] = cursor.clone();
+        let next = tool(gov,page).await.unwrap();
+        assert_ne!(row["cabinet"],next["cabinet"]);
+        assert!(next["cabinet_next"].is_null());
+    }
+    let child = crate::session_actions::create_subtask_session(&state,&one,"check","Verify","build",None).await.unwrap();
+    assert_eq!(child.directory,one.directory);
+    assert_eq!(child.parent_id.as_ref(),Some(&one.id));
+    assert_eq!(child.agent.as_deref(),Some("build"));
+    request(&state,governor(&child,"Denied",40),false).await;
+    let turn = crate::session_context::tests::minister_turn(&one,true);
+    let prompt = crate::session_prompt::test_assistant_request(&state,&one,&turn).await;
+    assert!(prompt.messages.iter().any(|m| m.content.contains("directory Governor") && m.content.contains("Strongly recommend one") && !m.content.contains("USER.md")));
+    let changed = request(&state,governor(&one,"New name",40),true).await;
+    assert_eq!(changed["governors"].as_array().unwrap().len(),2);
+    request(&state,json!({"session_id":one.id,"directory":one.directory,"governor":null}),true).await;
+    let remaining = tool(&neo,list.clone()).await.unwrap();
+    assert_eq!(remaining["governors"],json!([{"session_id":two.id,"directory":two.directory,"minister":second["governor"]}]));
+    assert!(tool(&one,list.clone()).await.unwrap()["cabinet"].is_null());
+    assert_eq!(tool(&two,list).await.unwrap()["cabinet"].as_array().unwrap().len(),2);
+    let mut moved = two.clone();
+    moved.directory = "/work2".into();
+    state.inner.store.update_session(&moved).await.unwrap();
+    state.inner.store.update_session(&two).await.unwrap();
+    assert!(state.inner.store.cabinet(None,None).await.unwrap().governors.is_empty());
+    state.shutdown().await.unwrap();
 }
 
 pub(super) fn profile(request: &neoism_agent_core::ProviderGenerationRequest) -> Option<Value> {
@@ -198,8 +292,6 @@ async fn cabinet_minister_dispatch_tracks_only_current_local_assignment() {
     assert!(!edited.messages.iter().any(|m| m.content.contains("old raw head")));
     assert_eq!(profile(&edited), Some(json!({"name":name,"description":description})));
     request(&state, json!({"enabled":false}), true).await;
-    assert_eq!(profile(&dispatch(&state, &chat, &turn).await), None);
-    request(&state, json!({"enabled":true}), true).await;
     assert_eq!(profile(&dispatch(&state, &chat, &turn).await), profile(&edited));
     // A blank responsibility normally defaults to the title at appointment.
     let mut blank = chat.clone();
@@ -317,7 +409,7 @@ async fn minister_avatar_database_reopen() {
 }
 
 #[tokio::test]
-async fn persistent_opt_in_exact_routing_and_order() {
+async fn persistent_profiles_exact_routing_and_order() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("agent.db");
     let state = AppState::open_database(path.clone()).await.unwrap();
@@ -331,10 +423,9 @@ async fn persistent_opt_in_exact_routing_and_order() {
     let list = json!({"action":"list"});
     assert_eq!(
         request(&state, Value::Null, true).await,
-        json!({"enabled":false,"items":[]})
+        json!({"enabled":true,"items":[],"governors":[]})
     );
-    request(&state, assignment(&a), false).await;
-    assert!(discover(&state, &neo, list.clone()).await.is_null());
+    assert_eq!(discover(&state, &neo, list.clone()).await, json!([]));
     let mut events = crate::app(state.clone())
         .oneshot(
             Request::builder()
@@ -346,7 +437,7 @@ async fn persistent_opt_in_exact_routing_and_order() {
         .unwrap()
         .into_body()
         .into_data_stream();
-    request(&state, json!({"enabled":true}), true).await;
+    request(&state, assignment(&a), true).await;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while let Some(chunk) = events.next().await {
             if String::from_utf8_lossy(&chunk.unwrap()).contains("cabinet.changed") {
@@ -402,11 +493,8 @@ async fn persistent_opt_in_exact_routing_and_order() {
     state.shutdown().await.unwrap();
     drop(state);
     let state = AppState::open_database(path).await.unwrap();
-    assert!(discover(&state, &neo, list).await.is_null());
-    assert_eq!(
-        request(&state, Value::Null, true).await,
-        json!({"enabled":false,"items":[]})
-    );
+    assert_eq!(discover(&state, &neo, list).await, by_id(vec![assignment(&c), edited]));
+    assert_eq!(request(&state, Value::Null, true).await, snapshot);
     assert_eq!(
         request(&state, json!({"enabled":true}), true).await,
         snapshot

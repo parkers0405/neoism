@@ -305,7 +305,12 @@ async fn admit_prompt(
     // Serialize provenance with the commit, including for an already running
     // consumer. Never take the traffic lock here: peer sends hold it on enqueue.
     let mut provenance = match direct {
-        Some(source) => Some((source, state.inner.direct_prompt.lock().await)),
+        Some(source) => {
+            let slots = state.inner.direct_prompt.lock().await;
+            let chat = state.inner.store.get_session(session_id).await?.ok_or_else(|| ApiError::bad_request("Missing sender"))?;
+            let generation = crate::state::cabinet::governor(state, &chat).await?;
+            Some((source, slots, generation))
+        }
         None => None,
     };
     let commit = state
@@ -336,8 +341,8 @@ async fn admit_prompt(
             return Err(error.into());
         }
     };
-    if let Some((source, mut slot)) = provenance.take() {
-        crate::session_messaging::record_direct(&mut slot, source, &request);
+    if let Some((source, mut slots, generation)) = provenance.take() {
+        crate::session_messaging::record_direct(&mut slots, source, &request, generation);
     }
     wake_prompt_queue(state, session_id).await;
     let queue_len = state

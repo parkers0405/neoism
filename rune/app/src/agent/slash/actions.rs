@@ -522,11 +522,15 @@ impl App {
         self.set_model_account(model, None);
     }
 
-    fn set_model_account(&mut self, model: String, connection_id: Option<String>) {
+    pub(in crate::agent) fn set_model_account(&mut self, model: String, connection_id: Option<String>) {
+        let personal = self.active_session().filter(|id| self.workspace_neo_target(id).is_some());
+        if let Some(id) = personal.clone() {
+            self.sessions.entry(id).or_default().personal_model_chosen = true;
+        }
         if let Some((provider, _)) = model.split_once('/') {
             if let Some(id) = &connection_id { self.composer.account_choices.insert(provider.into(), id.clone()); }
         }
-        if self.composer.usable_model(&model) && self.composer.first_model_choice.is_none() {
+        if personal.is_none() && self.composer.usable_model(&model) && self.composer.first_model_choice.is_none() {
             self.composer.first_model_choice = Some(model.clone());
             // The daemon atomically writes only when absent; never replace an explicit
             // preference, even if it is temporarily disconnected or no longer in metadata.
@@ -548,7 +552,8 @@ impl App {
         self.composer.selection.connection_id = connection_id.clone();
         // Resolve inherited Neo effort against the destination before sending SetModel.
         self.sync_chips();
-        if let Some(session_id) = self.active_session() {
+        // Personal overrides travel on SubmitPrompt, not the project socket.
+        if personal.is_none() && let Some(session_id) = self.active_session() {
             let thinking = Some(self.composer.selection.thinking.clone()).filter(|t| !t.is_empty());
             self.agent_send(Client::SetModel { session_id, model, connection_id, thinking });
         }
@@ -563,14 +568,16 @@ impl App {
         self.sync_chips();
     }
 
-    pub(super) fn set_thinking(&mut self, mut thinking: String) {
+    pub(in crate::agent) fn set_thinking(&mut self, mut thinking: String) {
         catalog::normalize_thinking(&self.composer.selection.model, &mut thinking);
         self.composer.selection.thinking = thinking.clone();
         if let Some(session_id) = self.active_session() {
             if self.is_neo_session(&session_id) {
                 self.sessions.entry(session_id.clone()).or_default().neo_effort_chosen = true;
             }
-            self.agent_send(Client::SetThinkingMode { session_id, thinking });
+            if self.workspace_neo_target(&session_id).is_none() {
+                self.agent_send(Client::SetThinkingMode { session_id, thinking });
+            }
         }
         self.remember_composer_selection();
         self.sync_chips();
@@ -578,10 +585,14 @@ impl App {
 
     /// Selection belongs to a conversation, or to an unsent tab until it gets one.
     fn remember_composer_selection(&mut self) {
+        let personal = self.active_session().is_some_and(|id| self.workspace_neo_target(&id).is_some());
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         if let TabKind::Agent { session: Some(id) } = &tab.kind {
             let session = self.sessions.entry(id.clone()).or_default();
             let mut selection = self.composer.selection.clone();
+            if personal && !session.personal_model_chosen && session.selection.as_ref().is_none_or(|s| s.model.is_empty()) {
+                selection.model.clear();
+            }
             // Changing models must not pin the current inherited effort.
             if selection.agent == "neo" && session.inherits_neo_effort() {
                 selection.thinking.clear();
@@ -618,14 +629,18 @@ impl App {
     pub(crate) fn sync_chips(&mut self) {
         // Neo opens as a persistent session even before it has a saved model.
         if self.composer.selection.agent == "neo" {
-            if self.composer.selection.model.is_empty() {
-                self.composer.selection.model.clone_from(&self.composer.defaults.model);
+            let id = self.active_session();
+            let session = id.as_ref().and_then(|id| self.sessions.get(id));
+            let personal = id.as_ref().is_some_and(|id| self.workspace_neo_target(id).is_some());
+            let defaults = self.neo.defaults.as_ref().filter(|_| personal).unwrap_or(&self.composer.defaults);
+            if self.composer.selection.model.is_empty() || (personal && session.is_some_and(|s| !s.personal_model_chosen
+                && s.selection.as_ref().is_none_or(|raw| raw.model.is_empty() && raw.connection_id.is_none()))) {
+                self.composer.selection.model.clone_from(&defaults.model);
             }
             // Resolve from the raw session on each refresh: ConfigDefaults can arrive
             // after ProviderState. The picker and outgoing prompts use this same value.
-            let session = self.active_session().and_then(|id| self.sessions.get(&id));
             if session.is_none_or(|s| s.inherits_neo_effort()) {
-                self.composer.selection.thinking.clone_from(&self.composer.defaults.thinking);
+                self.composer.selection.thinking.clone_from(&defaults.thinking);
             }
         }
         let s = &mut self.composer.selection;
@@ -1252,16 +1267,20 @@ impl App {
                 true
             }
             Server::ProviderState { session_id, model, provider_id, connection_id, agent, thinking, authoritative, .. } => {
+                let personal = self.workspace_neo_target(session_id).is_some();
                 let neo = self.is_neo_session(session_id) || agent.as_deref() == Some("neo");
                 let session = self.sessions.entry(session_id.clone()).or_default();
                 let s = session.selection.get_or_insert_with(Default::default);
-                if let Some(model) = model {
+                let pinned = personal && session.personal_model_chosen;
+                if !pinned && let Some(model) = model {
                     let provider = provider_id.clone().unwrap_or_default();
                     s.model = if provider.is_empty() || model.starts_with(&format!("{provider}/")) { model.clone() } else { format!("{provider}/{model}") };
-                }
+                } else if personal && !pinned && *authoritative { s.model.clear(); }
                 if neo { s.agent = "neo".into(); } else if let Some(agent) = agent { s.agent = agent.clone(); }
-                if connection_id.is_some() || *authoritative { s.connection_id = connection_id.clone(); }
-                if let Some(thinking) = thinking { s.thinking = thinking.clone(); } else if *authoritative && !session.neo_effort_chosen { s.thinking.clear(); }
+                if !pinned && (connection_id.is_some() || *authoritative) { s.connection_id = connection_id.clone(); }
+                if !pinned && !(personal && session.neo_effort_chosen) {
+                    if let Some(thinking) = thinking { s.thinking = thinking.clone(); } else if *authoritative && !session.neo_effort_chosen { s.thinking.clear(); }
+                }
                 let selection = s.clone();
                 if neo { self.hide_neo_session(session_id); }
                 if self.active_session().as_deref() == Some(session_id.as_str()) {

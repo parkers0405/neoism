@@ -1144,7 +1144,7 @@ async fn submit_prompt(
             .ok_or_else(|| ApiError::bad_request("mobile-prompt requires messageId"))?;
         // Even noReply must go through the atomic receipt + queue commit.
         let info = ensure_session(&state, &session_id).await?;
-        let direct = operator && crate::neo::personal(&state, &info).await?;
+        let direct = operator && (crate::neo::personal(&state, &info).await? || crate::state::cabinet::governor(&state, &info).await?.is_some());
         if let Some(len) = crate::session_queue::enqueue_client_prompt(
             &state, &session_id, prompt.clone(), &delivery, true, direct.then_some(info.id),
         ).await? {
@@ -1462,7 +1462,7 @@ async fn enqueue_v2_prompt(
     operator: bool,
 ) -> Result<(), ApiError> {
     let info = ensure_session(state, session_id).await?;
-    let direct = operator && crate::neo::personal(state, &info).await?;
+    let direct = operator && (crate::neo::personal(state, &info).await? || crate::state::cabinet::governor(state, &info).await?.is_some());
     let event_request = request.clone();
     let queue_len = crate::session_queue::enqueue_client_prompt(
         state, session_id, request, delivery, false, direct.then_some(info.id),

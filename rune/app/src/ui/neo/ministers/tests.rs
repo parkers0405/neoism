@@ -108,6 +108,15 @@ fn minister_rendered_controls() {
 
 #[test]
 fn minister_chat_motion() {
+    chat_motion(false);
+}
+
+#[test]
+fn governor_chat_motion() {
+    chat_motion(true);
+}
+
+fn chat_motion(governor: bool) {
     use neoism_protocol::agent::{AgentServerMessage as M, CabinetCatalog, CabinetEntry, Minister};
     use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
     let mut a = app();
@@ -116,14 +125,17 @@ fn minister_chat_motion() {
     a.sidebar = None;
     a.load_fixture("build", "Kitchen", r#"[{"id":"q","kind":"User","role":"User","text":"Breakfast?"},
         {"id":"a","kind":"Assistant","role":"Assistant","text":"Your toast is ready."}]"#);
-    a.apply_agent(M::Cabinet(CabinetCatalog { enabled: true, items: vec![CabinetEntry {
+    let mut catalog = CabinetCatalog { governors: vec![], enabled: true, items: vec![] };
+    let entries = if governor { &mut catalog.governors } else { &mut catalog.items };
+    entries.push(CabinetEntry {
         session_id: "build".into(), directory: a.cwd.clone(),
         minister: Minister { name: "Toast".into(), avatar: 12, responsibility: "Breakfast".into() },
-    }] }));
+    });
+    a.apply_agent(M::Cabinet(catalog));
     let text = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
     let (w,h) = (980,640);
     let mut rt = Runtime::with_text(a, crate::shells::chat_first::root, (w as f32,h as f32), rune::Env::default(), text);
-    let mut capture = std::env::var_os("RUNE_MINISTER_FRAMES").map(|dir| {
+    let mut capture = std::env::var_os(if governor { "RUNE_GOVERNOR_FRAMES" } else { "RUNE_MINISTER_FRAMES" }).map(|dir| {
         let gpu = Gpu::headless();
         let target = Offscreen::with_format(&gpu.device,w,h,OFFSCREEN_FORMAT);
         let renderer = Renderer::new(&gpu.device,OFFSCREEN_FORMAT);

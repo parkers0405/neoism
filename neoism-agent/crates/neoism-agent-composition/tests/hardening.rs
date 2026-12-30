@@ -298,7 +298,7 @@ async fn json_preflight_counts_nodes_keys_and_decoded_strings() {
         &code,
         host.clone(),
         Limits {
-            max_data_bytes: code.len() * 64 + 30_000,
+            max_data_bytes: Some(code.len() * 64 + 30_000),
             ..Limits::default()
         },
         cancel(),
@@ -313,7 +313,7 @@ async fn json_preflight_counts_nodes_keys_and_decoded_strings() {
         &code,
         host,
         Limits {
-            max_data_bytes: code.len() * 64 + 30_000,
+            max_data_bytes: Some(code.len() * 64 + 30_000),
             ..Limits::default()
         },
         cancel(),
@@ -333,7 +333,7 @@ async fn zero_log_budget_and_long_key_mutation_and_trim() {
         Arc::new(Host::default()),
         Limits {
             max_log_bytes: 0,
-            max_data_bytes: 100_000,
+            max_data_bytes: Some(100_000),
             ..Limits::default()
         },
         cancel(),
@@ -347,7 +347,7 @@ async fn zero_log_budget_and_long_key_mutation_and_trim() {
         "return ' a '.repeat(10000).trim();",
         Arc::new(Host::default()),
         Limits {
-            max_data_bytes: 100_000,
+            max_data_bytes: Some(100_000),
             ..Limits::default()
         },
         cancel(),

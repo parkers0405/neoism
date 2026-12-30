@@ -263,7 +263,7 @@ async fn main() {
         json!([[0, 1], ["init", 0, 1]]));
 
     let forever = "async function* g() { while (true); } await g().next();";
-    let bounded = Limits { max_steps: 200, ..limits.clone() };
+    let bounded = Limits { max_steps: Some(200), ..limits.clone() };
     let host = Arc::new(Host::default());
     let ordinary = execute(forever, host.clone(), bounded.clone(), cancel()).await;
     let durable = finished(start_durable(forever, host, bounded, cancel()).await);
@@ -406,7 +406,7 @@ async fn main() {
     }
 
     let bounded = "async function* producer() {} const g = producer(); for (let i = 0; i < 4097; i++) g.next();";
-    let roomy = Limits { max_data_bytes: 16 * 1024 * 1024, max_steps: 1_000_000, ..limits };
+    let roomy = Limits { max_data_bytes: Some(16 * 1024 * 1024), max_steps: Some(1_000_000), ..limits };
     let ordinary = execute(bounded, host.clone(), roomy.clone(), cancel()).await;
     let durable = finished(start_durable(bounded, host, roomy, cancel()).await);
     for result in [ordinary, durable] {

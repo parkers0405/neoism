@@ -7,7 +7,7 @@ COPY neoism-agent/setup-tui/package.json neoism-agent/setup-tui/bun.lock ./
 # Omit peers too, otherwise Bun pulls TypeScript back into production.
 RUN bun install --production --frozen-lockfile --omit peer
 
-FROM debian:bookworm-slim AS agent-worker
+FROM node:24-bookworm-slim AS agent-worker
 ARG AGENT_BINARY=worker-artifacts/neoism-agent
 
 # GBM/xkbcommon are linked by Agent computer-use backends, even headless.
@@ -36,6 +36,10 @@ ENV HOME=/var/lib/neoism/home \
     XDG_STATE_HOME=/var/lib/neoism/state \
     XDG_CACHE_HOME=/var/lib/neoism/cache \
     XDG_DATA_HOME=/var/lib/neoism/data \
+    NEOISM_CONFIG_HOME=/var/lib/neoism/config \
+    NEOISM_AGENT_CONFIG_DIR=/var/lib/neoism/config \
+    NEOISM_STATE_HOME=/var/lib/neoism/state \
+    NEOISM_AGENT_CACHE_DIR=/var/lib/neoism/cache \
     NEOISM_AGENT_STATE_DIR=/var/lib/neoism/state/neoism-agent \
     NEOISM_AGENT_AUTH_PATH=/var/lib/neoism/state/neoism-agent/auth.json \
     NEOISM_AGENT_HEADLESS=true \

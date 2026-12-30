@@ -74,6 +74,18 @@ async fn compose(
 }
 
 #[tokio::test]
+async fn ordinary_compose_preserves_full_depth_in_result_and_metadata() {
+    let (state, session, snapshot) = setup().await;
+    let result = compose(&state, &session, snapshot, allow(),
+        "let v=42; for(let i=0;i<256;i++) v=i%2?[v]:{c:v}; return JSON.parse(JSON.stringify(v));").await;
+    assert!(!result.is_error(), "{}", result.output);
+    let mut node = &result.metadata.as_ref().unwrap()["composition"]["value"];
+    for _ in 0..128 { node = &node[0]["c"]; }
+    assert_eq!(node, 42);
+    assert!(result.output.contains(&format!("{}42{}", "[{\"c\":".repeat(128), "}]".repeat(128))));
+}
+
+#[tokio::test]
 async fn durable_composition_reopens_database_and_never_replays_an_edit() {
     let (state, session, snapshot) = setup().await;
     let root = std::path::Path::new(&session.directory);
@@ -434,6 +446,7 @@ async fn live_composition_moves_one_in_flight_call_and_keeps_base_authority() {
         calls: AtomicUsize::new(0), entered: Default::default() });
     let snapshot = snapshot.test_with_runtime_tool("read", fixture.clone());
     let scope = CallScope { interactive_run: Some(turn.id.clone()),
+        test_foreground_wait: Some(Duration::from_millis(500)),
         progress: Some(ProgressSink { message: live, part_id: part_id.to_string() }), ..Default::default() };
     let invoke = |rules, input| execute_tool_call_scoped(&state, &session.id, &message_id, &session.directory,
         rules, "live-compose", "compose", input, snapshot.clone(), scope.clone());
@@ -459,7 +472,26 @@ async fn live_composition_moves_one_in_flight_call_and_keeps_base_authority() {
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     assert!(state.inner.permissions.read().await.is_empty());
 
-    let run = invoke(base, script);
+    state.inner.permission_approvals.write().await.clear();
+    let mut denied_background = allow();
+    denied_background.push(PermissionRule { permission: "compose_background".into(), pattern: "local_interactive".into(), action: PermissionAction::Deny });
+    assert!(!crate::tool_composition::background::continuation_allowed(&denied_background));
+    let stop = Arc::new(AtomicBool::new(false));
+    let foreground = execute_tool_call_scoped(&state, &session.id, &message_id, &session.directory,
+        denied_background, "denied-transfer", "compose", json!({"code":"while(true) {}"}), snapshot.clone(),
+        CallScope { cancel: Some(stop.clone()), test_foreground_wait: Some(Duration::from_millis(5)), ..scope.clone() });
+    tokio::pin!(foreground);
+    assert!(tokio::time::timeout(Duration::from_millis(100), &mut foreground).await.is_err());
+    stop.store(true, Ordering::SeqCst);
+    let stopped = tokio::time::timeout(Duration::from_secs(3), foreground).await.unwrap();
+    assert!(stopped.is_err() || stopped.unwrap().is_error());
+    let jobs: Vec<Value> = response_json(router.clone().oneshot(request(Method::GET, &list_url, None)).await.unwrap()).await;
+    assert!(jobs.is_empty());
+    let mut denied_read = allow();
+    denied_read.push(PermissionRule { permission: "read".into(), pattern: "*".into(), action: PermissionAction::Deny });
+    assert!(invoke(denied_read, json!({"code":script["code"]})).await.unwrap().is_error());
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    let run = invoke(allow(), json!({"code":script["code"]}));
     tokio::pin!(run);
     tokio::select! {
         _ = fixture.entered.notified() => {},
@@ -1102,7 +1134,7 @@ async fn composition_dispatcher_bounds_noncooperative_native_leaf_preserving_med
             None,
             None,
             neoism_agent_composition::Limits {
-                wall_clock,
+                wall_clock: Some(wall_clock),
                 cleanup_timeout: Duration::from_millis(20),
                 ..Default::default()
             },
@@ -1288,7 +1320,7 @@ async fn composition_real_mcp_gateway_structured_data_and_error_media() {
     let interrupted = crate::tool_composition::run_with_limits(&state, &session.id,
         &Id::ascending(IdKind::Message), &session.directory, &allow(),
         "await tools.fixture.echo({fail:false}); await tools.fixture.echo({fail:false,hang:true});", pinned, None, None,
-        neoism_agent_composition::Limits { wall_clock:Duration::from_millis(300),cleanup_timeout:Duration::from_millis(50), ..Default::default() }).await.unwrap();
+        neoism_agent_composition::Limits { wall_clock:Some(Duration::from_millis(300)),cleanup_timeout:Duration::from_millis(50), ..Default::default() }).await.unwrap();
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "noncooperative MCP child must not hold the parent indefinitely"

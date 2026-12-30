@@ -1,45 +1,6 @@
-use crate::config::Shell;
-use neoism_terminal_types::ansi::CursorShape;
-
 #[inline]
 pub fn default_bool_true() -> bool {
     true
-}
-
-#[inline]
-pub fn default_line_height() -> f32 {
-    1.0
-}
-
-#[inline]
-pub fn default_cursor_interval() -> u64 {
-    // Half-period in ms. ~530ms matches classic terminal cadence (and
-    // the chrome carets' 500/530ms) — the old 800ms read as sluggish.
-    530
-}
-
-#[inline]
-pub fn default_scrollback_history_limit() -> usize {
-    10_000
-}
-
-#[inline]
-pub fn default_title_placeholder() -> Option<String> {
-    Some(String::from("▲"))
-}
-
-#[inline]
-pub fn default_title_content() -> String {
-    #[cfg(unix)]
-    return String::from("{{ TITLE || RELATIVE_PATH }}");
-
-    #[cfg(not(unix))]
-    return String::from("{{ TITLE || PROGRAM }}");
-}
-
-#[inline]
-pub fn default_margin() -> crate::config::layout::Margin {
-    crate::config::layout::Margin::all(2.0)
 }
 
 #[inline]
@@ -123,110 +84,8 @@ fn find_shell_in_path(name: &str) -> Option<String> {
 }
 
 #[inline]
-pub fn default_use_fork() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        false
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        true
-    }
-}
-
-#[inline]
-pub fn default_working_dir() -> Option<String> {
-    None
-}
-
-#[inline]
-pub fn default_opacity() -> f32 {
-    1.0
-}
-
-#[inline]
-pub fn default_option_as_alt() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        String::from("both")
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        String::from("none")
-    }
-}
-
-#[inline]
-pub fn default_log_level() -> String {
-    String::from("OFF")
-}
-
-#[inline]
-pub fn default_cursor() -> CursorShape {
-    CursorShape::default()
-}
-
-#[inline]
-pub fn default_theme() -> String {
-    String::from("")
-}
-
-#[inline]
 pub fn default_neoism_theme() -> String {
     String::from("neoism_dark")
-}
-
-#[inline]
-pub fn default_editor() -> Shell {
-    #[cfg(not(target_os = "windows"))]
-    {
-        Shell {
-            program: String::from("vi"),
-            args: vec![],
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        Shell {
-            program: String::from("notepad"),
-            args: vec![],
-        }
-    }
-}
-
-#[inline]
-pub fn default_window_width() -> i32 {
-    800
-}
-
-#[inline]
-pub fn default_window_height() -> i32 {
-    490
-}
-
-#[inline]
-pub fn default_disable_ctlseqs_alt() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        true
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
-}
-
-#[inline]
-pub fn default_ime_cursor_positioning() -> bool {
-    true
-}
-
-#[inline]
-pub fn default_chat_source() -> crate::config::DefaultChatSource {
-    crate::config::DefaultChatSource::Neoism
 }
 
 pub fn default_config_file_content() -> String {
@@ -248,54 +107,32 @@ pub fn default_config_file_content() -> String {
     // "appearance": {
     //     "theme": "neoism_dark",   // IDE theme: neoism_dark | neoism_light | nvchad_one | tokyo_night | catppuccin_mocha
     //     "palette": "lucario",      // terminal color file in themes/<name>.json
-    //     "line-height": 1.2,
-    //     "splash-auto-animate": false, // one random logo animation per new terminal or agent tab; clicks always animate
-    //     "agent-stars": true, // gently drifting pixel stars behind the Agent input
     //     "mashup-pack": "lucid-blocks", // active Mash Up Pack under packs/<id>; picker captures/restores your prior theme/font
     //     // "mashup-baseline": { "theme": "tokyo_night", "font-family": null }, // Neoism-managed while a pack is active
     //     "fonts": { "family": "CascadiaCode", "size": 14.0, "weight": 400 },
-    //     "effects": { "trail-cursor": true },
+    //     "effects": { "liquid-glass-cursor": true },
     // },
 
     // ── [editor] — the built-in code + markdown editor ────────────
     // "editor": {
     //     "vim-mode": true,
-    //     "git-blame": false,       // current-line inline blame; fetches public GitHub avatars when enabled
-    //     "git-blame-delay-ms": 0,   // 0 = immediate; 250 = wait for cursor to settle
-    //     "git-blame-hide-on-scroll": false, // true = hide until 150ms after scrolling settles
-    //     "format-on-save": true,    // run the LSP formatter before every save
-    //     "minimap": true,
     //     "markdown": { "spellcheck": false },
     // },
 
     // ── [terminal] — the terminal emulator ────────────────────────
     // "terminal": {
     //     "shell": { "program": "/bin/fish", "args": ["--login"] },
-    //     "cursor": { "shape": "beam", "blinking": true },
-    //     "scroll": { "multiplier": 3.0 },
-    //     "scrollback-history-limit": 10000,
-    //     "copy-on-select": false,
-    //     "hide-mouse-cursor-when-typing": false,
+    //     "block-ui": true,
     // },
 
-    // ── [ui] — window chrome, tabs, status line ───────────────────
+    // ── [ui] — wallpaper ──────────────────────────────────────────
     // "ui": {
-    //     "window": { "opacity": 0.95, "blur": true },
-    //     "navigation": { "hide-if-single": true, "use-split": true },
-    //     "left-sidebar": {
-    //         "file-tree": "unified",       // unified | independent
-    //         "notes": "unified",
-    //         "conversations": "unified"
-    //     },
-    //     "status-fps": true,        // FPS pill on the status bar
-    //     "confirm-before-quit": false,
+    //     "window": { "background-image-disabled": false },
     // },
 
     // ── [presence] — how collaborators see you in multiplayer ─────
     // "presence": {
     //     "display-name": "parker",  // the name collaborators see
-    //     "cursor-color": "#44C9F0", // your caret colour (collaborators see it too)
-    //     "cursor-style": "rainbow", // "solid" (default) or "rainbow"
     // },
 
     // ── [keybinds] — override the built-in shortcuts ──────────────
@@ -303,10 +140,6 @@ pub fn default_config_file_content() -> String {
 
     // ── [agent] — the coding agent (its own block, same file) ─────
     // "agent": {
-    //     "default-chat-source": "neoism", // neoism | opencode | claude-code | codex; new chat source, not agent persona
-    //     "conversations-panel-enabled": true, // allow the left Conversations panel toggled by Alt+C
-    //     "details-panel-enabled": true,       // allow the in-chat right panel and Alt+H
-    //     "streaming-text-animation": true,    // text reveal and smooth tool transitions; false for reduced motion
     //     "model": "anthropic/claude-opus-5",
     //     "smallModel": "anthropic/claude-haiku-4-5",
     //     "imageModel": "openai/gpt-image-2", // enables the generate_image tool
@@ -320,7 +153,7 @@ pub fn default_config_file_content() -> String {
     // },
 
     // ── [developer] ───────────────────────────────────────────────
-    // "developer": { "log-level": "info", "enable-log-file": true },
+    // "developer": { "enable-fps-counter": true },
 }
 "##,
     )

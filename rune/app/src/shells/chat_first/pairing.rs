@@ -22,6 +22,8 @@ pub(crate) struct Pairing {
     instance_name: rune::TextEdit,
     probe: Option<crate::device_pair::Reply<Device>>,
     pub(crate) devices: bool,
+    device_focus: usize,
+    device_follow: crate::ui::follow::Follow,
     pub(crate) forgetting: Option<String>,
     invite: rune::TextEdit,
     password: rune::TextEdit,
@@ -96,7 +98,7 @@ pub(crate) fn accept_scanned_invite(app: &mut App, value: &str) {
     if device.is_ok_and(|invite| invite.scan_only) { pair_device(app); }
 }
 
-fn devices_path() -> std::path::PathBuf { crate::config::dir().join("mobile-devices.json") }
+fn devices_path() -> std::path::PathBuf { crate::config::devices_dir(&crate::config::dir()).join("mobile-devices.json") }
 
 fn save_devices_at(devices: &[Device], path: &std::path::Path) -> std::io::Result<()> {
     let dir = path.parent().expect("mobile config directory");
@@ -172,7 +174,8 @@ fn select_device(app: &mut App, device: Device) {
     }
     if history_open { app.sidebar = Some(Sidebar::Conversations); }
     if app.paired_chat_device() {
-        app.mobile_outbox.bind(&device.endpoint, &device.token, &crate::config::dir());
+        let outbox = crate::config::state_tree("mobile-outbox");
+        app.mobile_outbox.bind(&device.endpoint, &device.token, outbox.parent().unwrap());
     }
     remember_device(app, device);
 }
@@ -433,10 +436,85 @@ pub(crate) fn pairing_wordmark(app: &App) -> Option<String> {
         .then(|| crate::wordmark::host_key("pairing", app.active_tab().id))
 }
 
-fn open_systems(app: &mut App) {
+const DEVICE_HEIGHT: f32 = 44.0;
+const DEVICE_LIST: &str = "device-options";
+const PAIR_ROW: &str = "mobile-pair-another";
+
+impl Pairing {
+    fn pair_index(&self) -> usize { self.saved.len() + usize::from(self.local_name.is_some()) }
+
+    #[cfg(test)]
+    pub(super) fn fixture_computers(&mut self) {
+        self.saved = (1..=10).map(|i| parse_instance(&format!("https://computer{i}.invalid"), "test", &format!("Studio {i}")).unwrap()).collect();
+    }
+
+    pub(crate) fn device_clip(&self) -> &'static str {
+        if self.device_focus == self.pair_index() { PAIR_ROW } else { DEVICE_LIST }
+    }
+}
+
+impl App {
+    pub(crate) fn device_cursor(&self) -> Option<[f32; 4]> {
+        let state = &self.mobile_pairing;
+        let [x, y, ..] = *self.rects.get(state.device_clip())?;
+        let offset = if state.device_focus == state.pair_index() { 0.0 }
+            else { state.device_focus as f32 * DEVICE_HEIGHT - state.device_follow.scroll.get().0 };
+        Some([x + 1.0, y + offset + (DEVICE_HEIGHT - 18.0) / 2.0, 8.0, 18.0])
+    }
+
+    pub(crate) fn follow_device(&mut self, tx: &mut rune::Tx) {
+        let state = &mut self.mobile_pairing;
+        if state.devices && state.device_focus < state.pair_index() {
+            state.device_follow.apply_span(DEVICE_LIST, state.device_focus as f32 * DEVICE_HEIGHT, DEVICE_HEIGHT, 0.0, tx);
+        }
+    }
+}
+
+fn pair_another(app: &mut App) {
+    change_form(app, false);
+    app.mobile_pairing.adding = true;
+}
+
+pub(super) fn device_key(app: &mut App, event: &rune::KeyEvent) -> bool {
+    use rune::Key;
+    let state = &mut app.mobile_pairing;
+    if !state.devices || event.mods.alt || event.mods.logo || event.mods.cmd { return false; }
+    let last = state.pair_index();
+    let text = match &event.key { Key::Text(t) => t.as_str(), _ => "" };
+    state.device_focus = match (&event.key, text, event.mods.ctrl) {
+        (Key::Up, _, false) | (_, "k", false) | (_, "p", true) => state.device_focus.saturating_sub(1),
+        (Key::Down | Key::Tab, _, false) | (_, "j", false) | (_, "n", true) => (state.device_focus + 1).min(last),
+        (Key::Home, _, false) => 0,
+        (Key::End, _, false) | (_, "G", false) => last,
+        (Key::Escape, _, false) => { state.devices = false; return true; }
+        (Key::Enter, _, false) => {
+            let i = state.device_focus;
+            if i == last { pair_another(app); }
+            else if i == 0 && state.local_name.is_some() { select_local_device(app); }
+            else if let Some(device) = state.saved.get(i - usize::from(state.local_name.is_some())).cloned() {
+                select_device(app, device);
+            }
+            return true;
+        }
+        _ => return !event.mods.ctrl,
+    };
+    state.device_follow.request();
+    true
+}
+
+pub(crate) fn open_systems(app: &mut App) {
     app.close_project_menu();
     app.conv_query.focused = false;
     app.mobile_pairing.devices = !app.mobile_pairing.devices;
+    if !app.mobile_pairing.devices { return; }
+    app.focus = crate::app::Focus::Sidebar;
+    app.conv_header = Some(crate::agent::ConvHeader::Computer);
+    let state = &mut app.mobile_pairing;
+    state.device_focus = app.server.link.current.as_ref().and_then(|current| {
+        state.saved.iter().position(|d| d.endpoint == current.endpoint)
+    }).map_or(0, |i| i + usize::from(state.local_name.is_some()));
+    state.device_follow = Default::default();
+    state.device_follow.request();
 }
 
 pub(super) fn preview_instance(app: &mut App) {

@@ -69,7 +69,7 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if app.project_menu.is_some() && app.project_menu_key(event) { return true; }
     if app.focus == Focus::Content && app.timeline_jump_key(event, tx) { return true; }
-    if app.focus == Focus::Sidebar && app.sidebar == Some(crate::app::Sidebar::Conversations) && app.conversation_key(event) {
+    if app.focus == Focus::Sidebar && app.sidebar == Some(crate::app::Sidebar::Conversations) && app.conversation_key(event, tx.clock()) {
         return true;
     }
     if app.focus == Focus::Sidebar && app.active_tree().is_some() && tree_key(app, event) {
@@ -305,6 +305,7 @@ impl App {
         }
         // The project filter and the add-project card draw their own caret and highlight.
         if self.project_menu.is_some() || self.project_add.is_some() { return None; }
+        if self.mobile_pairing.devices && self.picker.is_none() { return self.device_cursor(); }
         if let Some(picker) = &self.picker {
             let r = self.palette_row_rect(picker)?;
             let s = self.ty.scale();
@@ -333,7 +334,7 @@ impl App {
             Focus::Content if matches!(self.active_tab().kind, TabKind::Skills | TabKind::Automations) => None,
             Focus::Sidebar if self.active_tree().is_some_and(|tree| tree.query.focused) => None,
             Focus::Sidebar if self.active_tree().is_some() => self.rects.get("tree-row").map(|r| crate::tree::view::cursor_rect(self, *r)),
-            Focus::Sidebar if self.sidebar == Some(crate::app::Sidebar::Conversations) && (self.conv_header.is_some() || !self.threads.is_empty()) => self.conversation_cursor(),
+            Focus::Sidebar if self.sidebar == Some(crate::app::Sidebar::Conversations) => self.conversation_cursor(),
             Focus::Content if matches!(self.active_tab().kind, TabKind::Agent { .. }) => {
                 if cfg!(target_os = "ios") || !self.active_tab().draft.focused { return None; }
                 self.cursor.caret_block()
@@ -355,6 +356,7 @@ impl App {
             } else { "picker-results" }).copied();
         }
         if self.project_menu.is_some() { return self.project_menu_clip(); }
+        if self.mobile_pairing.devices { return self.rects.get(self.mobile_pairing.device_clip()).copied(); }
         match self.focus {
             Focus::Details if self.git_panel.open && self.git_panel.message.focused => self.rects.get(crate::git::COMMIT_SCROLL_KEY).copied(),
             Focus::Buffers(_) => self.rects.get(&format!("pane-tab-strip:{}", self.layout.focus)).copied(),
@@ -373,7 +375,7 @@ impl App {
             }
             Focus::Sidebar if self.active_tree().is_some() => self.rects.get("file-tree-rows").copied(),
             // The header stops sit above the scrolled list: unclipped there.
-            Focus::Sidebar if self.sidebar == Some(crate::app::Sidebar::Conversations) && self.conv_header.is_none() => self.rects.get(&self.conversation_list_key()).copied(),
+            Focus::Sidebar if self.sidebar == Some(crate::app::Sidebar::Conversations) && matches!(self.conv_header, None | Some(crate::agent::ConvHeader::Neo)) => self.rects.get(&self.conversation_list_key()).copied(),
             _ => None,
         }
     }

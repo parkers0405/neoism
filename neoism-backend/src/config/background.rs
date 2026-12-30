@@ -207,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn fit_and_position_survive_resolution_catalog_platform_and_writer() {
+    fn fit_and_position_survive_resolution_catalog_and_writer() {
         let dir = TempDir::new();
         let selected = ImageProperties {
             blur: 3.0,
@@ -243,13 +243,6 @@ mod tests {
         assert_eq!(serialized["fit"], "contain");
         assert_eq!(serialized["position-x"], json!(selected.position_x));
         assert_eq!(serialized["position-y"], json!(selected.position_y));
-        config.overwrite_with_platform_config(
-            serde_json::from_value(json!({
-                "window": {"background-image": serialized}
-            }))
-            .unwrap(),
-        );
-        assert_eq!(config.ui.window.background_image, Some(selected.clone()));
         let roundtrip: super::super::window::Window =
             serde_json::from_value(serde_json::to_value(&config.ui.window).unwrap())
                 .unwrap();
@@ -375,81 +368,20 @@ mod tests {
     fn serialization_and_unrelated_config_patch_preserve_images() {
         let mut config = Config::default();
         config.ui.window.background_image = Some(image("explicit.png", 0.42));
-        let platform: super::super::platform::PlatformConfig =
-            serde_json::from_value(json!({"window": {
-                "background-image": {"path": "platform.png", "opacity": 0.7},
-                "background-image-disabled": false
-            }}))
-            .unwrap();
-        config.platform.linux = Some(platform.clone());
         let roundtrip: Config =
             serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
         assert_eq!(
             roundtrip.ui.window.background_image,
             config.ui.window.background_image
         );
-        assert_eq!(
-            roundtrip.platform.linux.as_ref().unwrap().window,
-            platform.window
-        );
         config
-            .apply_json_patch(&json!({"ui": {"window": {"blur": true}}}))
+            .apply_json_patch(&json!({"ui": {"window": {"background-image-disabled": true}}}))
             .unwrap();
         assert_eq!(
             config.ui.window.background_image,
             Some(image("explicit.png", 0.42))
         );
-        assert_eq!(config.platform.linux.unwrap().window, platform.window);
-    }
-
-    #[test]
-    fn platform_override_preserves_images_and_updates_disabled_independently() {
-        let mut config = Config::default();
-        let apply = |config: &mut Config, value| {
-            config.overwrite_with_platform_config(serde_json::from_value(value).unwrap());
-        };
-        let base = Some(image("base.png", 1.0));
-        config.ui.window.background_image = base.clone();
-        apply(&mut config, json!({"window": {"blur": true}}));
-        assert_eq!(config.ui.window.background_image, base);
-        // Both omitted and explicit-null platform images mean no override,
-        // regardless of whether the independent flag disables or re-enables.
-        for disabled in [true, false] {
-            for window in [
-                json!({"background-image-disabled": disabled}),
-                json!({"background-image-disabled": disabled, "background-image": null}),
-            ] {
-                apply(&mut config, json!({"window": window}));
-                assert_eq!(config.ui.window.background_image_disabled, disabled);
-                assert_eq!(config.ui.window.background_image, base);
-                assert_eq!(resolve_background(&config, None).is_none(), disabled);
-            }
-        }
-        apply(
-            &mut config,
-            json!({"window": {"background-image-disabled": true}}),
-        );
-        apply(
-            &mut config,
-            json!({"window": {"background-image": {"path": "override.png", "opacity": 0.5}}}),
-        );
-        assert!(!config.ui.window.background_image_disabled);
-        assert_eq!(
-            config.ui.window.background_image,
-            Some(image("override.png", 0.5))
-        );
-        for disabled in [true, false] {
-            apply(
-                &mut config,
-                json!({"window": {"background-image-disabled": disabled, "background-image": {"path": "flagged.png", "opacity": 0.7}}}),
-            );
-            assert_eq!(config.ui.window.background_image_disabled, disabled);
-            assert_eq!(
-                config.ui.window.background_image,
-                Some(image("flagged.png", 0.7))
-            );
-            assert_eq!(resolve_background(&config, None).is_none(), disabled);
-        }
+        assert!(config.ui.window.background_image_disabled);
     }
 
     #[test]

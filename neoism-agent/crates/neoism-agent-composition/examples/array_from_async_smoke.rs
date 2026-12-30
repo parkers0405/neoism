@@ -210,7 +210,7 @@ async fn main() {
         "const items = 'abcdefghijklmnopqrstuvwxyz'.repeat(10); function* many() { yield* items; } return await Array.fromAsync(many(), n => n).catch(() => 'caught');",
         "async function* many() { yield* 'abcdefghijklmnopqrstuvwxyz'.repeat(10); } return await Array.fromAsync(many(), n => n).catch(() => 'caught');",
     ] {
-        let bounded = Limits { max_steps: 500, ..limits.clone() };
+        let bounded = Limits { max_steps: Some(500), ..limits.clone() };
         for result in [
             execute(source, host.clone(), bounded.clone(), cancel()).await,
             finished(start_durable(source, host.clone(), bounded, cancel()).await),

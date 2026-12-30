@@ -1,35 +1,20 @@
 pub mod background;
-pub mod bell;
 pub mod bindings;
 pub mod colors;
 pub mod defaults;
 pub mod effects;
 pub mod fonts;
 pub mod intelligence;
-mod jsonc_edit;
-pub mod keyboard;
-pub mod layout;
+use neoism_protocol::jsonc_edit;
 pub mod mashup;
-pub mod navigation;
-pub mod platform;
-pub mod renderer;
 pub mod theme;
-pub mod title;
 pub mod window;
 
-use crate::config::bell::Bell;
 use crate::config::bindings::Bindings;
 use crate::config::defaults::*;
-use crate::config::keyboard::Keyboard;
-use crate::config::layout::{Margin, Panel};
-use crate::config::navigation::Navigation;
-use crate::config::platform::{Platform, PlatformConfig};
-use crate::config::renderer::Renderer;
-use crate::config::title::Title;
 use crate::config::window::Window;
 use colors::Colors;
 use fonts::FontConfig;
-use neoism_terminal_types::ansi::CursorShape;
 use serde::{Deserialize, Serialize};
 use std::default::Default;
 use std::io::{Error, ErrorKind, Write};
@@ -52,39 +37,10 @@ pub struct Shell {
     pub args: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
-pub struct Scroll {
-    #[serde(default = "default_scroll_multiplier")]
-    pub multiplier: f64,
-    #[serde(default = "default_scroll_divider")]
-    pub divider: f64,
-}
-
-fn default_scroll_multiplier() -> f64 {
-    3.0
-}
-
-fn default_scroll_divider() -> f64 {
-    1.0
-}
-
-impl Default for Scroll {
-    fn default() -> Scroll {
-        Scroll {
-            multiplier: default_scroll_multiplier(),
-            divider: default_scroll_divider(),
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Clone)]
 pub struct Developer {
     #[serde(default = "bool::default", rename = "enable-fps-counter")]
     pub enable_fps_counter: bool,
-    #[serde(default = "default_log_level", rename = "log-level")]
-    pub log_level: String,
-    #[serde(rename = "enable-log-file", default)]
-    pub enable_log_file: bool,
 }
 
 /// `[appearance]` — theming + typography, cross-cutting the terminal and
@@ -103,17 +59,9 @@ pub struct Appearance {
     /// Agent chat prose font, independent of terminal/editor and code fonts.
     #[serde(rename = "chat-font-family", default = "default_chat_font_family")]
     pub chat_font_family: String,
-    #[serde(rename = "line-height", default = "default_line_height")]
-    pub line_height: f32,
-    /// Play one random splash animation when a new terminal or agent tab opens.
-    #[serde(default, rename = "splash-auto-animate")]
-    pub splash_auto_animate: bool,
     /// Persistent pixel fire on Home and Agent logos, independent of click effects.
     #[serde(default = "default_bool_true", rename = "wordmark-fire")]
     pub wordmark_fire: bool,
-    /// Subtle pixel stars behind the Agent composer.
-    #[serde(default = "default_bool_true", rename = "agent-stars")]
-    pub agent_stars: bool,
     /// Active Mash Up Pack id (a directory under `packs/`). Its resolved
     /// theme/font are persisted above; shader, filters, and look slots are
     /// re-applied on startup. Empty/unset = no pack.
@@ -153,10 +101,7 @@ impl Default for Appearance {
             palette: String::default(),
             fonts: FontConfig::default(),
             chat_font_family: default_chat_font_family(),
-            line_height: default_line_height(),
-            splash_auto_animate: false,
             wordmark_fire: true,
-            agent_stars: true,
             mashup_pack: None,
             mashup_baseline: None,
             look: mashup::LookConfig::default(),
@@ -182,42 +127,15 @@ pub struct EditorConfig {
     /// editor you open.
     #[serde(default = "default_bool_true", rename = "vim-mode")]
     pub vim_mode: bool,
-    /// Run the language server's formatter on the buffer before every
-    /// save in the code editor. On by default.
-    #[serde(default = "default_bool_true", rename = "format-on-save")]
-    pub format_on_save: bool,
-    /// Current-line inline Git attribution with real GitHub avatars. Opt-in;
-    /// disabling it hides the annotation and stops new blame/avatar requests.
-    #[serde(default, rename = "git-blame")]
-    pub git_blame: bool,
-    /// Cursor-settle delay; zero keeps attribution immediate.
-    #[serde(default, rename = "git-blame-delay-ms")]
-    pub git_blame_delay_ms: u64,
-    /// Hide during scrolling and restore 150ms after the viewport settles.
-    #[serde(default, rename = "git-blame-hide-on-scroll")]
-    pub git_blame_hide_on_scroll: bool,
-    #[serde(default)]
-    pub minimap: bool,
     #[serde(default)]
     pub markdown: MarkdownEditorConfig,
-    /// External editor command shelled out to for "open in editor" (Rio
-    /// heritage). Nested here as `[editor] external` so the `editor`
-    /// group name stays free.
-    #[serde(default = "default_editor")]
-    pub external: Shell,
 }
 
 impl Default for EditorConfig {
     fn default() -> Self {
         Self {
             vim_mode: true,
-            format_on_save: true,
-            git_blame: false,
-            git_blame_delay_ms: 0,
-            git_blame_hide_on_scroll: false,
-            minimap: false,
             markdown: MarkdownEditorConfig::default(),
-            external: default_editor(),
         }
     }
 }
@@ -235,143 +153,28 @@ impl Default for MarkdownEditorConfig {
     }
 }
 
-/// Input placement within the block terminal layout.
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
-#[serde(rename_all = "lowercase")]
-pub enum TerminalInputPosition {
-    #[default]
-    Bottom,
-    Top,
-    Flow,
-}
-
-/// `[terminal]` — the terminal emulator (Rio heritage).
 #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
 pub struct TerminalConfig {
     /// Use command blocks and a pinned input area for new terminal sessions.
     #[serde(default = "default_bool_true", rename = "block-ui")]
     pub block_ui: bool,
-    /// Input placement; only applies to the block terminal layout.
-    #[serde(default, rename = "input-position")]
-    pub input_position: TerminalInputPosition,
     #[serde(default = "default_shell")]
     pub shell: Shell,
-    #[serde(default)]
-    pub cursor: CursorConfig,
-    #[serde(default = "Scroll::default")]
-    pub scroll: Scroll,
-    #[serde(default = "Keyboard::default")]
-    pub keyboard: Keyboard,
-    #[serde(default = "default_use_fork", rename = "use-fork")]
-    pub use_fork: bool,
-    #[serde(default = "default_working_dir", rename = "working-dir")]
-    pub working_dir: Option<String>,
-    #[serde(default = "Vec::default", rename = "env-vars")]
-    pub env_vars: Vec<String>,
-    #[serde(default = "default_option_as_alt", rename = "option-as-alt")]
-    pub option_as_alt: String,
-    #[serde(default = "bool::default", rename = "copy-on-select")]
-    pub copy_on_select: bool,
-    #[serde(default = "bool::default", rename = "hide-mouse-cursor-when-typing")]
-    pub hide_cursor_when_typing: bool,
-    #[serde(default = "bool::default", rename = "draw-bold-text-with-light-colors")]
-    pub draw_bold_text_with_light_colors: bool,
-    #[serde(
-        default = "bool::default",
-        rename = "ignore-selection-foreground-color"
-    )]
-    pub ignore_selection_fg_color: bool,
-    #[serde(default = "Bell::default")]
-    pub bell: Bell,
-    #[serde(default = "default_bool_true", rename = "enable-scroll-bar")]
-    pub enable_scroll_bar: bool,
-    #[serde(
-        default = "default_scrollback_history_limit",
-        rename = "scrollback-history-limit"
-    )]
-    pub scrollback_history_limit: usize,
 }
 
 impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
             block_ui: true,
-            input_position: TerminalInputPosition::default(),
             shell: default_shell(),
-            cursor: CursorConfig::default(),
-            scroll: Scroll::default(),
-            keyboard: Keyboard::default(),
-            use_fork: default_use_fork(),
-            working_dir: default_working_dir(),
-            env_vars: vec![],
-            option_as_alt: default_option_as_alt(),
-            copy_on_select: false,
-            hide_cursor_when_typing: false,
-            draw_bold_text_with_light_colors: false,
-            ignore_selection_fg_color: false,
-            bell: Bell::default(),
-            enable_scroll_bar: true,
-            scrollback_history_limit: default_scrollback_history_limit(),
         }
     }
 }
 
-/// `[ui]` — the window chrome: OS window, tab navigation, title, side
-/// panels, and status line.
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
-#[serde(rename_all = "kebab-case")]
-pub enum SidebarPlacementPreference {
-    #[default]
-    Unified,
-    Independent,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq, Clone)]
-#[serde(default, rename_all = "kebab-case")]
-pub struct LeftSidebarConfig {
-    pub file_tree: SidebarPlacementPreference,
-    pub notes: SidebarPlacementPreference,
-    pub conversations: SidebarPlacementPreference,
-}
-
-#[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Clone)]
 pub struct UiConfig {
     #[serde(default = "Window::default")]
     pub window: Window,
-    #[serde(default = "Navigation::default")]
-    pub navigation: Navigation,
-    #[serde(default = "Title::default")]
-    pub title: Title,
-    #[serde(default = "Panel::default")]
-    pub panel: Panel,
-    #[serde(default, rename = "left-sidebar")]
-    pub left_sidebar: LeftSidebarConfig,
-    #[serde(default = "default_margin")]
-    pub margin: Margin,
-    /// FPS pill on the status line's right cluster. On by default.
-    #[serde(default = "default_bool_true", rename = "status-fps")]
-    pub status_fps: bool,
-    #[serde(default = "bool::default", rename = "confirm-before-quit")]
-    pub confirm_before_quit: bool,
-    /// Agent activity in the Linux system tray (including Omarchy/Quickshell).
-    #[serde(default = "default_bool_true", rename = "agent-tray")]
-    pub agent_tray: bool,
-}
-
-impl Default for UiConfig {
-    fn default() -> Self {
-        Self {
-            window: Window::default(),
-            navigation: Navigation::default(),
-            title: Title::default(),
-            panel: Panel::default(),
-            left_sidebar: LeftSidebarConfig::default(),
-            margin: default_margin(),
-            status_fps: true,
-            confirm_before_quit: false,
-            agent_tray: true,
-        }
-    }
 }
 
 /// `[presence]` — how you appear to collaborators in multiplayer.
@@ -382,74 +185,16 @@ pub struct Presence {
     /// both are unset the hostname is used.
     #[serde(default, rename = "display-name")]
     pub display_name: Option<String>,
-    /// User-picked cursor color as `#RRGGBB` (or `RRGGBB` / `#RGB`).
-    /// Overrides the theme's cursor accent. Unset/unparseable falls back
-    /// to the theme accent.
-    #[serde(default, rename = "cursor-color")]
-    pub cursor_color: Option<String>,
-    /// Cursor preset: `"solid"` (default) paints `cursor-color` or the
-    /// theme accent; `"rainbow"` animates through hues.
-    #[serde(default, rename = "cursor-style")]
-    pub cursor_style: Option<String>,
 }
 
-impl Default for Developer {
-    fn default() -> Developer {
-        Developer {
-            log_level: default_log_level(),
-            enable_log_file: false,
-            enable_fps_counter: false,
-        }
-    }
-}
-
-/// Preferred source for a new chat, independent of the agent-server persona
-/// selected by `agent.default-agent`.
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
-#[serde(rename_all = "kebab-case")]
-pub enum DefaultChatSource {
-    #[default]
-    Neoism,
-    #[serde(rename = "opencode")]
-    OpenCode,
-    ClaudeCode,
-    Codex,
-}
-
-/// Application-owned preferences within the agent server's shared config block.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
+/// Agent server settings share the document and are typed by the server.
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Clone)]
 pub struct AgentPreferences {
-    #[serde(default = "default_chat_source", rename = "default-chat-source")]
-    pub default_chat_source: DefaultChatSource,
-    #[serde(default = "default_bool_true", rename = "conversations-panel-enabled")]
-    pub conversations_panel_enabled: bool,
-    #[serde(default = "default_bool_true", rename = "details-panel-enabled")]
-    pub details_panel_enabled: bool,
-    /// Paint-only streaming text reveal and live tool transitions.
-    #[serde(default = "default_bool_true", rename = "streaming-text-animation")]
-    pub streaming_text_animation: bool,
     /// Keep server-owned keys intact when the application config is serialized.
     #[serde(flatten)]
     pub server_settings: serde_json::Map<String, serde_json::Value>,
 }
 
-impl Default for AgentPreferences {
-    fn default() -> Self {
-        Self {
-            default_chat_source: default_chat_source(),
-            conversations_panel_enabled: true,
-            details_panel_enabled: true,
-            streaming_text_animation: true,
-            server_settings: serde_json::Map::new(),
-        }
-    }
-}
-
-/// The golden grouped `config.json`. Every domain is its own block —
-/// `appearance`, `editor`, `terminal`, `ui`, `presence`, `keybinds` —
-/// plus the standalone `platform`, `renderer`, and `developer` domains.
-/// The agent server reads its own settings from the shared `agent` block;
-/// this backend types only application-owned preferences.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
     #[serde(default)]
@@ -466,57 +211,12 @@ pub struct Config {
     pub agent: AgentPreferences,
     #[serde(default = "Bindings::default")]
     pub keybinds: bindings::Bindings,
-    #[serde(default = "Platform::default")]
-    pub platform: Platform,
-    #[serde(default = "Renderer::default")]
-    pub renderer: Renderer,
     #[serde(default = "Developer::default")]
     pub developer: Developer,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CursorConfig {
-    #[serde(default = "default_cursor")]
-    pub shape: CursorShape,
-    #[serde(default = "bool::default")]
-    pub blinking: bool,
-    #[serde(default = "default_cursor_interval", rename = "blinking-interval")]
-    pub blinking_interval: u64,
-}
-
-#[cfg(target_os = "macos")]
-#[inline]
 pub fn config_dir_path() -> PathBuf {
-    std::env::var("NEOISM_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or(dirs::home_dir().unwrap().join(".config").join("neoism"))
-}
-
-#[cfg(target_os = "windows")]
-#[inline]
-pub fn config_dir_path() -> PathBuf {
-    std::env::var("NEOISM_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or(
-            dirs::home_dir()
-                .unwrap()
-                .join("AppData")
-                .join("Local")
-                .join("neoism"),
-        )
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-#[inline]
-pub fn config_dir_path() -> PathBuf {
-    std::env::var("NEOISM_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or(
-            std::env::var("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .unwrap_or(dirs::home_dir().unwrap().join(".config"))
-                .join("neoism"),
-        )
+    neoism_agent_service_api::server_registry::config_directory()
 }
 
 /// Canonical (primary) config file: `config.json`. Supports `//` and
@@ -800,7 +500,6 @@ fn config_revision(content: &str) -> String {
 
 pub fn write_neoism_preferences(
     theme: Option<&str>,
-    minimap: Option<bool>,
     mashup_pack: Option<&str>,
 ) -> std::io::Result<()> {
     let mut updates: Vec<(&str, serde_json::Value)> = Vec::new();
@@ -809,9 +508,6 @@ pub fn write_neoism_preferences(
             "appearance.theme",
             serde_json::Value::String(theme.to_string()),
         ));
-    }
-    if let Some(minimap) = minimap {
-        updates.push(("editor.minimap", serde_json::Value::Bool(minimap)));
     }
     if let Some(pack) = mashup_pack {
         // Empty string persists "no pack" while keeping the key's spot
@@ -897,7 +593,7 @@ pub fn write_manual_theme_selection(theme: &str) -> std::io::Result<()> {
 
 /// Persist one setting to `config.json` for the GUI settings panel. The
 /// dotted `key` is the golden grouped path (`appearance.fonts.family`,
-/// `ui.window.opacity`, `editor.vim-mode`) and each segment nests an
+/// `ui.window.background-image`, `editor.vim-mode`) and each segment nests an
 /// object. The fs-watcher then hot-reloads it.
 pub fn write_setting(key: &str, value: serde_json::Value) -> std::io::Result<()> {
     write_settings(&[(key, value)])
@@ -1238,164 +934,6 @@ impl Config {
             Err(ConfigError::PathNotFound)
         }
     }
-
-    pub fn overwrite_based_on_platform(&mut self) {
-        #[cfg(windows)]
-        if let Some(windows) = &self.platform.windows {
-            self.overwrite_with_platform_config(windows.clone());
-        }
-
-        #[cfg(target_os = "linux")]
-        if let Some(linux) = &self.platform.linux {
-            self.overwrite_with_platform_config(linux.clone());
-        }
-
-        #[cfg(target_os = "macos")]
-        if let Some(macos) = &self.platform.macos {
-            self.overwrite_with_platform_config(macos.clone());
-        }
-    }
-
-    fn overwrite_with_platform_config(&mut self, platform_config: PlatformConfig) {
-        // Replace shell entirely if specified
-        if let Some(shell_overwrite) = &platform_config.shell {
-            self.terminal.shell = shell_overwrite.clone();
-        }
-
-        // Merge window fields individually
-        if let Some(window_overwrite) = &platform_config.window {
-            if let Some(width) = window_overwrite.width {
-                self.ui.window.width = width;
-            }
-            if let Some(height) = window_overwrite.height {
-                self.ui.window.height = height;
-            }
-            if let Some(columns) = window_overwrite.columns {
-                self.ui.window.columns = Some(columns);
-            }
-            if let Some(rows) = window_overwrite.rows {
-                self.ui.window.rows = Some(rows);
-            }
-            if let Some(mode) = window_overwrite.mode {
-                self.ui.window.mode = mode;
-            }
-            if let Some(opacity) = window_overwrite.opacity {
-                self.ui.window.opacity = opacity;
-            }
-            if let Some(blur) = window_overwrite.blur {
-                self.ui.window.blur = blur;
-            }
-            if let Some(disabled) = window_overwrite.background_image_disabled {
-                self.ui.window.background_image_disabled = disabled;
-            }
-            if let Some(bg_image) = &window_overwrite.background_image {
-                self.ui.window.background_image = Some(bg_image.clone());
-                // An image implies re-enabling only when the platform has not
-                // explicitly supplied a disabled flag.
-                if window_overwrite.background_image_disabled.is_none() {
-                    self.ui.window.background_image_disabled = false;
-                }
-            }
-            if let Some(decorations) = window_overwrite.decorations {
-                self.ui.window.decorations = decorations;
-            }
-            if let Some(macos_unified) = window_overwrite.macos_use_unified_titlebar {
-                self.ui.window.macos_use_unified_titlebar = macos_unified;
-            }
-            if let Some(macos_shadow) = window_overwrite.macos_use_shadow {
-                self.ui.window.macos_use_shadow = macos_shadow;
-            }
-            if let Some(x) = window_overwrite.macos_traffic_light_position_x {
-                self.ui.window.macos_traffic_light_position_x = Some(x);
-            }
-            if let Some(y) = window_overwrite.macos_traffic_light_position_y {
-                self.ui.window.macos_traffic_light_position_y = Some(y);
-            }
-            if let Some(initial_title) = &window_overwrite.initial_title {
-                self.ui.window.initial_title = Some(initial_title.clone());
-            }
-            if let Some(win_shadow) = window_overwrite.windows_use_undecorated_shadow {
-                self.ui.window.windows_use_undecorated_shadow = Some(win_shadow);
-            }
-            if let Some(win_bitmap) = window_overwrite.windows_use_no_redirection_bitmap {
-                self.ui.window.windows_use_no_redirection_bitmap = Some(win_bitmap);
-            }
-            if let Some(win_corner) = &window_overwrite.windows_corner_preference {
-                self.ui.window.windows_corner_preference = Some(win_corner.clone());
-            }
-            if let Some(colorspace) = window_overwrite.colorspace {
-                self.ui.window.colorspace = colorspace;
-            }
-        }
-
-        // Merge navigation fields individually
-        if let Some(navigation_overwrite) = &platform_config.navigation {
-            if let Some(mode) = navigation_overwrite.mode {
-                self.ui.navigation.mode = mode;
-            }
-            if let Some(color_automation) = &navigation_overwrite.color_automation {
-                self.ui.navigation.color_automation = color_automation.clone();
-            }
-            if let Some(clickable) = navigation_overwrite.clickable {
-                self.ui.navigation.clickable = clickable;
-            }
-            if let Some(cwd) = navigation_overwrite.current_working_directory {
-                self.ui.navigation.current_working_directory = cwd;
-            }
-            if let Some(use_term_title) = navigation_overwrite.use_terminal_title {
-                self.ui.navigation.use_terminal_title = use_term_title;
-            }
-            if let Some(hide_if_single) = navigation_overwrite.hide_if_single {
-                self.ui.navigation.hide_if_single = hide_if_single;
-            }
-            if let Some(use_split) = navigation_overwrite.use_split {
-                self.ui.navigation.use_split = use_split;
-            }
-            if let Some(open_cfg_split) = navigation_overwrite.open_config_with_split {
-                self.ui.navigation.open_config_with_split = open_cfg_split;
-            }
-            if let Some(unfocused_opacity) = navigation_overwrite.unfocused_split_opacity
-            {
-                self.ui.navigation.unfocused_split_opacity = unfocused_opacity;
-            }
-            if let Some(fill) = navigation_overwrite.unfocused_split_fill {
-                self.ui.navigation.unfocused_split_fill = Some(fill);
-            }
-        }
-
-        // Clamp after platform merge so both the base and any override go
-        // through the same bound.
-        self.ui.navigation.unfocused_split_opacity =
-            crate::config::navigation::clamp_unfocused_split_opacity(
-                self.ui.navigation.unfocused_split_opacity,
-            );
-
-        // Merge renderer fields individually
-        if let Some(renderer_overwrite) = &platform_config.renderer {
-            if let Some(backend) = &renderer_overwrite.backend {
-                self.renderer.backend = backend.clone();
-            }
-            if let Some(disable_unfocused) = renderer_overwrite.disable_unfocused_render {
-                self.renderer.disable_unfocused_render = disable_unfocused;
-            }
-            if let Some(disable_occluded) = renderer_overwrite.disable_occluded_render {
-                self.renderer.disable_occluded_render = disable_occluded;
-            }
-            if let Some(strategy) = &renderer_overwrite.strategy {
-                self.renderer.strategy = strategy.clone();
-            }
-        }
-
-        // Append platform-specific env vars to the global ones
-        if let Some(env_vars_overwrite) = &platform_config.env_vars {
-            self.terminal.env_vars.extend(env_vars_overwrite.clone());
-        }
-
-        // Override theme
-        if let Some(theme_overwrite) = &platform_config.theme {
-            self.appearance.palette = theme_overwrite.clone();
-        }
-    }
 }
 
 fn merge_json_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
@@ -1422,19 +960,7 @@ impl Default for Config {
             presence: Presence::default(),
             agent: AgentPreferences::default(),
             keybinds: Bindings::default(),
-            platform: Platform::default(),
-            renderer: Renderer::default(),
             developer: Developer::default(),
-        }
-    }
-}
-
-impl Default for CursorConfig {
-    fn default() -> Self {
-        Self {
-            shape: default_cursor(),
-            blinking: false,
-            blinking_interval: default_cursor_interval(),
         }
     }
 }
@@ -1448,27 +974,25 @@ mod tests {
     }
 
     #[test]
-    fn config_roundtrip_and_nonempty_patch_preserve_margins() {
-        let mut config = Config::default();
-        config.ui.margin = Margin::new(3.0, 7.0, 11.0, 13.0);
-        config.ui.panel.margin = Margin::new(2.0, 4.0, 6.0, 8.0);
-        config.ui.panel.padding = Margin::new(1.0, 5.0, 9.0, 12.0);
-        config.ui.navigation.unfocused_split_fill = Some([0.25, 0.5, 0.75, 1.0]);
+    fn config_roundtrip_and_patch_preserve_live_settings() {
+        let mut config = parse(r#"{
+            "terminal": {"shell": {"program":"fish", "args":["-l"]}},
+            "agent": {"model":"test"},
+            "developer": {"enable-fps-counter":true}
+        }"#);
+        assert!(config.developer.enable_fps_counter);
+        assert_eq!(config.terminal.shell.program, "fish");
+        assert_eq!(config.agent.server_settings["model"], "test");
         let before = serde_json::to_value(&config).unwrap();
         let restored: Config = serde_json::from_value(before.clone()).unwrap();
         assert_eq!(serde_json::to_value(restored).unwrap(), before);
 
         config
-            .apply_json_patch(&serde_json::json!({"ui": {"window": {"blur": true}}}))
+            .apply_json_patch(&serde_json::json!({"terminal": {"block-ui": false}}))
             .unwrap();
         let mut expected = before;
-        expected["ui"]["window"]["blur"] = serde_json::json!(true);
+        expected["terminal"]["block-ui"] = serde_json::json!(false);
         assert_eq!(serde_json::to_value(&config).unwrap(), expected);
-
-        config
-            .apply_json_patch(&serde_json::json!({"ui": {"margin": [4, 8]}}))
-            .unwrap();
-        assert_eq!(config.ui.margin, Margin::new(4.0, 8.0, 4.0, 8.0));
     }
 
     #[test]
@@ -1500,7 +1024,7 @@ mod tests {
     #[test]
     fn empty_config_patch_is_a_noop() {
         let mut config = parse("{}");
-        config.ui.margin = Margin::new(3.0, 7.0, 11.0, 13.0);
+        config.developer.enable_fps_counter = true;
         let before = serde_json::to_value(&config).unwrap();
         config.apply_json_patch(&serde_json::json!({})).unwrap();
         assert_eq!(serde_json::to_value(&config).unwrap(), before);
@@ -1510,143 +1034,15 @@ mod tests {
     }
 
     #[test]
-    fn default_chat_source_defaults_to_neoism() {
-        assert_eq!(
-            parse("{}").agent.default_chat_source,
-            DefaultChatSource::Neoism
-        );
-        assert_eq!(
-            parse(r#"{"agent":{}}"#).agent.default_chat_source,
-            DefaultChatSource::Neoism
-        );
-    }
-
-    #[test]
-    fn agent_panels_are_grouped_enabled_by_default_and_can_be_disabled() {
-        let defaults = parse("{}");
-        assert!(defaults.agent.conversations_panel_enabled);
-        assert!(defaults.agent.details_panel_enabled);
-
-        let config = parse(
-            r#"{"agent":{"conversations-panel-enabled":false,"details-panel-enabled":false}}"#,
-        );
-        assert!(!config.agent.conversations_panel_enabled);
-        assert!(!config.agent.details_panel_enabled);
-        let serialized = serde_json::to_value(config).unwrap();
-        assert_eq!(serialized["agent"]["conversations-panel-enabled"], false);
-        assert_eq!(serialized["agent"]["details-panel-enabled"], false);
-        assert!(serialized.get("conversations-panel-enabled").is_none());
-        assert!(serialized.get("details-panel-enabled").is_none());
-    }
-
-    #[test]
-    fn splash_auto_animate_is_grouped_and_disabled_by_default() {
-        assert!(!parse("{}").appearance.splash_auto_animate);
-        assert!(!parse(r#"{"appearance":{}}"#).appearance.splash_auto_animate);
-        for enabled in [false, true] {
-            let text = format!(r#"{{"appearance":{{"splash-auto-animate":{enabled}}}}}"#);
-            let config = parse(&text);
-            assert_eq!(config.appearance.splash_auto_animate, enabled);
-            let serialized = serde_json::to_value(config).unwrap();
-            assert_eq!(serialized["appearance"]["splash-auto-animate"], enabled);
-            assert!(serialized.get("splash-auto-animate").is_none());
-            validate_config_document(&text).unwrap();
-        }
-        assert!(validate_config_document(
-            r#"{"appearance":{"splash-auto-animate":"on"}}"#
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn agent_stars_default_on_and_persist_opt_out() {
-        assert!(parse("{}").appearance.agent_stars);
-        let text = r#"{"appearance":{"agent-stars":false}}"#;
-        validate_config_document(text).unwrap();
-        let config = parse(text);
-        assert!(!config.appearance.agent_stars);
-        assert_eq!(serde_json::to_value(config).unwrap()["appearance"]["agent-stars"], false);
-        assert!(validate_config_document(r#"{"appearance":{"agent-stars":"off"}}"#).is_err());
-    }
-
-    #[test]
-    fn streaming_text_animation_is_grouped_and_enabled_by_default() {
-        assert!(parse("{}").agent.streaming_text_animation);
-        let config = parse(r#"{"agent":{"streaming-text-animation":false}}"#);
-        assert!(!config.agent.streaming_text_animation);
-        let serialized = serde_json::to_value(config).unwrap();
-        assert_eq!(serialized["agent"]["streaming-text-animation"], false);
-        assert!(serialized.get("streaming-text-animation").is_none());
-        validate_config_document(r#"{"agent":{"streaming-text-animation":false}}"#)
-            .unwrap();
-        assert!(validate_config_document(
-            r#"{"agent":{"streaming-text-animation":"off"}}"#
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn default_chat_source_accepts_only_the_four_grouped_values() {
-        for (name, expected) in [
-            ("neoism", DefaultChatSource::Neoism),
-            ("opencode", DefaultChatSource::OpenCode),
-            ("claude-code", DefaultChatSource::ClaudeCode),
-            ("codex", DefaultChatSource::Codex),
-        ] {
-            let text = format!(
-                r#"{{"agent":{{"default-chat-source":"{name}","default-agent":"plan"}}}}"#
-            );
-            let config = parse(&text);
-            assert_eq!(config.agent.default_chat_source, expected);
-            let serialized = serde_json::to_value(config).unwrap();
-            assert_eq!(serialized["agent"]["default-chat-source"], name);
-            assert_eq!(serialized["agent"]["default-agent"], "plan");
-            validate_config_document(&text).unwrap();
-        }
-    }
-
-    #[test]
-    fn default_chat_source_rejects_unknown_and_wrong_types() {
-        for value in [
-            r#""unknown""#,
-            r#""build""#,
-            r#""Claude-Code""#,
-            "null",
-            "42",
-        ] {
-            let text = format!(r#"{{"agent":{{"default-chat-source":{value}}}}}"#);
-            assert!(deserialize_config(&text).is_err(), "{text}");
-            assert!(validate_config_document(&text).is_err(), "{text}");
-        }
-    }
-
-    #[test]
-    fn agent_tray_is_grouped_enabled_by_default_and_can_be_disabled() {
-        assert!(parse("{}").ui.agent_tray);
-        let config = parse(r#"{"ui":{"agent-tray":false}}"#);
-        assert!(!config.ui.agent_tray);
-        let serialized = serde_json::to_value(config).unwrap();
-        assert_eq!(serialized["ui"]["agent-tray"], false);
-        assert!(serialized.get("agent-tray").is_none());
-    }
-
-    #[test]
     fn empty_config_uses_defaults() {
         let config = parse("{}");
         assert_eq!(config.appearance.palette, String::default());
-        assert_eq!(config.terminal.cursor.shape, default_cursor());
         assert_eq!(config.appearance.fonts, FontConfig::default());
         assert_eq!(config.appearance.colors, Colors::default());
         assert_eq!(config.developer, Developer::default());
-        assert!(!config.renderer.disable_unfocused_render);
         assert_eq!(config.appearance.theme, default_neoism_theme());
         assert!(config.appearance.wordmark_fire);
-        assert!(config.ui.status_fps);
-        assert!(config.editor.format_on_save);
-        assert!(!config.editor.git_blame);
-        assert_eq!(config.editor.git_blame_delay_ms, 0);
-        assert!(!config.editor.git_blame_hide_on_scroll);
-        assert!(!config.editor.minimap);
+        assert!(!config.developer.enable_fps_counter);
         assert!(!config.editor.markdown.spellcheck);
     }
 
@@ -1690,52 +1086,6 @@ mod tests {
     }
 
     #[test]
-    fn inline_git_blame_is_a_typed_grouped_opt_in() {
-        let config = parse(r#"{ "editor": { "git-blame": true } }"#);
-        assert!(config.editor.git_blame);
-        let value = serde_json::to_value(config).unwrap();
-        assert_eq!(
-            value.pointer("/editor/git-blame"),
-            Some(&serde_json::Value::Bool(true))
-        );
-        assert!(serde_json::from_str::<Config>(
-            r#"{ "editor": { "git-blame": "yes" } }"#
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn inline_blame_timing_options_are_typed_and_grouped() {
-        let config = parse(
-            r#"{"editor":{"git-blame":true,"git-blame-delay-ms":250,"git-blame-hide-on-scroll":true}}"#,
-        );
-        assert!(config.editor.git_blame);
-        assert_eq!(config.editor.git_blame_delay_ms, 250);
-        assert!(config.editor.git_blame_hide_on_scroll);
-        let value = serde_json::to_value(config).unwrap();
-        assert_eq!(
-            value.pointer("/editor/git-blame-delay-ms"),
-            Some(&serde_json::json!(250))
-        );
-        assert_eq!(
-            value.pointer("/editor/git-blame-hide-on-scroll"),
-            Some(&serde_json::json!(true))
-        );
-        assert!(serde_json::from_str::<Config>(
-            r#"{"editor":{"git-blame-delay-ms":-1}}"#
-        )
-        .is_err());
-        assert!(serde_json::from_str::<Config>(
-            r#"{"editor":{"git-blame-delay-ms":0.5}}"#
-        )
-        .is_err());
-        assert!(serde_json::from_str::<Config>(
-            r#"{"editor":{"git-blame-hide-on-scroll":"yes"}}"#
-        )
-        .is_err());
-    }
-
-    #[test]
     fn jsonc_comments_and_trailing_commas_are_tolerated() {
         let config = parse(
             r#"
@@ -1743,24 +1093,19 @@ mod tests {
 {
     /* block comment */
     "appearance": {
-        "line-height": 1.4,
         "palette": "lucario",
         "theme": "tokyo_night",   // IDE theme
         "fonts": { "size": 16.0 },
     },
-    "editor": { "minimap": true, "markdown": { "spellcheck": false } },
-    "ui": { "status-fps": false },
+    "editor": { "markdown": { "spellcheck": false } },
     // agent-server keys co-live in the same file; the app ignores them
     "agent": { "model": "anthropic/claude-opus-5" },
 }
 "#,
         );
-        assert_eq!(config.appearance.line_height, 1.4);
         assert_eq!(config.appearance.palette, "lucario");
         assert_eq!(config.appearance.theme, "tokyo_night");
-        assert!(config.editor.minimap);
         assert!(!config.editor.markdown.spellcheck);
-        assert!(!config.ui.status_fps);
         assert_eq!(config.appearance.fonts.size, 16.0);
     }
 
@@ -1833,8 +1178,8 @@ mod tests {
         let content = settings_content_after_updates(
             r#"{
                 // unrelated settings and comments survive
-                "appearance": { "line-height": 1.3 },
-                "editor": { "minimap": true }
+                "appearance": { "wordmark-fire": false },
+                "editor": { "vim-mode": false }
             }"#,
             &updates,
         )
@@ -1850,35 +1195,9 @@ mod tests {
         );
         assert_eq!(config.appearance.theme, "focused-theme");
         assert_eq!(config.appearance.fonts.family.as_deref(), Some("Iosevka"));
-        assert!(config.editor.minimap);
+        assert!(!config.editor.vim_mode);
+        assert!(!config.appearance.wordmark_fire);
         assert!(content.contains("unrelated settings and comments survive"));
-    }
-
-    #[test]
-    fn left_sidebar_placement_is_grouped_and_typed() {
-        let config = parse(
-            r#"{
-                "ui": {
-                    "left-sidebar": {
-                        "file-tree": "unified",
-                        "notes": "independent",
-                        "conversations": "unified"
-                    }
-                }
-            }"#,
-        );
-        assert_eq!(
-            config.ui.left_sidebar.file_tree,
-            SidebarPlacementPreference::Unified
-        );
-        assert_eq!(
-            config.ui.left_sidebar.notes,
-            SidebarPlacementPreference::Independent
-        );
-        assert_eq!(
-            config.ui.left_sidebar.conversations,
-            SidebarPlacementPreference::Unified
-        );
     }
 
     #[test]
@@ -1927,68 +1246,6 @@ mod tests {
     }
 
     #[test]
-    fn renderer_and_cursor_sections_parse() {
-        let config = parse(
-            r#"{
-                "terminal": { "cursor": { "shape": "underline" } },
-                "renderer": { "backend": "Vulkan" }
-            }"#,
-        );
-        assert_eq!(config.terminal.cursor.shape, CursorShape::Underline);
-        assert_eq!(config.renderer.backend, renderer::Backend::Vulkan);
-    }
-
-    #[test]
-    fn terminal_input_position_defaults_and_roundtrips() {
-        assert_eq!(
-            Config::default().terminal.input_position,
-            TerminalInputPosition::Bottom
-        );
-        for source in ["{}", r#"{"terminal":{}}"#] {
-            let config = parse(source);
-            assert_eq!(
-                config.terminal.input_position,
-                TerminalInputPosition::Bottom
-            );
-            assert!(config.terminal.block_ui);
-        }
-        for (value, expected) in [
-            ("bottom", TerminalInputPosition::Bottom),
-            ("top", TerminalInputPosition::Top),
-            ("flow", TerminalInputPosition::Flow),
-        ] {
-            for enabled in [false, true] {
-                let config = parse(&format!(
-                    r#"{{"terminal":{{"block-ui":{enabled},"input-position":"{value}",}},}}"#
-                ));
-                assert_eq!(config.terminal.input_position, expected);
-                assert_eq!(config.terminal.block_ui, enabled);
-                let snapshot = serde_json::to_value(&config).unwrap();
-                assert_eq!(snapshot["terminal"]["input-position"], value);
-                let restored: Config = serde_json::from_value(snapshot).unwrap();
-                assert_eq!(restored.terminal, config.terminal);
-            }
-        }
-    }
-
-    #[test]
-    fn terminal_input_position_rejects_invalid_values() {
-        use serde_json::json;
-
-        for value in [
-            json!("left"),
-            json!("TOP"),
-            json!(""),
-            json!(1),
-            json!(true),
-            json!(null),
-        ] {
-            let source = json!({"terminal": {"input-position": value}}).to_string();
-            assert!(parse_config_content::<Config>(Path::new("config.json"), &source).is_err());
-        }
-    }
-
-    #[test]
     fn colors_parse_from_hex() {
         let config =
             parse(r##"{ "appearance": { "colors": { "foreground": "#000000" } } }"##);
@@ -2000,25 +1257,20 @@ mod tests {
     }
 
     #[test]
-    fn env_vars_and_option_as_alt_parse() {
-        let config = parse(
-            r#"{ "terminal": { "env-vars": ["A=5", "B=8"], "option-as-alt": "Both" } }"#,
-        );
-        assert_eq!(
-            config.terminal.env_vars,
-            [String::from("A=5"), String::from("B=8")]
-        );
-        assert_eq!(config.terminal.option_as_alt, String::from("Both"));
-    }
-
-    #[test]
-    fn unknown_keys_are_ignored() {
-        // Misspelled / dropped keys parse as ignored, leaving defaults.
-        let config =
-            parse(r#"{ "terminal": { "cwd": false, "hide-cursor-when-typing": true } }"#);
-        assert!(config.ui.navigation.current_working_directory); // default true
-        assert!(!config.terminal.hide_cursor_when_typing); // real key is hide-mouse-…
-        assert!(!config.terminal.cursor.blinking); // default false
+    fn obsolete_workspace_fields_are_ignored_not_validated_or_serialized() {
+        let old = r#"{
+            "renderer": {"backend":"obsolete"}, "platform": {"windows":false},
+            "terminal": {"cursor":false, "input-position":"obsolete"},
+            "ui": {"navigation":false, "status-fps":42, "window":{"mode":false}},
+            "editor": {"git-blame":"old"}, "appearance":{"fonts":{"regular":false}}
+        }"#;
+        validate_config_document(old).unwrap();
+        let value = serde_json::to_value(parse(old)).unwrap();
+        assert_eq!(value, serde_json::to_value(parse("{}")).unwrap());
+        assert!(value.get("renderer").is_none());
+        assert!(value.get("platform").is_none());
+        assert!(value["ui"].get("status-fps").is_none());
+        assert!(validate_config_document(r#"{"developer":{"enable-fps-counter":1}}"#).is_err());
     }
 
     #[test]
@@ -2084,7 +1336,7 @@ mod tests {
         assert_eq!(config.appearance.palette, String::default());
         assert_eq!(config.appearance.fonts, FontConfig::default());
         assert_eq!(config.keybinds, Bindings::default());
-        assert!(config.ui.status_fps);
+        assert!(!config.developer.enable_fps_counter);
     }
 
     #[test]

@@ -4,6 +4,52 @@ use serde_json::value::RawValue;
 
 const SOURCE_LIMIT: usize = 256 * 1024;
 
+// RawValue skips nested tokens iteratively. Only deserialize one layer per
+// frame; serde's default recursion guard remains intact everywhere else.
+pub(super) fn parse_tree(text: &str, engine: Option<&Engine>) -> R<Value> {
+    enum Frame<'a> { Enter(&'a RawValue, usize), Array(usize), Object(Vec<String>) }
+    let malformed = |e: serde_json::Error| fault("json", e.to_string(), usize::MAX, false);
+    let mut work = vec![Frame::Enter(serde_json::from_str(text).map_err(malformed)?, 0)];
+    let mut values = Vec::new();
+    let mut remaining = engine.map_or(MAX_CHECKPOINT_BYTES, |e| e.limits.allocation_limit());
+    while let Some(frame) = work.pop() {
+        let value = match frame {
+            Frame::Enter(raw, depth) => {
+                let text = raw.get();
+                if let Some(e) = engine { e.step(0, 0)?; }
+                remaining = remaining.checked_sub(64).ok_or_else(|| fault("limit", "JSON tree allocation exceeded", 0, true))?;
+                let first = text.as_bytes()[0];
+                if depth >= 256 && matches!(first, b'[' | b'{') {
+                    return Err(fault("range", "JSON value exceeds 256 container levels", usize::MAX, false));
+                }
+                match first {
+                    b'[' => {
+                        let children: Vec<&RawValue> = serde_json::from_str(text).map_err(malformed)?;
+                        work.push(Frame::Array(children.len()));
+                        work.extend(children.into_iter().rev().map(|v| Frame::Enter(v, depth + 1)));
+                        continue;
+                    }
+                    b'{' => {
+                        let fields: BTreeMap<String, &RawValue> = serde_json::from_str(text).map_err(malformed)?;
+                        let (keys, children): (_, Vec<_>) = fields.into_iter().unzip();
+                        work.push(Frame::Object(keys));
+                        work.extend(children.into_iter().rev().map(|v| Frame::Enter(v, depth + 1)));
+                        continue;
+                    }
+                    _ => serde_json::from_str(text).map_err(malformed)?,
+                }
+            }
+            Frame::Array(len) => Value::Array(values.split_off(values.len() - len)),
+            Frame::Object(names) => {
+                let children = values.split_off(values.len() - names.len());
+                Value::Object(names.into_iter().zip(children).collect())
+            }
+        };
+        values.push(value);
+    }
+    Ok(values.pop().expect("one JSON root"))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(try_from = "Arc<String>", into = "Arc<String>")]
 struct Source {
@@ -22,32 +68,38 @@ impl TryFrom<Arc<String>> for Source {
     type Error = &'static str;
 
     fn try_from(text: Arc<String>) -> Result<Self, Self::Error> {
-        fn scan(base: &str, raw: &RawValue, depth: usize, work: &mut u64) -> Result<Span, &'static str> {
-            if depth > 32 { return Err("JSON reviver source depth exceeded"); }
-            let token = raw.get();
-            *work += token.len() as u64;
-            let invalid = |_| "Invalid JSON reviver source";
-            match token.as_bytes().first() {
-                Some(b'[') => {
-                    let items: Vec<&RawValue> = serde_json::from_str(token).map_err(invalid)?;
-                    Ok(Span::Array(items.into_iter().map(|item| scan(base, item, depth + 1, work)).collect::<Result<_, _>>()?))
-                }
-                Some(b'{') => {
-                    let fields: BTreeMap<String, &RawValue> = serde_json::from_str(token).map_err(invalid)?;
-                    Ok(Span::Object(fields.into_iter().map(|(key, item)| scan(base, item, depth + 1, work).map(|span| (key, span))).collect::<Result<_, _>>()?))
-                }
-                _ => {
-                    let start = (token.as_ptr() as usize).checked_sub(base.as_ptr() as usize)
-                        .filter(|start| *start <= base.len().saturating_sub(token.len()))
-                        .ok_or("Invalid JSON reviver token span")?;
-                    Ok(Span::Leaf(start, start + token.len()))
-                }
-            }
-        }
         if text.len() > SOURCE_LIMIT { return Err("JSON reviver source size exceeded"); }
         let raw: &RawValue = serde_json::from_str(&text).map_err(|_| "Invalid JSON reviver source")?;
         let mut work = text.len() as u64;
-        let tree = Arc::new(scan(&text, raw, 0, &mut work)?);
+        let mut root = Span::Leaf(0, 0);
+        let mut pending = vec![(raw, &mut root, 0)];
+        while let Some((raw, slot, depth)) = pending.pop() {
+            let token = raw.get();
+            work += token.len() as u64;
+            let invalid = |_| "Invalid JSON reviver source";
+            match token.as_bytes()[0] {
+                b'[' | b'{' if depth >= 256 => return Err("JSON reviver exceeds 256 levels"),
+                b'[' => {
+                    let items: Vec<&RawValue> = serde_json::from_str(token).map_err(invalid)?;
+                    *slot = Span::Array(items.iter().map(|_| Span::Leaf(0, 0)).collect());
+                    let Span::Array(children) = slot else { unreachable!() };
+                    pending.extend(items.into_iter().zip(children).map(|(v,s)| (v,s,depth + 1)));
+                }
+                b'{' => {
+                    let fields: BTreeMap<String, &RawValue> = serde_json::from_str(token).map_err(invalid)?;
+                    *slot = Span::Object(fields.keys().map(|k| (k.clone(), Span::Leaf(0, 0))).collect());
+                    let Span::Object(children) = slot else { unreachable!() };
+                    pending.extend(fields.into_values().zip(children.values_mut()).map(|(v,s)| (v,s,depth + 1)));
+                }
+                _ => {
+                    let start = (token.as_ptr() as usize).checked_sub(text.as_ptr() as usize)
+                        .filter(|start| *start <= text.len().saturating_sub(token.len()))
+                        .ok_or("Invalid JSON reviver token span")?;
+                    *slot = Span::Leaf(start, start + token.len());
+                }
+            }
+        }
+        let tree = Arc::new(root);
         Ok(Self { text, tree, work })
     }
 }
@@ -91,24 +143,27 @@ pub(super) fn prepare(engine: &Engine, input: V, callback: Option<&V>, depth: us
         return Err(fault("type", "JSON.parse requires a string, plain object, or array", usize::MAX, false));
     };
     engine.reserve(text.len().saturating_mul(2).saturating_add(64))?;
-    let mut deserializer = serde_json::Deserializer::from_str(&text);
-    serde::de::DeserializeSeed::deserialize(
-        JsonSeed { engine, depth: 0, key: false }, &mut deserializer,
-    ).map_err(|e| {
-        if engine.local.load(Ordering::Relaxed) {
-            engine.state.lock().unwrap().fatal.clone().unwrap_or_else(
-                || fault("limit", e.to_string(), usize::MAX, true),
-            )
-        } else {
-            fault("json", e.to_string(), usize::MAX, false)
-        }
-    })?;
-    deserializer.end().map_err(|e| fault("json", e.to_string(), usize::MAX, false))?;
-    drop(deserializer);
-    engine.reserve(text.len().saturating_mul(2).saturating_add(64))?;
-    let json: Value = serde_json::from_str(&text)
-        .map_err(|e| fault("json", e.to_string(), usize::MAX, false))?;
-    let value = engine.from_json(&json, depth + 1)?;
+    let json = if text.bytes().filter(|b| matches!(b, b'[' | b'{')).take(48).count() == 48 {
+        parse_tree(&text, Some(engine))?
+    } else {
+        let mut deserializer = serde_json::Deserializer::from_str(&text);
+        serde::de::DeserializeSeed::deserialize(
+            JsonSeed { engine, depth: 0, key: false }, &mut deserializer,
+        ).map_err(|e| {
+            if engine.local.load(Ordering::Relaxed) {
+                engine.state.lock().unwrap().fatal.clone().unwrap_or_else(
+                    || fault("limit", e.to_string(), usize::MAX, true),
+                )
+            } else {
+                fault("json", e.to_string(), usize::MAX, false)
+            }
+        })?;
+        deserializer.end().map_err(|e| fault("json", e.to_string(), usize::MAX, false))?;
+        drop(deserializer);
+        engine.reserve(text.len().saturating_mul(2).saturating_add(64))?;
+        serde_json::from_str(&text).map_err(|e| fault("json", e.to_string(), usize::MAX, false))?
+    };
+    let value = engine.import_host_tree(&json)?;
     match callback {
         None => Ok(Parse::Value(value)),
         Some(callback) => {
@@ -189,7 +244,6 @@ impl Node {
 impl Iteration {
     pub(super) fn next_args(&mut self, engine: &Engine, depth: usize) -> R<Vec<V>> {
         loop {
-            let level = self.stack.len();
             let current = self.stack.last_mut().unwrap();
             if current.next == current.len() {
                 break;
@@ -201,7 +255,7 @@ impl Iteration {
                 current.child(current.next, &state.arrays, &state.objects).unwrap().clone()
             };
             current.next += 1;
-            self.stack.push(Node::new(engine, child, depth + level + 1)?);
+            self.stack.push(Node::new(engine, child, depth + 1)?);
         }
         let key = match self.stack.iter().rev().nth(1) {
             Some(parent) => match &parent.children {
@@ -253,7 +307,8 @@ impl Iteration {
     }
 
     pub(super) fn valid(&self, arrays: &[Vec<V>], objects: &[BTreeMap<String, V>], max_depth: usize, allocated: usize, in_callback: bool) -> bool {
-        if self.stack.is_empty() || self.stack.len() >= max_depth {
+        let levels = if max_depth < 64 { max_depth } else { 256 };
+        if self.stack.is_empty() || self.stack.len() > levels + 1 {
             return false;
         }
         let mut bytes = self.source.as_ref().map_or(0, |source| Source::retained_bytes(source.text.len()));

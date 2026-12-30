@@ -32,7 +32,7 @@ impl App {
         self.close_workflows();
     }
 
-    fn toggle_automations(&mut self) {
+    pub(crate) fn toggle_automations(&mut self) {
         if !cfg!(target_os = "ios") {
             if self.window[0] < 640.0 { crate::shells::chat_first::close_history(self); }
             return self.open_management_tab(crate::tabs::TabKind::Automations);

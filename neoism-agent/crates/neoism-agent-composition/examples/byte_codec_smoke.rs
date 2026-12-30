@@ -342,7 +342,7 @@ async fn main() {
     }
     let script = "return new TextDecoder().decode(new Uint8Array(4096)).length;";
     for result in both(script, &limits).await { expect(result, &json!(4096)); }
-    for bounded in [Limits { max_steps: 1000, ..limits.clone() }, Limits { max_data_bytes: 8192, ..limits }] {
+    for bounded in [Limits { max_steps: Some(1000), ..limits.clone() }, Limits { max_data_bytes: Some(8192), ..limits }] {
         for result in both(script, &bounded).await { assert_eq!(result.error.unwrap().kind, "limit"); }
     }
     println!("SillyScript ordinary and durable byte codec checks passed");

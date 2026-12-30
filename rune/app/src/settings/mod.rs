@@ -37,17 +37,16 @@ pub enum Category {
     Agent,
     Presence,
     Ui,
-    Platform,
     Developer,
 }
 
 impl Category {
     /// Sidebar order: the everyday pages, then the grouped ones (`group`).
-    pub const ALL: [Category; 13] = [
+    pub const ALL: [Category; 12] = [
         Category::General, Category::Appearance, Category::Themes, Category::Backgrounds, Category::Keybinds,
         Category::Editor, Category::Markdown, Category::Terminal,
         Category::Agent, Category::Presence,
-        Category::Ui, Category::Platform, Category::Developer,
+        Category::Ui, Category::Developer,
     ];
 
     pub fn label(self) -> &'static str {
@@ -65,7 +64,6 @@ impl Category {
             Category::Agent => "Agents",
             Category::Presence => "Presence",
             Category::Ui => "System",
-            Category::Platform => "Platform",
             Category::Developer => "Developer",
         }
     }
@@ -76,7 +74,7 @@ impl Category {
             Category::General | Category::Appearance | Category::Themes | Category::Backgrounds | Category::Layout | Category::Keybinds => None,
             Category::Vi | Category::Editor | Category::Markdown | Category::Terminal => Some("Code"),
             Category::Agent | Category::Presence => Some("Agents"),
-            Category::Ui | Category::Platform | Category::Developer => Some("System"),
+            Category::Ui | Category::Developer => Some("System"),
         }
     }
 
@@ -95,7 +93,6 @@ impl Category {
             Category::Agent => "\u{f167a}",
             Category::Presence => "\u{f000f}",
             Category::Ui => "\u{f0379}",
-            Category::Platform => "\u{f0322}",
             Category::Developer => "\u{f0a30}",
         }
     }
@@ -110,8 +107,7 @@ impl Category {
             ConfigCategory::Presence => Category::Presence,
             ConfigCategory::Keybinds => Category::Keybinds,
             ConfigCategory::Agent => Category::Agent,
-            ConfigCategory::Platform => Category::Platform,
-            ConfigCategory::Renderer | ConfigCategory::Developer => Category::Developer,
+            ConfigCategory::Developer => Category::Developer,
         }
     }
 }
@@ -383,19 +379,26 @@ impl Settings {
     pub fn set_descriptors(&mut self, descriptors: Vec<ConfigDescriptor>) {
         self.rows = fonts::descriptors(descriptors).into_iter()
             .filter(|d| d.settings_visible && !d.path.split('.').any(|seg| seg == "*") && !HIDDEN.contains(&d.path.as_str()))
+            // Desktop edits these through System and the keybinding catalogue, not generic rows.
+            .filter(|d| cfg!(target_os = "ios") || !matches!(d.path.as_str(), "developer.enable-fps-counter" | "keybinds.keys"))
             .map(Row::from_descriptor)
+            // Theme options are supplied locally in options(), not by the schema.
+            .filter(|r| cfg!(target_os = "ios") || r.control != Control::Select || !r.options.is_empty() || r.path == "appearance.theme")
             .collect();
         let rank = |c: Category| Category::ALL.iter().position(|x| *x == c);
         self.rows.sort_by(|a, b| rank(a.category).cmp(&rank(b.category))
             .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
             .then_with(|| a.path.cmp(&b.path)));
         self.loading = false;
-        if !self.categories().contains(&self.category) { self.category = Category::General; }
+        if self.category != Category::General && !self.categories().contains(&self.category) { self.category = Category::General; }
     }
 
-    /// The sidebar: every category, Platform only when some row lives there.
+    /// Keyboard navigation follows the same pages as the desktop sidebar.
     pub fn categories(&self) -> Vec<Category> {
-        Category::ALL.into_iter().filter(|c| *c != Category::Platform || self.rows.iter().any(|r| r.category == *c)).collect()
+        if !cfg!(target_os = "ios") {
+            return view::desktop_categories().collect();
+        }
+        Category::ALL.to_vec()
     }
 
     pub fn searching(&self) -> bool { !self.search.text.trim().is_empty() }
@@ -423,8 +426,6 @@ impl Settings {
         };
         if row.path.contains("font") { return "Fonts".into(); }
         if row.path.starts_with("agent.model") || row.path.starts_with("agent.smallModel") || row.path.starts_with("agent.default") || row.path.starts_with("agent.reasoning") || row.path.starts_with("agent.textVerbosity") { return "Models".into(); }
-        if row.path.starts_with("editor.git") { return "Git".into(); }
-        if row.path.contains("panel") || row.path.contains("sidebar") || row.path.contains("tray") { return "Panels".into(); }
         if segments.len() >= 3 { return title(segments[1]); }
         // A row filed under another family's page (terminal switches on General) says whose it is.
         let home = match row.category {
@@ -610,7 +611,6 @@ impl App {
             let shared = self.uses_shared_desktop_settings();
             let remote = self.server.remote();
             if shared && remote { return false; }
-            if let Some(size) = self.desktop_zoom { set_value(&mut value, "appearance.fonts.size", json!(size)); }
             let dragging = self.settings.as_ref().filter(|settings| settings.background_dragging);
             if let Some(source) = dragging.map(|s| &s.values)
                 .or_else(|| (!shared && self.settings.is_some()).then_some(&self.mobile_backgrounds.config)) {
@@ -844,16 +844,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn desktop_zoom_survives_workspace_switch_and_config_refresh() {
+    fn desktop_zoom_follows_config_refresh() {
         if cfg!(target_os = "ios") { return; }
         let mut app = crate::app::App::new_surface("/test".into());
-        app.desktop_zoom = Some(32.0);
         app.ty.size = 32.0;
         app.new_workspace();
         app.open_tab(crate::tabs::TabKind::Agent { session: None });
         app.select_workspace(0);
         app.apply_config_reply(0, &serde_json::json!({"Config":{"value":{"appearance":{"fonts":{"size":12}}}}}));
-        assert_eq!(app.ty.size, 32.0);
+        assert_eq!(app.ty.size, 12.0);
     }
     use super::*;
 
@@ -945,7 +944,6 @@ mod tests {
     fn desktop_presentation_reloads_without_an_open_settings_page() {
         let mut app = App::new();
         // Exercise the config fallback independently of this machine's saved zoom.
-        app.desktop_zoom = None;
         app.pal = crate::ui::theme::palette("neoism_dark");
         let configured = json!({"Config": {"value": {
             "appearance": {"theme": "neoism_light", "fonts": {"size": 18, "weight": 550}},
@@ -1101,13 +1099,11 @@ mod tests {
         s.set_descriptors(vec![
             descriptor("editor.zeta", ConfigCategory::Editor, ConfigControl::Toggle, ConfigValueKind::Boolean),
             descriptor("general.alpha", ConfigCategory::General, ConfigControl::Toggle, ConfigValueKind::Boolean),
-            descriptor("render.x", ConfigCategory::Renderer, ConfigControl::Text, ConfigValueKind::String),
+            descriptor("terminal.block-ui", ConfigCategory::Terminal, ConfigControl::Toggle, ConfigValueKind::Boolean),
             descriptor("mcp.*.url", ConfigCategory::Agent, ConfigControl::Text, ConfigValueKind::String),
         ]);
         let paths: Vec<&str> = s.rows.iter().map(|r| r.path.as_str()).collect();
-        assert_eq!(paths, ["general.alpha", "editor.zeta", "render.x"]);
-        assert_eq!(s.rows[2].category, Category::Developer, "renderer rows live under Developer");
-        assert!(!s.categories().contains(&Category::Platform), "Platform hides without rows");
+        assert_eq!(paths, ["general.alpha", "editor.zeta", "terminal.block-ui"]);
     }
 
     #[test]

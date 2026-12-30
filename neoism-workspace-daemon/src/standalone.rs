@@ -439,7 +439,7 @@ async fn run(cli: Cli, nonce: Option<String>, hosted_nonce: Option<String>) -> S
     // Only ordinary standalone daemons own Agent startup/supervision. A Fast
     // child borrows the home owner's existing local Agent and shared history;
     // if that owner disappears, association retries/fails without taking over.
-    if owns_agent_server(nonce.as_deref()) {
+    if owns_agent_server(nonce.as_deref()) && std::env::var("NEOISM_EXTERNAL_AGENT").as_deref() != Ok("1") {
         if cli.auto_agent_port {
             // Never a reason to exit: files, notes and terminals do not depend on it.
             crate::agent::start_managed_agent_server(workspaces.clone()).await;

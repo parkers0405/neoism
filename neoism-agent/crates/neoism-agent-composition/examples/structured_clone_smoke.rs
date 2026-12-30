@@ -30,7 +30,7 @@ async fn main() {
     let expected = serde_json::from_str(stdout.lines().find_map(|s| s.strip_prefix("ok: ")).expect(&stdout)).unwrap();
     verify(include_str!("fixtures/reference_structured_clone.js"), expected).await;
     verify("const clone = structuredClone; // CHECKPOINT\nlet denied = false; try {clone([tools]);} catch(e) {denied = true;} return denied;", json!(true)).await;
-    for limits in [Limits { max_steps: 800, ..Limits::default() }, Limits { max_data_bytes: 48 * 1024, ..Limits::default() }] {
+    for limits in [Limits { max_steps: Some(800), ..Limits::default() }, Limits { max_data_bytes: Some(48 * 1024), ..Limits::default() }] {
         let host = Arc::new(NoHost);
         let stop = || Arc::new(false.into());
         let control = execute("const a = Array(512); return a.length;", host.clone(), limits.clone(), stop()).await;

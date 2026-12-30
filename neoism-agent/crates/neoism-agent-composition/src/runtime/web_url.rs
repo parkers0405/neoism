@@ -103,13 +103,13 @@ impl SavedLinks {
     }
 
     pub(super) fn valid(
-        &self, urls: Option<&Heap>, params: Option<&ParamsHeap>, headers: Option<&headers::Heap>, iterators: usize, allocated: usize, limit: usize,
+        &self, urls: Option<&Heap>, params: Option<&ParamsHeap>, headers: Option<&headers::Heap>, iterators: usize, allocated: usize, limit: Option<usize>,
     ) -> bool {
         self.url.is_none_or(|id| urls.is_some_and(|arena| arena.contains(id)))
             && self.headers.is_none_or(|id| headers.is_some_and(|arena| id < arena.0.len()))
             && self.params.is_none_or(|id| params.is_some_and(|arena| id < arena.0.len()))
             && self.iterator.is_none_or(|id| id < iterators)
-            && (urls.is_none() && params.is_none() && headers.is_none() && iterators == 0 || allocated <= limit)
+            && limit.is_none_or(|max| allocated <= max)
             && allocated.checked_sub(collection::cursor_bytes(iterators)).and_then(|remaining| {
                 match params {
                     Some(arena) if !arena.is_empty() => arena.remaining(remaining),

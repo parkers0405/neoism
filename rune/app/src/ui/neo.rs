@@ -170,7 +170,7 @@ impl Default for Motion {
 
 impl Default for Lights {
     fn default() -> Self {
-        let path = crate::config::dir().join("neo-avatar.json");
+        let path = crate::config::dir().join("config.json");
         let NeoAvatar { name, look } = checked(neoism_protocol::agent::read_neo_avatar(&path).unwrap_or_default());
         Self { look, name, local: None, rename: None, colour_edit: None, customizing: None, open: false, sent: None, queued: None,
             player: reactions::Player::default(),

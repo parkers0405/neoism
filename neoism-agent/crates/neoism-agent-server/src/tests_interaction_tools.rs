@@ -1390,6 +1390,141 @@ async fn question_tool_waits_for_route_reply() {
 }
 
 #[tokio::test]
+async fn model_shell_dispatch_and_guidance() {
+    use crate::background_job::{model_call, SHELL_WAIT};
+    let wait = || async { SHELL_WAIT.try_with(|wait| *wait).ok() };
+    assert_eq!(model_call("bash", wait()).await, Some(Duration::from_secs(20)));
+    assert_eq!(model_call("compose", wait()).await, None);
+    assert_eq!(wait().await, None);
+    let items = crate::tool::workspace_tool_items();
+    let description = |id: &str| items.iter().find(|item| item.id == id).unwrap().description.as_str();
+    assert!(description("bash").contains("quick terminal commands"));
+    assert!(description("bash").contains("call background_task directly"));
+    assert!(description("background_task").contains("Do not poll"));
+    for tool in ["bash", "background_task"] {
+        for native in ["glob", "grep", "read", "native mutation tool"] {
+            assert!(description(tool).contains(native));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn model_shell_handoff_once_and_chat_remains_available() {
+    use crate::background_job::SHELL_WAIT;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    std::fs::create_dir_all(root.join("work")).unwrap();
+    let state = AppState::open_database(temp.path().join("test.sqlite3")).await.unwrap();
+    let app = app(state.clone());
+    let session: SessionInfo = response_json(app.clone().oneshot(request(
+        Method::POST, &format!("/v2/sessions?directory={}", root.display()),
+        Some(json!({"model":{"providerId":"neoism","id":"stub"}})),
+    )).await.unwrap()).await;
+    let mut events = state.subscribe();
+    let call = async |name: &str, input: Value, denied: &str| {
+        let mut rules = vec![PermissionRule {
+            permission: "*".into(), pattern: "*".into(), action: PermissionAction::Allow,
+        }];
+        if !denied.is_empty() {
+            rules.push(PermissionRule {
+                permission: denied.into(), pattern: "*".into(), action: PermissionAction::Deny,
+            });
+        }
+        execute_tool_call_with_permission_wait(&state, &session.id, &Id::ascending(IdKind::Message),
+            &session.directory, rules, "model-shell", name, input).await
+    };
+    let bash = async |ms, command: &str, timeout, denied: &str| {
+        SHELL_WAIT.scope(Duration::from_millis(ms), call("bash", json!({
+            "command":command, "workdir":"work", "timeout":timeout,
+        }), denied)).await
+    };
+    let fast = bash(2000, "printf fast", 60000, "").await.unwrap();
+    assert_eq!(fast.output, "fast");
+    assert!(fast.metadata.unwrap().get("jobId").is_none());
+    assert!(bash(1, "touch denied", 5000, "bash").await.is_err());
+    assert!(!root.join("work/denied").exists());
+    assert_eq!(bash(1, "sleep 0.05; printf inline", 5000, "background_task").await.unwrap().output, "inline");
+    assert!(bash(2000, "sleep 10", 30, "").await.unwrap_err().contains("timed out"));
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let message = Id::ascending(IdKind::Message);
+    let foreground = crate::tool_runtime::execute_tool_call_scoped(
+        &state, &session.id, &message, &session.directory,
+        vec![PermissionRule { permission: "*".into(), pattern: "*".into(), action: PermissionAction::Allow }],
+        "cancel-shell", "bash", json!({"command":"sleep 10"}),
+        state.plugin_snapshot(&session.directory).await,
+        crate::tool_composition::CallScope { cancel: Some(cancel.clone()), ..Default::default() },
+    );
+    let (aborted, ()) = tokio::join!(SHELL_WAIT.scope(Duration::from_secs(2), foreground), async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    assert!(aborted.unwrap_err().contains("aborted"));
+    assert!(call("background_task_result", json!({}), "").await.unwrap().metadata.unwrap()["jobs"].as_array().unwrap().is_empty());
+    let started = bash(80, "printf x >> count; printf pre; while [ ! -f release ]; do sleep 0.05; done; printf post >&2", 15000, "").await.unwrap();
+    let id = started.metadata.unwrap()["jobId"].as_str().unwrap().to_owned();
+    assert!(started.output.contains("status: running"));
+    let response = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(request(
+        Method::POST, &format!("/v2/sessions/{}/prompt", session.id),
+        Some(json!({"model":{"providerId":"neoism","modelId":"stub"},"parts":[{"type":"text","text":"new turn"}]})),
+    ))).await.unwrap().unwrap();
+    assert!(response.status().is_success());
+    let result = async |id: &str| call("background_task_result", json!({"job_id":id}), "").await.unwrap();
+    assert!(result(&id).await.output.contains("status: running"));
+    std::fs::write(root.join("work/release"), "").unwrap();
+    let mut completion = async |id: &str| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.kind == event_type::SESSION_BACKGROUND_TASK_COMPLETED {
+                    assert_eq!(event.properties["jobID"], id);
+                    assert_eq!(event.properties["sessionID"], session.id.as_str());
+                    break event.properties;
+                }
+            }
+        }).await.unwrap()
+    };
+    let done = completion(&id).await;
+    assert_eq!(done["result"], "pre\npost");
+    assert_eq!(done["exitCode"], 0);
+    assert_eq!(std::fs::read_to_string(root.join("work/count")).unwrap(), "x");
+    let collected = result(&id).await;
+    assert!(collected.output.contains("pre\npost"));
+    let metadata = collected.metadata.unwrap();
+    assert!(metadata["files"].to_string().contains("count"));
+    assert!(metadata["snapshotArtifact"]["id"].is_string());
+    assert_eq!(result(&id).await.metadata.unwrap()["snapshotArtifact"], metadata["snapshotArtifact"]);
+    let messages = wait_for_session_message_count(&state, session.id.as_str(), 4).await;
+    assert_eq!(messages.iter().filter(|message| matches!(&message.info, MessageInfo::User(info)
+        if info.id.as_str() == format!("msg_background_completion_{id}"))).count(), 1);
+
+    for (command, timeout, status) in [
+        ("sleep 0.2; printf failed >&2; exit 7", 5000, "error"),
+        ("printf initial; sleep 10", 350, "timed_out"),
+        ("printf initial; sleep 10", 5000, "cancelled"),
+    ] {
+        let job = bash(60, command, timeout, "").await.unwrap();
+        let id = job.metadata.unwrap()["jobId"].as_str().unwrap().to_owned();
+        if status == "cancelled" {
+            let _ = crate::background_job::stop_background_task(axum::extract::State(state.clone()),
+                axum::extract::Path((session.id.to_string(), id.clone()))).await.unwrap();
+        }
+        let event = completion(&id).await;
+        assert_eq!(event["status"], status);
+        if status == "error" {
+            assert_eq!(event["exitCode"], 7);
+            assert_eq!(event["result"], "failed");
+        } else if status == "timed_out" {
+            assert!(event["result"].as_str().unwrap().contains("initial"));
+        }
+    }
+    state.shutdown().await.unwrap();
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(event.kind, event_type::SESSION_BACKGROUND_TASK_COMPLETED);
+    }
+}
+
+#[tokio::test]
 async fn background_task_runs_shell_command_and_result_can_be_collected() {
     let root = std::env::temp_dir().join(format!(
         "neoism-agent-background-task-{}",

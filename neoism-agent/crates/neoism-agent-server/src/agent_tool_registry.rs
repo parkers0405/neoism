@@ -15,7 +15,6 @@ use crate::{
 use neoism_agent_plugin_api::AgentSourceSnapshot;
 
 const MCP_GATEWAY_TOOL: &str = "execute";
-const MCP_CATALOG_BUDGET: usize = 2_000;
 const MCP_SEARCH_DEFAULT_LIMIT: usize = 10;
 const MCP_SEARCH_MAX_LIMIT: usize = 50;
 
@@ -485,7 +484,7 @@ fn mcp_gateway_tool(tools: &[ToolListItem], oauth: &[&str]) -> ToolListItem {
                 "namespace": { "type": "string", "description": "Optional MCP server namespace." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": MCP_SEARCH_MAX_LIMIT },
                 "offset": { "type": "integer", "minimum": 0 },
-                "tool": { "type": "string", "description": "Exact server.tool path returned by catalog search or shown in Visible signatures. Requires action=call." },
+                "tool": { "type": "string", "description": "Exact server.tool path returned by catalog search or already known exactly. Requires action=call." },
                 "arguments": { "type": "object", "description": "Arguments matching the discovered signature." }
             }
         }),
@@ -505,31 +504,6 @@ fn mcp_gateway_description(tools: &[ToolListItem]) -> String {
     );
     for (namespace, count) in namespaces {
         description.push_str(&format!("- {namespace}: {count} tools\n"));
-    }
-    description.push_str("\nVisible signatures:\n");
-    let mut shown = 0;
-    for tool in tools {
-        let Some((namespace, name)) = mcp_path(&tool.id) else {
-            continue;
-        };
-        let line = format!(
-            "- {namespace}.{name}({}) // {}\n",
-            schema_signature(&tool.parameters),
-            first_line(&tool.description, 120)
-        );
-        if description.len().saturating_add(line.len()) > MCP_CATALOG_BUDGET {
-            break;
-        }
-        description.push_str(&line);
-        shown += 1;
-    }
-    if shown < tools.len() {
-        description.push_str(&format!(
-            "Catalog partial: showing {shown} of {} signatures. Search discovers the rest.",
-            tools.len()
-        ));
-    } else {
-        description.push_str("Catalog complete.");
     }
     description
 }
@@ -574,16 +548,6 @@ fn json_type(schema: &Value) -> &'static str {
         Some("object") => "object",
         _ => "unknown",
     }
-}
-
-fn first_line(value: &str, max_chars: usize) -> String {
-    value
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .take(max_chars)
-        .collect()
 }
 
 fn mcp_path(runtime_id: &str) -> Option<(String, String)> {
@@ -1323,11 +1287,11 @@ mod tests {
     }
 
     #[test]
-    fn gateway_catalog_is_budgeted_and_namespaced() {
-        let tools = (0..80)
+    fn gateway_catalog_only_lists_namespaces_and_refreshes() {
+        let tools = (0..520)
             .map(|index| {
                 mcp_tool_list_item(mcp_tool(
-                    "github",
+                    if index < 300 { "alpha" } else { "beta" },
                     &format!("tool_{index}"),
                     "Create or inspect an issue",
                 ))
@@ -1335,9 +1299,14 @@ mod tests {
             .collect::<Vec<_>>();
         let gateway = mcp_gateway_tool(&tools, &[]);
         assert_eq!(gateway.id, "execute");
-        assert!(gateway.description.contains("- github: 80 tools"));
-        assert!(gateway.description.contains("Catalog partial"));
-        assert!(gateway.description.len() < MCP_CATALOG_BUDGET + 120);
+        assert!(gateway.description.contains("- alpha: 300 tools"));
+        assert!(gateway.description.contains("- beta: 220 tools"));
+        for private in ["tool_", "Create or inspect", "labels", "Visible signatures"] {
+            assert!(!gateway.description.contains(private));
+        }
+        let refreshed = mcp_gateway_tool(&tools[300..], &[]);
+        assert!(!refreshed.description.contains("alpha"));
+        assert!(refreshed.description.contains("beta: 220 tools"));
     }
 
     #[test]

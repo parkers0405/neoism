@@ -28,8 +28,7 @@ pub fn hostname() -> String {
 /// would otherwise leave nothing behind (`$XDG_STATE_HOME/neoism/crash.log`, beside the
 /// daemon's log).
 pub fn crash_log() -> Option<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).or_else(|| dirs::home_dir().map(|h| h.join(".local/state")))?;
-    Some(state.join("neoism").join("crash.log"))
+    Some(crate::config::state_for(&crate::config::dir()).join("crash.log"))
 }
 
 /// Keep a record of any panic: what it said, where, the build, and the stack.
@@ -135,7 +134,7 @@ pub fn daemon_executable() -> Option<PathBuf> {
 
 /// Where the local daemon's output goes (`$XDG_STATE_HOME/neoism/daemon.log`).
 fn daemon_log_path() -> Option<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).or_else(|| dirs::home_dir().map(|h| h.join(".local/state")))?.join("neoism");
+    let state = crate::config::state_for(&crate::config::dir());
     std::fs::create_dir_all(&state).ok()?;
     Some(state.join("daemon.log"))
 }

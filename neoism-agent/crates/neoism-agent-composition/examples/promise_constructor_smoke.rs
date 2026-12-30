@@ -99,7 +99,7 @@ async fn main() {
         json!([["entered", "resolved", 20, "returned"], 10, 30]));
 
     let fatal = "try { new Promise(resolve => { resolve(1); while (true) {} }); } catch (e) { return 'caught'; } return 'swallowed';";
-    let bounded = Limits { max_steps: 300, ..limits };
+    let bounded = Limits { max_steps: Some(300), ..limits };
     for result in [
         execute(fatal, host.clone(), bounded.clone(), cancel()).await,
         finished(start_durable(fatal, host, bounded, cancel()).await),

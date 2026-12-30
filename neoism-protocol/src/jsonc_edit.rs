@@ -251,7 +251,22 @@ fn insert_property(
 }
 
 /// Set a dotted path while retaining all unrelated concrete JSONC syntax.
-pub(super) fn set_path(source: &str, path: &[&str], value: Value) -> Result<String> {
+pub(crate) fn section(source: &str, key: &str) -> Result<Option<Value>> {
+    fn value(source: &str, node: &Node) -> Result<Value> {
+        match &node.kind {
+            Kind::Scalar => serde_json::from_str(&source[node.start..node.end]).map_err(Error::other),
+            Kind::Array(items) => items.iter().map(|n| value(source, n)).collect::<Result<_>>().map(Value::Array),
+            Kind::Object(props) => props.iter().map(|p| Ok((p.key.clone(), value(source, &p.value)?))).collect::<Result<_>>().map(Value::Object),
+        }
+    }
+    let Kind::Object(properties) = parse(source)?.kind else { return Err(invalid("expected config object")); };
+    let mut matches = properties.iter().filter(|p| p.key == key);
+    let Some(prop) = matches.next() else { return Ok(None) };
+    if matches.next().is_some() { return Err(invalid("duplicate config section")); }
+    value(source, &prop.value).map(Some)
+}
+
+pub fn set_path(source: &str, path: &[&str], value: Value) -> Result<String> {
     if path.is_empty() || path.iter().any(|part| part.is_empty()) {
         return Err(invalid("config path must contain non-empty segments"));
     }
@@ -298,7 +313,7 @@ fn replace(source: &str, start: usize, end: usize, replacement: &str) -> Result<
 }
 
 /// Upsert or remove one `keybinds.keys` entry, preserving all other syntax.
-pub(super) fn edit_keybind(
+pub fn edit_keybind(
     source: &str,
     action: &str,
     key: &str,

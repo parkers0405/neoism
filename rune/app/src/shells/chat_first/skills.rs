@@ -30,7 +30,7 @@ impl App {
         if let Some(picker) = &mut self.composer.picker { picker.skills_page = true; }
     }
 
-    fn toggle_skills(&mut self) {
+    pub(crate) fn toggle_skills(&mut self) {
         if !cfg!(target_os = "ios") {
             if self.window[0] < 640.0 { super::close_history(self); }
             return self.open_management_tab(crate::tabs::TabKind::Skills);

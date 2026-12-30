@@ -159,6 +159,48 @@ fn cabinet_renderer() -> impl FnMut(&mut rune::Runtime<App>, &str) {
 }
 
 #[test]
+fn paired_cabinet_refresh_is_read_only_and_never_reports_a_failed_save() {
+    use neoism_protocol::agent::{AgentServerMessage as M, CabinetCatalog, CabinetEntry, CabinetFailure, Minister};
+    let mut capture = cabinet_renderer();
+    let catalog = CabinetCatalog { enabled: true, items: vec![], governors: vec![CabinetEntry {
+        session_id: "build".into(), directory: "/projects/studio".into(),
+        minister: Minister { name: "Governor of studio".into(), avatar: 5, responsibility: "Check releases".into() },
+    }] };
+    for (endpoint, size) in [(crate::device_pair::WORKSPACE, (1280., 900.)), (crate::device_pair::SESSION, (390., 844.))] {
+        let mut app = App::new_surface("/projects/studio".into());
+        let (daemon, _requests) = crate::daemon::Daemon::capture_requests();
+        app.daemon = Some(daemon);
+        app.server.link.current = Some(crate::servers::Selection {
+            name: "Studio Desktop".into(), endpoint: format!("wss://studio.invalid{endpoint}"), ..Default::default()
+        });
+        app.connection = crate::app::Connection::Connected;
+        app.workspace_ready = true;
+        app.load_fixture("build", "Check releases", "[]");
+        new_chat_tab(&mut app);
+        app.tabs[app.active].draft.replace_text("Unsent draft");
+        open_history(&mut app);
+        let mut rt = chat_runtime(app, size);
+        let settle = |rt: &mut rune::Runtime<App>| { for _ in 0..30 { rt.frame(0.016); } };
+        for failure in [M::CabinetError(CabinetFailure::Unauthorized), M::CabinetUpdateFailed] {
+            rt.update(|a,_| { a.apply_agent(failure); });
+            settle(&mut rt);
+            if size.0 == 1280. { capture(&mut rt, "paired-refresh.png"); }
+            assert!(rt.state.modal.is_none(), "a background snapshot is not an edit");
+            assert!(!rt.state.cabinet_available());
+            assert!(rt.find("thread:build").is_some());
+            assert!(rt.find("minister-avatar:build").is_none());
+            rt.update(|a,_| { a.apply_agent(M::Cabinet(catalog.clone())); });
+            settle(&mut rt);
+            assert!(rt.find("minister-avatar:build").is_some());
+            assert!(!rt.state.can_manage_cabinet());
+            assert!(rt.state.modal.is_none());
+            assert_eq!(rt.state.active_tab().draft.text, "Unsent draft");
+            if size.0 == 1280. { capture(&mut rt, "paired-restored.png"); }
+        }
+    }
+}
+
+#[test]
 fn cabinet_fresh_and_upgraded_governor_visibility() {
     let mut capture_cabinet = cabinet_renderer();
     use neoism_protocol::agent::{AgentServerMessage as M, CabinetCatalog, CabinetEntry, Minister};
@@ -356,15 +398,19 @@ fn minister_context_appointment_persists_while_editing_another_chat() {
         rt.key(rune::Key::Text(value.into()).into());
         settle(rt);
     };
-    replace(&mut rt, "Juniper");
-    assert_eq!(rt.state.minister_studio().unwrap().name.text, "Juniper");
+    replace(&mut rt, "Minister of NPCs'");
+    press(&mut rt, "minister-responsibility");
+    replace(&mut rt, "Making all NPCs' in the Land of Oo");
+    rt.update(|a,_| a.minister_draft.as_mut().unwrap().avatar = 2); // Steak
     assert!(writes(&rt.state).is_empty());
     press(&mut rt, "minister-save");
     press(&mut rt, "minister-save");
     assert_eq!(writes(&rt.state).len(), 1);
     assert!(rt.find("minister-avatar:build").is_none());
-    rt.update(|a,_| { a.apply_agent(AgentServerMessage::CabinetError(neoism_protocol::agent::CabinetFailure::InvalidChange)); });
+    rt.update(|a,_| { a.apply_agent(AgentServerMessage::CabinetError(neoism_protocol::agent::CabinetFailure::Ineligible)); });
     settle(&mut rt);
+    cabinet_renderer()(&mut rt, "minister-rejected.png");
+    assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("Select Build explicitly"))));
     assert_eq!(rt.state.minister_studio().unwrap().value(), writes(&rt.state)[0].minister);
     press(&mut rt, "minister-retry");
     assert_eq!(writes(&rt.state).len(), 2);
@@ -378,8 +424,9 @@ fn minister_context_appointment_persists_while_editing_another_chat() {
     replace(&mut rt, "Verify releases");
     assert_eq!(writes(&rt.state).len(), 3);
     let first = writes(&rt.state).remove(0);
-    assert_eq!(first.minister.name, "Juniper");
-    assert_eq!(first.minister.responsibility, "Check releases");
+    assert_eq!(first.minister.name, "Minister of NPCs'");
+    assert_eq!(first.minister.avatar, 2);
+    assert_eq!(first.minister.responsibility, "Making all NPCs' in the Land of Oo");
     catalog.items.push(first);
     rt.update(|a,_| { a.apply_agent(AgentServerMessage::Cabinet(catalog.clone())); });
     settle(&mut rt);
@@ -393,7 +440,7 @@ fn minister_context_appointment_persists_while_editing_another_chat() {
     press(&mut rt, "neo-close");
     assert_eq!(rt.state.active_session().as_deref(), Some("preview-piper"));
     assert!(rt.find("minister-avatar:build").is_some());
-    for value in ["Juniper", "Verify releases"] { assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(value))); }
+    for value in ["Minister of NPCs'", "Verify releases"] { assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(value))); }
     let (x,y) = rt.find("thread:build").unwrap();
     rt.secondary_down(x,y); rt.secondary_up(x,y);
     settle(&mut rt);
@@ -3044,6 +3091,8 @@ fn markdown_table_fits_desktop_and_overflows_on_narrow_phone() {
     }
 }
 
+mod fences;
+
 #[test]
 fn markdown_table_scroll_round_trip() {
     use rune::TouchPhase::{Started, Moved, Ended};
@@ -4157,7 +4206,6 @@ fn desktop_composer_cursor_clip_keeps_its_glass_room_after_switching_workspaces(
     if cfg!(target_os = "ios") { return; }
     let mut app = App::new_surface("/test".into());
     // A large desktop zoom: the glass block is as tall as the text line itself.
-    app.desktop_zoom = Some(32.0);
     app.ty.size = 32.0;
     let mut rt = rune::Runtime::new(app, root, (1400.0, 900.0), rune::Env::new(true, 2.0));
     let settle = |rt: &mut rune::Runtime<App>| for _ in 0..60 { rt.frame(1.0 / 120.0); };
@@ -4217,6 +4265,8 @@ fn desktop_composer_cursor_clip_keeps_its_glass_room_after_switching_workspaces(
     settle(&mut rt);
     check(&rt, "in a new chat");
 }
+
+mod sidebar_cursor;
 
 #[test]
 fn sidebar_popovers_open_after_switching_workspaces_without_moving_controls() {

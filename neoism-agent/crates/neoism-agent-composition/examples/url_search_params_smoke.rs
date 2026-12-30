@@ -208,7 +208,7 @@ async fn main() {
             assert_eq!(result.error.unwrap().kind, expected, "{script}");
         }
     }
-    let wide_steps = Limits { max_steps: 1_000_000, ..limits.clone() };
+    let wide_steps = Limits { max_steps: Some(1_000_000), ..limits.clone() };
     for (script, message) in [
         ("const p = new URLSearchParams(); p.append('x', 'a'.repeat(16384)); p.append('y', 'a'.repeat(16384)); p.append('z', 'a'.repeat(16384)); p.append('w', 'a'.repeat(16384));", "64 KiB decoded list"),
         ("const u = new URL('https://example.org'); u.searchParams.set('x', '%'.repeat(5500));", "URL exceeds the 16 KiB"),
@@ -221,17 +221,17 @@ async fn main() {
     }
     let script = "return new URLSearchParams('a=xy&'.repeat(600)).getAll('a').length;";
     for result in both(script, &limits).await { expect(result, &json!(600)); }
-    for restricted in [Limits { max_steps: 500, ..limits.clone() }, Limits { max_data_bytes: 24 * 1024, ..limits.clone() }] {
+    for restricted in [Limits { max_steps: Some(500), ..limits.clone() }, Limits { max_data_bytes: Some(24 * 1024), ..limits.clone() }] {
         for result in both(script, &restricted).await { assert_eq!(result.error.unwrap().kind, "limit"); }
     }
     let script = "const url = new URL('https://example.org/?' + 'a=1&'.repeat(30)); let n = 0; for (const _ of url.searchParams) n++; return n;";
     for result in both(script, &limits).await { expect(result, &json!(30)); }
-    for result in both(script, &Limits { max_steps: 2500, ..limits.clone() }).await {
+    for result in both(script, &Limits { max_steps: Some(2500), ..limits.clone() }).await {
         assert_eq!(result.error.unwrap().kind, "limit");
     }
     let script = "const p = new URLSearchParams('a=1&a=2'); for (let i = 0; i < 100; i++) p.entries(); return p.size;";
     for result in both(script, &limits).await { expect(result, &json!(2)); }
-    for result in both(script, &Limits { max_data_bytes: 8 * 1024, ..limits }).await {
+    for result in both(script, &Limits { max_data_bytes: Some(8 * 1024), ..limits }).await {
         assert_eq!(result.error.unwrap().kind, "limit");
     }
     let callbacks = r#"

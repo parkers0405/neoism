@@ -186,23 +186,7 @@ impl LocalMcpCredentialStore {
     }
 
     pub fn from_environment() -> Self {
-        let path = std::env::var_os("NEOISM_AGENT_MCP_AUTH_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::var_os("NEOISM_AGENT_STATE_DIR")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| {
-                        std::env::var_os("XDG_STATE_HOME")
-                            .map(PathBuf::from)
-                            .or_else(|| {
-                                std::env::var_os("HOME")
-                                    .map(|home| PathBuf::from(home).join(".local/state"))
-                            })
-                            .map(|base| base.join("neoism"))
-                            .unwrap_or_else(|| PathBuf::from(".neoism/state"))
-                    })
-                    .join("mcp-auth.json")
-            });
+        let path = crate::server_registry::mcp_auth_path();
         Self::new(path)
     }
 

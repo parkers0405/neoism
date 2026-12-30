@@ -990,15 +990,15 @@ impl CompiledProgram {
 
     pub(super) fn preflight(&self, limits: &Limits) -> Result<usize, Diagnostic> {
         source_limits(self.source(), limits)?;
-        if self.required_depth > limits.max_depth || self.nodes > limits.max_steps {
-            return Err(diagnostic(self.source(), 0, "limit", "AST depth/node limit exceeded"));
+        if self.required_depth > limits.max_depth || limits.max_steps.is_some_and(|max| self.nodes > max) {
+            return Err(diagnostic(self.source(), 0, "limit", if self.required_depth > limits.max_depth { "AST nesting too deep" } else { "AST exceeds host step policy" }));
         }
         crate::preflight::check(self.source(), &self.body, limits)
     }
 }
 
 fn source_limits(code: &str, limits: &Limits) -> Result<(), Diagnostic> {
-    if code.len().saturating_mul(64) > limits.max_data_bytes {
+    if code.len().saturating_mul(64) > limits.allocation_limit() {
         return Err(diagnostic(
             code,
             0,
@@ -1128,7 +1128,7 @@ fn lower_helper(base: usize, source: &str) -> (Arc<Function>, MethodDefs) {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, &code, SourceType::mjs()).parse();
     assert!(parsed.errors.is_empty());
-    let mut lower = Lower { code: &code, max_depth: 64, required_depth: 0, nodes: 0, max_nodes: 10000,
+    let mut lower = Lower { code: &code, max_depth: 64, required_depth: 0, nodes: 0, max_nodes: Some(10000),
         class_names: Default::default(), class_defs: Default::default(), control: Default::default(),
         getters: vec![], computed_methods: Default::default(), argument_reads: 0 };
     let stmt = lower.stmt(&parsed.program.body[0], 1).expect("private helper must lower");
@@ -1186,7 +1186,7 @@ struct Lower<'a> {
     max_depth: usize,
     required_depth: usize,
     nodes: u64,
-    max_nodes: u64,
+    max_nodes: Option<u64>,
     control: Control,
 }
 
@@ -1257,12 +1257,12 @@ impl Lower<'_> {
     fn guard(&mut self, span: Span, depth: usize) -> Result<(), Diagnostic> {
         self.nodes += 1;
         self.required_depth = self.required_depth.max(depth + 1);
-        if depth >= self.max_depth || self.nodes > self.max_nodes {
+        if depth >= self.max_depth || self.max_nodes.is_some_and(|max| self.nodes > max) {
             return Err(diagnostic(
                 self.code,
                 span.start as usize,
                 "limit",
-                "AST depth/node limit exceeded",
+                if depth >= self.max_depth { "AST nesting too deep" } else { "AST exceeds host node policy" },
             ));
         }
         Ok(())

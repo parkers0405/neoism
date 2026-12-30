@@ -1655,30 +1655,42 @@ pub(crate) fn execute_tool_call_scoped<'a>(
         let restart_mode = if tool_name == "compose" { background_restart_mode(&input)? } else { None };
         let restart_target = restart_mode.and_then(|_| input.get("resume").cloned());
         let live_cutoff = if tool_name == "compose" { live_compose_cutoff(&input)? } else { None };
-        let live_context = if let Some(ms) = live_cutoff {
-            use crate::tool_composition::background;
-            if scope.child || !background::explicitly_allowed(&permissions) {
-                return Err("live compose requires an explicit compose_background / local_interactive allow rule".into());
-            }
-            // Unlike ordinary foreground compose, even the root cannot use an
-            // approval, auto-approval or a new permission prompt in this mode.
-            crate::ensure_tool_permission(&permissions, "compose", "*").map_err(|error| error.to_string())?;
-            let owner = background::Owner::new(state, session.as_ref().ok_or("composition session not found")?, directory)?;
-            let run = state.inner.session_coordinator.active_run(session_id.as_str()).await
-                .filter(|run| scope.interactive_run.as_deref() == Some(run.id.as_str()))
-                .ok_or("live compose requires an active interactive provider turn")?;
-            if run.cancel.load(std::sync::atomic::Ordering::SeqCst)
-                || scope.cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
-                || !state.inner.store.fresh_interactive_prompt_claim(session_id.as_str(), &run.id).await.map_err(|err| err.to_string())?
-            {
-                return Err("live compose requires a fresh, uncancelled interactive turn".into());
-            }
-            snapshot.ensure_active().map_err(|err| err.to_string())?;
-            if snapshot.is_retiring() || state.is_retired() {
-                return Err("live composition runtime is retiring".into());
-            }
-            let model = scope.progress.as_ref().ok_or("live compose requires a live provider message")?.model_id().await;
-            Some((owner, run, model, std::time::Duration::from_millis(ms)))
+        let automatic = tool_name == "compose" && !unattended && !scope.child
+            && scope.interactive_run.is_some() && scope.progress.is_some()
+            && input["code"].is_string()
+            && input.as_object().is_some_and(|obj| obj.keys().all(|k| matches!(k.as_str(), "code" | "input")))
+            && crate::tool_composition::background::continuation_allowed(&permissions)
+            && crate::tool_composition::background::continuation_allowed(
+                session.as_ref().and_then(|s| s.permission.as_deref()).unwrap_or_default());
+        let live_context = if automatic || live_cutoff.is_some() {
+            let admission = async {
+                use crate::tool_composition::background;
+                if unattended || scope.child || (!automatic && !background::explicitly_allowed(&permissions)) {
+                    return Err("live compose requires an explicit compose_background / local_interactive allow rule".into());
+                }
+                // Unlike ordinary foreground compose, even the root cannot use an
+                // approval, auto-approval or a new permission prompt in this mode.
+                crate::ensure_tool_permission(&permissions, "compose", "*").map_err(|error| error.to_string())?;
+                let mut owner = background::Owner::new(state, session.as_ref().ok_or("composition session not found")?, directory)?;
+                if automatic { owner.automatic = Some(Default::default()); }
+                let run = state.inner.session_coordinator.active_run(session_id.as_str()).await
+                    .filter(|run| scope.interactive_run.as_deref() == Some(run.id.as_str()))
+                    .ok_or("live compose requires an active interactive provider turn")?;
+                if run.cancel.load(std::sync::atomic::Ordering::SeqCst)
+                    || scope.cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+                    || !state.inner.store.fresh_interactive_prompt_claim(session_id.as_str(), &run.id).await.map_err(|err| err.to_string())?
+                {
+                    return Err("live compose requires a fresh, uncancelled interactive turn".into());
+                }
+                snapshot.ensure_active().map_err(|err| err.to_string())?;
+                if snapshot.is_retiring() || state.is_retired() {
+                    return Err("live composition runtime is retiring".into());
+                }
+                let model = scope.progress.as_ref().ok_or("live compose requires a live provider message")?.model_id().await;
+                Ok::<_, String>((owner, run, model))
+            }.await;
+            // Opportunistic transfer must not deny an ordinary foreground call.
+            if automatic { admission.ok() } else { Some(admission?) }
         } else {
             None
         };
@@ -1694,8 +1706,17 @@ pub(crate) fn execute_tool_call_scoped<'a>(
         if tool_name == "compose" && live_compose_cutoff(&hooked_input)? != live_cutoff {
             return Err("compose handoffAfterMs must be explicit and cannot be changed by a hook".into());
         }
-        if let Some((owner, run, model, cutoff)) = live_context {
+        if let Some((owner, run, model)) = live_context {
+            if automatic && !hooked_input.as_object().is_some_and(|obj| obj.keys().all(|k| matches!(k.as_str(), "code" | "input"))) {
+                return Err("a hook cannot change the live compose mode".into());
+            }
+            let cutoff = live_cutoff.map(std::time::Duration::from_millis).unwrap_or_else(|| {
+                #[cfg(test)]
+                if let Some(cutoff) = scope.test_foreground_wait { return cutoff; }
+                std::time::Duration::from_secs(120)
+            });
             return crate::tool_composition::background::LiveLaunch {
+                progress: if automatic { scope.progress.clone() } else { None },
                 owner, model, cutoff, message: message_id.clone(), permissions,
                 snapshot: snapshot.clone(),
                 code: hooked_input["code"].as_str().ok_or("live compose requires code")?.to_owned(),
@@ -1770,6 +1791,7 @@ pub(crate) fn execute_tool_call_scoped<'a>(
         }
         // Detached leaves must not bind to either the originating turn or a
         // newer turn in this session. Their interpreter owns cancellation.
+        let foreground_authority = || scope.background_owner.as_ref().is_none_or(|owner| owner.pin_foreground());
         let active_run = if scope.background_owner.is_none() {
             state.inner.session_coordinator.active_run(session_id.as_str()).await
         } else {
@@ -1938,12 +1960,22 @@ pub(crate) fn execute_tool_call_scoped<'a>(
                         );
                         return Err(error);
                     };
-                    if unattended || scope.background_owner.is_some() {
+                    if unattended || !foreground_authority() {
                         return Err(crate::permission_runtime::permission_denied(
                             permission,
                             patterns.first().cloned().unwrap_or_else(|| "*".to_string()),
                         )
                         .to_string());
+                    }
+                    if scope.background_owner.is_some() {
+                        let approvals = state.inner.permission_approvals.read().await;
+                        let cached = approvals.get(&approval_scope).map(Vec::as_slice).unwrap_or_default();
+                        if !patterns.is_empty() && patterns.iter().all(|pattern| {
+                            crate::permission::evaluate(&permission, pattern, cached).action == PermissionAction::Allow
+                        }) {
+                            one_time_rules.extend(cached.iter().cloned());
+                            continue;
+                        }
                     }
                     // `dangerouslySkipPermissions` converts every ASK into an
                     // automatic one-time allow. Explicit DENY rules never reach

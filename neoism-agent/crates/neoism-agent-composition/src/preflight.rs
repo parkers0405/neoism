@@ -102,12 +102,13 @@ struct Check<'c> {
 impl Check<'_> {
     fn step(&mut self, at: usize, depth: usize) -> Result<(), Diagnostic> {
         self.steps = self.steps.saturating_add(1);
-        if self.steps > self.limits.max_steps || depth >= self.limits.max_depth.min(64) {
+        let too_deep = depth >= self.limits.max_depth.min(64);
+        if self.limits.max_steps.is_some_and(|max| self.steps > max) || too_deep {
             return Err(diagnostic(
                 self.code,
                 at,
                 "limit",
-                "Static preflight depth/step limit exceeded",
+                if too_deep { "Preflight nesting too deep" } else { "Preflight exceeds host step policy" },
             ));
         }
         Ok(())
@@ -117,7 +118,7 @@ impl Check<'_> {
         if self
             .bytes
             .saturating_add(self.code.len().saturating_mul(64))
-            > self.limits.max_data_bytes
+            > self.limits.allocation_limit()
         {
             return Err(diagnostic(
                 self.code,

@@ -125,10 +125,9 @@ pub struct App {
     pub chip_scramble_moving: bool,
     /// The input bar's stars twinkle on these few phases (live opacities).
     pub star_twinkle: [rune::Live<f32>; 6],
-    /// The chat table the wheel was last turned over, and when. Hover is held on whatever was
-    /// under the pointer when a scroll began, so a table that slides under it mid-scroll is not
-    /// "hovered": its scroll bar shows by this instead (`agent/table.rs`).
-    pub table_offsets: std::cell::RefCell<HashMap<String, rune::Live<[f32; 2]>>>,
+    /// Live horizontal bars for chat tables and fences. During a scroll hover stays on the
+    /// original target, so also track the block the wheel last turned over (`agent/table.rs`).
+    pub table_offsets: crate::agent::table::Offsets,
     pub table_hover: Option<String>,
     pub table_active: Option<(String, std::time::Instant)>,
     pub table_gesture: crate::agent::table::ScrollGesture,
@@ -340,7 +339,6 @@ pub struct App {
     pub pal: &'static Palette,
     pub system_theme: crate::settings::system_theme::SystemTheme,
     pub ty: Type,
-    pub(crate) desktop_zoom: Option<f32>,
     pub workspace_name: String,
     pub cwd: String,
     pub threads: Vec<ThreadSummary>,
@@ -417,7 +415,6 @@ impl App {
 
     fn build_surface(cwd: String, senders: crate::agent::sender::Senders, phone: bool, chat_chrome: crate::shells::chat_first::DesktopChrome) -> App {
         let config = crate::config::load();
-        let desktop_zoom = if cfg!(target_os = "ios") { None } else { crate::config::desktop_zoom() };
         let mut wordmark = Wordmark::default();
         wordmark.fire_enabled = config.wordmark_fire;
         let mut cursor = crate::ui::cursor::Cursor::default();
@@ -463,8 +460,7 @@ impl App {
             connection: Connection::Connecting,
             pal: palette(&config.theme),
             system_theme: crate::settings::system_theme::SystemTheme::new(&config.theme),
-            ty: Type { size: desktop_zoom.unwrap_or(config.font_size), weight: config.font_weight, code_family: crate::ui::fonts::code_family(&config.font_families.1) },
-            desktop_zoom,
+            ty: Type { size: config.font_size, weight: config.font_weight, code_family: crate::ui::fonts::code_family(&config.font_families.1) },
             font_families: config.font_families,
             turn_at_top: config.turn_at_top,
             work_dots: rune::LiveText::new(""), work_ink: rune::Live::new(rune::Color::WHITE),

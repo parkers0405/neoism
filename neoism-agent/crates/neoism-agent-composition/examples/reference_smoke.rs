@@ -49,7 +49,7 @@ async fn main() {
         let host = Arc::new(NoTools);
         let cancel = Arc::new(AtomicBool::new(false));
         let source = "const d = new Date(86400000); const a = [d, 1234]; const f = a.toLocaleString; d.setTime(0); suspend(); return f('en-US', {dateStyle:'short'});";
-        let limited = execute("return new Date(0).toLocaleDateString({length:1000000}, {timeZone:'UTC'});", host.clone(), Limits { max_steps: 200, ..Limits::default() }, cancel.clone()).await;
+        let limited = execute("return new Date(0).toLocaleDateString({length:1000000}, {timeZone:'UTC'});", host.clone(), Limits { max_steps: Some(200), ..Limits::default() }, cancel.clone()).await;
         assert!(!limited.ok && format!("{:?}", limited.error).contains("limit"), "{:?}", limited.error);
         let DurableOutcome::Suspended(bytes) = start_durable(source, host.clone(), Limits::default(), cancel.clone()).await else { panic!("expected locale checkpoint"); };
         let DurableOutcome::Finished(out) = neoism_agent_composition::resume_durable_with_value(&bytes,&Value::Null,host,Limits::default(),cancel).await else { panic!("second pause"); };
@@ -72,7 +72,7 @@ async fn main() {
             let result = execute(script,host.clone(),Limits::default(),cancel.clone()).await;
             assert_eq!(result.error.unwrap().kind,kind,"{script}");
         }
-        let small = Limits { max_steps: 800, ..Limits::default() };
+        let small = Limits { max_steps: Some(800), ..Limits::default() };
         let script = "const r = /(?=a)a/; return r.test('a');";
         assert_eq!(execute(script,host.clone(),small,cancel).await.error.unwrap().kind,"limit");
         assert_eq!(execute(script,host,Limits::default(),Arc::new(AtomicBool::new(true))).await.error.unwrap().kind,"cancelled");

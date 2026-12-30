@@ -3,34 +3,49 @@ use super::{decode_json, int, text, AppState, SessionStore, SqlValue};
 use crate::{caller, error::ApiError, neo, session_messaging};
 use axum::{extract::State, Extension, Json};
 use neoism_agent_core::SessionInfo;
+use neoism_agent_service_api::daemon_credential::{CABINET_SUBJECT, LOCAL_AGENT_SUBJECT, SYSTEM_WORKFLOW_SUBJECT};
 use neoism_agent_service_api::{CabinetCatalog, CabinetEntry, Minister};
 use serde::Deserialize;
+
+fn local_host(state: &AppState) -> bool {
+    !state.services().hosted && state.services().workspace_worker.is_none()
+}
+
+// The daemon verifier reserves these subjects for signed, unscoped credentials.
+fn local_subject(c: &caller::CallerClaims, subject: &str) -> bool {
+    c.subject == subject && !c.hosted && c.worker.is_none() && c.resolved.is_none()
+        && c.tenant_id == "local" && c.workspace_id.is_none() && c.directory_prefixes.is_empty()
+}
 
 pub(crate) fn can_receive_invalidation(
     state: &AppState,
     claims: Option<&caller::CallerClaims>,
 ) -> bool {
-    !state.services().hosted
-        && state.services().workspace_worker.is_none()
-        && claims.is_none_or(neo::root_operator)
+    local_host(state) && claims.is_none_or(|c| {
+        neo::root_operator(c) || local_subject(c, LOCAL_AGENT_SUBJECT)
+    })
 }
 
-fn authorized(state: &AppState, claims: Option<&caller::CallerClaims>) -> bool {
-    if let Some(c) = claims.filter(|c| c.subject == neoism_agent_service_api::daemon_credential::CABINET_SUBJECT) {
-        return !state.services().hosted && state.services().workspace_worker.is_none()
-            && !c.hosted && c.worker.is_none() && c.resolved.is_none()
-            && c.tenant_id == "local" && c.workspace_id.is_none() && c.directory_prefixes.is_empty();
-    }
-    can_receive_invalidation(state, claims)
-        && !claims.is_some_and(caller::CallerClaims::is_system_workflow)
+fn can_edit(state: &AppState, claims: Option<&caller::CallerClaims>) -> bool {
+    local_host(state) && claims.is_none_or(|c| {
+        local_subject(c, CABINET_SUBJECT) || (neo::root_operator(c) && !c.is_system_workflow())
+    })
 }
 
 pub(crate) fn eligible(chat: &SessionInfo) -> bool {
+    // Desktop creates sessions with the signed system credential, not the
+    // Cabinet credential. Recognize its stored provenance, never as a writer.
+    let tenant = chat.extra.get(caller::TENANT_EXTRA_KEY);
+    let prefixes = chat.extra.get(caller::DIRECTORY_PREFIXES_EXTRA_KEY);
+    let owner = match chat.extra.get(caller::CREATED_BY_EXTRA_KEY) {
+        None => true,
+        Some(v) if v == SYSTEM_WORKFLOW_SUBJECT => tenant.is_some_and(|v| v == "local") && prefixes.is_some(),
+        Some(v) => v == neo::OWNER,
+    };
     caller::session_tenant(chat) == "local"
         && chat.workspace_id.is_none()
-        && neo::legacy_owned(chat)
-        && chat.extra.get(caller::CREATED_BY_EXTRA_KEY).is_none_or(|v| v == neo::OWNER)
-        && chat.extra.get(caller::TENANT_EXTRA_KEY).is_none_or(|v| v == "local")
+        && owner && tenant.is_none_or(|v| v == "local")
+        && prefixes.is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
         && !chat.extra.contains_key("neoSessionId")
         && chat.parent_id.is_none()
         && chat.task_parent_id().is_none()
@@ -160,9 +175,11 @@ impl SessionStore {
                     )
                 };
                 let chat = self.get_session(&session_id).await?.ok_or_else(invalid)?;
-                if directory.is_empty() || chat.id.as_str() != session_id || chat.directory != directory || !eligible(&chat)
-                {
+                if directory.is_empty() || chat.id.as_str() != session_id || chat.directory != directory {
                     return Err(invalid());
+                }
+                if !eligible(&chat) {
+                    return Err(ApiError::conflict("Expected an independent local Build"));
                 }
                 if let Some(mut minister) = minister {
                     if !minister.valid() {
@@ -227,8 +244,9 @@ impl SessionStore {
                 continue;
             }
             if let Some(neo) = source {
+                // eligible already requires an independent root, including
+                // signed desktop roots not covered by legacy messaging ownership.
                 if !session_messaging::can_share(neo, &chat)
-                    || !session_messaging::independent_recipient(neo, &chat)
                     || row.get_i64("messaging")? != 1
                 {
                     continue;
@@ -255,10 +273,10 @@ pub(crate) async fn get(
     State(state): State<AppState>,
     claims: Claims,
 ) -> Result<Json<CabinetCatalog>, ApiError> {
-    if !authorized(&state, claims.as_ref().map(|c| &c.0)) {
-        return Err(ApiError::forbidden(
-            "Cabinet requires the local root operator",
-        ));
+    let claims = claims.as_ref().map(|c| &c.0);
+    let paired = local_host(&state) && claims.is_some_and(|c| local_subject(c, LOCAL_AGENT_SUBJECT));
+    if !paired && !can_edit(&state, claims) {
+        return Err(ApiError::forbidden("Cabinet access denied"));
     }
     Ok(Json(
         state.inner.store.cabinet(None, None).await?,
@@ -270,7 +288,7 @@ pub(crate) async fn post(
     claims: Claims,
     Json(change): Json<Change>,
 ) -> Result<Json<CabinetCatalog>, ApiError> {
-    if !authorized(&state, claims.as_ref().map(|c| &c.0)) {
+    if !can_edit(&state, claims.as_ref().map(|c| &c.0)) {
         return Err(ApiError::forbidden(
             "Cabinet requires the local root operator",
         ));

@@ -55,14 +55,14 @@ pub(crate) async fn run(
 
 pub(crate) fn limits() -> Limits {
     Limits {
-        wall_clock: Duration::from_secs(5),
-        max_steps: 20_000,
+        wall_clock: Some(Duration::from_secs(5)),
+        max_steps: Some(20_000),
         max_calls: 4,
         concurrency: 1,
         max_source_bytes: MAX_SOURCE_BYTES,
         max_output_bytes: 32 * 1024,
         max_log_bytes: 4 * 1024,
-        max_data_bytes: 2 * 1024 * 1024,
+        max_data_bytes: Some(2 * 1024 * 1024),
         max_depth: 32,
         cleanup_timeout: Duration::from_millis(100),
     }

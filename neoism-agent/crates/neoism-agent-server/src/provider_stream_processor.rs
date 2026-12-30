@@ -1039,7 +1039,7 @@ fn spawn_tool_call(
             .acquire_owned()
             .await
             .map_err(|_| "tool execution concurrency gate closed".to_string())?;
-        crate::tool_runtime::execute_tool_call_scoped(
+        let execution = crate::tool_runtime::execute_tool_call_scoped(
             &state,
             &session_id,
             &assistant_id,
@@ -1055,8 +1055,8 @@ fn spawn_tool_call(
                 interactive_model,
                 ..Default::default()
             },
-        )
-        .await
+        );
+        crate::background_job::model_call(&name, execution).await
     })
 }
 

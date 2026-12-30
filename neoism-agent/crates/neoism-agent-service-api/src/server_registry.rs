@@ -9,14 +9,16 @@ use uuid::Uuid;
 
 /// Same OS-user registry directory used by neoism_backend::config. Kept here
 /// so the local Agent GUI can use it without depending on the renderer/backend.
-pub fn registry_directory() -> PathBuf {
-    if let Some(path) = std::env::var_os("NEOISM_CONFIG_HOME") {
+pub fn config_directory() -> PathBuf {
+    if let Some(path) = std::env::var_os("NEOISM_CONFIG_HOME").filter(|p| !p.is_empty()) {
         return path.into();
     }
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let home = dirs::home_dir().expect("Neoism needs a user profile or NEOISM_CONFIG_HOME");
     #[cfg(target_os = "windows")]
     {
-        home.join("AppData").join("Local").join("neoism")
+        let legacy = home.join("AppData/Local/neoism");
+        let current = dirs::data_local_dir().map(|p| p.join("neoism")).unwrap_or_else(|| legacy.clone());
+        if !current.join("config.json").exists() && legacy.join("config.json").is_file() { legacy } else { current }
     }
     #[cfg(target_os = "macos")]
     {
@@ -26,13 +28,159 @@ pub fn registry_directory() -> PathBuf {
     {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".config"))
             .join("neoism")
     }
 }
 
+/// Explicit config homes (including hosted credentials and tests) must never
+/// import or expose the signed-in user's devices or server credentials.
+pub fn state_for(root: &Path) -> PathBuf {
+    if root != config_directory() { return root.join("state"); }
+    if let Some(path) = std::env::var_os("NEOISM_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        return path;
+    }
+    if cfg!(windows) || std::env::var_os("NEOISM_CONFIG_HOME").is_some_and(|p| !p.is_empty()) {
+        return root.join("state");
+    }
+    std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+        .or_else(|| dirs::home_dir().map(|h| h.join(".local/state")))
+        .expect("Neoism needs a user profile or NEOISM_STATE_HOME").join("neoism")
+}
+
 const REGISTRY_FILE: &str = "servers.json";
 const CREDENTIALS_FILE: &str = "server-credentials.json";
+
+pub fn state_directory() -> PathBuf {
+    state_for(&config_directory())
+}
+
+pub(crate) fn agent_storage() -> PathBuf {
+    let state = state_directory();
+    // Existing managed worktrees record absolute paths; do not relocate them.
+    if std::env::var_os("NEOISM_CONFIG_HOME").is_none() && std::env::var_os("NEOISM_STATE_HOME").is_none() {
+        let legacy = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+            .or_else(|| dirs::home_dir().map(|p| p.join(".local/state")))
+            .map(|p| p.join("neoism-agent"));
+        if let Some(old) = legacy.filter(|p| p.join("workspaces.json").is_file() || p.join("auth.json").is_file()) {
+            return old;
+        }
+    }
+    state.join("agent")
+}
+
+pub(crate) fn provider_auth_path() -> PathBuf {
+    std::env::var_os("NEOISM_AGENT_AUTH_PATH").filter(|s| !s.is_empty()).map(PathBuf::from)
+        .unwrap_or_else(|| agent_storage().join("auth.json"))
+}
+
+pub(crate) fn mcp_auth_path() -> PathBuf {
+    std::env::var_os("NEOISM_AGENT_MCP_AUTH_PATH").filter(|s| !s.is_empty()).map(PathBuf::from)
+        .unwrap_or_else(|| std::env::var_os("NEOISM_AGENT_STATE_DIR").filter(|s| !s.is_empty())
+            .map(PathBuf::from).unwrap_or_else(state_directory).join("mcp-auth.json"))
+}
+
+pub fn cache_directory() -> PathBuf {
+    if let Some(dir) = std::env::var_os("NEOISM_AGENT_CACHE_DIR").filter(|s| !s.is_empty()) {
+        return dir.into();
+    }
+    if cfg!(windows) || std::env::var_os("NEOISM_CONFIG_HOME").is_some_and(|p| !p.is_empty()) {
+        return config_directory().join("cache");
+    }
+    std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+        .or_else(|| dirs::home_dir().map(|h| h.join(".cache")))
+        .unwrap_or_else(std::env::temp_dir).join("neoism")
+}
+
+pub fn registry_directory() -> PathBuf {
+    ConfigGroup::Servers.directory(&config_directory())
+}
+
+pub enum ConfigGroup {
+    Devices,
+    Servers,
+    State,
+}
+
+impl ConfigGroup {
+    pub fn directory(self, root: &Path) -> PathBuf {
+        let (folder, names): (_, &[&str]) = match self {
+            Self::Devices => ("devices", &["mobile-devices.json", "paired-sender-ids", "sender-orb-seed", "phone-sender.json"]),
+            Self::Servers => ("servers", &["servers.lock", "systems.lock", REGISTRY_FILE, CREDENTIALS_FILE, "systems.json"]),
+            Self::State => ("state", &["neo-avatar.lock", "reply-tasks-v1.json"]),
+        };
+        let state = state_for(root);
+        let dest = if folder == "state" { state } else { state.join(folder) };
+        for source in [root.join(folder), root.to_owned()] {
+            if source == dest { continue; }
+            if let Err(error) = migrate_group(&source, &dest, names) {
+                eprintln!("Cannot migrate Neoism {folder} from {}: {error}", source.display());
+                if !names.iter().any(|name| dest.join(name).exists()) && names.iter().any(|name| source.join(name).exists()) {
+                    return source;
+                }
+            }
+        }
+        dest
+    }
+}
+
+// Link before unlinking so concurrent launches cannot replace a newer file,
+// and open locks and private credential permissions retain their original inode.
+fn migrate_group(root: &Path, dest: &Path, names: &[&str]) -> io::Result<()> {
+    if !root.is_dir() || root == dest { return Ok(()); }
+    if root.is_symlink() && root != config_directory() {
+        return Err(io::Error::other("refusing to migrate a linked directory"));
+    }
+    match fs::symlink_metadata(dest) {
+        Ok(meta) if !meta.is_dir() => return Err(io::Error::other("expected a config subdirectory")),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut linked = Vec::new();
+    for name in names {
+        let old = root.join(name);
+        match fs::symlink_metadata(&old) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            Ok(meta) if !meta.is_file() => return Err(io::Error::other(format!("unexpected file type: {name}"))),
+            Ok(_) => {}
+        }
+        fs::create_dir_all(dest)?;
+        if !fs::symlink_metadata(dest)?.is_dir() {
+            return Err(io::Error::other("expected a config subdirectory"));
+        }
+        match stage_file(&old, &dest.join(name)) {
+            Ok(()) => linked.push(old),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !old.try_exists()? => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    for old in linked {
+        if let Err(e) = fs::remove_file(&old) {
+            eprintln!("Could not remove legacy file {}: {e}", old.display());
+        }
+    }
+    Ok(())
+}
+
+// Volumes and filesystems without hard links need a private, atomic copy.
+fn stage_file(old: &Path, new: &Path) -> io::Result<()> {
+    match fs::hard_link(old, new) {
+        Err(e) if matches!(e.kind(), io::ErrorKind::CrossesDevices | io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied) => {}
+        result => return result,
+    }
+    let mut source = fs::File::open(old)?;
+    if old.extension().is_some_and(|ext| ext == "lock") {
+        source.try_lock().map_err(io::Error::other)?;
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(new.parent().unwrap())?;
+    io::copy(&mut source, &mut temp)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(new).map_err(|e| e.error)?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedServer {
@@ -629,6 +777,72 @@ fn write_json_atomic<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_migration_preserves_locks_and_leaves_custom_files_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let lock = fs::File::create(root.join("servers.lock")).unwrap();
+        lock.try_lock().unwrap();
+        for name in ["config.json", "mcp.json", "custom.json", REGISTRY_FILE, CREDENTIALS_FILE] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        for _ in 0..2 {
+            let servers = ConfigGroup::Servers.directory(root);
+            assert_eq!(servers, root.join("state/servers"));
+            let contender = fs::File::options().write(true).open(servers.join("servers.lock")).unwrap();
+            assert!(matches!(contender.try_lock(), Err(fs::TryLockError::WouldBlock)));
+            for name in [REGISTRY_FILE, CREDENTIALS_FILE] {
+                assert!(!root.join(name).exists());
+                assert_eq!(fs::read_to_string(servers.join(name)).unwrap(), name);
+            }
+        }
+        assert!(!root.join("servers.lock").exists());
+        for name in ["config.json", "mcp.json", "custom.json"] {
+            assert!(root.join(name).is_file());
+        }
+    }
+
+    #[test]
+    fn separate_profile_migrates_grouped_files_without_clobbering_newer_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("work profile");
+        let old = root.join("servers");
+        let new = root.join("state/servers");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(old.join(REGISTRY_FILE), "old").unwrap();
+        fs::write(new.join(REGISTRY_FILE), "current").unwrap();
+        fs::write(old.join("systems.json"), "systems").unwrap();
+        assert_eq!(ConfigGroup::Servers.directory(&root), new);
+        assert_eq!(fs::read_to_string(new.join(REGISTRY_FILE)).unwrap(), "current");
+        assert_eq!(fs::read_to_string(old.join(REGISTRY_FILE)).unwrap(), "old");
+        assert_eq!(fs::read_to_string(new.join("systems.json")).unwrap(), "systems");
+        assert!(!old.join("systems.json").exists());
+    }
+
+    #[test]
+    fn concurrent_launches_preserve_device_and_avatar_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let files = [("state/devices", "paired-sender-ids"), ("state/devices", "sender-orb-seed"),
+                     ("state", "neo-avatar.lock"), ("state", "reply-tasks-v1.json")];
+        for (_, name) in files {
+            fs::write(root.join(name), name).unwrap();
+        }
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    assert_eq!(ConfigGroup::Devices.directory(root), root.join("state/devices"));
+                    assert_eq!(ConfigGroup::State.directory(root), root.join("state"));
+                });
+            }
+        });
+        for (folder, name) in files {
+            assert!(!root.join(name).exists());
+            assert_eq!(fs::read_to_string(root.join(folder).join(name)).unwrap(), name);
+        }
+    }
 
     fn test_dir() -> PathBuf {
         std::env::temp_dir().join(format!("neoism-server-registry-{}", Uuid::new_v4()))

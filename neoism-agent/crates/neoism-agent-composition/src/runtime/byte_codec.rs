@@ -108,9 +108,9 @@ pub(super) fn track_saved_links<T>(decode: impl FnOnce() -> T) -> (T, SavedLinks
 }
 
 impl SavedLinks {
-    pub(super) fn valid(&self, heap: Option<&Heap>, allocated: usize, limit: usize) -> bool {
+    pub(super) fn valid(&self, heap: Option<&Heap>, allocated: usize, limit: Option<usize>) -> bool {
         let Some(heap) = heap else { return self.highest.is_none() };
-        !heap.is_empty() && allocated <= limit
+        !heap.is_empty() && limit.is_none_or(|max| allocated <= max)
             && self.highest.is_none_or(|id| id < heap.0.len())
             && self.bytes.iter().all(|id| heap.window(*id).is_some())
             && self.uint8.iter().all(|id| heap.is_uint8(*id))

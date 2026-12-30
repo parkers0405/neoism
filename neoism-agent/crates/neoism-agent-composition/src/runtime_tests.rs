@@ -27,7 +27,7 @@ fn engine() -> Engine {
         limits: Arc::new(Limits::default()),
         local: Arc::new(AtomicBool::new(false)),
         external: Arc::new(AtomicBool::new(false)),
-        deadline: Instant::now() + Duration::from_secs(120),
+        deadline: None,
         semaphore: Arc::new(Semaphore::new(8)),
         run_id: None,
         parked: None,
@@ -136,12 +136,12 @@ fn spread_admits_copies_and_rechecks_prototype_keys_before_advancing() {
         let (kind, value, expected) = match failure {
             "data" => {
                 let value = engine.array(vec![V::Tool("a".repeat(256))]).unwrap();
-                Arc::make_mut(&mut engine.limits).max_data_bytes = engine.state.lock().unwrap().allocated + 64;
+                Arc::make_mut(&mut engine.limits).max_data_bytes = Some(engine.state.lock().unwrap().allocated + 64);
                 (E::SpreadArray(vec![(true, operand)]), value, "limit")
             }
             "fuel" => {
                 let value = engine.object(BTreeMap::from([("a".into(), V::Null)])).unwrap();
-                Arc::make_mut(&mut engine.limits).max_steps = engine.state.lock().unwrap().steps + 1;
+                Arc::make_mut(&mut engine.limits).max_steps = Some(engine.state.lock().unwrap().steps + 1);
                 (E::SpreadObject(vec![(None, operand)]), value, "limit")
             }
             _ => {
@@ -166,9 +166,9 @@ fn call_spread_charges_owned_copies_and_per_entry_fuel() {
         let kind = E::SpreadCall(callee, vec![(true, operand)], None);
         let array = engine.array(vec![V::Tool("a".repeat(256))]).unwrap();
         if low_fuel {
-            Arc::make_mut(&mut engine.limits).max_steps = engine.state.lock().unwrap().steps + 1;
+            Arc::make_mut(&mut engine.limits).max_steps = Some(engine.state.lock().unwrap().steps + 1);
         } else {
-            Arc::make_mut(&mut engine.limits).max_data_bytes = engine.state.lock().unwrap().allocated + 64;
+            Arc::make_mut(&mut engine.limits).max_data_bytes = Some(engine.state.lock().unwrap().allocated + 64);
         }
         let mut draft = SpreadDraft::new(&kind).unwrap();
         assert_eq!(draft.accept(&engine, &kind, array, 0, 0).unwrap_err().kind, "limit");
@@ -198,9 +198,9 @@ fn push_data_fuel_deadline_and_cancel_failures_do_not_allocate_or_append() {
         let id = array_id(engine.array(vec![V::Num(1.0)]).unwrap());
         let mut limits = Limits::default();
         match failure {
-            "data" => limits.max_data_bytes = engine.state.lock().unwrap().allocated + 64,
-            "fuel" => limits.max_steps = engine.state.lock().unwrap().steps + 1,
-            "timeout" => engine.deadline = Instant::now(),
+            "data" => limits.max_data_bytes = Some(engine.state.lock().unwrap().allocated + 64),
+            "fuel" => limits.max_steps = Some(engine.state.lock().unwrap().steps + 1),
+            "timeout" => engine.deadline = Some(Instant::now()),
             "cancel" => engine.external.store(true, Ordering::Relaxed),
             _ => unreachable!(),
         }
@@ -261,7 +261,7 @@ fn aliases_share_string_handle_and_empty_policy_has_zero_extra_admission() {
     let root = object_id(value.clone());
     let before = engine.state.lock().unwrap().allocated;
     engine.limits = Arc::new(Limits {
-        max_data_bytes: before + 2048,
+        max_data_bytes: Some(before + 2048),
         ..Limits::default()
     });
     let value = engine.result_aliases(value, ALIASES).unwrap();
@@ -300,7 +300,7 @@ fn alias_key_growth_is_admitted_before_insert() {
     let root = object_id(value.clone());
     let before = engine.state.lock().unwrap().allocated;
     engine.limits = Arc::new(Limits {
-        max_data_bytes: before + 68,
+        max_data_bytes: Some(before + 68),
         ..Limits::default()
     });
     assert_eq!(
@@ -337,9 +337,9 @@ fn binding_rest_copy_respects_fuel_allocation_and_prototype_guards() {
         };
         let state = engine.state.lock().unwrap();
         let limits = if fuel_limit {
-            Limits { max_steps: state.steps + 3, ..Limits::default() }
+            Limits { max_steps: Some(state.steps + 3), ..Limits::default() }
         } else {
-            Limits { max_data_bytes: state.allocated + 100, ..Limits::default() }
+            Limits { max_data_bytes: Some(state.allocated + 100), ..Limits::default() }
         };
         drop(state);
         engine.limits = Arc::new(limits);

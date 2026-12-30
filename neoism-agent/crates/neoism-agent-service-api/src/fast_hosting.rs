@@ -403,55 +403,15 @@ pub fn validate_fast_directory(directory: &Path) -> io::Result<PathBuf> {
     Ok(root)
 }
 fn original_config_directory() -> Option<PathBuf> {
-    if let Some(directory) = std::env::var_os("NEOISM_CONFIG_HOME") {
-        return Some(directory.into());
-    }
-    #[cfg(windows)]
-    {
-        return dirs::home_dir().map(|home| home.join("AppData/Local/neoism"));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        return dirs::home_dir().map(|home| home.join(".config/neoism"));
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
-            .map(|dir| dir.join("neoism"))
-    }
+    Some(crate::server_registry::config_directory())
 }
 
 fn credential_source_paths(parent_directory: &Path) -> (PathBuf, PathBuf) {
     // Match LocalProviderCredentialStore/LocalMcpCredentialStore, BEFORE the
     // child changes cwd. In particular Windows/HOME-unset and relative explicit
     // paths must still refer to the host's real stores, not the chosen project.
-    let state_home = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
-        });
-    let provider = std::env::var_os("NEOISM_AGENT_AUTH_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            state_home
-                .clone()
-                .unwrap_or_else(|| ".state".into())
-                .join("neoism-agent/auth.json")
-        });
-    let mcp = std::env::var_os("NEOISM_AGENT_MCP_AUTH_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("NEOISM_AGENT_STATE_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    state_home
-                        .map(|base| base.join("neoism"))
-                        .unwrap_or_else(|| ".neoism/state".into())
-                })
-                .join("mcp-auth.json")
-        });
+    let provider = crate::server_registry::provider_auth_path();
+    let mcp = crate::server_registry::mcp_auth_path();
     (
         resolve_before_chdir(provider, parent_directory),
         resolve_before_chdir(mcp, parent_directory),
@@ -608,6 +568,7 @@ pub fn spawn_fast_daemon_with_prefix(
         .env("NEOISM_DAEMON_DATA_DIR", state.path().join("auth"))
         .env("NEOISM_CONFIG_DIR", state.path().join("config"))
         .env("NEOISM_CONFIG_HOME", state.path().join("credentials"))
+        .env_remove("NEOISM_STATE_HOME")
         .env("NEOISM_AGENT_SERVER", agent_server)
         .env("NEOISM_SERVER", agent_server)
         .env_remove("NEOISM_PROVISION_TOKEN")

@@ -6,6 +6,7 @@ fail() { printf '%s\n' "agent startup: $*" >&2; exit 1; }
 [ -d /workspace ] && [ "$(realpath -e /workspace)" = /workspace ] || fail '/workspace must be an existing canonical directory'
 [ -w /workspace ] || fail '/workspace must be writable by uid 10001'
 cd /workspace
+export NEOISM_AGENT_STARTUP_WORKSPACE=/workspace
 
 validate_worker() {
     : "${NEOISM_AGENT_WORKER_BOOTSTRAP:?controller must supply a bootstrap path}"
@@ -45,6 +46,10 @@ esac
 [ "$XDG_STATE_HOME" = /var/lib/neoism/state ] || fail 'unexpected state path'
 [ "$XDG_CACHE_HOME" = /var/lib/neoism/cache ] || fail 'unexpected cache path'
 [ "$XDG_DATA_HOME" = /var/lib/neoism/data ] || fail 'unexpected data path'
+[ "$NEOISM_CONFIG_HOME" = "$XDG_CONFIG_HOME" ] || fail 'unexpected Neoism config path'
+[ "$NEOISM_AGENT_CONFIG_DIR" = "$NEOISM_CONFIG_HOME" ] || fail 'unexpected Agent config path'
+[ "$NEOISM_STATE_HOME" = "$XDG_STATE_HOME" ] || fail 'unexpected Neoism state path'
+[ "$NEOISM_AGENT_CACHE_DIR" = "$XDG_CACHE_HOME" ] || fail 'unexpected Agent cache path'
 [ "$NEOISM_AGENT_STATE_DIR" = /var/lib/neoism/state/neoism-agent ] || fail 'unexpected Agent state path'
 [ "$NEOISM_AGENT_AUTH_PATH" = /var/lib/neoism/state/neoism-agent/auth.json ] || fail 'unexpected provider-auth path'
 for dir in "$HOME" "$XDG_CONFIG_HOME/agent" "$NEOISM_AGENT_STATE_DIR" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"; do

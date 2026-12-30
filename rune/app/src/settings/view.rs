@@ -54,6 +54,61 @@ fn modal_page(settings: &Settings, width: f32) -> (bool, Category) {
     (wide, category)
 }
 
+type DesktopSection = (&'static str, Category, &'static str, &'static str, &'static str);
+
+fn desktop_sections() -> [DesktopSection; 7] {
+    [
+        ("Chat", Category::Layout, "Layout", "mobile-settings-top-chrome", "header style show chat title chat width input bar neo activity delegated sessions bubble footer window show content tabs show workspace tabs show status bar show skills show automations"),
+        ("Chat", Category::Agent, Category::Agent.label(), "mobile-settings-models", "models default model providers connect manage accounts"),
+        ("Appearance", Category::Themes, "Themes", "mobile-settings-themes", "colors light dark"),
+        ("Appearance", Category::Backgrounds, "Backgrounds", "mobile-settings-backgrounds", "wallpaper image"),
+        ("Editing", Category::Vi, "Vim & Cursor", "mobile-settings-vi", "editor glass"),
+        ("Editing", Category::Keybinds, "Controls", "mobile-settings-controls", "keybindings keyboard shortcuts"),
+        ("General", Category::Ui, "System", "mobile-settings-system", "show home startup command show fps frame rate"),
+    ]
+}
+
+pub(super) fn desktop_categories() -> impl Iterator<Item = Category> {
+    let mut sections = desktop_sections();
+    // Left/Right start at index zero when General aliases the System page.
+    sections.rotate_right(1);
+    sections.into_iter().map(|(_, page, ..)| page)
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+mod desktop_tests {
+    use super::*;
+    use neoism_protocol::config::{ConfigCategory, ConfigControl};
+
+    #[test]
+    fn schema_refresh_keeps_desktop_pages_without_duplicate_dedicated_controls() {
+        let mut settings = Settings::default();
+        let mut descriptors = crate::settings::with_focused_view(Vec::new());
+        for path in ["developer.enable-fps-counter", "keybinds.keys", "terminal.block-ui", "terminal.shell.program",
+            "editor.markdown.spellcheck", "appearance.wordmark-fire", "agent.model", "agent.empty"] {
+            let mut d = descriptors[0].clone();
+            d.path = path.into();
+            if path.starts_with("agent.") {
+                d.category = ConfigCategory::Agent;
+                d.control = ConfigControl::Select;
+            }
+            descriptors.push(d);
+        }
+        settings.category = Category::Layout;
+        settings.set_descriptors(descriptors);
+        assert_eq!(settings.category, Category::Layout);
+        assert_eq!(settings.categories(), [Category::Ui, Category::Layout, Category::Agent, Category::Themes,
+            Category::Backgrounds, Category::Vi, Category::Keybinds]);
+        let mut paths: Vec<_> = settings.rows.iter().map(|r| r.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["agent.model", "appearance.agent-focused-view", "appearance.agent-turn-at-top",
+            "appearance.wordmark-fire", "editor.markdown.spellcheck", "terminal.block-ui", "terminal.shell.program"]);
+        settings.search.replace_text("fps");
+        assert!(settings.visible().is_empty());
+        assert_eq!(desktop_sections().iter().filter(|s| s.4.contains("fps")).count(), 1);
+    }
+}
+
 pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
     let Some(settings) = &app.settings else { return el() };
     let p = app.pal;
@@ -153,20 +208,11 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
             .scroll(ScrollSpec { stick_bottom: false }).child(root)
     };
     if wide {
-        let sections = [
-            ("Chat", Category::Layout, "Layout", "mobile-settings-top-chrome", "header style show chat title chat width input bar neo activity delegated sessions bubble footer window show content tabs show workspace tabs show status bar show skills show automations"),
-            ("Chat", Category::Agent, Category::Agent.label(), "mobile-settings-models", "models default model providers connect manage accounts"),
-            ("Appearance", Category::Themes, "Themes", "mobile-settings-themes", "colors light dark"),
-            ("Appearance", Category::Backgrounds, "Backgrounds", "mobile-settings-backgrounds", "wallpaper image"),
-            ("Editing", Category::Vi, "Vim & Cursor", "mobile-settings-vi", "editor glass"),
-            ("Editing", Category::Keybinds, "Controls", "mobile-settings-controls", "keybindings keyboard shortcuts"),
-            ("General", Category::Ui, "System", "mobile-settings-system", "show home startup terminal command show fps frame rate"),
-        ];
         let query = settings.category_search.text.trim().to_lowercase();
         let mut nav = col().w_full().gap(2.0);
         let mut last = "";
         let mut title = "";
-        for (group, page, label, key, keywords) in sections {
+        for (group, page, label, key, keywords) in desktop_sections() {
             let active = page == category;
             if active { title = label; }
             if !query.is_empty() && !format!("{group} {label} {keywords}").to_lowercase().contains(&query) { continue; }
@@ -431,8 +477,7 @@ fn summary(category: Category) -> &'static str {
         Category::Agent => "Models, defaults and how the agent works.",
         Category::Presence => "What other people in a shared workspace see of you.",
         Category::Ui => "Panels, tabs and the window itself.",
-        Category::Platform => "Settings specific to this operating system.",
-        Category::Developer => "Diagnostics and renderer switches.",
+        Category::Developer => "Frame rate diagnostics.",
         Category::Vi => "Vim keybindings and cursor settings.",
         Category::Layout => "Choose the header style and which tab bars to show.",
     }

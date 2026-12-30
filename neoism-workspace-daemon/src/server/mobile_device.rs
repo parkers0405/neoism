@@ -14,7 +14,7 @@ use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use neoism_protocol::{agent::{AgentClientMessage, AgentServerMessage, MOBILE_CHAT_MAX_MESSAGE_BYTES}, workspace::WorkspaceServerMessage};
 use neoism_protocol::files::FilesServerMessage;
-use neoism_protocol::agent::{read_neo_avatar, update_neo_avatar, NeoAvatar, NeoProfileUpdate};
+use neoism_protocol::agent::{read_neo_avatar, config_neo_avatar, NeoAvatar, NeoProfileUpdate};
 use parking_lot::Mutex;
 use rand::{rngs::OsRng, RngCore};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
@@ -655,7 +655,7 @@ async fn read_avatar(path: &FsPath) -> AvatarResult {
 async fn host_avatar(path: &FsPath, initial: bool) -> AvatarResult {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || if initial {
-        neoism_protocol::agent::initialize_neo_avatar(&path)
+        config_neo_avatar(&path, &neoism_agent_service_api::server_registry::state_directory(), None)
     } else { read_neo_avatar(&path) }).await.unwrap_or(Err("Cannot read Neo profile"))
 }
 
@@ -663,7 +663,7 @@ async fn update_avatar(path: PathBuf, alive: watch::Receiver<()>, message: NeoPr
     tokio::task::spawn_blocking(move || {
         // Dropping the socket future cannot cancel queued blocking work.
         alive.has_changed().map_err(|_| "Mobile device revoked")?;
-        update_neo_avatar(&path, &message.expected, message.change)
+        config_neo_avatar(&path, &neoism_agent_service_api::server_registry::state_directory(), Some((&message.expected, message.change)))
     }).await.unwrap_or(Err("Cannot update Neo profile"))
 }
 
@@ -842,7 +842,7 @@ async fn listen(host: super::AppState, addr: SocketAddr, origin: Url, operator_k
     };
     let addr = listener.local_addr()?;
     let state = MobileState {
-        avatar_path: neoism_agent_service_api::server_registry::registry_directory().join("neo-avatar.json"),
+        avatar_path: neoism_agent_service_api::server_registry::config_directory().join("config.json"),
         workspace_root: crate::files::workspace_root(),
         ca,
         origin, name: gethostname::gethostname().to_string_lossy().into_owned(),
@@ -952,6 +952,22 @@ mod tests {
         let (_replacement, updated_origin, credentials) = automatic_listener(addr, origin, &host_root).await.unwrap();
         assert_ne!(updated_origin.port(), restored_origin.port());
         assert!(credentials.authenticate(&token).is_some());
+    }
+
+    pub(super) fn isolated_host(root: &std::path::Path) -> crate::server::AppState {
+        use crate::server::{AppState, AuthService, CrdtSyncHub, PairedHostStore, PairingTokenStore, SessionRegistry, WorkspaceManager};
+        AppState {
+            // Keep the hardened auth directory out of the selected workspace's ancestor chain.
+            auth: AuthService::bootstrap(&root.join("auth")).unwrap(),
+            sessions: SessionRegistry::shared(),
+            workspaces: WorkspaceManager::bootstrap_isolated(root.into()),
+            pairing_tokens: PairingTokenStore::in_memory(),
+            crdt: CrdtSyncHub::default(),
+            lsp_runtime: neoism_agent_server::language_server::LspRuntime::new(
+                neoism_agent_neoism_adapter::neoism_services(),
+            ),
+            paired_hosts: PairedHostStore::in_memory(),
+        }
     }
 
     pub(super) fn state() -> MobileState {
@@ -1359,20 +1375,24 @@ mod tests {
                 // Winsock needs SystemRoot to load its service providers.
                 .envs(std::env::var_os("SystemRoot").filter(|_| cfg!(windows)).map(|root| ("SystemRoot", root)))
                 .env("NEOISM_TEST_PAIRED_SIGNER", "1")
-                .env("NEOISM_DAEMON_TOKEN", "isolated-paired-agent-test-key")
                 .env("XDG_RUNTIME_DIR", dir.path()).env("HOME", dir.path())
                 .env("NEOISM_AGENT_STATE_DIR", dir.path()).status().unwrap();
             assert!(status.success());
             return;
         }
+        crate::daemon_token::ensure_managed_token(true);
         fs::write(dir.path().join("agent.json"), r#"{"model":"neoism/stub"}"#).unwrap();
         let services = neoism_agent_server::standard_services().with_config(Arc::new(
             neoism_agent_service_api::StandardConfigSourceService::new(dir.path()),
         ));
         let db = neoism_agent_server::AppState::open_database_with_services(dir.path().join("agent.db"), services).await.unwrap();
         let (statuses, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let (reads, mut cabinet_reads) = tokio::sync::mpsc::unbounded_channel();
         let router = neoism_agent_server::app(db).layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
+                if req.uri().path() == "/cabinet" && req.method() == axum::http::Method::GET {
+                    reads.send(req.headers()[header::AUTHORIZATION].clone()).unwrap();
+                }
                 let statuses = statuses.clone();
                 async move {
                     let mobile = req.uri().path().ends_with("/mobile-prompt");
@@ -1382,12 +1402,19 @@ mod tests {
                 }
             }));
         let (upstream, upstream_task) = serve(router).await;
+        let _publication = crate::local_service::Publication::publish("agent", upstream).unwrap();
         let mut state = state();
         state.agent_endpoint = format!("http://{upstream}");
+        assert_eq!(crate::agent::configured_agent_server(), state.agent_endpoint);
         let now = Instant::now();
         let code = state.credentials.lock().mint("secret phrase", now, None).unwrap();
         let token = state.credentials.lock().claim(&code, "Test phone".into(), "secret phrase", now).unwrap();
-        let (phone, phone_task) = serve(phone_router(state)).await;
+        let folder = dir.path().join("selected");
+        fs::create_dir(&folder).unwrap();
+        let scope = FileScope::Directory { path: folder.to_str().unwrap().into() }.validate().unwrap();
+        let invite = state.credentials.lock().mint_with_grant("", now, Some(scope), true).unwrap();
+        let full = state.credentials.lock().redeem(&invite, "Desktop".into(), "", now, true).unwrap().token;
+        let (phone, phone_task) = serve(phone_router(state.clone()).merge(workspace_router(state, isolated_host(dir.path())))).await;
         let mut request = format!("ws://{phone}/mobile-device/session").into_client_request().unwrap();
         request.headers_mut().insert("Authorization", format!("Bearer {token}").parse().unwrap());
         let (mut socket, _) = connect_async(request).await.unwrap();
@@ -1433,6 +1460,32 @@ mod tests {
                 assert_eq!(observed.try_recv().unwrap(), expected, "{receipt}");
                 assert_eq!(receipt["accepted"], expected == StatusCode::OK);
                 assert_eq!(receipt["retryable"], false);
+            }
+            let mut request = format!("ws://{phone}/mobile-device/workspace").into_client_request().unwrap();
+            request.headers_mut().insert("Authorization", format!("Bearer {full}").parse().unwrap());
+            let (mut desktop, _) = connect_async(request).await.unwrap();
+            desktop.send(frame(json!({"Workspace":{"request_id":1,"message":{"Hello":{}}}}))).await.unwrap();
+            for (peer, denial) in [(&mut socket, "Error"), (&mut desktop, "CabinetError")] {
+                peer.send(frame(json!({"Agent":{"request_id":11,"message":{"SetCabinetEnabled":{"enabled":false}}}}))).await.unwrap();
+                peer.send(frame(json!({"Agent":{"request_id":12,"message":{"ListSessionProjects":{"catalog_identity":"test","generation":1}}}}))).await.unwrap();
+                let (mut denied, mut listed) = (false, false);
+                while !denied || !listed {
+                    let reply = peer.next().await.unwrap().unwrap();
+                    let value: Value = serde_json::from_slice(&reply.into_data()).unwrap();
+                    let message = &value["AgentReply"]["message"];
+                    if let Some(catalog) = message.get("Cabinet") {
+                        assert_eq!(catalog["enabled"], true);
+                        listed = true;
+                    } else if message.get(denial).is_some() {
+                        denied = true;
+                    }
+                }
+                // Replay the actual read capability only on this isolated loopback server.
+                let rejected = reqwest::Client::builder().no_proxy().build().unwrap()
+                    .post(format!("http://{upstream}/cabinet"))
+                    .header(header::AUTHORIZATION, cabinet_reads.recv().await.unwrap())
+                    .json(&json!({"enabled":false})).send().await.unwrap();
+                assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
             }
         }).await.unwrap();
         phone_task.abort();

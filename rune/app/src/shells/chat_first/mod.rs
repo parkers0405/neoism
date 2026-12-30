@@ -20,14 +20,14 @@ pub(crate) use launch::{init, window};
 #[cfg(target_os = "macos")]
 pub(crate) use launch::init_at;
 pub(crate) use navigation::{
-    close_history, desktop_shortcut, new_chat, new_chat_tab, open_history, select_chat_from_history,
+    close_history, desktop_shortcut, new_chat, new_chat_tab, open_history, open_settings, select_chat_from_history,
 };
 pub(crate) use pairing::{
     Pairing, accept_scanned_invite, device_trigger, forget_device, pairing_wordmark, poll_pairing,
-    restore_device,
+    open_systems, restore_device,
 };
 pub(crate) use preferences::{
-    DEFAULT_FONT_SIZE, DesktopChrome, HeaderStyle, InputBarStyle, NeoPlacement, header_palette, save_zoom, theme_path,
+    DEFAULT_FONT_SIZE, DesktopChrome, HeaderStyle, InputBarStyle, NeoPlacement, header_palette,
 };
 pub(crate) use view::{composer_footer, neo_welcome, root, splash_links, welcome};
 

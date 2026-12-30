@@ -55,6 +55,7 @@ pub const SNAPSHOT_FILE: &str = "state.json";
 
 /// Subdirectory under `$XDG_STATE_HOME` (or `~/.local/state`) that
 /// holds the daemon's runtime state.
+#[cfg(windows)]
 pub const STATE_SUBDIR: &str = "neoism";
 
 /// On-disk shape of the daemon's persistent state. Every field is
@@ -112,40 +113,24 @@ impl Snapshot {
 ///
 /// 1. Explicit override passed in from `--state-dir`.
 /// 2. `$NEOISM_STATE_DIR` (test override).
-/// 3. `$XDG_STATE_HOME/neoism/` if `XDG_STATE_HOME` is set.
-/// 4. `~/.local/state/neoism/` as the spec'd default fallback.
-/// 5. On Windows (no `$HOME`): `dirs::state_dir()` then
-///    `dirs::data_local_dir()` (`%LOCALAPPDATA%\neoism\`).
-/// 6. `./.neoism-state/` if all of the above fail.
+/// 3. Shared per-user state directory, retaining an older Windows snapshot if present.
 pub fn resolve_state_dir(explicit: Option<&Path>) -> PathBuf {
-    if let Some(p) = explicit {
-        return p.to_path_buf();
-    }
-    if let Ok(p) = std::env::var("NEOISM_STATE_DIR") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join(STATE_SUBDIR);
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home)
-                .join(".local")
-                .join("state")
-                .join(STATE_SUBDIR);
-        }
-    }
-    // Windows-only so a unix host without $HOME keeps the historical
-    // `./.neoism-state` behavior.
+    if let Some(path) = explicit { return path.to_owned(); }
+    if let Some(path) = std::env::var_os("NEOISM_STATE_DIR").filter(|p| !p.is_empty()) { return path.into(); }
+    let state = neoism_agent_service_api::server_registry::state_directory();
     #[cfg(windows)]
-    if let Some(dir) = dirs::state_dir().or_else(dirs::data_local_dir) {
-        return dir.join(STATE_SUBDIR);
+    if std::env::var_os("NEOISM_CONFIG_HOME").is_none() && std::env::var_os("NEOISM_STATE_HOME").is_none()
+        && !state.join(SNAPSHOT_FILE).exists() {
+        let legacy = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state")))
+            .or_else(dirs::data_local_dir).map(|p| p.join(STATE_SUBDIR));
+        if let Some(dir) = legacy.filter(|d| d.join(SNAPSHOT_FILE).is_file()) {
+            if std::fs::create_dir_all(&state).and_then(|_| std::fs::rename(dir.join(SNAPSHOT_FILE), state.join(SNAPSHOT_FILE))).is_err() {
+                return dir;
+            }
+        }
     }
-    PathBuf::from(".neoism-state")
+    state
 }
 
 /// Write a snapshot to `dir/state.json` atomically (tmp-file + rename).

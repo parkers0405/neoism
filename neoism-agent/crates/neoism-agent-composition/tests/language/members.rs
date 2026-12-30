@@ -64,11 +64,11 @@ async fn index_of_has_fuel_data_and_timeout_bounds() {
     let host = Arc::new(Host::default());
     for limits in [
         Limits {
-            max_steps: 300,
+            max_steps: Some(300),
             ..Limits::default()
         },
         Limits {
-            wall_clock: std::time::Duration::ZERO,
+            wall_clock: Some(std::time::Duration::ZERO),
             ..Limits::default()
         },
     ] {
@@ -89,7 +89,7 @@ async fn index_of_has_fuel_data_and_timeout_bounds() {
         "const needle='a'.repeat(2000);return 'a'.indexOf(needle);",
         host,
         Limits {
-            max_data_bytes: 20_000,
+            max_data_bytes: Some(20_000),
             ..Limits::default()
         },
         cancel(),

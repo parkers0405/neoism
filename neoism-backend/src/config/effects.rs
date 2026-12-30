@@ -1,35 +1,13 @@
 use serde::{Deserialize, Serialize};
 
-#[inline]
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Clone, Serialize, Deserialize)]
 pub struct Effects {
-    #[serde(default = "bool::default", rename = "custom-mouse-cursor")]
-    pub custom_mouse_cursor: bool,
-    /// Neovide-style critically-damped cursor trail.
-    /// Default ON for the IDE fork — set `effects.trail-cursor = false` to disable.
-    #[serde(default = "default_true", rename = "trail-cursor")]
-    pub trail_cursor: bool,
     /// Render the cursor with a liquid-glass effect (opt-in).
     #[serde(default, rename = "liquid-glass-cursor")]
     pub liquid_glass_cursor: bool,
     /// Active rail selection material, independent of the keyboard cursor.
     #[serde(default, rename = "liquid-glass-selection")]
     pub liquid_glass_selection: bool,
-}
-
-impl Default for Effects {
-    fn default() -> Self {
-        Self {
-            custom_mouse_cursor: false,
-            trail_cursor: true,
-            liquid_glass_cursor: false,
-            liquid_glass_selection: false,
-        }
-    }
 }
 
 #[cfg(test)]

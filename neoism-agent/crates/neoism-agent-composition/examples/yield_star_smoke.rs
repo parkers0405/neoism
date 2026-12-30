@@ -245,7 +245,7 @@ async fn main() {
         assert_eq!(execute(source, host.clone(), limits.clone(), cancel()).await.error.unwrap().kind, "unsupported", "{source}");
     }
     let limited = "function* g() { while (true) {} } return g().next();";
-    let tight = Limits { max_steps: 1000, ..limits.clone() };
+    let tight = Limits { max_steps: Some(1000), ..limits.clone() };
     assert_eq!(finished(start_durable(limited, host, tight, cancel()).await).error.unwrap().kind, "limit");
 
     println!("Synchronous yield* smoke passed: live arrays, aliases, reentry, close, and durable validation");

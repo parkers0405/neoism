@@ -800,6 +800,7 @@ async fn catalog_activity_background_permission_and_model_overlap_priority() {
     background.jobs.write().await.insert(
         "catalog-job".into(),
         BackgroundJob {
+            snapshot_metadata: None,
             id: "catalog-job".into(),
             session_id: child.id.to_string(),
             description: "job".into(),

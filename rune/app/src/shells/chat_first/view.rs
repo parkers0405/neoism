@@ -224,7 +224,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
                 .child(text(crate::ui::status::fps_label(app.fps.unwrap_or(0))).font(app.ty.small()).color(rgb(app.pal.cyan)).live_text(&app.fps_live))
         })
         .child_if(desktop_chrome && app.tab_drag.is_some(), || crate::ui::tab_drag::overlay(app))
-        .child_if(desktop_chrome && app.picker.is_none() && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::window_cursor::cursor_quad(app))
+        .child_if(desktop_chrome && app.picker.is_none() && !app.mobile_pairing.devices && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::window_cursor::cursor_quad(app))
         .child_if(tool && !pairing, || crate::editor::lsp_view::overlay(app))
         .child_if(tool && !pairing, || crate::home::block_menu_overlay(app))
         .child_if(tool && !pairing && app.diag_popup.is_some(), || crate::editor::diag_popup::view(app))
@@ -235,7 +235,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(app.project_menu.is_some(), || crate::agent::project_menu(app))
         .child_if(app.project_add.is_some(), || crate::agent::project_add(app))
         .child_if(app.picker.is_some(), || crate::palette::view(app))
-        .child_if(desktop_chrome && app.picker.is_some() && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::window_cursor::cursor_quad(app))
+        .child_if(desktop_chrome && (app.picker.is_some() || app.mobile_pairing.devices) && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::window_cursor::cursor_quad(app))
         .children(app.minister_tip.as_ref().and_then(|(chat, id)| {
             let (_, _, profile) = minister.filter(|(active, ..)| *active == chat && !studio && (!history || docked))?;
             let scale = app.ty.scale();
@@ -475,6 +475,7 @@ fn tab_arrows(app: &App, p: &crate::ui::theme::Palette) -> El {
 fn sidebar_settings(app: &App) -> El {
     let p = app.pal;
     row().key("mobile-settings").label("Settings").w_full().h(54.0).px(18.0).gap(10.0).center_y()
+        .on_layout(|a: &mut App, r| { a.rects.insert("conv-header:settings".into(), r); })
         .fill(rgb(p.bg)).border_sides([1.0, 0.0, 0.0, 0.0], rgb(p.border)).hover(rgb(p.hover))
         .child(crate::ui::feather::view(app, Icon::Settings, 17.0, p.fg))
         .child(text("Settings").font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)).grow(1.0))

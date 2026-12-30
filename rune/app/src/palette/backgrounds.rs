@@ -52,7 +52,8 @@ pub fn catalog(config_dir: &Path, configured: Option<&str>) -> Vec<Background> {
     let mut insert = |path: PathBuf, name: String, description: &str| {
         images.insert(path.clone(), Background { choice: Choice::Image(path), name, description: description.to_owned() });
     };
-    if let Ok(files) = std::fs::read_dir(config_dir.join("bg")) {
+    for folder in ["assets/backgrounds", "bg"] {
+        let Ok(files) = std::fs::read_dir(config_dir.join(folder)) else { continue };
         for path in files.filter_map(Result::ok).map(|f| f.path()).filter(|p| p.is_file() && supported(p)) {
             let path = std::fs::canonicalize(&path).unwrap_or(path);
             let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();

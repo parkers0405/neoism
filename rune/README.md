@@ -1,5 +1,7 @@
 # Neoism Rune frontend
 
+See [Configuration and local storage](../docs/configuration.md) for the desktop and mobile settings format, platform paths and migration rules.
+
 Rune renders the same responsive chat-first shell on desktop and iOS.
 
 The backend does not change. The app is a client of the workspace daemon (`neoism-workspace-daemon`) and speaks the
@@ -450,7 +452,7 @@ Set `presence.avatar-palette` to `"obsidian-gold"` in `config.json` and relaunch
 
 For legacy paired messages without a sender snapshot, `presence.avatar-path` optionally names a local photo (absolute or relative to the configuration directory). Rune displays it only for messages recorded as yours on this computer. It never sends the file or path. Messages with snapshots use their shared orb on every viewer. The local `paired-sender-ids` file stores hashes for legacy attribution; it cannot identify older messages sent before tracking began.
 
-Window recovery is independent from live daemon state. `neoism --new-window` opens fresh tabs; a normal launch restores the most recently saved closed local window, never one still open in another process. Explicit directory/file launches also start independently so recovery cannot override the requested project. Each window holds an OS lock on its own recovery snapshot in `$XDG_STATE_HOME/neoism/rune/session.windows/` (the old `session.json` remains readable). Closing a window saves its tabs, splits, drafts and unsaved text, then releases its daemon resources; reopening starts fresh shells and reloads conversation history. Explicitly closing the last workspace forgets only that window's recovery. Startup keeps at most 20 clean closed-window snapshots, plus active windows and any snapshots containing unsaved edits or drafts; protected recovery is never automatically evicted. These disk snapshots do not keep hidden tabs or shells running. Linked-window synchronization is separate and is not implied by sharing a daemon or directory.
+Window recovery is independent from live daemon state. `neoism --new-window` opens fresh tabs; a normal launch restores the most recently saved closed local window, never one still open in another process. Explicit directory/file launches also start independently so recovery cannot override the requested project. Each window holds an OS lock on its own recovery snapshot in `$XDG_STATE_HOME/neoism/desktop/session.windows/` (the old `session.json` remains readable). Closing a window saves its tabs, splits, drafts and unsaved text, then releases its daemon resources; reopening starts fresh shells and reloads conversation history. Explicitly closing the last workspace forgets only that window's recovery. Startup keeps at most 20 clean closed-window snapshots, plus active windows and any snapshots containing unsaved edits or drafts; protected recovery is never automatically evicted. These disk snapshots do not keep hidden tabs or shells running. Linked-window synchronization is separate and is not implied by sharing a daemon or directory.
 
 ```sh
 rune/app/build.sh build --release

@@ -805,7 +805,7 @@ async fn main() {
         try { await c; } catch (e) { return 'caught'; }
         return [await a, await b];
     "#;
-    let tight = Limits { max_steps: 2_000, ..limits.clone() };
+    let tight = Limits { max_steps: Some(2_000), ..limits.clone() };
     for result in [execute(fatal, host.clone(), tight.clone(), cancel()).await,
         finished(start_durable(fatal, host.clone(), tight, cancel()).await)] {
         assert!(!result.ok, "fatal generator fault was caught: {result:?}");

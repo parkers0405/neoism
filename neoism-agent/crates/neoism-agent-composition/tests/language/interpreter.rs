@@ -373,7 +373,7 @@ async fn destructuring_rejects_unsupported_or_unsafe_patterns_before_effects() {
         assert!(result.tool_calls.is_empty(), "effect before rejection: {source}");
     }
     let source = format!("await tools.test.echo(1); const [{}x] = [];", ",".repeat(100));
-    let limits = Limits { max_steps: 32, ..Limits::default() };
+    let limits = Limits { max_steps: Some(32), ..Limits::default() };
     let result = execute(&source, host.clone(), limits, Arc::new(AtomicBool::new(false))).await;
     assert_eq!(result.error.unwrap().kind, "limit");
     assert_eq!(host.started.load(Ordering::SeqCst), 0);
@@ -1061,7 +1061,7 @@ async fn destructured_catch_skips_handler_and_cleanup_after_fatal_default_fault(
         } catch { console.log('outer catch'); }
     "#;
     let host = Arc::new(Host::default());
-    let limits = Limits { max_steps: 500, ..Limits::default() };
+    let limits = Limits { max_steps: Some(500), ..Limits::default() };
     let cancel = Arc::new(AtomicBool::new(false));
     let DurableOutcome::Suspended(bytes) = start_durable(source, host.clone(), limits.clone(), cancel.clone()).await
     else { panic!("expected suspension before hitting the execution limit") };
@@ -1172,7 +1172,7 @@ async fn finally_does_not_run_after_fatal_runtime_limits() {
         finally { console.log('cleanup'); await tools.test.echo({}); }
     "#;
     let host = Arc::new(Host::default());
-    let limits = Limits { max_steps: 100, ..Limits::default() };
+    let limits = Limits { max_steps: Some(100), ..Limits::default() };
     let cancel = Arc::new(AtomicBool::new(false));
     let ordinary = execute(source, host.clone(), limits.clone(), cancel.clone()).await;
     let DurableOutcome::Finished(durable) = start_durable(source, host.clone(), limits, cancel).await
@@ -1368,7 +1368,7 @@ async fn fatal_error_in_resumed_for_of_default_skips_body_catch_and_finally() {
         finally { console.log('cleanup'); }
     "#;
     let host = Arc::new(Host::default());
-    let limits = Limits { max_steps: 500, ..Limits::default() };
+    let limits = Limits { max_steps: Some(500), ..Limits::default() };
     let cancel = Arc::new(AtomicBool::new(false));
     let DurableOutcome::Suspended(bytes) = start_durable(source, host.clone(), limits.clone(), cancel.clone()).await
     else { panic!("expected suspension before burning fuel") };
@@ -1778,7 +1778,7 @@ async fn unsupported_program_has_no_effects() {
 async fn limits_are_not_catchable() {
     let host = Arc::new(Host::default());
     let limits = Limits {
-        max_steps: 250,
+        max_steps: Some(250),
         ..Limits::default()
     };
     let r = execute(
@@ -1795,7 +1795,7 @@ async fn limits_are_not_catchable() {
         "return 'x'.repeat(1000);",
         Arc::new(Host::default()),
         Limits {
-            max_data_bytes: 512,
+            max_data_bytes: Some(512),
             ..Limits::default()
         },
         Arc::new(AtomicBool::new(false)),
@@ -1828,7 +1828,7 @@ async fn cancellation_timeout_and_pending_cleanup() {
         "return await tools.test.delay({});",
         host.clone(),
         Limits {
-            wall_clock: Duration::from_millis(10),
+            wall_clock: Some(Duration::from_millis(10)),
             ..Limits::default()
         },
         Arc::new(AtomicBool::new(false)),

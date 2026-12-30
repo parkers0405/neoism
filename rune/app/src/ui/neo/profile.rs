@@ -1,5 +1,5 @@
 use crate::{app::{App, Connection}, daemon::Family, ui::modal::Modal};
-use neoism_protocol::agent::{NeoAvatar, NeoProfileChange, NeoProfileUpdate, update_neo_avatar};
+use neoism_protocol::agent::{NeoAvatar, NeoProfileChange, NeoProfileUpdate, config_neo_avatar};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -116,7 +116,7 @@ impl App {
             if cfg!(target_os = "ios") || self.neo_lights.follows_host() || self.server.link.current.is_some()
                 || self.daemon.as_ref().is_some_and(|d| d.http_target().is_some()) { return Err("Reconnect to the paired host first."); }
             let rename = matches!(change, NeoProfileChange::Name(_));
-            let avatar = update_neo_avatar(&crate::config::dir().join("neo-avatar.json"), &expected, change)?;
+            let avatar = config_neo_avatar(&crate::config::dir().join("config.json"), &crate::config::state_dir(), Some((&expected, change)))?;
             self.neo_profile.local_edit = Some(Instant::now());
             self.neo_lights.set_local(avatar);
             if rename { self.neo_lights.rename = None; }

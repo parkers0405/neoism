@@ -89,6 +89,10 @@ fn load(path: &Path) -> Result<(serde_json::Value, NeoAvatar), &'static str> {
         }
         _ => return Err(READ_ERROR),
     };
+    decode(raw)
+}
+
+fn decode(raw: serde_json::Value) -> Result<(serde_json::Value, NeoAvatar), &'static str> {
     let mut avatar: NeoAvatar = serde_json::from_value(raw.clone()).map_err(|_| READ_ERROR)?;
     // Retired IDs fall back to Classic on load, but cannot be selected by new edits.
     if matches!(avatar.look.clay, Some(19 | 28..=30)) { avatar.look.clay = None; }
@@ -99,7 +103,88 @@ fn load(path: &Path) -> Result<(serde_json::Value, NeoAvatar), &'static str> {
 }
 
 pub fn read_neo_avatar(path: &Path) -> Result<NeoAvatar, &'static str> {
+    if path.ends_with("config.json") {
+        return Ok(config_avatar(path)?.1.map(|(_, avatar)| avatar).unwrap_or_default());
+    }
     load(path).map(|(_, avatar)| avatar)
+}
+
+type Profile = (serde_json::Value, NeoAvatar);
+
+fn config_avatar(path: &Path) -> Result<(String, Option<Profile>), &'static str> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}\n".into(),
+        Err(_) => return Err(READ_ERROR),
+    };
+    let profile = crate::jsonc_edit::section(&text, "neo").map_err(|_| READ_ERROR)?.map(|raw| {
+        let mut appearance = raw.get("appearance").cloned().unwrap_or_else(|| serde_json::json!({}));
+        if !raw.is_object() || !appearance.is_object() { return Err(READ_ERROR); }
+        if let Some(name) = raw.get("name") { appearance["name"] = name.clone(); }
+        let (_, avatar) = decode(appearance)?;
+        Ok((raw, avatar))
+    }).transpose()?;
+    Ok((text, profile))
+}
+
+/// The host owns the profile. Clients only supply a typed edit, never a config document.
+pub fn config_neo_avatar(path: &Path, state: &Path, edit: Option<(&NeoAvatar, NeoProfileChange)>) -> Result<NeoAvatar, &'static str> {
+    if !path.ends_with("config.json") {
+        return match edit {
+            Some((expected, change)) => update_neo_avatar(path, expected, change),
+            None => initialize_neo_avatar(path),
+        };
+    }
+    fs::create_dir_all(state).map_err(|_| WRITE_ERROR)?;
+    let lock = fs::File::options().create(true).write(true).truncate(false)
+        .open(state.join("config.lock")).map_err(|_| WRITE_ERROR)?;
+    if edit.is_none() { lock.lock().map_err(|_| WRITE_ERROR)?; }
+    else { lock.try_lock().map_err(|_| "Neo is being updated. Try again.")?; }
+    let root = path.parent().ok_or(WRITE_ERROR)?;
+    fs::create_dir_all(root).map_err(|_| WRITE_ERROR)?;
+    let target = if path.is_symlink() { path.canonicalize().map_err(|_| WRITE_ERROR)? } else { path.to_owned() };
+    let (text, existing) = config_avatar(&target)?;
+    let old = [state.join("neo-avatar.json"), root.join("state/neo-avatar.json"), root.join("neo-avatar.json")];
+    let mut imported = None;
+    let (mut raw, mut avatar) = if let Some(profile) = existing {
+        if edit.is_none() { return Ok(profile.1); }
+        profile
+    } else if let Some(file) = old.iter().find(|p| p.exists()) {
+        imported = Some(file);
+        let (mut legacy, avatar) = load(file)?;
+        legacy.as_object_mut().ok_or(READ_ERROR)?.remove("name");
+        (serde_json::json!({"appearance": legacy}), avatar)
+    } else {
+        let mut avatar = NeoAvatar::default();
+        if edit.is_none() { avatar.look = random_starter(); }
+        (serde_json::json!({}), avatar)
+    };
+    if let Some((expected, change)) = edit {
+        if &avatar != expected { return Err("Neo changed on another device. Review the latest profile and retry."); }
+        change.apply(&mut avatar)?;
+    }
+    raw["name"] = serde_json::json!(avatar.name);
+    let appearance = raw.as_object_mut().ok_or(READ_ERROR)?.entry("appearance").or_insert_with(|| serde_json::json!({}));
+    merge_fields(appearance, &avatar)?;
+    appearance.as_object_mut().ok_or(READ_ERROR)?.remove("name");
+    let updated = crate::jsonc_edit::set_path(&text, &["neo"], raw).map_err(|_| WRITE_ERROR)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(target.parent().ok_or(WRITE_ERROR)?).map_err(|_| WRITE_ERROR)?;
+    use std::io::Write;
+    tmp.write_all(updated.as_bytes()).map_err(|_| WRITE_ERROR)?;
+    tmp.as_file().sync_all().map_err(|_| WRITE_ERROR)?;
+    if target.exists() {
+        if fs::read_to_string(&target).map_err(|_| READ_ERROR)? != text { return Err(WRITE_ERROR); }
+        tmp.persist(&target).map_err(|_| WRITE_ERROR)?;
+    } else {
+        tmp.persist_noclobber(&target).map_err(|_| WRITE_ERROR)?;
+    }
+    if let Some(file) = imported {
+        let backup = state.join("migrations");
+        if fs::create_dir_all(&backup).is_ok() && !backup.join("neo-avatar.json").exists() {
+            let _ = fs::rename(file, backup.join("neo-avatar.json"));
+        }
+    }
+    Ok(avatar)
 }
 
 fn starters() -> impl Iterator<Item = NeoLook> {
@@ -110,10 +195,12 @@ fn starters() -> impl Iterator<Item = NeoLook> {
 
 /// Only an identity owner creates a starter. Reads, fallback avatars and wire defaults stay inert.
 pub fn initialize_neo_avatar(path: &Path) -> Result<NeoAvatar, &'static str> {
-    initialize_with(path, || {
-        let random = uuid::Uuid::new_v4().as_u128() as u32;
-        starters().nth(random as usize % starters().count()).unwrap()
-    })
+    initialize_with(path, random_starter)
+}
+
+fn random_starter() -> NeoLook {
+    let random = uuid::Uuid::new_v4().as_u128() as u32;
+    starters().nth(random as usize % starters().count()).unwrap()
 }
 
 fn initialize_with(path: &Path, choose: impl FnOnce() -> NeoLook) -> Result<NeoAvatar, &'static str> {
@@ -153,12 +240,7 @@ pub fn update_neo_avatar(path: &Path, expected: &NeoAvatar, change: NeoProfileCh
     let (mut raw, mut avatar) = load(path)?;
     if &avatar != expected { return Err("Neo changed on another device. Review the latest profile and retry."); }
     change.apply(&mut avatar)?;
-    let fields = serde_json::to_value(&avatar).map_err(|_| WRITE_ERROR)?;
-    let stored = raw.as_object_mut().ok_or(READ_ERROR)?;
-    // Remove omitted fields so merging cannot resurrect a character or RGB override.
-    if avatar.look.clay.is_none() { stored.remove("clay"); }
-    if avatar.look.shape_rgb.is_none() { stored.remove("shape_rgb"); }
-    stored.extend(fields.as_object().ok_or(WRITE_ERROR)?.clone());
+    merge_fields(&mut raw, &avatar)?;
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|_| WRITE_ERROR)?;
     serde_json::to_writer(&mut file, &raw).map_err(|_| WRITE_ERROR)?;
     if file.as_file().metadata().map_err(|_| WRITE_ERROR)?.len() > 8192 { return Err(WRITE_ERROR); }
@@ -167,9 +249,37 @@ pub fn update_neo_avatar(path: &Path, expected: &NeoAvatar, change: NeoProfileCh
     Ok(avatar)
 }
 
+fn merge_fields(raw: &mut serde_json::Value, avatar: &NeoAvatar) -> Result<(), &'static str> {
+    let fields = serde_json::to_value(avatar).map_err(|_| WRITE_ERROR)?;
+    let stored = raw.as_object_mut().ok_or(READ_ERROR)?;
+    if avatar.look.clay.is_none() { stored.remove("clay"); }
+    if avatar.look.shape_rgb.is_none() { stored.remove("shape_rgb"); }
+    stored.extend(fields.as_object().ok_or(WRITE_ERROR)?.clone());
+    Ok(())
+}
+
 #[cfg(test)]
 mod starter_tests {
     use super::*;
+
+    #[test]
+    fn config_profile_import_and_host_edits_preserve_other_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        let state = tmp.path().join("state");
+        fs::write(&path, "{ // keep\n \"agent\": {\"model\":\"local\"},\n}").unwrap();
+        fs::write(tmp.path().join("neo-avatar.json"), r#"{"name":"Sky","clay":2}"#).unwrap();
+        let before = config_neo_avatar(&path, &state, None).unwrap();
+        assert_eq!(before.name, "Sky");
+        assert_eq!(before.look.clay, Some(2));
+        let change = || NeoProfileChange::Name("River".into());
+        let saved = config_neo_avatar(&path, &state, Some((&before, change()))).unwrap();
+        assert_eq!(saved.name, "River");
+        assert_eq!(read_neo_avatar(&path).unwrap(), saved);
+        assert!(config_neo_avatar(&path, &state, Some((&before, change()))).is_err());
+        assert!(fs::read_to_string(path).unwrap().contains("// keep\n \"agent\": {\"model\":\"local\"}"));
+        assert!(state.join("migrations/neo-avatar.json").exists());
+    }
 
     #[test]
     fn eligible_starters_are_exactly_the_visible_choices() {

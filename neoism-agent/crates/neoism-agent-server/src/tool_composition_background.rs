@@ -34,6 +34,14 @@ pub(crate) fn explicitly_allowed(rules: &[PermissionRule]) -> bool {
         && rule.action == PermissionAction::Allow
 }
 
+pub(crate) fn continuation_allowed(rules: &[PermissionRule]) -> bool {
+    let rule = crate::permission::evaluate("compose_background", "local_interactive", rules);
+    rule.action != PermissionAction::Deny
+        && !(rule.action == PermissionAction::Ask && rules.iter().any(|r| {
+            r.permission == rule.permission && r.pattern == rule.pattern && r.action == rule.action
+        }))
+}
+
 #[derive(Clone)]
 pub(crate) struct Owner {
     pub(crate) session: Id,
@@ -41,9 +49,29 @@ pub(crate) struct Owner {
     pub(crate) directory: String,
     project: String,
     workspace: Option<String>,
+    stored_rules: Value,
+    // Only automatic live runs may use foreground approvals. The first
+    // approval pins the run foreground, atomically excluding transfer.
+    pub(crate) automatic: Option<Arc<Mutex<Continuation>>>,
+}
+
+#[derive(Default)]
+pub(crate) enum Continuation {
+    #[default]
+    Eligible,
+    Foreground,
+    Detached,
 }
 
 impl Owner {
+    pub(crate) fn pin_foreground(&self) -> bool {
+        let Some(mode) = &self.automatic else { return false };
+        let mut mode = mode.lock().unwrap();
+        if matches!(*mode, Continuation::Detached) { return false; }
+        *mode = Continuation::Foreground;
+        true
+    }
+
     pub(crate) fn new(
         state: &AppState,
         session: &SessionInfo,
@@ -55,6 +83,8 @@ impl Owner {
             directory: directory.into(),
             project: session.project_id.to_string(),
             workspace: session.workspace_id.as_ref().map(ToString::to_string),
+            stored_rules: json!(session.permission),
+            automatic: None,
         };
         if !owner.admits(state, session, directory) {
             return Err(
@@ -86,6 +116,9 @@ impl Owner {
     ) -> Result<(), String> {
         if !self.admits(state, session, directory) {
             return Err("background composition no longer owns this session/directory".into());
+        }
+        if self.stored_rules != json!(session.permission) {
+            return Err("background composition session permissions changed".into());
         }
         if snapshot.is_retiring() {
             return Err("background composition plugin generation is retiring".into());
@@ -438,6 +471,7 @@ pub(crate) struct LiveLaunch {
     pub code: String,
     pub input: Option<Value>,
     pub cutoff: Duration,
+    pub progress: Option<super::ProgressSink>,
 }
 
 type LiveScript = futures::future::BoxFuture<'static, Result<ProgramResult, String>>;
@@ -462,8 +496,6 @@ impl LiveLaunch {
             .ok_or("live composition lost its interactive turn before starting")?;
         let started = tokio::time::Instant::now();
         let started_at = crate::now_millis();
-        let deadline = started + limits.wall_clock;
-        let stop_at = deadline + STOP_GRACE;
         let cancel = Arc::new(AtomicBool::new(false));
         let finishing = Arc::new(AtomicBool::new(false));
         let id = Id::ascending(IdKind::Tool).into_string();
@@ -481,7 +513,7 @@ impl LiveLaunch {
         let mut script: Option<LiveScript> = Some(Box::pin(async move {
             run_program(&worker_state, &self.owner.session, &self.message, &self.owner.directory,
                 &self.permissions, false, Program::Immediate(&self.code, self.input.as_ref()),
-                self.snapshot, Some(worker_cancel), None, limits,
+                self.snapshot, Some(worker_cancel), self.progress, limits,
                 Some(super::BackgroundContext { owner: &self.owner, model: &self.model,
                     wait_authority: None, job_id: &worker_id, origin_run: &origin_run,
                     live_finishing: Some(worker_finishing) })).await
@@ -505,7 +537,7 @@ impl LiveLaunch {
             tokio::select! {
                 biased;
                 _ = wait_foreground_stop() => {
-                    return stop_live(script.as_mut().unwrap(), &cancel, stop_at).await.map(|result| result.result);
+                    return stop_live(script.as_mut().unwrap(), &cancel).await.map(|result| result.result);
                 }
                 result = script.as_mut().unwrap() => return result.map(|result| result.result),
                 _ = tokio::time::sleep_until(started + cutoff) => {}
@@ -522,6 +554,11 @@ impl LiveLaunch {
                         {
                             // Capacity is best effort. Keep waiting in foreground.
                             return Ok(None);
+                        }
+                        if let Some(mode) = &owner.automatic {
+                            let mut mode = mode.lock().unwrap();
+                            if !matches!(*mode, Continuation::Eligible) { return Ok(None); }
+                            *mode = Continuation::Detached;
                         }
                         registry.jobs.insert(id.clone(), Job { owner: owner.clone(), cancel: cancel.clone(),
                             started_at, accepted: false, finished: None });
@@ -549,7 +586,7 @@ impl LiveLaunch {
                     }
                     state.inner.session_coordinator.with_live_run(owner.session.as_str(), turn, || {
                         let mut registry = runs.0.lock().unwrap();
-                        if registry.closed || stopped() || tokio::time::Instant::now() >= deadline
+                        if registry.closed || stopped()
                         {
                             return Err("live composition handoff cancelled".into());
                         }
@@ -558,7 +595,7 @@ impl LiveLaunch {
                         // publishing the job. Stop/shutdown sees either side
                         // of this commit, never an accepted ownerless job.
                         let script = script.take().expect("foreground still owns the live composition");
-                        tokio::spawn(run_live_job(state.clone(), owner.clone(), id.clone(), cancel.clone(), generation.clone(), script, stop_at));
+                        tokio::spawn(run_live_job(state.clone(), owner.clone(), id.clone(), cancel.clone(), generation.clone(), script));
                         job.accepted = true;
                         reservation.id = None;
                         state.inner.background_jobs_revision.fetch_add(1, Ordering::Release);
@@ -567,28 +604,26 @@ impl LiveLaunch {
                 };
                 let attempted = tokio::select! {
                     biased;
-                    _ = wait_foreground_stop() => Ok(Err("live composition handoff cancelled".into())),
-                    result = tokio::time::timeout_at(deadline, transfer) => result,
+                    _ = wait_foreground_stop() => Err("live composition handoff cancelled".into()),
+                    result = transfer => result,
                 };
                 match attempted {
-                    Ok(Ok(Some(ack))) => return Ok(ack),
-                    Ok(Ok(None)) => {}
-                    Ok(Err(error)) => {
-                        let _ = stop_live(script.as_mut().unwrap(), &cancel, stop_at).await;
+                    Ok(Some(ack)) => return Ok(ack),
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = stop_live(script.as_mut().unwrap(), &cancel).await;
                         return Err(error);
                     }
-                    Err(_) => return stop_live(script.as_mut().unwrap(), &cancel, stop_at).await.map(|result| result.result),
                 }
             }
             let script = script.as_mut().unwrap();
             tokio::select! {
                 biased;
-                _ = wait_foreground_stop() => stop_live(script, &cancel, stop_at).await,
+                _ = wait_foreground_stop() => stop_live(script, &cancel).await,
                 result = &mut *script => result,
             }.map(|result| result.result)
         };
-        let mut result = tokio::time::timeout_at(stop_at, foreground).await
-            .map_err(|_| "live composition timed out; external effects may be partial or unknown")??;
+        let mut result = foreground.await?;
         if let Some(after) = after {
             after(&mut result)?;
             if let Some(session) = state.inner.store.get_session(owner.session.as_str()).await.map_err(|e| e.to_string())? {
@@ -607,10 +642,9 @@ async fn wait_until_stopped(stopped: impl Fn() -> bool) {
     }
 }
 
-async fn stop_live(script: &mut LiveScript, cancel: &AtomicBool, stop_at: tokio::time::Instant) -> Result<ProgramResult, String> {
+async fn stop_live(script: &mut LiveScript, cancel: &AtomicBool) -> Result<ProgramResult, String> {
     cancel.store(true, Ordering::SeqCst);
-    let cleanup = (tokio::time::Instant::now() + STOP_GRACE).min(stop_at);
-    tokio::time::timeout_at(cleanup, script).await.unwrap_or_else(|_| {
+    tokio::time::timeout(STOP_GRACE, script).await.unwrap_or_else(|_| {
         Err("live composition stopped after its cleanup deadline; external effects may be partial or unknown".into())
     })
 }
@@ -618,7 +652,6 @@ async fn stop_live(script: &mut LiveScript, cancel: &AtomicBool, stop_at: tokio:
 async fn run_live_job(
     state: AppState, owner: Owner, id: String, cancel: Arc<AtomicBool>,
     generation: crate::workspace_runtime::PluginGenerationLease, mut script: LiveScript,
-    stop_at: tokio::time::Instant,
 ) {
     let notify_state = state.clone();
     let notify_session = owner.session.clone();
@@ -629,17 +662,22 @@ async fn run_live_job(
         tokio::select! {
             biased;
             _ = wait_until_stopped(|| cancel.load(Ordering::SeqCst) || generation.is_retiring() || state.is_retired()) =>
-                stop_live(&mut script, &cancel, stop_at).await,
+                stop_live(&mut script, &cancel).await,
+            _ = async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let Ok(Some(session)) = state.inner.store.get_session(owner.session.as_str()).await else { break };
+                    if owner.ensure_dispatch(&state, &session, &owner.directory, &generation).is_err() { break; }
+                }
+            } => stop_live(&mut script, &cancel).await,
             result = &mut script => result,
         }
     };
-    let result = match AssertUnwindSafe(tokio::time::timeout_at(stop_at, execute)).catch_unwind().await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => Err("background composition timed out; external effects may be partial or unknown".into()),
+    let result = match AssertUnwindSafe(execute).catch_unwind().await {
+        Ok(result) => result,
         Err(_) => Err("background composition worker failed; external effects may be partial or unknown".into()),
     };
-    // The timeout above borrowed the future. Drop it (and its children) before
-    // publishing terminal status, even on timeout or panic.
+    // Drop the future and its children before publishing terminal status.
     drop(script);
     finish_job(&state, &owner, &id, &cancel, result).await;
 }
@@ -759,7 +797,6 @@ impl Launch {
         origin_run: String,
     ) {
         let Self { owner, message, model, permissions, snapshot, work } = self;
-        let budget = limits.wall_clock + STOP_GRACE;
         let execute = async {
             let generation = snapshot.clone();
             let (program, wait_authority) = match &work {
@@ -791,9 +828,8 @@ impl Launch {
                 result = &mut script => result,
             }
         };
-        let result = match AssertUnwindSafe(tokio::time::timeout(budget, execute)).catch_unwind().await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("background composition timed out; external effects may be partial or unknown".into()),
+        let result = match AssertUnwindSafe(execute).catch_unwind().await {
+            Ok(result) => result,
             Err(_) => Err("background composition worker failed; external effects may be partial or unknown".into()),
         };
         finish_job(&state, &owner, &id, &cancel, result).await;

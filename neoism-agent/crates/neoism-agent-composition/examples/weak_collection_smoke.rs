@@ -38,7 +38,7 @@ async fn main() {
     }
     let r = execute("const m = new WeakMap(); const k = {}; m.set(k, [1]); let cycle = false; try { k.back = m; } catch (e) { cycle = e.kind === 'security'; } return [cycle, JSON.stringify(m, (key, v) => v)];", host.clone(), limits.clone(), stop()).await;
     assert_eq!(r.value, json!([true, "{}"]), "{:?}", r.error);
-    let r = execute("const s = new WeakSet(); while (true) s.add({});", host, Limits { max_data_bytes: 8192, ..limits }, stop()).await;
+    let r = execute("const s = new WeakSet(); while (true) s.add({});", host, Limits { max_data_bytes: Some(8192), ..limits }, stop()).await;
     assert_eq!(r.error.unwrap().kind, "limit");
     println!("Weak collection differential, durable identity, and JSON boundary passed");
 }

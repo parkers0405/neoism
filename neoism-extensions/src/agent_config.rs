@@ -23,8 +23,8 @@ pub fn agent_config_path() -> PathBuf {
         // Identical construction to the terminal's `config_dir_path()`
         // (neoism-backend/src/config/mod.rs) and the agent server's
         // Windows config root.
-        let base = dirs::home_dir()
-            .map(|home| home.join("AppData").join("Local").join("neoism"))
+        let base = dirs::data_local_dir()
+            .map(|local| local.join("neoism"))
             .unwrap_or_else(|| PathBuf::from(".neoism/config"));
         base.join("config.json")
     }

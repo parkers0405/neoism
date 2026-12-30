@@ -118,7 +118,9 @@ pub(crate) struct MobileAgent {
 
 impl MobileAgent {
     pub(crate) fn new(endpoint: String, label: String, tx: AgentReplySender) -> Self {
-        Self { agent: AgentSession::with_endpoint(None, String::new(), tx, endpoint), jobs: JoinSet::new(), prompts: JoinSet::new(), label }
+        let agent = AgentSession::with_endpoint(None, String::new(), tx, endpoint);
+        *agent.inner.host.authority.lock() = super::AgentAuthority::MobileChat;
+        Self { agent, jobs: JoinSet::new(), prompts: JoinSet::new(), label }
     }
 
     fn busy(&self) -> bool { self.jobs.len() + self.prompts.len() >= 16 }
@@ -555,7 +557,7 @@ mod tests {
         assert_eq!(agent.admit(Request::SetGovernor { session_id: "chat".into(), directory: "/project".into(), governor: None }), Err(DENIED));
         super::super::handlers::handle_cabinet(agent.agent.inner.clone(), None).await;
         assert!(matches!(rx.recv().await, Some(Reply::Cabinet(snapshot)) if snapshot.enabled && snapshot.items[0].minister.name == "Piper"));
-        agent.agent.authorize_as_peer(Some(("tenant".into(), "/project".into())));
+        agent.agent.authorize_as_peer(false, Some(("tenant".into(), "/project".into())));
         super::super::handlers::handle_cabinet(agent.agent.inner.clone(), None).await;
         assert!(matches!(rx.recv().await, Some(Reply::Cabinet(snapshot)) if !snapshot.enabled && snapshot.items.is_empty() && snapshot.governors.is_empty()));
         server.abort();

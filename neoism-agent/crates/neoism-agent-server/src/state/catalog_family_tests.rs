@@ -223,6 +223,7 @@ async fn targeted_catalog_activity_preserves_child_and_runtime_authorities_witho
     background.jobs.write().await.insert(
         "job".into(),
         crate::background_job::BackgroundJob {
+            snapshot_metadata: None,
             id: "job".into(),
             session_id: "sibling".into(),
             description: "test".into(),

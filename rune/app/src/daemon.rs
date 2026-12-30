@@ -947,7 +947,7 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
             if target.is_none() && !cfg!(target_os = "ios") && Instant::now() >= next_avatar {
                 next_avatar = Instant::now() + Duration::from_secs(2);
                 let started = Instant::now();
-                if let Ok(avatar) = neoism_protocol::agent::read_neo_avatar(&crate::config::dir().join("neo-avatar.json"))
+                if let Ok(avatar) = neoism_protocol::agent::read_neo_avatar(&crate::config::dir().join("config.json"))
                     && last_avatar.as_ref() != Some(&avatar) {
                     last_avatar = Some(avatar.clone());
                     push(&inbox, &wake, Inbound::LocalNeo(started, avatar));

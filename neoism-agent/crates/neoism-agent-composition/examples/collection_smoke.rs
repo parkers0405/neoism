@@ -360,17 +360,18 @@ async fn main() {
 
     let limited_iterators = execute(
         "const s = new Set(); const keys = s.keys; let i = 0; while (i++ < 500) keys(); return 1;",
-        host.clone(), Limits { max_data_bytes: 16_384, ..limits.clone() }, cancel.clone(),
+        host.clone(), Limits { max_data_bytes: Some(16_384), ..limits.clone() }, cancel.clone(),
     ).await;
     assert_eq!(limited_iterators.error.unwrap().kind, "limit");
 
+    let limits = Limits { max_steps: Some(100_000), ..limits };
     let graveyard = start_durable(
         "const s = new Set(); for (let i = 0; i < 96; i++) s.add(i); s.clear(); const it = s.keys(); if (suspend()) return it.next().done; return true;",
         host.clone(), limits.clone(), cancel.clone(),
     ).await;
     let DurableOutcome::Suspended(graveyard) = graveyard else { panic!("expected tombstone scan fixture to suspend"); };
     let mut graveyard: Value = serde_json::from_slice(&graveyard).unwrap();
-    graveyard["heap"]["steps"] = json!(limits.max_steps - 48);
+    graveyard["heap"]["steps"] = json!(limits.max_steps.unwrap() - 48);
     let graveyard = serde_json::to_vec(&graveyard).unwrap();
     for pull in [false, true] {
         let DurableOutcome::Finished(result) = resume_durable_with_value(
@@ -385,7 +386,7 @@ async fn main() {
     }
     let limited = execute(
         "const s = new Set(); for (let i = 0; i < 300; i++) { s.add(i); } return s.size;",
-        host, Limits { max_steps: 500, ..limits }, cancel,
+        host, Limits { max_steps: Some(500), ..limits }, cancel,
     ).await;
     assert_eq!(limited.error.unwrap().kind, "limit");
     println!("collection smoke passed");

@@ -117,7 +117,7 @@ async fn main() {
     let r = execute(source,host.clone(),limits.clone(),cancel()).await;
     assert_eq!(r.value,json!("g1pr2ps3"),"{:?}",r.error);
     let fatal = "const o={get x(){while(true){}},set x(v){}}; try{o.x++;}catch(e){return 'caught';}";
-    let tight = Limits { max_steps: 1000, ..limits.clone() };
+    let tight = Limits { max_steps: Some(1000), ..limits.clone() };
     let DurableOutcome::Finished(r) = start_durable(fatal,host.clone(),tight,cancel()).await else {panic!("unexpected pause")};
     assert_eq!(r.error.unwrap().kind,"limit");
     for source in ["const o={set x(v){}}; return [o];", "const o={set x(v){}}; return {...o};"] {

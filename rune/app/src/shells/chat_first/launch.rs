@@ -5,7 +5,7 @@ use super::native_header;
 use super::{
     navigation::{new_chat, on_key, open_history, open_settings},
     pairing::preview_system,
-    preferences::{DEFAULT_FONT_SIZE, DesktopChrome, theme_path, zoom_path},
+    preferences::{DEFAULT_FONT_SIZE, DesktopChrome},
     root,
 };
 use crate::app::{App, Sidebar};
@@ -618,9 +618,9 @@ pub(crate) fn init_at(directory: String) -> App {
     }
     if !app.uses_shared_desktop_settings() {
         app.load_mobile_background();
-        app.load_mobile_theme(&theme_path());
-        app.ty.size = std::fs::read_to_string(zoom_path()).ok()
-            .and_then(|text| text.trim().parse::<f32>().ok())
+        let local = crate::config::read();
+        if let Some(theme) = local["mobile"]["theme"].as_str() { app.select_theme(theme); }
+        app.ty.size = local["mobile"]["font-size"].as_f64().map(|n| n as f32)
             .filter(|size| (8.0..=40.0).contains(size))
             .unwrap_or(DEFAULT_FONT_SIZE);
         app.ty.weight = 450.0;

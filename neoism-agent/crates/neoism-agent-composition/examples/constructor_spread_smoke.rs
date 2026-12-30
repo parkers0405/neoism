@@ -73,7 +73,7 @@ async fn main() {
     assert_eq!(r.value, expected, "{:?}", r.error);
 
     let unending = "return [...{[Symbol.iterator]() {return {next() {return {done:false, value:1};}};}}];";
-    let bounded = Limits { max_steps: 600, ..limits.clone() };
+    let bounded = Limits { max_steps: Some(600), ..limits.clone() };
     let r = execute(unending, host.clone(), bounded.clone(), stop()).await;
     assert_eq!(r.error.unwrap().kind, "limit");
     let DurableOutcome::Finished(r) = start_durable(unending, host.clone(), bounded, stop()).await else { panic!("unexpected pause") };

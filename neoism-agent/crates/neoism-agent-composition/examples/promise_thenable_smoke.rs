@@ -318,7 +318,7 @@ async fn main() {
     assert_eq!(result.error.unwrap().kind, "limit");
 
     let fatal = "try { await {then: () => { while (true) {} }}; } catch (error) { return 'caught'; } return 'continued';";
-    let bounded = Limits { max_steps: 350, ..limits };
+    let bounded = Limits { max_steps: Some(350), ..limits };
     for result in [
         execute(fatal, host.clone(), bounded.clone(), cancel()).await,
         finished(start_durable(fatal, host, bounded, cancel()).await),

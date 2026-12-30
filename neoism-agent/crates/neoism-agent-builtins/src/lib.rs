@@ -74,39 +74,5 @@ fn now_millis() -> u64 {
 }
 
 pub fn default_cache_dir() -> PathBuf {
-    default_data_dir(
-        "NEOISM_AGENT_CACHE_DIR",
-        "XDG_CACHE_HOME",
-        ".cache",
-        ".neoism/cache",
-    )
-}
-
-fn default_data_dir(
-    override_key: &str,
-    xdg_key: &str,
-    home_suffix: &str,
-    fallback: &str,
-) -> PathBuf {
-    if let Ok(dir) = std::env::var(override_key) {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
-    }
-    #[cfg(windows)]
-    if let Some(home) = dirs::home_dir() {
-        let leaf = if override_key.contains("CACHE") {
-            "cache"
-        } else {
-            "state"
-        };
-        return home.join("AppData").join("Local").join("neoism").join(leaf);
-    }
-    std::env::var(xdg_key)
-        .map(PathBuf::from)
-        .or_else(|_| {
-            std::env::var("HOME").map(|home| PathBuf::from(home).join(home_suffix))
-        })
-        .map(|base| base.join("neoism"))
-        .unwrap_or_else(|_| PathBuf::from(fallback))
+    neoism_agent_service_api::server_registry::cache_directory()
 }

@@ -1554,26 +1554,7 @@ fn paths_overlap(root: &Path, logs: &Path) -> bool {
     logs.starts_with(&root) || root.starts_with(&logs)
 }
 fn neoism_log_dir() -> Option<PathBuf> {
-    let config = std::env::var("NEOISM_CONFIG_HOME").ok().map(PathBuf::from);
-    let config = config.or_else(|| {
-        #[cfg(target_os = "windows")]
-        {
-            dirs::home_dir().map(|home| home.join("AppData/Local/neoism"))
-        }
-        #[cfg(target_os = "macos")]
-        {
-            dirs::home_dir().map(|home| home.join(".config/neoism"))
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            std::env::var("XDG_CONFIG_HOME")
-                .ok()
-                .map(PathBuf::from)
-                .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
-                .map(|config| config.join("neoism"))
-        }
-    });
-    config.map(|config| config.join("log"))
+    Some(neoism_agent_service_api::server_registry::state_directory().join("log"))
 }
 fn broad_root(root: &Path) -> bool {
     let root = canonical_root(root);

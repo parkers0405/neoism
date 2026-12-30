@@ -185,18 +185,7 @@ impl LocalProviderCredentialStore {
         }
     }
     pub fn from_environment() -> Self {
-        let path = std::env::var_os("NEOISM_AGENT_AUTH_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::var_os("XDG_STATE_HOME")
-                    .map(PathBuf::from)
-                    .or_else(|| {
-                        std::env::var_os("HOME")
-                            .map(|home| PathBuf::from(home).join(".local/state"))
-                    })
-                    .unwrap_or_else(|| PathBuf::from(".state"))
-                    .join("neoism-agent/auth.json")
-            });
+        let path = crate::server_registry::provider_auth_path();
         Self::new(path)
     }
 

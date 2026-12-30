@@ -8,6 +8,7 @@ fn update(app: &mut App, change: impl FnOnce(&mut Look)) {
         let Some(mut look) = Look::from_minister_avatar(draft.avatar) else { return };
         change(&mut look);
         if let Some(id) = look.to_minister_avatar() { draft.avatar = id; }
+        app.autosave_minister();
         app.neo_lights.colour_edit = None;
         return;
     }
@@ -231,7 +232,7 @@ pub(super) fn panel(app: &App, width: f32) -> El {
                         .on_edit(move |a: &mut App| {
                             let draft = a.minister_draft.as_mut().unwrap();
                             if name { &mut draft.name } else { &mut draft.responsibility }
-                        })))
+                        }).on_input_change(|a: &mut App, _| a.autosave_minister())))
         };
         body.child(field("Name", "minister-name", &d.name, true))
             .child(field("Role description", "minister-responsibility", &d.responsibility, false))
@@ -305,25 +306,29 @@ pub(super) fn panel(app: &App, width: f32) -> El {
                 .absolute(width - 58.0, 3.0)
                 .child(feather::view(app,Icon::Close,18.0,p.fg)).on_press(move |a: &mut App| {
                     dismiss(a);
-                    if minister { a.minister_draft = None; return; }
+                    if minister { a.close_minister_studio(); return; }
                     if a.neo_lights.rename.take().is_none() { a.neo_lights.open=false; }
                 })))
         .child(body)
-        .children(draft.map(|d| {
-            let action = if d.appointing() { "Appoint Minister" } else { "Save" };
-            let valid = d.value().valid();
+        .children(draft.and_then(|d| d.save_error(app).map(|error| (error, d))).map(|(error, d)| row().w_full().center_y().px(14.0).py(6.0).gap(8.0)
+            .child(text(error).font(app.ty.sized(12.0)).color(rgb(p.red)).wrap().grow(1.0).shrink())
+            .children((!d.conflict(app) && d.value().valid()).then(|| row().key("minister-retry").h(44.0).center().cursor(rune::Cursor::Pointer)
+                .child(text("Retry").font(font).color(rgb(p.blue))).on_press(App::retry_minister)))))
+        .children(draft.filter(|d| d.appointing() && d.save_error(app).is_none()).map(|d| {
+            let pending = d.saving(app);
+            let valid = d.value().valid() && !pending;
             row().w_full().h(52.0).px(16.0).justify_between().center_y()
                 .child(row().key("minister-cancel").h(44.0).center().cursor(rune::Cursor::Pointer)
-                    .child(text("Cancel").font(font).color(rgb(p.dim))).on_press(|a: &mut App| { dismiss(a); a.minister_draft = None; }))
+                    .child(text(if pending { "Close" } else { "Cancel" }).font(font).color(rgb(p.dim))).on_press(App::close_minister_studio))
                 .child(row().key("minister-save").h(44.0).center().cursor(rune::Cursor::Pointer)
-                    .child(text(action).font(font).color(rgb(if valid { p.blue } else { p.dim })))
-                    .on_press(move |a: &mut App| if valid { dismiss(a); a.save_minister_studio(); }))
+                    .child(text(if pending { "Appointing..." } else { "Appoint Minister" }).font(font).color(rgb(if valid { p.blue } else { p.dim })))
+                    .on_press(move |a: &mut App| if valid { a.save_minister_studio(); }))
         }))
         .children(title.map(|name| sheet(app,look,name,short)))
 }
 
 #[test]
-fn minister_shape_preview_cancel_and_save() {
+fn minister_shape_autosaves_after_close() {
     use neoism_protocol::agent::AgentClientMessage;
     for size in [(1120., 900.), (320., 844.)] {
         let mut app = App::new_surface(String::new());
@@ -351,7 +356,7 @@ fn minister_shape_preview_cancel_and_save() {
             AgentClientMessage::SetMinister { minister: Some(m), .. } => Some(m.avatar),
             _ => None,
         }).collect::<Vec<_>>();
-        for action in ["minister-cancel", "minister-save"] {
+        {
             press(&mut rt, "minister-profile");
             rt.update(|_, tx| tx.scroll_to_instant("neo-look", 0., 0.));
             let old = profile_look(&rt.state);
@@ -361,7 +366,7 @@ fn minister_shape_preview_cancel_and_save() {
             press(&mut rt, "neo-style-Smooth");
             assert!(rt.find("neo-style-Textured").unwrap().0 < rt.find("neo-style-Smooth").unwrap().0);
             press(&mut rt, "neo-custom-colour");
-            rt.state.neo_lights.colour_edit.as_mut().unwrap_or_else(|| panic!("colour edit {size:?} {action}")).replace_text("#017FFF");
+            rt.state.neo_lights.colour_edit.as_mut().unwrap_or_else(|| panic!("colour edit {size:?}")).replace_text("#017FFF");
             press(&mut rt, "neo-apply-colour");
             press(&mut rt, "neo-done");
             rt.update(|_, tx| tx.scroll_to_instant("neo-look", 0., 4000.));
@@ -372,24 +377,21 @@ fn minister_shape_preview_cancel_and_save() {
             assert_eq!((preview.speed, preview.follow, preview.blink), (2, false, false));
             assert_eq!((preview.shape, preview.clay_style(), shape_colour(preview)), (6, false, 0x017fff));
             assert_eq!(rt.state.catalog.cabinet, original);
-            assert!(sent(&rt.state).is_empty());
-            press(&mut rt, action);
+            assert_eq!(sent(&rt.state).len(), 1);
+            press(&mut rt, "neo-close");
             assert!(rt.state.minister_draft.is_none());
             assert_eq!(rt.state.neo_lights.look, neo);
-            if action == "minister-save" {
-                assert_eq!(sent(&rt.state), [preview.to_minister_avatar().unwrap()]);
+            for i in 0..2 {
                 let mut catalog = original.clone();
-                catalog.items[0].minister.avatar = sent(&rt.state)[0];
+                catalog.items[0].minister.avatar = sent(&rt.state)[i];
                 let reply = neoism_protocol::agent::AgentServerMessage::Cabinet(catalog);
                 let bytes = serde_json::to_vec(&reply).unwrap();
                 rt.state.apply_agent(serde_json::from_slice(&bytes).unwrap());
-                press(&mut rt, "minister-profile");
-                assert_eq!(profile_look(&rt.state), preview);
-                assert_eq!(rt.state.neo_lights.look, neo);
-            } else {
-                assert!(sent(&rt.state).is_empty());
-                assert_eq!(rt.state.catalog.cabinet, original);
             }
+            assert_eq!(sent(&rt.state)[1], preview.to_minister_avatar().unwrap());
+            press(&mut rt, "minister-profile");
+            assert_eq!(profile_look(&rt.state), preview);
+            assert_eq!(rt.state.neo_lights.look, neo);
         }
     }
 }

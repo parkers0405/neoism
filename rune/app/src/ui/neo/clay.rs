@@ -168,6 +168,8 @@ fn dough(body: &mut image::RgbaImage, skin: &mut image::RgbaImage, look: Look) {
 
 impl Plate {
     fn new(index: usize, look: Look) -> Self {
+        #[cfg(test)]
+        let started = std::time::Instant::now();
         let atlas = image::load_from_memory_with_format(PLATES[index],image::ImageFormat::WebP).unwrap().into_rgba8();
         let crop = |x,y,w,h| image::imageops::crop_imm(&atlas,x,y,w,h).to_image();
         let mut body = crop(0,0,288,288);
@@ -181,8 +183,14 @@ impl Plate {
             lower
         });
         let small = pixels(image::imageops::thumbnail(&body,84,84));
-        Self { fit, jaw, body: pixels(body), small, pupil: pixels(crop(192,288,96,96)),
-               skin, lids: HashMap::new() }
+        let plate = Self { fit, jaw, body: pixels(body), small, pupil: pixels(crop(192,288,96,96)),
+               skin, lids: HashMap::new() };
+        #[cfg(test)]
+        {
+            let (count,us) = PLATE_COST.get();
+            PLATE_COST.set((count+1,us+started.elapsed().as_micros()));
+        }
+        plate
     }
 
     fn lid(&mut self, face: usize, side: usize, level: usize, style: [f32;7]) -> &Pixels {
@@ -212,9 +220,14 @@ impl Plate {
 }
 
 thread_local! {
+    #[cfg(test)]
+    pub(crate) static PLATE_COST: std::cell::Cell<(usize,u128)> = const { std::cell::Cell::new((0,0)) };
+    #[cfg(test)]
+    static SINGLE_SLOT: bool = std::env::var_os("SWITCH_SINGLE_SLOT").is_some();
     static CACHE: RefCell<HashMap<(usize,usize),Plate>> = RefCell::new(HashMap::new());
-    // Arbitrary RGB edits must not accumulate a plate and lid atlas per colour.
-    static CUSTOM: RefCell<Option<([u8;3],Plate)>> = const { RefCell::new(None) };
+    // Neo and Ministers can share a sidebar. Keep recent colours together without
+    // retaining a plate and lid atlas for every intermediate colour in Studio.
+    static CUSTOM: RefCell<Vec<([u8;3],Plate)>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(super) fn portrait(lights: &Motion, id: usize, look: Look, size: f32, pose: Option<&Pose>) -> El {
@@ -249,11 +262,17 @@ pub(super) fn portrait(lights: &Motion, id: usize, look: Look, size: f32, pose: 
         if let Some(pose) = pose { frame.live_scale(&pose.scale).live_offset(&pose.body) } else { frame }
     };
     if let (0,Some(rgb)) = (id,look.dough_rgb) {
-        return CUSTOM.with_borrow_mut(|slot| {
-            if slot.as_ref().is_none_or(|(color,_)| *color!=rgb) {
-                *slot = Some((rgb,Plate::new(index,look)));
+        return CUSTOM.with_borrow_mut(|plates| {
+            const LIMIT: usize = 8;
+            if let Some(i) = plates.iter().position(|(color,_)| *color == rgb) {
+                plates[i..].rotate_left(1);
+            } else {
+                if plates.len() == LIMIT { plates.remove(0); }
+                #[cfg(test)]
+                if SINGLE_SLOT.with(|single| *single) { plates.clear(); }
+                plates.push((rgb, Plate::new(index,look)));
             }
-            draw(&mut slot.as_mut().unwrap().1)
+            draw(&mut plates.last_mut().unwrap().1)
         });
     }
     CACHE.with_borrow_mut(|cache| {

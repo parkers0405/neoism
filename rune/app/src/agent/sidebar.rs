@@ -352,6 +352,7 @@ pub fn conversations(app: &App) -> El {
     let s = app.ty.scale();
     let meta = app.ty.chat_sized(12.0);
     let title_font = TextStyle::new(14.0 * s, 600.0);
+    let face = crate::ui::neo::REPLY_AVATAR * s;
     let keyboard_row = |index: usize, item: El| {
         // Each row's place in the scrolled content (window y plus the scroll at layout time), so
         // the follow stays exact while the list glides between layouts.
@@ -394,8 +395,12 @@ pub fn conversations(app: &App) -> El {
         let directory = t.directory.as_deref().unwrap_or_default().trim_end_matches('/');
         let home = crate::startup::home();
         let project = if directory.is_empty() { None } else if directory == home.trim_end_matches('/') { Some("~".to_owned()) } else { Some(project_name(directory)) };
+        // Let a single-line portrait consume the spare vertical padding, not a second line.
+        let padding = if role.is_some() { 7.0 * s } else if minister.is_some() {
+            9.0 * s - (face - rune::text::measure(title, &[], title_font, None).1).max(0.0) * 0.5
+        } else { 9.0 * s };
         let item = col().key(format!("thread:{}", t.session_id)).w_full()
-            .px(12.0 * s).py(if role.is_some() { 7.0 * s } else { 9.0 * s }).gap(5.0 * s).radius(9.0 * s);
+            .px(12.0 * s).py(padding).gap(5.0 * s).radius(9.0 * s);
         let item = keyboard_row(index, item);
         // A conversation at work turns the loader beside its age: the theme's ink while it
         // runs, red for background work, yellow while it waits on a permission.
@@ -410,8 +415,8 @@ pub fn conversations(app: &App) -> El {
                 // At work (or waiting on you) the mark takes the age's place.
                 .child(if status == Status::Idle { text(ago(t.updated_at)).font(meta).color(rgb(p.muted)) } else { status_mark(app, status) }))
             .child(row().w_full().center_y().gap(8.0 * s)
-                .children(minister.map(|c| row().w(20.0 * s).h(14.0 * s).center()
-                    .child(crate::ui::neo::chat_portrait(app, c.avatar, 20.0 * s, &t.session_id, "sidebar",
+                .children(minister.map(|c| row().w(face).h(face).center()
+                    .child(crate::ui::neo::chat_portrait(app, c.avatar, face, &t.session_id, "sidebar",
                         Some(if app.has_direct_prompt(&t.session_id) { Status::NeedsYou } else { status }))
                         .key(format!("minister-avatar:{id}")))))
                 .child(label)

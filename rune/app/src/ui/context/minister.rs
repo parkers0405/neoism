@@ -1,10 +1,24 @@
 //! A private draft for the captured conversation. Rendering never rolls an avatar or writes metadata.
 use super::{App, Command, Prompt, Target, TextEdit};
 use neoism_protocol::agent::{Minister, NeoLook};
+use std::time::{Duration, Instant};
+
+// Cabinet sends snapshots, not request IDs. Keep one outstanding write per
+// chat, independently of whether the editor is still mounted.
+pub(crate) struct MinisterSave {
+    link: Option<(u32, u64)>,
+    directory: String,
+    baseline: Option<Minister>,
+    error: Option<&'static str>,
+    deadline: Instant,
+    sent: Minister,
+    latest: Minister,
+}
 
 pub(crate) struct Draft {
     // A sidebar menu can target a different chat without selecting it.
     owner_tab: u64,
+    link: Option<(u32, u64)>,
     session: String,
     directory: String,
     original: Option<Minister>,
@@ -27,17 +41,31 @@ impl Draft {
         }
     }
 
-    fn new(owner_tab: u64, session: String, directory: String, title: &str, original: Option<Minister>) -> Self {
-        let Minister { name, responsibility, avatar } = original.clone().unwrap_or_else(|| Self::suggestion(title));
-        let role = if responsibility.trim().is_empty() {
-            title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect()
-        } else { responsibility };
+    fn new(app: &App, session: String, directory: String, title: &str, original: Option<Minister>) -> Self {
+        let link = app.catalog.cabinet_link;
+        let Minister { name, responsibility, avatar } = app.catalog.minister_saves.get(&session)
+            .filter(|p| p.link == link && p.directory == directory && p.baseline == original)
+            .map(|p| p.latest.clone()).or_else(|| original.clone()).unwrap_or_else(|| Self::suggestion(title));
         let mut name = TextEdit::new(&name);
         name.anchor = 0;
-        Self { owner_tab, session, directory, name, responsibility: TextEdit::new(&role), avatar, original }
+        Self { owner_tab: app.active_tab().id, link, session, directory, name, responsibility: TextEdit::new(&responsibility), avatar, original }
     }
 
     pub(crate) fn appointing(&self) -> bool { self.original.is_none() }
+
+    pub(crate) fn conflict(&self, app: &App) -> bool {
+        app.minister(&self.session) != self.original.as_ref()
+            || app.catalog.cabinet.items.iter().any(|e| e.session_id == self.session && e.directory != self.directory)
+    }
+
+    pub(crate) fn save_error(&self, app: &App) -> Option<&'static str> {
+        if self.conflict(app) { return Some("The host profile changed. Close and reopen to review it before editing."); }
+        app.catalog.minister_saves.get(&self.session)?.error
+    }
+
+    pub(crate) fn saving(&self, app: &App) -> bool {
+        app.catalog.minister_saves.get(&self.session).is_some_and(|p| p.error.is_none())
+    }
 
     pub(crate) fn value(&self) -> Minister {
         Minister { name: self.name.text.trim().into(), responsibility: self.responsibility.text.trim().into(), avatar: self.avatar }
@@ -49,10 +77,10 @@ impl App {
         let draft = self.minister_draft.as_ref()?;
         let id = draft.session.as_str();
         (self.cabinet_enabled() && self.can_manage_cabinet()
-            && self.active_tab().id == draft.owner_tab
-            && self.threads.iter().any(|t| t.session_id == id && t.directory.as_ref() == Some(&draft.directory))
-            && self.minister(id) == draft.original.as_ref()
-            && (!draft.appointing() || self.can_promote(id))).then_some(draft)
+            && self.active_tab().id == draft.owner_tab && self.catalog.cabinet_link == draft.link
+            && self.threads.iter().find(|t| t.session_id == id).is_some_and(|t| t.directory.as_ref() == Some(&draft.directory))
+            && ((!draft.conflict(self) && (!draft.appointing() || self.can_promote(id)))
+                || self.catalog.minister_saves.contains_key(id))).then_some(draft)
     }
 
     pub(super) fn open_minister_studio(&mut self, session: &str, appoint: bool) {
@@ -61,7 +89,11 @@ impl App {
         if appoint != current.is_none() || (appoint && !self.can_promote(session)) { return; }
         let Some(thread) = self.threads.iter().find(|t| t.session_id == session) else { return };
         let Some(directory) = thread.directory.clone() else { return };
-        let draft = Draft::new(self.active_tab().id, session.into(), directory, &thread.title, current);
+        if self.catalog.minister_saves.get(session).is_some_and(|p|
+            p.link != self.catalog.cabinet_link || p.directory != directory || p.baseline != current) {
+            self.catalog.minister_saves.remove(session);
+        }
+        let draft = Draft::new(self, session.into(), directory, &thread.title, current);
         if crate::shells::chat_first::drawer_covers_chat(self)
             && (cfg!(target_os = "ios") || matches!(self.active_tab().kind, crate::tabs::TabKind::Agent { .. })) {
             crate::shells::chat_first::close_history(self);
@@ -70,13 +102,94 @@ impl App {
         self.minister_draft = Some(draft);
     }
 
-    pub(crate) fn save_minister_studio(&mut self) {
-        let Some(draft) = self.minister_studio() else { return };
-        let value = draft.value();
-        if !value.valid() { return; }
-        let draft = self.minister_draft.take().unwrap();
-        if draft.original.as_ref() != Some(&value) { self.set_minister(&draft.session, Some(value)); }
+    pub(crate) fn close_minister_studio(&mut self) {
+        if let Some(d) = self.minister_draft.take() && d.conflict(self) {
+            self.catalog.minister_saves.remove(&d.session);
+        }
+        self.neo_lights.customizing = None;
+        self.neo_lights.colour_edit = None;
     }
+
+    pub(crate) fn autosave_minister(&mut self) {
+        if self.minister_studio().is_some_and(|d| d.appointing() && !self.catalog.minister_saves.contains_key(&d.session)) { return; }
+        self.save_minister_studio();
+    }
+
+    pub(crate) fn save_minister_studio(&mut self) {
+        let Some(d) = self.minister_studio() else { return };
+        if d.conflict(self) || (d.appointing() && !self.can_promote(&d.session)) { return; }
+        let value = d.value();
+        if !value.valid() { return; }
+        let id = d.session.clone();
+        let (link, directory, baseline) = (d.link, d.directory.clone(), d.original.clone());
+        if let Some(pending) = self.catalog.minister_saves.get_mut(&id) {
+            pending.latest = value;
+            return;
+        }
+        if Some(&value) == baseline.as_ref() { return; }
+        self.catalog.minister_saves.insert(id.clone(), MinisterSave { link, directory, baseline,
+            sent: value.clone(), latest: value.clone(), error: None, deadline: Instant::now() + Duration::from_secs(15) });
+        self.catalog.cabinet_error = None;
+        self.set_minister(&id, Some(value));
+    }
+
+    pub(crate) fn retry_minister(&mut self) {
+        let Some(d) = self.minister_studio() else { return };
+        if d.conflict(self) || d.save_error(self).is_none() || !d.value().valid() { return; }
+        let id = d.session.clone();
+        self.catalog.minister_saves.remove(&id);
+        self.save_minister_studio();
+    }
+
+    pub(crate) fn poll_minister_saves(&mut self, tx: &mut rune::Tx, now: Instant) -> bool {
+        let mut changed = false;
+        for pending in self.catalog.minister_saves.values_mut().filter(|p| p.error.is_none()) {
+            if now >= pending.deadline {
+                pending.error = Some("Save not confirmed. Check the local host and retry.");
+                changed = true;
+            } else { tx.wake_after(pending.deadline - now); }
+        }
+        changed
+    }
+
+    pub(crate) fn minister_save_failed(&mut self, error: &'static str) {
+        self.catalog.cabinet_error = Some(error);
+        // An error has no session ID. Never guess which write to replay.
+        for p in self.catalog.minister_saves.values_mut() { p.error = Some(error); }
+    }
+
+    pub(crate) fn reconcile_minister_saves(&mut self) {
+        for (id, mut pending) in std::mem::take(&mut self.catalog.minister_saves) {
+            let Some(thread) = self.threads.iter().find(|t| t.session_id == id) else { continue };
+            if pending.link != self.catalog.cabinet_link || !self.can_manage_cabinet() || !self.cabinet_enabled()
+                || thread.directory.as_ref() != Some(&pending.directory) { continue; }
+            let current = self.minister(&id);
+            if current.is_some_and(|m| m == &pending.sent || (pending.sent.responsibility.is_empty()
+                && m.name == pending.sent.name && m.avatar == pending.sent.avatar
+                && m.responsibility == thread.title.trim().chars().filter(|c| !c.is_control()).take(240).collect::<String>())) {
+                let confirmed = current.cloned();
+                // Advance only the comparison baseline. Replacing the TextEdits
+                // here would lose selection, focus and any newer keystrokes.
+                if let Some(d) = &mut self.minister_draft && d.session == id && d.link == pending.link
+                    && d.directory == pending.directory && d.original == pending.baseline {
+                    d.original = confirmed.clone();
+                }
+                if pending.latest == pending.sent { continue; }
+                pending.baseline = confirmed;
+                pending.error = None;
+                pending.deadline = Instant::now() + Duration::from_secs(15);
+                pending.sent = pending.latest.clone();
+                self.set_minister(&id, Some(pending.sent.clone()));
+            } else if current != pending.baseline.as_ref() || (current.is_none() && !self.can_promote(&id)) {
+                // Keep the text available for review but never replay it over a replacement.
+                if !self.minister_draft.as_ref().is_some_and(|d| d.session == id) { continue; }
+                pending.error = Some("Profile changed on the host. Review your edits before retrying.");
+            }
+            self.catalog.minister_saves.insert(id, pending);
+        }
+        if self.minister_draft.is_some() && self.minister_studio().is_none() { self.close_minister_studio(); }
+    }
+
 }
 
 pub(super) fn removal(app: &App, target: Target) -> Option<Prompt> {
@@ -153,6 +266,63 @@ mod tests {
     }
 
     #[test]
+    fn minister_submission_requires_the_captured_target_and_exact_echo() {
+        use neoism_protocol::agent::AgentServerMessage::Cabinet;
+        for change in ["directory", "link", "remote", "external", "agent"] {
+            let mut app = fixture();
+            labels(&mut app);
+            app.run_context(2);
+            app.agent_sent.borrow_mut().clear();
+            match change {
+                "directory" => app.threads[1].directory = Some("/moved".into()),
+                "link" => app.catalog.cabinet_link = Some((9, 1)),
+                "remote" => app.server.link.current = Some(crate::servers::Selection::default()),
+                "external" => app.threads[1].external_provider = Some("codex".into()),
+                _ => app.threads[1].agent = Some("plan".into()),
+            }
+            app.save_minister_studio();
+            assert!(app.agent_sent.borrow().is_empty(), "{change}");
+        }
+        let mut app = fixture();
+        labels(&mut app);
+        app.run_context(2);
+        app.agent_sent.borrow_mut().clear();
+        editing(&mut app).name.replace_text("  ");
+        app.save_minister_studio();
+        assert!(app.agent_sent.borrow().is_empty());
+        editing(&mut app).name.replace_text("Review");
+        let submitted = editing(&mut app).value();
+        app.save_minister_studio();
+        let mut snapshot = app.catalog.cabinet.clone();
+        snapshot.items.push(CabinetEntry { session_id: "build".into(), directory: "/wrong".into(), minister: submitted.clone() });
+        app.apply_agent(Cabinet(snapshot.clone()));
+        assert!(app.minister("build").is_none());
+        assert!(app.minister_studio().unwrap().conflict(&app));
+        snapshot.items[0].directory = "/example".into();
+        snapshot.items[0].minister.name = "External edit".into();
+        app.apply_agent(Cabinet(snapshot.clone()));
+        assert!(app.minister_studio().unwrap().conflict(&app));
+        assert_eq!(editing(&mut app).value(), submitted);
+        app.retry_minister();
+        assert_eq!(app.agent_sent.borrow().len(), 1);
+        snapshot.items[0].minister = submitted;
+        app.apply_agent(Cabinet(snapshot));
+        assert!(!app.minister_studio().unwrap().appointing());
+        editing(&mut app).name.replace_text("Updated");
+        app.autosave_minister();
+        editing(&mut app).name.replace_text("Latest");
+        app.autosave_minister();
+        editing(&mut app).name.replace_text("");
+        app.autosave_minister();
+        app.close_minister_studio();
+        let mut echo = app.catalog.cabinet.clone();
+        echo.items[0].minister.name = "Updated".into();
+        app.apply_agent(Cabinet(echo));
+        assert_eq!(app.agent_sent.borrow().len(), 3);
+        assert!(app.agent_sent.borrow().last().unwrap().contains("Latest"));
+    }
+
+    #[test]
     fn minister_accept_sends_only_profile_updates_without_touching_recents() {
         let mut app = fixture();
         let threads = app.threads.clone();
@@ -171,7 +341,7 @@ mod tests {
         editing(&mut app).avatar = 31;
         editing(&mut app).responsibility.replace_text("Review");
         let second = editing(&mut app).value();
-        app.save_minister_studio();
+        app.autosave_minister();
         labels(&mut app);
         app.run_context(3);
         app.accept_prompt();

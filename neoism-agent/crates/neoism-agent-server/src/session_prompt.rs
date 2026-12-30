@@ -3129,6 +3129,7 @@ async fn run_assistant_step(
                 recover_context_overflow: enabled && !compacted,
             },
             request.clone(),
+            &agent_info.name,
             &cancellation,
         )
         .await;
@@ -3319,27 +3320,74 @@ pub(crate) async fn publish_goal_started_notice(
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) async fn test_assistant_request(
+    state: &AppState,
+    chat: &SessionInfo,
+    history: &[MessageWithParts],
+) -> ProviderGenerationRequest {
+    let model = UserModel {
+        provider_id: "test".into(), model_id: "model".into(), connection_id: None, variant: None,
+    };
+    let hook = plugin::ChatHookContext {
+        session_id: chat.id.to_string(), agent: "build".into(),
+        provider_id: model.provider_id.clone(), model_id: model.model_id.clone(),
+    };
+    let messages = crate::session_context::provider_messages_for_session(
+        chat, history, &model.model_id, None, false,
+    );
+    let mut base = build_provider_generation_request(
+        state, Default::default(), &model, Some(&hook.session_id), messages, vec![], None, Some(&hook),
+    ).await;
+    let outgoing = assistant_dispatch_request(
+        state, &hook.session_id, &chat.directory, &hook.agent, &mut base,
+    ).await.unwrap();
+    assert!(!base.messages.iter().any(|m| m.content.contains("You are a Cabinet Minister.")));
+    outgoing
+}
+
+// Only decorate the dispatch copy, never the retry base or cached compaction input.
+async fn assistant_dispatch_request(
+    state: &AppState,
+    session_id: &str,
+    directory: &str,
+    agent: &str,
+    base: &mut ProviderGenerationRequest,
+) -> Result<ProviderGenerationRequest, ApiError> {
+    let chat = crate::context_epoch::refresh_request(state, session_id, &mut base.messages).await?;
+    let mut request = base.clone();
+    if agent == "build" && chat.id.as_str() == session_id && chat.directory == directory
+        && request.session_id.as_deref() == Some(session_id)
+    {
+        if let Some(note) = crate::state::cabinet::profile_context(state, &chat).await {
+            // Keep the actual prompt (including delegation envelopes) intact and last.
+            let at = request.messages.iter().rposition(|m| matches!(m.role, ProviderRole::User))
+                .unwrap_or(request.messages.len());
+            request.messages.insert(at, ProviderMessage::text(ProviderRole::User, note));
+        }
+    }
+    Ok(request)
+}
+
 async fn run_provider_stream_step_with_retry(
     provider: &Arc<dyn neoism_agent_plugin_api::ProviderService>,
     ctx: &ProviderStreamEventContext<'_>,
     mut request: ProviderGenerationRequest,
+    agent: &str,
     cancellation: &Arc<AtomicBool>,
 ) -> Result<MessageWithParts, ApiError> {
     let max_retries = session_retry::max_retries();
     let mut attempt = 0_u64;
     loop {
-        crate::context_epoch::refresh_request(
-            ctx.state,
-            ctx.session_id_text,
-            &mut request.messages,
-        )
-        .await?;
+        let outgoing = assistant_dispatch_request(
+            ctx.state, ctx.session_id_text, ctx.directory, agent, &mut request,
+        ).await?;
         let activity_segment = crate::execution_activity::begin_provider_segment(
             ctx.state,
             ctx.session_id_text,
         )
         .await;
-        let provider_stream = match provider.stream(request.clone()).await {
+        let provider_stream = match provider.stream(outgoing).await {
             Ok(stream) => stream,
             Err(error) => {
                 crate::execution_activity::end_provider_segment(activity_segment).await;

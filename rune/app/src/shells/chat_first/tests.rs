@@ -105,7 +105,7 @@ fn minister_profile_preserves_workspace() {
             assert_eq!(rt.find("minister-name").is_some(), open);
         };
         check(&rt, false);
-        for key in ["minister-profile", "Escape", "neo-close", "minister-save"] {
+        for key in ["minister-profile", "Escape", "neo-close"] {
             for (action, open) in [("minister-profile", true), (key, false)] {
                 if action == "Escape" { rt.key(rune::Key::Escape.into()); } else {
                     let (x,y) = rt.find(action).unwrap();
@@ -148,6 +148,91 @@ fn minister_profile_menu_keeps_selected_chat_and_yields_compact_drawer() {
 }
 
 #[test]
+fn minister_context_appointment_persists_while_editing_another_chat() {
+    use neoism_protocol::agent::{AgentClientMessage, AgentServerMessage, CabinetEntry};
+    let mut app = App::new_surface("/projects/studio".into());
+    app.load_fixture("build", "Check releases", "[]");
+    app.threads[0].agent = Some("build".into());
+    super::launch::minister_chat(&mut app, false);
+    open_history(&mut app);
+    let mut rt = chat_runtime(app, (1280., 900.));
+    let settle = |rt: &mut rune::Runtime<App>| { for _ in 0..20 { rt.frame(0.016); } };
+    let press = |rt: &mut rune::Runtime<App>, key: &str| {
+        let (x,y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_move(x,y);
+        rt.pointer_down(x,y);
+        rt.pointer_up(x,y);
+        settle(rt);
+    };
+    let writes = |app: &App| app.agent_sent.borrow().iter().filter_map(|raw| match serde_json::from_str(raw).ok()? {
+        AgentClientMessage::SetMinister { session_id, directory, minister: Some(minister) } => {
+            assert_eq!((&*session_id, &*directory), ("build", "/projects/studio"));
+            Some(CabinetEntry { session_id, directory, minister })
+        }
+        _ => None,
+    }).collect::<Vec<_>>();
+    settle(&mut rt);
+    let (x,y) = rt.find("thread:build").unwrap();
+    rt.secondary_down(x,y); rt.secondary_up(x,y);
+    settle(&mut rt);
+    assert!(writes(&rt.state).is_empty());
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Appoint Minister")));
+    press(&mut rt, "context-row:2");
+    press(&mut rt, "minister-cancel");
+    assert!(writes(&rt.state).is_empty());
+    rt.secondary_down(x,y); rt.secondary_up(x,y);
+    settle(&mut rt);
+    press(&mut rt, "context-row:2");
+    press(&mut rt, "minister-name");
+    let replace = |rt: &mut rune::Runtime<App>, value: &str| {
+        rt.key(rune::KeyEvent { key: rune::Key::Command('a'), mods: rune::Mods { ctrl: !cfg!(target_os = "macos"), cmd: true, ..Default::default() } });
+        rt.key(rune::Key::Text(value.into()).into());
+        settle(rt);
+    };
+    replace(&mut rt, "Juniper");
+    assert_eq!(rt.state.minister_studio().unwrap().name.text, "Juniper");
+    assert!(writes(&rt.state).is_empty());
+    press(&mut rt, "minister-save");
+    press(&mut rt, "minister-save");
+    assert_eq!(writes(&rt.state).len(), 1);
+    assert!(rt.find("minister-avatar:build").is_none());
+    rt.update(|a,_| { a.apply_agent(AgentServerMessage::CabinetError(neoism_protocol::agent::CabinetFailure::InvalidChange)); });
+    settle(&mut rt);
+    assert_eq!(rt.state.minister_studio().unwrap().value(), writes(&rt.state)[0].minister);
+    press(&mut rt, "minister-retry");
+    assert_eq!(writes(&rt.state).len(), 2);
+    rt.update(|a,tx| { assert!(a.poll_minister_saves(tx, std::time::Instant::now() + std::time::Duration::from_secs(30))); });
+    settle(&mut rt);
+    press(&mut rt, "minister-retry");
+    assert_eq!(writes(&rt.state).len(), 3);
+    let mut catalog = rt.state.catalog.cabinet.clone();
+    rt.update(|a,_| { a.apply_agent(AgentServerMessage::Cabinet(catalog.clone())); });
+    press(&mut rt, "minister-responsibility");
+    replace(&mut rt, "Verify releases");
+    assert_eq!(writes(&rt.state).len(), 3);
+    let first = writes(&rt.state).remove(0);
+    assert_eq!(first.minister.name, "Juniper");
+    assert_eq!(first.minister.responsibility, "Check releases");
+    catalog.items.push(first);
+    rt.update(|a,_| { a.apply_agent(AgentServerMessage::Cabinet(catalog.clone())); });
+    assert_eq!(writes(&rt.state).len(), 4);
+    catalog.items[1] = writes(&rt.state).remove(3);
+    rt.update(|a,_| { a.apply_agent(AgentServerMessage::Cabinet(catalog.clone())); });
+    settle(&mut rt);
+    assert!(rt.find("minister-save").is_none());
+    press(&mut rt, "neo-close");
+    assert_eq!(rt.state.active_session().as_deref(), Some("preview-piper"));
+    assert!(rt.find("minister-avatar:build").is_some());
+    for value in ["Juniper", "Verify releases"] { assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(value))); }
+    let (x,y) = rt.find("thread:build").unwrap();
+    rt.secondary_down(x,y); rt.secondary_up(x,y);
+    settle(&mut rt);
+    press(&mut rt, "context-row:2");
+    assert_eq!(rt.state.minister_studio().unwrap().value(), catalog.items[1].minister);
+    assert_eq!(writes(&rt.state).len(), 4);
+}
+
+#[test]
 fn minister_profile_opens_exact_chat_and_refreshes_from_host() {
     use neoism_protocol::agent::{AgentServerMessage, AgentClientMessage};
     for size in [(1120.0, 900.0), (320.0, 844.0)] {
@@ -184,26 +269,43 @@ fn minister_profile_opens_exact_chat_and_refreshes_from_host() {
         assert!(name[1] + name[3] < role[1]);
         press(&mut rt, "minister-name", 1.2);
         rt.key(rune::KeyEvent { key: rune::Key::Command('a'), mods: rune::Mods { ctrl: !cfg!(target_os = "macos"), cmd: true, ..Default::default() } });
-        rt.key(rune::Key::Text("Atlas".into()).into());
-        press(&mut rt, "neo-option-Molar", 2.0);
-        press(&mut rt, "minister-responsibility", 3.0);
-        rt.key(rune::KeyEvent { key: rune::Key::Command('a'), mods: rune::Mods { ctrl: !cfg!(target_os = "macos"), cmd: true, ..Default::default() } });
-        rt.key(rune::Key::Text("Check releases".into()).into());
-        press(&mut rt, "minister-save", 4.0);
-        assert!(rt.find("neo-studio").is_none());
-        assert_eq!((rt.state.neo_lights.name.clone(), rt.state.neo_lights.look), neo);
-        let saved = rt.state.agent_sent.borrow().iter().find_map(|raw| match serde_json::from_str(raw).ok()? {
+        assert!(rt.find("minister-save").is_none() && rt.find("minister-cancel").is_none());
+        let writes = |a: &App| a.agent_sent.borrow().iter().filter_map(|raw| match serde_json::from_str(raw).ok()? {
             AgentClientMessage::SetMinister { session_id, directory, minister: Some(m) } => {
                 assert_eq!(session_id, "preview-piper");
                 assert_eq!(directory, "/projects/studio");
                 Some(m)
             }
             _ => None,
-        }).unwrap();
+        }).collect::<Vec<_>>();
+        let mut catalog = rt.state.catalog.cabinet.clone();
+        rt.key(rune::Key::Text("A".into()).into());
+        rt.key(rune::Key::Text("tl".into()).into());
+        settle(&mut rt);
+        assert_eq!(writes(&rt.state).len(), 1);
+        assert_eq!(writes(&rt.state)[0].name, "A");
+        for echo in [false, true] {
+            if echo { catalog.items[1].minister = writes(&rt.state)[0].clone(); }
+            rt.update(|a,_| { a.apply_agent(AgentServerMessage::Cabinet(catalog.clone())); });
+            settle(&mut rt);
+            let field = &rt.state.minister_studio().unwrap().name;
+            assert!(field.focused && field.text == "Atl" && field.focus == 3);
+        }
+        rt.key(rune::Key::Text("as".into()).into());
+        press(&mut rt, "neo-option-Molar", 2.0);
+        press(&mut rt, "minister-responsibility", 3.0);
+        rt.key(rune::KeyEvent { key: rune::Key::Command('a'), mods: rune::Mods { ctrl: !cfg!(target_os = "macos"), cmd: true, ..Default::default() } });
+        rt.key(rune::Key::Text("Check releases".into()).into());
+        press(&mut rt, "neo-close", 4.0);
+        assert!(rt.find("neo-studio").is_none());
+        assert_eq!((rt.state.neo_lights.name.clone(), rt.state.neo_lights.look), neo);
+        assert_eq!(writes(&rt.state).len(), 2);
+        catalog.items[1].minister = writes(&rt.state)[1].clone();
+        rt.update(|a,_| { a.apply_agent(AgentServerMessage::Cabinet(catalog.clone())); });
+        let saved = writes(&rt.state)[2].clone();
         assert_eq!(saved.name, "Atlas");
         assert_ne!(saved.avatar, 5);
         assert_eq!(saved.responsibility, "Check releases");
-        let mut catalog = rt.state.catalog.cabinet.clone();
         catalog.items[1].minister = saved;
         rt.update(|a,_| { a.apply_agent(AgentServerMessage::Cabinet(catalog.clone())); });
         settle(&mut rt);
@@ -214,12 +316,13 @@ fn minister_profile_opens_exact_chat_and_refreshes_from_host() {
         assert!(rt.find("neo-studio").is_none());
         assert_eq!(rt.state.minister("preview-piper"), Some(&catalog.items[1].minister));
         press(&mut rt, "minister-profile", 4.8);
+        assert_eq!(rt.state.minister_studio().unwrap().value(), writes(&rt.state)[3]);
         rt.update(|a, _| { a.open_conversation("other"); });
         settle(&mut rt);
         assert!(rt.find("neo-studio").is_none());
         assert!(rt.state.minister_draft.is_none());
         assert_eq!(rt.state.minister("other").unwrap().name, "Piper");
-        assert_eq!(rt.state.agent_sent.borrow().iter().filter(|raw| raw.contains("SetMinister")).count(), 1);
+        assert_eq!(writes(&rt.state).len(), 4);
         rt.update(|a,_| { a.server.link.current = Some(crate::servers::Selection::default()); });
         settle(&mut rt);
         press(&mut rt, "minister-profile", 5.0);
@@ -227,6 +330,30 @@ fn minister_profile_opens_exact_chat_and_refreshes_from_host() {
         rt.update(|a,_| { catalog.enabled = false; a.apply_agent(AgentServerMessage::Cabinet(catalog)); });
         settle(&mut rt);
         assert!(rt.find("minister-profile").is_none());
+    }
+}
+
+#[test]
+fn delegated_neo_sender_only_labels_portrait_and_hover() {
+    for (name, files) in [("Neo", "[]"), ("Nova", r#"[{"filename":"spec.txt","url":"data:text/plain,hello","mime":"text/plain"}]"#)] {
+        let mut app = App::new_surface(String::new());
+        app.neo_lights.name = name.into();
+        app.load_fixture("build", "Build", &format!(r#"[
+            {{"id":"task","kind":"System","role":"System","tool":"neo_message","author":"Neo","text":"Please verify","attachments":{files}}},
+            {{"id":"own","kind":"User","role":"User","text":"Please verify","attachments":{files}}}
+        ]"#));
+        let mut rt = chat_runtime(app, (960., 800.));
+        for _ in 0..24 { rt.frame(0.016); }
+        assert_eq!(rt.presented("msg:task").unwrap().0[3], rt.presented("msg:own").unwrap().0[3]);
+        let elements = rt.elements();
+        assert!(elements.iter().any(|e| e.key.as_deref() == Some("sender:task") && e.label.as_deref() == Some(name)));
+        assert_eq!(elements.iter().filter(|e| e.text.as_deref() == Some(name)).count(), 1);
+        let (x,y) = rt.find("sender:task").unwrap();
+        for (px, py, shown) in [(0.,0.,false), (x,y,true), (0.,0.,false)] {
+            rt.pointer_move(px,py);
+            for _ in 0..20 { rt.frame(0.016); }
+            assert_eq!(rt.presented("sender-tip:task").unwrap().1 > 0.5, shown);
+        }
     }
 }
 
@@ -239,6 +366,7 @@ fn minister_reply_reveals_without_reflow() {
             let mut rt = chat_runtime(app, size);
             for _ in 0..20 { rt.frame(0.016); }
             let before = rt.presented("minister-body:a2").unwrap().0;
+            let face = rt.presented("minister-reply:a2").unwrap().0;
             let (x,y) = rt.find("minister-reply:a2").unwrap();
             for step in 0..=2 {
                 if step > 0 && size.0 < 640.0 {
@@ -256,6 +384,11 @@ fn minister_reply_reveals_without_reflow() {
                     assert!(y+h <= before[1] || y >= before[1]+before[3]);
                 }
             }
+            rt.update(|a,_| open_history(a));
+            for _ in 0..24 { rt.frame(0.016); }
+            let sidebar = rt.presented("minister-avatar:preview-piper").unwrap().0;
+            assert_eq!(sidebar[2..], face[2..]);
+            assert!(sidebar[0] + sidebar[2] <= rt.presented("title:thread:preview-piper").unwrap().0[0]);
         }
     }
 }

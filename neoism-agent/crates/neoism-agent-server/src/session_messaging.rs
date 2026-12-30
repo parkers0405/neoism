@@ -661,6 +661,10 @@ mod tests {
         assert!(matches!(&messages[0].info, MessageInfo::User(u) if u.author.as_deref() == Some("Neo")));
         let replay = crate::message_model::provider_messages(&messages);
         let body = replay[0].content.strip_prefix(DELEGATED).unwrap();
+        let outgoing = crate::session_prompt::test_assistant_request(&state, &build, &messages).await;
+        assert!(outgoing.messages.iter().any(|m| m.content == replay[0].content));
+        let profile = cabinet_tests::profile(&outgoing);
+        assert_eq!(profile, (mode == "appointed").then(|| json!({"name":"Docs","description":"Examples"})));
         let envelope: Value = serde_json::from_str(body).unwrap();
         assert!(envelope.get("user_authorization").is_none());
         assert_eq!(envelope["message"], input["message"]);

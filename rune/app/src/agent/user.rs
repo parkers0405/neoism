@@ -107,10 +107,6 @@ fn bubble(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32,
     // A decoded image can change size after mounting. Keep a definite wrapping width and
     // do not let its caption shrink vertically or inherit animated layout changes.
     let mut content = col().w(max_w).items_end().gap(8.0 * s).instant_changes();
-    if neo {
-        content = content.child(text(app.neo_lights.name.clone()).font(app.ty.sized(12.0))
-            .color(crate::ui::theme::rgb(app.pal.fg)).max_w(max_w).max_lines(1));
-    }
     if let Some(strip) = strip { content = content.child(strip); }
     if !message.is_empty() || attachments.is_empty() {
         // A reply leads with what it answers (`> …` lines): shown as an inset chip, then the text.
@@ -155,7 +151,7 @@ fn bubble(app: &App, entry: &neoism_protocol::agent::HistoryMessage, width: f32,
         };
         (label, portrait)
     };
-    let tip = row().px(8.0 * s).h(22.0 * s).center_y().radius(6.0 * s)
+    let tip = row().key(format!("sender-tip:{id}")).px(8.0 * s).h(22.0 * s).center_y().radius(6.0 * s)
         .fill(app.surface(app.pal.bg)).border(1.0, crate::ui::theme::rgb(app.pal.border))
         .child(text(name.to_owned()).font(app.ty.sized(12.0)).color(crate::ui::theme::rgb(app.pal.fg))
             .max_w((width - 16.0 * s).max(1.0)).max_lines(1))

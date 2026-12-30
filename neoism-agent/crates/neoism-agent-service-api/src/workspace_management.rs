@@ -209,17 +209,7 @@ impl StandaloneWorkspaceManagementService {
     pub fn from_environment() -> Self {
         let state = std::env::var_os("NEOISM_AGENT_STATE_DIR")
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("XDG_STATE_HOME")
-                    .map(PathBuf::from)
-                    .map(|path| path.join("neoism-agent"))
-            })
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .map(|path| path.join(".local/state/neoism-agent"))
-            })
-            .unwrap_or_else(|| PathBuf::from(".neoism-agent-state"));
+            .unwrap_or_else(crate::server_registry::agent_storage);
         Self::new(state.join("workspaces.json"), state.join("workspaces"))
     }
 

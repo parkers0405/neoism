@@ -25,6 +25,8 @@ pub(crate) mod unattended;
 mod mcp_admission;
 #[path = "tool_composition_metadata.rs"]
 pub(crate) mod metadata;
+use std::time::Duration;
+
 #[path = "tool_composition_background.rs"]
 pub(crate) mod background;
 #[path = "tool_composition_session_title.rs"]
@@ -38,7 +40,7 @@ pub use remote_authority::local::{local_reviewed_intent, LocalIntentCommand, Loc
 #[cfg(feature = "reviewed-store-smoke")]
 pub use remote_authority::smoke::run_reviewed_store_smoke;
 
-pub(crate) const DESCRIPTION: &str = "Run SillyScript to combine eligible native, plugin, custom and MCP tools in one bounded program. Call native tools such as tools.neoism.read({filePath: 'a.rs'}) and MCP tools in their own namespaces. Discover exact callable paths with search({query, namespace, limit, offset}) and keep bracket notation when shown. describe(path).inputSchemaJson gives the exact input schema without calling the tool; describe returns null for an unknown path. Await dependent calls and reuse their results in later calls without a model round trip. Use small Promise.all batches for independent calls, never conflicting mutations. Native file tools first still applies. For an explicit durable pause use durable: true and suspend(). Resume foreground checkpoints with resume and optional resumeValue. The separate backgroundWait: true mode allows only durable_wait_until and resumes only its own checkpoints, from a new interactive turn. Mixed background checkpoints are save-only. Await ordinary in-flight tool work before suspending. All calls use normal permissions; no ambient filesystem, process or network. Static import, import() and require() resolve only built-in url, util and buffer (also node: prefixed); no package or file loading. Console output is captured, not stdout. Each ordinary tool returns {title,output,metadata,isError}; output is formatted text, not JSON. Actual MCP structured content is also available as data/structuredContent. Return only the needed value. Tool errors are catchable and effects/media remain recorded. Recursive composition, direct MCP gateway calls, and agent/session orchestration tools such as task, question, background_task and workflow remain direct-only.";
+pub(crate) const DESCRIPTION: &str = "Run SillyScript to combine eligible native, plugin, custom and MCP tools in one bounded program. Call native tools such as tools.neoism.read({filePath: 'a.rs'}) and MCP tools in their own namespaces. Call a known exact signature immediately. Otherwise search({query, namespace, limit, offset}) once and use the returned exact path and signature via await tools[row.path](args) (preserve bracket notation). Discover and call in the same script when possible; never guess. Only if ambiguous inspect the schema: describe(path).inputSchemaJson gives the exact input schema without calling the tool; describe returns null for an unknown path. Await dependent calls and reuse their results in later calls without a model round trip. Use small Promise.all batches for independent calls, never conflicting mutations. Native file tools first still applies. For an explicit durable pause use durable: true and suspend(). Resume foreground checkpoints with resume and optional resumeValue. The separate backgroundWait: true mode allows only durable_wait_until and resumes only its own checkpoints, from a new interactive turn. Mixed background checkpoints are save-only. Await ordinary in-flight tool work before suspending. All calls use normal permissions; no ambient filesystem, process or network. Static import, import() and require() resolve only built-in url, util and buffer (also node: prefixed); no package or file loading. Console output is captured, not stdout. Each ordinary tool returns {title,output,metadata,isError}; output is formatted text, not JSON. Actual MCP structured content is also available as data/structuredContent. Return only the needed value. Tool errors are catchable and effects/media remain recorded. Recursive composition, direct MCP gateway calls, and agent/session orchestration tools such as task, question, background_task and workflow remain direct-only.";
 const EXCLUDED: &[&str] = &[
     "compose",
     "execute",
@@ -172,6 +174,8 @@ impl Drop for PauseRegistration<'_> {
 pub(crate) struct CallScope {
     pub cancel: Option<Arc<AtomicBool>>,
     pub progress: Option<ProgressSink>,
+    #[cfg(test)]
+    pub test_foreground_wait: Option<Duration>,
     // Defer snapshot externalization until effects are aggregated at the root.
     pub child: bool,
     pub validation: Option<(Arc<jsonschema::Validator>, Option<String>)>,
@@ -634,9 +638,17 @@ impl Host {
                 &self.state, &self.session, &self.message, &self.directory,
                 self.permissions.clone(), &id, name, arguments, self.snapshot.clone(),
                 CallScope { cancel: Some(cancel), progress: None, child: true,
+                    #[cfg(test)] test_foreground_wait: None,
                     effects: Some(EffectSink {audit:self.audit.clone()}),
                     validation: Some((entry.validator.clone(), entry.mcp.then(|| entry.dispatch.clone()))),
-                    background_owner: self.background_owner.clone(), interactive_run: None, interactive_model: None }).await?;
+                    background_owner: self.background_owner.clone(), interactive_run: None, interactive_model: None }).await
+                .map_err(|error| {
+                    let message = error.to_ascii_lowercase();
+                    if message.contains("timed out") || message.contains("timeout") {
+                        let source = if entry.mcp { "MCP" } else { "Child tool" };
+                        format!("{source} {path} timed out; check its own timeout and partial effects: {error}")
+                    } else { error }
+                })?;
             {
                 let mut audit = self.audit.lock().await;
                 if !audit.sealed {
@@ -1279,6 +1291,12 @@ async fn run_program(
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "composition session not found".to_string())?;
+    if state.services().hosted || state.services().workspace_worker.is_some() || session.extra.contains_key("workflowRunID") {
+        limits.wall_clock = Some(limits.wall_clock.unwrap_or(Duration::from_secs(120)).min(Duration::from_secs(120)));
+        limits.max_steps = Some(limits.max_steps.unwrap_or(100_000).min(100_000));
+        const RESTRICTED_BYTES: usize = 16 * 1024 * 1024;
+        limits.max_data_bytes = Some(limits.max_data_bytes.unwrap_or(RESTRICTED_BYTES).min(RESTRICTED_BYTES));
+    }
     if let Some(bg) = background {
         bg.owner.ensure_dispatch(state, &session, directory, &snapshot)?;
         if let Some(authority) = wait_authority {
@@ -1322,12 +1340,17 @@ async fn run_program(
         let items = tokio::select! {
             biased;
             _ = crate::session_loop::wait_for_cancellation(local.clone()) => return Err("composition catalog discovery aborted".into()),
-            result = tokio::time::timeout(limits.wall_clock.saturating_sub(started.elapsed()), catalog) =>
-                result.map_err(|_| "composition catalog discovery timed out".to_string())?.map_err(|e| e.to_string())?,
+            _ = async {
+                match limits.wall_clock {
+                    Some(budget) => tokio::time::sleep(budget.saturating_sub(started.elapsed())).await,
+                    None => std::future::pending().await,
+                }
+            } => return Err("composition catalog discovery timed out".into()),
+            result = catalog => result.map_err(|e| e.to_string())?,
         };
         bounded_catalog(items)?
     };
-    limits.wall_clock = limits.wall_clock.saturating_sub(started.elapsed());
+    limits.wall_clock = limits.wall_clock.map(|budget| budget.saturating_sub(started.elapsed()));
     let supervisor = Arc::new(WorkerSupervisor::default());
     // Mixed detached mode stays on its original catalog and cannot use waits.
     let wait_catalog = wait_authority.is_some() || (durable && background.is_none()
@@ -1461,8 +1484,9 @@ async fn run_program(
             tokio::time::timeout(cleanup_budget, progress.publish(state, &calls, None, None))
                 .await;
     }
-    let mut replay = json!({"ok":result.ok,"value":result.value,"error":result.error,
+    let mut replay = json!({"ok":result.ok,"value":null,"error":result.error,
         "logs":result.logs,"warnings":result.warnings,"truncated":result.truncated});
+    replay["value"] = result.value;
     let mut checkpoint_id = None;
     if let Some(bytes) = checkpoint.filter(|_| result.ok) {
         let saved = if background.is_none() {

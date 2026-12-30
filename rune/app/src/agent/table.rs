@@ -213,22 +213,78 @@ pub fn view(app: &App, table: &Table, width: f32, style: &MarkdownStyle, scroll_
     if natural <= width {
         return col().w_full().py(BLOCK_PAD_Y * s).child(col().w_full().clip_rounded(radius).child(grid));
     }
-    // Wider than the message: the grid keeps its columns and scrolls sideways.
-    let max_scroll = content - width;
-    let track = (width - 2.0 * s).max(1.0);
-    let (thumb_w, travel) = thumb(track, width, content, s);
-    // The thumb follows the scroll as a live offset: no view re-runs for it.
-    let thumb_x = app.table_offsets.borrow_mut().entry(format!("{scroll_key}:thumb")).or_insert_with(|| rune::Live::new([0.0, 0.0])).clone();
-    let follow = thumb_x.clone();
-    // Where the table is scrolled to, for the shared scroller (`ui/scroll.rs`).
-    let place = std::rc::Rc::new(std::cell::Cell::new((0.0_f32, 0.0_f32)));
-    let (mirror, source) = (place.clone(), place);
-    let (wheel_key, session, line_h) = (scroll_key.clone(), session.to_owned(), crate::editor::view::line_height(app));
-    let wheeled = app.table_active.as_ref().is_some_and(|(key, _)| *key == scroll_key);
-    let viewport = el().key(scroll_key.clone()).w_full().scroll_x().clip_rounded(radius)
+    viewport(&Horizontal::new(app, session), scroll_key, grid, radius, BLOCK_PAD_Y * s, BAR_H * s)
+}
+
+pub(crate) type Offsets = std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Bar>>>;
+
+pub(crate) struct Bar {
+    pub tab: u64,
+    offset: rune::Live<[f32; 2]>,
+    visible: rune::Live<f32>,
+    place: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+}
+
+impl App {
+    pub(super) fn show_bar(&self, key: &str) {
+        if let Some(bar) = self.table_offsets.borrow().get(key) {
+            let active = self.table_active.as_ref().is_some_and(|(id, _)| id == key);
+            let hovered = self.table_hover.as_deref() == Some(key);
+            bar.visible.set(if active || hovered { 1. } else { 0. });
+        }
+    }
+}
+
+/// Owned so the kit's 'static code-frame callback can use the same viewport as tables.
+pub(super) struct Horizontal {
+    session: String, tab: u64, line_h: f32, scale: f32, pal: &'static crate::ui::theme::Palette,
+    offsets: Offsets,
+}
+
+impl Horizontal {
+    pub(super) fn new(app: &App, session: &str) -> Self {
+        Self { session: session.into(), tab: app.active_tab().id, line_h: crate::editor::view::line_height(app),
+            scale: app.ty.scale(), pal: app.pal, offsets: app.table_offsets.clone() }
+    }
+
+    pub(super) fn code(&self, key: String, content: El) -> El {
+        // Use the existing bottom padding, without increasing the height of fitting fences.
+        viewport(self, key, content, 0., 0., 0.)
+    }
+}
+
+fn viewport(chat: &Horizontal, scroll_key: String, grid: El, radius: f32, pad: f32, reserve: f32) -> El {
+    let (p, s, tab) = (chat.pal, chat.scale, chat.tab);
+    let bar_h = BAR_H * s;
+    let rail_y = (bar_h - RAIL_H * s) / 2.0;
+    let strip_rect = rune::Live::new([0.; 4]);
+    let thumb_rect = rune::Live::new([0.; 4]);
+    let (strip_size, follow) = (strip_rect.clone(), thumb_rect.clone());
+    // Keep live bindings across Markdown memo hits and replacements. In particular a
+    // Shift-wheel glide must keep reading the current extent as more lines arrive.
+    let mut bars = chat.offsets.borrow_mut();
+    let state = bars.entry(scroll_key.clone()).or_insert_with(|| Bar {
+        tab, offset: rune::Live::new([0.; 2]), visible: rune::Live::new(0.), place: Default::default(),
+    });
+    let (bar_offset, visible, place) = (state.offset.clone(), state.visible.clone(), state.place.clone());
+    let (mirror, source) = (place.clone(), place.clone());
+    let (wheel_key, session, line_h) = (scroll_key.clone(), chat.session.clone(), chat.line_h);
+    let viewport = el().key(scroll_key.clone()).w_full().scroll_x();
+    let viewport = if radius > 0. { viewport.clip_rounded(radius) } else { viewport };
+    let viewport = viewport
         .on_scroll_offset(move |at| {
             mirror.set((at.offset[0], at.max[0]));
-            follow.set([travel * (at.offset[0] / at.max[0].max(1.0)).clamp(0.0, 1.0), 0.0]);
+            // Rune already knows the shaped extent, including gutters, padding and every slab.
+            if at.max[0] <= 0. {
+                strip_size.set([0.; 4]);
+                follow.set([0.; 4]);
+                return;
+            }
+            let width = at.viewport[0];
+            let track = (width - 2.0 * s).max(1.0);
+            let (w, travel) = thumb(track, width, width + at.max[0], s);
+            strip_size.set([s, reserve - bar_h, track, bar_h]);
+            follow.set([travel * (at.offset[0] / at.max[0].max(1.0)).clamp(0.0, 1.0), rail_y, w, RAIL_H * s]);
         })
         // Over a table the pointer scrolls as it does over the rest of the transcript: a
         // vertical delta is the transcript's own, and a sideways one (a trackpad swipe, or
@@ -236,7 +292,9 @@ pub fn view(app: &App, table: &Table, width: f32, style: &MarkdownStyle, scroll_
         // built-in viewport scrolling, both moved at half the speed with none of it.
         .on_wheel(move |a: &mut App, e: WheelEvent, tx: &mut Tx| {
             // The wheel is turning over this table: its bar shows, whatever hover says.
-            a.table_active = Some((wheel_key.clone(), std::time::Instant::now()));
+            if source.get().1 > 0. {
+                a.table_active = Some((wheel_key.clone(), std::time::Instant::now()));
+            }
             // Stop the previous glide even before there's enough motion to pick an axis.
             if e.precise && !e.momentum && e.phase == rune::GesturePhase::Began { a.scrollers.stop(&wheel_key); }
             let Some((sideways, e)) = a.table_gesture.wheel(&wheel_key, e, std::time::Instant::now()) else {
@@ -253,49 +311,50 @@ pub fn view(app: &App, table: &Table, width: f32, style: &MarkdownStyle, scroll_
             true
         })
         .child(grid);
-    let rail_y = (BAR_H - RAIL_H) * s / 2.0;
-    let pill = |w: f32, color: rune::Color| el().w(w).h(RAIL_H * s).radius(RAIL_H * s / 2.0).fill(color);
-    let grabbed = thumb_x.clone();
+    let pill = |color: rune::Color| el().w_full().h(RAIL_H * s).radius(RAIL_H * s / 2.0).fill(color);
+    let grabbed = thumb_rect.clone();
     let hover_key = format!("{scroll_key}:hover");
-    let bar_offset = app.table_offsets.borrow_mut().entry(scroll_key.clone()).or_insert_with(|| rune::Live::new([0.0, 0.0])).clone();
-    let hover_id = hover_key.clone();
-    let hovered = app.table_hover.as_deref() == Some(hover_id.as_str());
+    let hover_id = scroll_key.clone();
     // The table and floating strip share hover, including after releasing a drag.
-    let strip = el().key(format!("{scroll_key}:bar")).w(track).h(BAR_H * s).ml(1.0 * s).hover_group_shared(hover_key.clone())
+    let strip = el().key(format!("{scroll_key}:bar")).w_full().h(bar_h).live_rect(&strip_rect).clip_rounded(1.).hover_group_shared(hover_key.clone())
         .child(el().w_full().h((BAR_H - 4.0) * s).absolute(0.0, 2.0 * s).radius(4.0 * s).fill(rgb(p.surface).alpha(0.94)).group_opacity(0.0, 1.0))
-        .child(pill(track, rgb(p.border).alpha(0.72)).absolute(0.0, rail_y).group_opacity(0.0, 1.0))
-        .child(pill(thumb_w, rgb(p.fg).alpha(0.78)).absolute(0.0, rail_y).live_offset(&thumb_x)
-            .child(pill(thumb_w, rgb(p.accent).alpha(0.96)).group_opacity(0.0, 1.0)))
+        .child(pill(rgb(p.border).alpha(0.72)).absolute(0.0, rail_y).group_opacity(0.0, 1.0))
+        .child(pill(rgb(p.fg).alpha(0.78)).key(format!("{scroll_key}:thumb")).live_rect(&thumb_rect))
+        .child(pill(rgb(p.accent).alpha(0.96)).absolute(0.,0.).live_rect(&thumb_rect).group_opacity(0.0, 1.0))
         // A press on the thumb drags it from where it was taken; anywhere else on the strip
         // brings the thumb's middle there first.
         .on_drag_any(move |drag: &mut rune::Drag, tx: &mut Tx| {
             tx.live_only();
+            let [at, _, thumb_w, _] = grabbed.get();
+            let travel = strip_rect.get()[2] - thumb_w;
+            let max_scroll = place.get().1;
             if drag.phase == rune::Phase::Down {
-                let at = grabbed.get()[0];
                 drag.data = if drag.x >= at && drag.x <= at + thumb_w { drag.x - at } else { thumb_w / 2.0 };
             }
             if travel > 0.0 { tx.scroll_to_x(scroll_key.clone(), ((drag.x - drag.data) / travel).clamp(0.0, 1.0) * max_scroll); }
         });
-    // Reserve a strip below the last row. Only float it over rows when the composer overlaps.
+    // Tables reserve a strip below the last row. Code already has a bottom inset.
     // Shown while the pointer is over the table, and while the wheel turns over it: a scroll
     // holds hover on what was under the pointer when it began, so a table that slides under
     // the pointer mid-scroll would otherwise keep its bar hidden until the scroll stops.
-    let bar = el().w_full().h(BAR_H * s).live_offset(&bar_offset);
-    let bar = bar.opacity(if wheeled || hovered { 1.0 } else { 0.0 }).child(strip);
-    let tab = app.active_tab().id;
-    col().key(hover_key.clone()).w_full().py(BLOCK_PAD_Y * s).hover_group_shared(hover_key).child(viewport).child(bar)
-        .on_hover_change(move |a: &mut App, inside: bool, _: &mut Tx| {
-            if inside { a.table_hover = Some(hover_id.clone()); }
-            else if a.table_hover.as_deref() == Some(hover_id.as_str()) { a.table_hover = None; }
+    let bar = el().w_full().h(reserve).live_offset(&bar_offset);
+    let bar = bar.live_opacity(&visible).child(strip);
+    col().key(hover_key.clone()).w_full().py(pad).hover_group_shared(hover_key).child(viewport).child(bar)
+        .on_hover_change(move |a: &mut App, inside: bool, tx: &mut Tx| {
+            tx.live_only();
+            if inside {
+                if let Some(previous) = a.table_hover.replace(hover_id.clone()) { a.show_bar(&previous); }
+            } else if a.table_hover.as_deref() == Some(hover_id.as_str()) { a.table_hover = None; }
+            a.show_bar(&hover_id);
         })
         .on_layout_tx(move |a: &mut App, r: [f32; 4], tx: &mut Tx| {
             tx.live_only();
-            let natural_bottom = r[1] + r[3] - BLOCK_PAD_Y * s;
+            let natural_bottom = r[1] + r[3] - pad;
             let visible_bottom = a.rects.get(&format!("composer-card:{tab}"))
                 .map(|card| card[1] - 8.0 * s)
                 .or_else(|| a.rects.get(&format!("timeline-view:{tab}")).map(|view| view[1] + view[3]))
                 .unwrap_or(natural_bottom);
-            let bottom = visible_bottom.min(natural_bottom).max(r[1] + (BLOCK_PAD_Y + BAR_H) * s);
+            let bottom = visible_bottom.min(natural_bottom).max(r[1] + pad + bar_h);
             bar_offset.set([0.0, bottom - natural_bottom]);
         })
 }

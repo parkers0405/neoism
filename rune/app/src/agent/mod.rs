@@ -1522,6 +1522,13 @@ impl App {
                 self.reconcile_minister_saves();
                 self.catalog.cabinet_error = None;
             }
+            // Read-only clients only receive background snapshots, including from
+            // older hosts. Drop stale roles without interrupting chat with a save error.
+            AgentServerMessage::CabinetError(_) | AgentServerMessage::CabinetUpdateFailed if !self.can_manage_cabinet() => {
+                self.catalog.cabinet = Default::default();
+                self.catalog.cabinet_link = None;
+                self.minister_tip = None;
+            }
             AgentServerMessage::CabinetUpdateFailed => {
                 self.minister_save_failed("Cabinet update failed. Restart the local host and try again.");
             }
@@ -1530,7 +1537,8 @@ impl App {
                 self.minister_save_failed(match reason {
                     LocalOnly => "Manage the Cabinet from the local desktop.",
                     Unauthorized => "Cabinet access denied. Reconnect to your local desktop host.",
-                    InvalidChange => "Check the local Build chat, directory and profile.",
+                    Ineligible => "Select Build explicitly in a standalone local chat, or start a new local Build chat.",
+                    InvalidChange => "Refresh the chat list and reopen the profile in the current directory.",
                     Incompatible => "Cabinet needs a compatible host. Update and restart the local host.",
                     Server => "The local host could not load or save the Cabinet. Check host storage and retry.",
                     Unavailable => "Cannot reach the local agent. Restart your local host and retry.",

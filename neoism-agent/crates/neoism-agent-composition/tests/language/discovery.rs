@@ -7,6 +7,39 @@ use std::sync::{atomic::AtomicBool, Arc};
 
 struct DiscoveryHost(Value);
 
+#[tokio::test]
+async fn large_catalog_to_exact_call_and_deep_host_data_in_one_run() {
+    struct Catalog;
+    impl ToolHost for Catalog {
+        fn catalog(&self) -> Vec<ToolDescriptor> {
+            (0..520).map(|i| ToolDescriptor {
+                path: format!("ns{}.item-{i}", i % 4),
+                description: "synthetic tool ".repeat(24),
+                signature: "(id: number)".into(),
+            }).collect()
+        }
+        fn call(&self, path: String, input: Value, _: Arc<AtomicBool>) -> BoxFuture<'static, Result<Value, String>> {
+            assert_eq!(path, "ns3.item-519");
+            assert_eq!(input, json!({"id": 42}));
+            Box::pin(async move {
+                let mut tree = json!(42);
+                for _ in 0..200 { tree = Value::Array(vec![tree]); }
+                Ok(tree)
+            })
+        }
+    }
+    let result = execute(r#"
+        const row = search({namespace:'ns3',query:'item-519'}).tools[0];
+        if (row.signature !== '(id: number)' || describe('tools.ns3.secret') !== null) return false;
+        let data = await tools[row.path]({id:42});
+        let i = 0; while (i < 200) { data = data[0]; i++; }
+        return data;
+    "#, Arc::new(Catalog), Limits::default(), Arc::new(AtomicBool::new(false))).await;
+    assert!(result.ok, "{:?}", result.error);
+    assert_eq!(result.value, 42);
+    assert_eq!(result.tool_calls.len(), 1);
+}
+
 impl ToolHost for DiscoveryHost {
     fn catalog(&self) -> Vec<ToolDescriptor> {
         vec![ToolDescriptor {

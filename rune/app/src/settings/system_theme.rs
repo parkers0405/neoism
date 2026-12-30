@@ -30,18 +30,6 @@ impl super::Settings {
 }
 
 impl App {
-    pub fn load_mobile_theme(&mut self, path: &std::path::Path) {
-        if let Ok(value) = std::fs::read_to_string(path)
-            && let Some(name) = crate::palette::theme_names().find(|&n| n == value.trim()) {
-            self.select_theme(name);
-        }
-    }
-
-    pub fn save_mobile_theme(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
-        std::fs::write(path, self.theme_selection())
-    }
-
     pub fn theme_preview(&self, name: &str) -> &'static crate::ui::theme::Palette {
         crate::ui::theme::palette(if name == SYSTEM { default_theme(self.system_theme.dark) } else { name })
     }
@@ -105,20 +93,6 @@ impl App {
         self.system_theme.checked = Some(now);
         tx.wake_after(interval);
         self.sync_appearance(device_dark())
-    }
-}
-
-#[test]
-fn system_theme_mobile_file_preserves_selected_id() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("mobile-theme");
-    let mut app = App::new_surface(String::new());
-    for name in ["tokyo_night", SYSTEM, "neoism_light"] {
-        app.select_theme(name);
-        app.save_mobile_theme(&path).unwrap();
-        app.select_theme("neoism_dark");
-        app.load_mobile_theme(&path);
-        assert_eq!(app.theme_selection(), name);
     }
 }
 

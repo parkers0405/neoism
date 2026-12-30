@@ -562,7 +562,7 @@ fn probe(engine: &Engine, value: &V, mut depth: usize) -> Option<(R<V>, usize)> 
     let mut value = value.clone();
     loop {
         if depth >= engine.limits.max_depth.min(64) {
-            return Some((Err(fault("limit", "Evaluation depth/step limit exceeded", 0, true)), depth));
+            return Some((Err(fault("limit", "Evaluation depth exceeded; reduce async nesting", 0, true)), depth));
         }
         let V::Promise(id) = value else { return Some((Ok(value), depth)); };
         let promise = engine.state.lock().unwrap().promises.get(id).cloned();
@@ -1287,7 +1287,7 @@ mod tests {
             suspend();
             if ((await raced) !== 'original') return 'lost the original winner';
             try { return await Promise.any([pending]); } catch (e) { return 'caught'; }";
-        let limits = Limits { wall_clock: Duration::from_millis(200), ..Limits::default() };
+        let limits = Limits { wall_clock: Some(Duration::from_millis(200)), ..Limits::default() };
         let host = Arc::new(Host::default());
         let bytes = suspended(start_durable(code, host.clone(), limits.clone(), cancel()).await);
         let DurableOutcome::Finished(result) = resume_durable_with_value(&bytes, &Value::Null, host, limits, cancel()).await else {

@@ -67,7 +67,7 @@ Software is a creative work. You should be able to use it, understand how it wor
 
 ## Configuration and connections
 
-Configuration is JSONC in `~/.config/neoism/config.json`, or under `NEOISM_CONFIG_HOME`. Launch options include `--workspace ID`, `--config PATH`, `--theme NAME`, `--font-size SIZE`, and `--maximized`.
+Settings live in `config.json` (JSON with comments). See [Configuration and local storage](docs/configuration.md) for Windows, macOS, Linux and iOS paths, device-specific appearance, migration and backups. Launch options include `--workspace ID`, `--config PATH`, `--theme NAME`, `--font-size SIZE`, and `--maximized`.
 
 A normal launch reuses the local workspace daemon or starts one when needed. To attach to another host, use `neoism --daemon ws://HOST:7878/session`; explicit endpoints never start a local daemon. The daemon owns PTYs, files, language servers, Git, search, collaboration, and Agent sessions.
 

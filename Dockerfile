@@ -25,7 +25,7 @@ RUN CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_DEBUG=0 \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
     cargo build --locked --release -p neoism-workspace-daemon -p neoism-agent
 
-FROM debian:bookworm-slim AS runtime
+FROM node:24-bookworm-slim AS runtime
 
 # bash: bare `sh` gets no block-prompt integration, so commands look
 # perpetually running to joined clients. Fontconfig (including its FreeType
@@ -42,6 +42,7 @@ RUN apt-get update \
         libwayland-client0 \
         libwayland-server0 \
         openssh-client \
+        util-linux \
         tini \
     && rm -rf /var/lib/apt/lists/*
 
@@ -49,14 +50,17 @@ RUN apt-get update \
 # joined clients get a blank editor. Debian's packaged 0.7.x is too old
 # for the daemon's ide init commands (`vim/_meta.lua` errors abort the
 # spawn), so install the current stable release tarball instead.
-RUN curl -fsSL -o /tmp/nvim.tar.gz \
-        https://github.com/neovim/neovim/releases/download/v0.12.3/nvim-linux-x86_64.tar.gz \
+ARG TARGETARCH
+RUN case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=arm64 ;; *) exit 1 ;; esac \
+    && curl -fsSL -o /tmp/nvim.tar.gz \
+        "https://github.com/neovim/neovim/releases/download/v0.12.3/nvim-linux-${arch}.tar.gz" \
     && tar -xzf /tmp/nvim.tar.gz -C /opt \
-    && ln -s /opt/nvim-linux-x86_64/bin/nvim /usr/local/bin/nvim \
+    && ln -s "/opt/nvim-linux-${arch}/bin/nvim" /usr/local/bin/nvim \
+    && nvim --version \
     && rm /tmp/nvim.tar.gz
 
 RUN useradd --system --create-home --home-dir /var/lib/neoism --shell /usr/sbin/nologin neoism \
-    && mkdir -p /var/lib/neoism/state /var/lib/neoism/workspaces /var/lib/neoism/data /var/lib/neoism/config \
+    && mkdir -p /var/lib/neoism/state /var/lib/neoism/workspaces /var/lib/neoism/data /var/lib/neoism/config /var/lib/neoism/cache \
     && chown -R neoism:neoism /var/lib/neoism
 
 COPY --from=builder /src/target/release/neoism-workspace-daemon /usr/local/bin/neoism-workspace-daemon
@@ -69,6 +73,16 @@ ENV NEOISM_DAEMON_ADDR=0.0.0.0:9876 \
     NEOISM_AGENT_HEADLESS=true \
     NEOISM_DAEMON_DATA_DIR=/var/lib/neoism/data \
     NEOISM_CONFIG_DIR=/var/lib/neoism/config \
+    NEOISM_CONFIG_HOME=/var/lib/neoism/config \
+    NEOISM_AGENT_CONFIG_DIR=/var/lib/neoism/config \
+    XDG_CONFIG_HOME=/var/lib/neoism/config \
+    XDG_STATE_HOME=/var/lib/neoism/state \
+    XDG_CACHE_HOME=/var/lib/neoism/cache \
+    NEOISM_STATE_HOME=/var/lib/neoism/state \
+    NEOISM_AGENT_STATE_DIR=/var/lib/neoism/state/neoism-agent \
+    NEOISM_AGENT_AUTH_PATH=/var/lib/neoism/state/neoism-agent/auth.json \
+    NEOISM_AGENT_CACHE_DIR=/var/lib/neoism/cache \
+    XDG_DATA_HOME=/var/lib/neoism/data \
     NEOISM_WORKSPACES_DIR=/var/lib/neoism/workspaces \
     RUST_LOG=info,neoism_workspace_daemon=debug \
     TERM=xterm-256color \

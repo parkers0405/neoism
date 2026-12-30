@@ -24,9 +24,14 @@ pub(crate) struct DiscoveredAgentPackage {
 }
 
 pub(crate) fn discover(directory: &str) -> Vec<Result<DiscoveredAgentPackage, String>> {
-    let mut roots = Vec::new();
-    if let Some(config) = dirs::config_dir() {
-        roots.push((config.join("neoism/plugins"), PackageLocation::User));
+    let user = neoism_agent_service_api::server_registry::config_directory().join("plugins");
+    let mut roots = vec![(user.clone(), PackageLocation::User)];
+    if std::env::var_os("NEOISM_CONFIG_HOME").is_none() {
+        if let Some(old) = dirs::config_dir().map(|p| p.join("neoism/plugins")) {
+            if old != user && old.is_dir() && old.canonicalize().ok() != user.canonicalize().ok() {
+                roots.push((old, PackageLocation::User));
+            }
+        }
     }
     roots.push((
         Path::new(directory).join(".neoism/plugins"),
@@ -41,6 +46,18 @@ pub(crate) fn discover(directory: &str) -> Vec<Result<DiscoveredAgentPackage, St
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
             let package_root = entry.path();
+            if package_root.is_symlink() { continue; }
+            if package_root.is_file() && script(&package_root) {
+                found.push(load_script(&package_root, location, false));
+                continue;
+            }
+            if package_root.is_dir() && !package_root.join("neoism-plugin.json").exists() {
+                if let Some(index) = ["index.ts", "index.js", "index.mjs"].iter()
+                    .map(|name| package_root.join(name)).find(|file| file.is_file()) {
+                    found.push(load_script(&index, location, true));
+                }
+                continue;
+            }
             if !package_root.is_dir()
                 || !package_root.join("neoism-plugin.json").is_file()
             {
@@ -50,6 +67,35 @@ pub(crate) fn discover(directory: &str) -> Vec<Result<DiscoveredAgentPackage, St
         }
     }
     found
+}
+
+fn script(path: &Path) -> bool {
+    matches!(path.extension().and_then(|s| s.to_str()), Some("ts" | "js" | "mjs"))
+        && !path.to_string_lossy().ends_with(".d.ts")
+}
+
+fn load_script(path: &Path, location: PackageLocation, package: bool) -> Result<DiscoveredAgentPackage, String> {
+    let root = path.parent().ok_or("missing script directory")?;
+    let name = if package { root.file_name() } else { path.file_stem() }
+        .and_then(|s| s.to_str()).ok_or("invalid script name")?;
+    let entry = path.file_name().and_then(|s| s.to_str()).ok_or("invalid script path")?;
+    let id = format!("local.{name}");
+    if !valid_id(&id) || path.is_symlink() { return Err(format!("invalid local plugin: {}", path.display())); }
+    if std::fs::metadata(path).map_err(|e| e.to_string())?.len() > MAX_PACKAGE_BYTES {
+        return Err("plugin too large".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_PACKAGE_BYTES { return Err("plugin too large".into()); }
+    let hash = format!("{:x}", Sha256::digest(&bytes));
+    let revision = if package { package_revision(root)? } else { hash.clone() };
+    let revision = format!("sha256:{:x}", Sha256::digest(format!("script-v1:{location:?}:{id}:{entry}:{revision}")));
+    let command = vec!["node", "--input-type=module", "--eval", include_str!("plugin_script.mjs"), "--", entry, hash.as_str()];
+    let manifest: NeoismPackageManifest = serde_json::from_value(serde_json::json!({
+        "id": id, "name": name, "version": "1.0.0",
+        "agent": { "entrypoint": entry, "command": command, "scope": "workspace" }
+    })).map_err(|e| e.to_string())?;
+    validate(&manifest, root, location)?;
+    Ok(DiscoveredAgentPackage { root: root.to_owned(), manifest_path: path.to_owned(), manifest, revision, location })
 }
 
 fn load(
@@ -371,6 +417,49 @@ pub(crate) fn lifecycle_manifests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_discovery_and_approved_tool_call() {
+        use std::io::{BufRead, Write};
+        use std::process::{Command, Stdio};
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().to_str().unwrap();
+        let plugins = tmp.path().join(".neoism/plugins");
+        std::fs::create_dir_all(plugins.join("other")).unwrap();
+        std::fs::write(plugins.join("other/index.js"), "throw Error('not during discovery')").unwrap();
+        let source = plugins.join("greet.ts");
+        std::fs::write(&source, include_str!("../../../sdk/typescript/scripts/script-plugin-fixture.ts")).unwrap();
+        let local: Vec<_> = discover(workspace).into_iter().flatten().filter(|p| p.location == PackageLocation::Workspace).collect();
+        assert_eq!(local.len(), 2);
+        let package = local.iter().find(|p| p.manifest.id == "local.greet").unwrap();
+        assert!(authorized(package, workspace, &Default::default()).is_err());
+        let trust = PackageTrustRecord {
+            workspace_id: workspace.into(), package_id: package.manifest.id.clone(),
+            revision: package.revision.clone(), scope: Some(PluginScope::Workspace),
+            scope_id: None, capabilities: vec![], native_approved: false, executable_approved: true,
+        };
+        let options = std::collections::BTreeMap::from([("trust".into(), serde_json::to_value(trust).unwrap())]);
+        authorized(package, workspace, &options).unwrap();
+        let args = &package.manifest.agent.as_ref().unwrap().command;
+        if Command::new("node").args(["-e", "process.exit(typeof require('node:module').stripTypeScriptTypes === 'function' ? 0 : 1)"]).status().is_ok_and(|s| s.success()) {
+            let mut child = Command::new(&args[0]).args(&args[1..]).current_dir(&plugins)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let mut input = child.stdin.take().unwrap();
+            let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+            for frame in [serde_json::json!({"id":1,"method":"initialize","params":{"protocol":"neoism-plugin/2","pluginId":"local.greet"}}),
+                serde_json::json!({"id":2,"method":"tool.invoke","params":{"tool":"hello","input":{"name":"Neo"}}})] {
+                writeln!(input, "{frame}").unwrap();
+                let response: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                if frame["id"] == 1 { assert_eq!(response["result"]["tools"][0]["id"], "hello"); }
+                else { assert_eq!(response["result"]["output"], "Hello Neo"); }
+            }
+            drop(input);
+            assert!(child.wait().unwrap().success());
+        }
+        std::fs::write(&source, "export default {}").unwrap();
+        let changed = load_script(&source, PackageLocation::Workspace, false).unwrap();
+        assert!(authorized(&changed, workspace, &options).is_err());
+    }
 
     #[test]
     fn workspace_package_is_metadata_only_until_exact_revision_is_trusted() {

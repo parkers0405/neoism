@@ -69,11 +69,12 @@ impl Senders {
     }
 
     pub(crate) fn load(dir: &Path, photo: Option<&str>) -> Self {
-        let path = dir.join("paired-sender-ids");
+        let devices = crate::config::devices_dir(dir);
+        let path = devices.join("paired-sender-ids");
         let bytes = std::fs::read(&path).unwrap_or_default();
         let sent = bytes.chunks_exact(32).map(|id| id.try_into().unwrap()).collect();
         let photo = photo.and_then(|file| local_photo(&dir.join(file)));
-        let seed = device_seed(dir);
+        let seed = device_seed(&devices);
         Self { path: Some(path), sent, photo, seed }
     }
 }

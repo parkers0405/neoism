@@ -470,32 +470,7 @@ fn split_frontmatter(raw: &str) -> anyhow::Result<(SkillFrontmatter, String)> {
 }
 
 fn default_cache_dir() -> PathBuf {
-    if let Some(path) =
-        std::env::var_os("NEOISM_AGENT_CACHE_DIR").filter(|path| !path.is_empty())
-    {
-        return PathBuf::from(path);
-    }
-    #[cfg(windows)]
-    {
-        return std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|home| PathBuf::from(home).join("AppData/Local"))
-            })
-            .unwrap_or_else(|| PathBuf::from(".neoism"))
-            .join("neoism/cache");
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))
-            })
-            .unwrap_or_else(|| PathBuf::from(".neoism/cache"))
-            .join("neoism")
-    }
+    crate::default_cache_dir()
 }
 
 #[cfg(test)]

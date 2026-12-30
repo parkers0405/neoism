@@ -114,11 +114,19 @@ pub(in super::super) fn device_picker(app: &App, top: f32, bottom: f32) -> El {
     let p = app.pal;
     let below = y + h + 6.0;
     let list_h = (app.window[1] - bottom - below - 98.0).clamp(44.0, 224.0);
-    let mut devices = col().w_full().max_h(list_h).shrink().scroll(rune::ScrollSpec { stick_bottom: false });
+    let state = &app.mobile_pairing;
+    let mirror = state.device_follow.scroll.clone();
+    let fill = |index, selected| {
+        if !cfg!(target_os = "ios") && state.device_focus == index { rgb(p.blue).alpha(0.16) }
+        else if selected { rgb(p.fg).alpha(0.07) } else { rune::Color::TRANSPARENT }
+    };
+    let mut devices = col().key(super::DEVICE_LIST).w_full().max_h(list_h).shrink().scroll(rune::ScrollSpec { stick_bottom: false })
+        .on_layout(|a: &mut App, r| { a.rects.insert(super::DEVICE_LIST.into(), r); })
+        .on_scroll_offset(move |pos| mirror.set((pos.offset[1], pos.max[1], pos.viewport[1])));
     if let Some(name) = app.mobile_pairing.local_name.as_ref() {
         let selected = app.server.link.current.is_none();
         let local = row().key("device-local").grow(1.0).shrink().min_w(0.0).h(44.0).px(10.0).gap(9.0).center_y()
-            .radius(7.0).fill(if selected { rgb(p.fg).alpha(0.07) } else { rune::Color::TRANSPARENT }).hover(rgb(p.hover))
+            .radius(7.0).fill(fill(0, selected)).hover(rgb(p.hover))
             .child(crate::ui::feather::view(app, Icon::Server, 15.0, if selected { p.blue } else { p.dim }))
             .child(text(name.clone()).font(app.ty.sans(13.0, 550.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
             .child_if(selected, || text(crate::ui::theme::glyph::CHECK).font(app.ty.icon_sized(12.0)).color(rgb(p.blue)))
@@ -135,14 +143,14 @@ pub(in super::super) fn device_picker(app: &App, top: f32, bottom: f32) -> El {
     } else if app.mobile_pairing.saved.is_empty() {
         devices = devices.child(el().px(10.0).py(10.0).child(text("No paired devices").font(app.ty.sans(13.0, 450.0)).color(rgb(p.muted))));
     }
-    for device in &app.mobile_pairing.saved {
+    for (i, device) in app.mobile_pairing.saved.iter().enumerate() {
         let selected = app.server.link.current.as_ref().is_some_and(|s| s.endpoint == device.endpoint);
         let device = device.clone();
         let endpoint = device.endpoint.clone();
         let forget = el().key(format!("forget:{endpoint}")).label(format!("Forget {}", device.name)).w(44.0).h(44.0).center().radius(7.0).hover(rgb(p.hover))
             .child(crate::ui::feather::view(app, Icon::Trash, 16.0, p.dim)).on_press(move |a: &mut App| ask_forget(a, &endpoint));
         devices = devices.child(row().w_full().h(44.0).child(row().key(format!("device:{}", device.endpoint)).grow(1.0).shrink().h(44.0).px(10.0).gap(9.0).center_y()
-            .radius(7.0).fill(if selected { rgb(p.fg).alpha(0.07) } else { rune::Color::TRANSPARENT }).hover(rgb(p.hover))
+            .radius(7.0).fill(fill(i + usize::from(state.local_name.is_some()), selected)).hover(rgb(p.hover))
             .child(crate::ui::feather::view(app, Icon::Server, 15.0, if selected { p.blue } else { p.dim }))
             .child(text(device.name.clone()).font(app.ty.sans(13.0, 550.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
             .child_if(selected, || text(crate::ui::theme::glyph::CHECK).font(app.ty.icon_sized(12.0)).color(rgb(p.blue)))
@@ -156,10 +164,12 @@ pub(in super::super) fn device_picker(app: &App, top: f32, bottom: f32) -> El {
             .child(text("Devices").font(app.ty.sans(13.0, 600.0)).color(rgb(p.dim))))
         .child(el().h(1.0).mx(4.0).mb(4.0).fill(rgb(p.blue).alpha(0.75)))
         .child(devices)
-        .child(row().key("mobile-pair-another").label("Pair").w_full().h(44.0).px(10.0).gap(9.0).center_y().radius(7.0).hover(rgb(p.hover))
+        .child(row().key(super::PAIR_ROW).label("Pair").w_full().h(44.0).px(10.0).gap(9.0).center_y().radius(7.0).hover(rgb(p.hover))
+            .fill(fill(state.pair_index(), false))
+            .on_layout(|a: &mut App, r| { a.rects.insert(super::PAIR_ROW.into(), r); })
             .child(text("+").font(app.ty.sans(19.0, 500.0)).color(rgb(p.blue)))
             .child(text("Pair").font(app.ty.sans(13.0, 550.0)).color(rgb(p.fg)))
-            .on_press(|a: &mut App| { super::change_form(a, false); a.mobile_pairing.adding = true; }));
+            .on_press(super::pair_another));
     el().key("mobile-devices-scrim").transition(rune::Transition::none()).pin(Some(0.0), Some(top), Some(0.0), Some(0.0))
         .on_press(|a: &mut App| a.mobile_pairing.devices = false).child(panel)
 }

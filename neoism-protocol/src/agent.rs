@@ -718,6 +718,7 @@ pub struct CabinetCatalog {
 pub enum CabinetFailure {
     LocalOnly,
     Unauthorized,
+    Ineligible,
     InvalidChange,
     Incompatible,
     Server,

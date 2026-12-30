@@ -41,7 +41,7 @@ async fn main() {
     let rejected = invalid.execute(None, yes.clone(), limits.clone(), stop()).await;
     assert_eq!(rejected.error.unwrap().kind, "unsupported");
     assert!(rejected.tool_calls.is_empty());
-    for tight in [Limits { max_calls: 0, ..limits.clone() }, Limits { max_source_bytes: 1, ..limits.clone() }, Limits { max_steps: 1, ..limits.clone() }, Limits { max_depth: 2, ..limits.clone() }] {
+    for tight in [Limits { max_calls: 0, ..limits.clone() }, Limits { max_source_bytes: 1, ..limits.clone() }, Limits { max_steps: Some(1), ..limits.clone() }, Limits { max_depth: 2, ..limits.clone() }] {
         assert_eq!(p.execute(Some(&input), yes.clone(), tight, stop()).await.error.unwrap().kind, "limit");
     }
     assert_eq!(yes.calls.load(SeqCst), 1);

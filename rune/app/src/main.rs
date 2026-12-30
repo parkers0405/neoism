@@ -97,7 +97,7 @@ pub const FONTS: &[&[u8]] = &[
 fn setup(app: &mut App, waker: rune::Waker) {
     // iOS follows the paired host; headless fixtures must never create a profile.
     if !cfg!(target_os = "ios") && std::env::var_os("NEOISM_RUNE_OFFLINE").is_none()
-        && let Ok(avatar) = neoism_protocol::agent::initialize_neo_avatar(&config::dir().join("neo-avatar.json")) {
+        && let Ok(avatar) = neoism_protocol::agent::config_neo_avatar(&config::dir().join("config.json"), &config::state_dir(), None) {
         app.neo_lights.set_local(avatar);
     }
     app.waker = Some(waker.clone());

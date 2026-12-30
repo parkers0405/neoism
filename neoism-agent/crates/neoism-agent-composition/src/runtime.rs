@@ -343,6 +343,33 @@ fn promise_channel() -> (PromiseSender, Promise) {
     (tx, promise)
 }
 
+const HEAP_SAMPLE_BYTES: usize = 1024 * 1024;
+
+impl State {
+    // Measure retained arenas, not the sum of scratch allocations. Count the
+    // wire representation without allocating another copy of the heap.
+    fn heap_fits(&self, limit: usize) -> bool {
+        struct Remaining(usize);
+        impl std::io::Write for Remaining {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| std::io::Error::other("heap limit"))?;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let slots = self.promises.len().saturating_mul(std::mem::size_of::<Promise>())
+            .saturating_add(self.envs.len().saturating_mul(std::mem::size_of::<Env>()))
+            .saturating_add(self.arrays.iter().map(|a| a.capacity().saturating_mul(std::mem::size_of::<V>())).sum::<usize>());
+        let Some(bytes) = limit.checked_sub(slots) else { return false };
+        serde_json::to_writer(Remaining(bytes), &(
+            (&self.objects, &self.arrays, &self.envs, &self.collections, &self.collection_iterators),
+            (&self.urls, &self.search_params, &self.headers, &self.regex, &self.byte_codecs),
+            (&self.generators, &self.script_errors, &self.holes, &self.literal_order, &self.console),
+            (&self.integrity, &self.attributes, &self.getters, &self.instances, &self.date_updates),
+        )).is_ok()
+    }
+}
+
 struct State {
     instances: classes::Instances,
     rng: Option<std::num::NonZeroU64>,
@@ -440,7 +467,7 @@ struct Engine {
     limits: Arc<Limits>,
     local: Arc<AtomicBool>,
     external: Arc<AtomicBool>,
-    deadline: Instant,
+    deadline: Option<Instant>,
     semaphore: Arc<Semaphore>,
     run_id: Option<uuid::Uuid>,
     // Checkpointable host workers take this gate before changing saved state
@@ -525,7 +552,7 @@ impl Engine {
                 .clone()
                 .unwrap_or_else(|| fault("cancelled", "Execution cancelled", at, true)));
         }
-        if Instant::now() >= self.deadline {
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
             self.local.store(true, Ordering::Relaxed);
             return Err(fault(
                 "timeout",
@@ -538,8 +565,9 @@ impl Engine {
     }
     fn charge_steps(&self, s: &mut State, at: usize, depth: usize, count: u64) -> R<()> {
         s.steps = s.steps.saturating_add(count);
-        if depth >= self.limits.max_depth.min(64) || s.steps > self.limits.max_steps {
-            let error = fault("limit","Evaluation depth/step limit exceeded",at,true);
+        let too_deep = depth >= self.limits.max_depth.min(64);
+        if too_deep || self.limits.max_steps.is_some_and(|max| s.steps > max) {
+            let error = fault("limit", if too_deep { "Evaluation depth exceeded; reduce nesting or recursion" } else { "Host step policy exceeded; reduce work" }, at, true);
             if s.fatal.is_none(){s.fatal=Some(error.clone());}
             self.local.store(true,Ordering::Relaxed);
             return Err(error);
@@ -554,7 +582,10 @@ impl Engine {
         let next = s.allocated.checked_add(bytes);
         let error = match next {
             None => Some(fault("limit","Data allocation overflow",usize::MAX,true)),
-            Some(next) if next > self.limits.max_data_bytes => Some(fault("limit","Aggregate data allocation limit exceeded",usize::MAX,true)),
+            Some(next) if self.limits.max_data_bytes.is_some_and(|max| next > max) => Some(fault("limit","Aggregate data allocation limit exceeded by host policy",usize::MAX,true)),
+            Some(_) if bytes > self.limits.allocation_limit() => Some(fault("limit","Single allocation too large; process smaller chunks",usize::MAX,true)),
+            Some(next) if next / HEAP_SAMPLE_BYTES != s.allocated / HEAP_SAMPLE_BYTES
+                && !s.heap_fits(self.limits.allocation_limit()) => Some(fault("limit","Retained interpreter heap too large; retain fewer values",usize::MAX,true)),
             _ => None,
         };
         if let Some(error) = error {
@@ -654,26 +685,8 @@ impl Engine {
         out.push_str(tail);
         Ok(V::Str(Arc::new(out)))
     }
-    fn data_depth(&self, v: &V, depth: usize) -> R<()> {
-        self.step(0, depth)?;
-        match v {
-            V::Array(id) => {
-                for v in self.array_snapshot(*id)? {
-                    self.data_depth(&v, depth + 1)?;
-                }
-            }
-            V::Object(id) | V::GetterRecord(id) => {
-                for v in self.object_snapshot(*id)?.values() {
-                    self.data_depth(v, depth + 1)?;
-                }
-            }
-            V::Collection(_) | V::CollectionIterator(_) | V::ScriptError(_) => self.collection_data_depth(v, depth)?,
-            V::Method(receiver, _) if matches!(receiver.as_ref(), V::Collection(_) | V::CollectionIterator(_) | V::ScriptError(_)) => {
-                self.collection_data_depth(receiver, depth)?;
-            }
-            _ => {}
-        }
-        Ok(())
+    fn data_depth(&self, value: &V, depth: usize) -> R<()> {
+        self.collection_data_depth(value, depth)
     }
     fn array_snapshot(&self, id: usize) -> R<Vec<V>> {
         let mut s = self.state.lock().unwrap();
@@ -765,6 +778,9 @@ impl Engine {
         for v in &a {
             self.data_depth(v, 1)?;
         }
+        self.store_array(a)
+    }
+    fn store_array(&self, a: Vec<V>) -> R<V> {
         self.reserve(a.len().saturating_mul(64) + 32)?;
         let mut s = self.state.lock().unwrap();
         let id = s.arrays.len();
@@ -828,6 +844,9 @@ impl Engine {
         for v in o.values() {
             self.data_depth(v, 1)?;
         }
+        self.store_object(o)
+    }
+    fn store_object(&self, o: BTreeMap<String, V>) -> R<V> {
         self.reserve(
             o.len().saturating_mul(128) + o.keys().map(String::len).sum::<usize>(),
         )?;
@@ -896,7 +915,7 @@ impl Engine {
                         true,
                     ));
                 }
-                if Instant::now() >= self.deadline {
+                if self.deadline.is_some_and(|end| Instant::now() >= end) {
                     return Err(fault(
                         "timeout",
                         "Execution wall-clock limit exceeded",
@@ -1208,27 +1227,70 @@ impl Engine {
             false,
         ))
     }
-    fn charge_json_clone(&self, j: &Value, depth: usize) -> R<()> {
-        self.step(0, depth)?;
-        self.reserve(64)?;
-        match j {
-            Value::String(s) => self.reserve(s.len())?,
-            Value::Array(a) => {
-                self.reserve(a.len().saturating_mul(64))?;
-                for v in a {
-                    self.charge_json_clone(v, depth + 1)?;
+    fn charge_json_clone(&self, root: &Value, _: usize) -> R<()> {
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            self.step(0, 0)?;
+            self.reserve(64)?;
+            match node {
+                Value::String(s) => self.reserve(s.len())?,
+                Value::Array(items) => {
+                    self.reserve(items.len().saturating_mul(64))?;
+                    pending.extend(items);
                 }
-            }
-            Value::Object(o) => {
-                self.reserve(o.len().saturating_mul(128))?;
-                for (k, v) in o {
-                    self.reserve(k.len())?;
-                    self.charge_json_clone(v, depth + 1)?;
+                Value::Object(fields) => {
+                    self.reserve(fields.len().saturating_mul(128))?;
+                    for key in fields.keys() { self.reserve(key.len())?; }
+                    pending.extend(fields.values());
                 }
+                _ => {}
             }
-            _ => {}
         }
         Ok(())
+    }
+    // Host trees have no cycles or aliases. Check depth once on the way in,
+    // without recursive evaluator frames or re-walking every subtree.
+    fn import_host_tree(&self, root: &Value) -> R<V> {
+        enum Visit<'a> { Enter(&'a Value, usize), Array(usize), Object(&'a serde_json::Map<String, Value>) }
+        let limit = self.limits.value_depth();
+        let mut work = vec![Visit::Enter(root, 0)];
+        let mut values = Vec::new();
+        while let Some(visit) = work.pop() {
+            self.step(0, 0)?;
+            let value = match visit {
+                Visit::Enter(node, depth) => {
+                    if depth >= limit && (node.is_array() || node.is_object()) {
+                        return Err(fault("type", format!("Host JSON exceeds {limit} container levels"), 0, false));
+                    }
+                    match node {
+                        Value::Array(a) => {
+                            self.reserve(a.len().saturating_mul(128))?;
+                            work.push(Visit::Array(a.len()));
+                            work.extend(a.iter().rev().map(|v| Visit::Enter(v, depth + 1)));
+                            continue;
+                        }
+                        Value::Object(o) => {
+                            self.reserve(o.len().saturating_mul(192))?;
+                            work.push(Visit::Object(o));
+                            for (key, v) in o.iter().rev() {
+                                if blocked(key) { return Err(fault("security", "Prototype keys are forbidden", usize::MAX, false)); }
+                                self.reserve(key.len())?;
+                                work.push(Visit::Enter(v, depth + 1));
+                            }
+                            continue;
+                        }
+                        scalar => self.from_json(scalar, 0)?,
+                    }
+                }
+                Visit::Array(n) => self.store_array(values.split_off(values.len() - n))?,
+                Visit::Object(o) => {
+                    let fields = o.keys().cloned().zip(values.drain(values.len() - o.len()..)).collect();
+                    self.store_object(fields)?
+                }
+            };
+            values.push(value);
+        }
+        Ok(values.pop().expect("host tree root"))
     }
     fn from_json(&self, j: &Value, depth: usize) -> R<V> {
         self.step(0, depth)?;
@@ -1248,31 +1310,7 @@ impl Engine {
                 self.reserve(s.len() + 32)?;
                 V::Str(Arc::new(s.clone()))
             }
-            Value::Array(a) => {
-                self.reserve(a.len().saturating_mul(64))?;
-                let mut out = Vec::with_capacity(a.len());
-                for j in a {
-                    out.push(self.from_json(j, depth + 1)?);
-                }
-                self.array(out)?
-            }
-            Value::Object(o) => {
-                self.reserve(o.len().saturating_mul(128))?;
-                let mut out = BTreeMap::new();
-                for (k, j) in o {
-                    if blocked(k) {
-                        return Err(fault(
-                            "security",
-                            "Prototype keys are forbidden",
-                            usize::MAX,
-                            false,
-                        ));
-                    }
-                    self.reserve(k.len())?;
-                    out.insert(k.clone(), self.from_json(j, depth + 1)?);
-                }
-                self.object(out)?
-            }
+            Value::Array(_) | Value::Object(_) => self.import_host_tree(j)?,
         })
     }
     fn json(&self, v: &V, depth: usize) -> R<Value> {
@@ -1284,6 +1322,69 @@ impl Engine {
 
     fn json_filtered(&self, v: &V, depth: usize, stringify: bool, keys: Option<&json_allowlist::Keys>) -> R<Value> {
         self.step(0, depth)?;
+        self.export_tree(v, stringify, keys, if stringify { "range" } else { "type" })
+    }
+
+    fn export_tree(&self, root: &V, stringify: bool, keys: Option<&json_allowlist::Keys>, depth_error: &'static str) -> R<Value> {
+        enum Visit { Enter(V, usize), Array(usize), Object(Vec<String>) }
+        let mut work = vec![Visit::Enter(root.clone(), 0)];
+        let mut values = Vec::new();
+        let limit = self.limits.value_depth();
+        let mut remaining = self.limits.allocation_limit();
+        while let Some(visit) = work.pop() {
+            self.step(0, 0)?;
+            let value = match visit {
+                Visit::Enter(node, depth) => {
+                    if depth >= limit && matches!(node, V::Array(_) | V::Object(_)) {
+                        return Err(fault(depth_error, format!("JSON value exceeds {limit} container levels"), usize::MAX, false));
+                    }
+                    let cost = match &node { V::Str(s) => s.len(), _ => 0 }.saturating_add(64);
+                    remaining = remaining.checked_sub(cost).ok_or_else(|| fault("limit", "Expanded JSON value too large", 0, true))?;
+                    match node {
+                        V::Array(id) => {
+                            let items = self.array_snapshot(id)?;
+                            self.reserve(items.len().saturating_mul(64))?;
+                            work.push(Visit::Array(items.len()));
+                            work.extend(items.into_iter().rev().map(|v| Visit::Enter(v, depth + 1)));
+                            continue;
+                        }
+                        V::Object(id) => {
+                            let fields: Vec<_> = if let Some(keys) = keys {
+                                keys.snapshot(self, id, 0)?.into_iter().map(|(k,v)| (k.to_owned(),v)).collect()
+                            } else {
+                                let mut fields = Vec::new();
+                                for (k,v) in self.object_snapshot(id)? {
+                                    if !self.state.lock().unwrap().enumerable(id,&k) {
+                                        if stringify { continue; }
+                                        return Err(fault("type", "Non-enumerable properties are not host JSON data", usize::MAX, false));
+                                    }
+                                    if stringify && matches!(v, V::Undefined) { continue; }
+                                    self.reserve(k.len())?;
+                                    fields.push((k,v));
+                                }
+                                fields
+                            };
+                            self.reserve(fields.len().saturating_mul(128))?;
+                            let (names, children): (_, Vec<_>) = fields.into_iter().unzip();
+                            work.push(Visit::Object(names));
+                            work.extend(children.into_iter().rev().map(|v| Visit::Enter(v, depth + 1)));
+                            continue;
+                        }
+                        other => self.json_scalar(&other, stringify)?,
+                    }
+                }
+                Visit::Array(len) => Value::Array(values.split_off(values.len() - len)),
+                Visit::Object(names) => {
+                    let children = values.split_off(values.len() - names.len());
+                    Value::Object(names.into_iter().zip(children).collect())
+                }
+            };
+            values.push(value);
+        }
+        Ok(values.pop().expect("one exported root"))
+    }
+
+    fn json_scalar(&self, v: &V, stringify: bool) -> R<Value> {
         Ok(match v {
             V::Undefined if stringify => Value::Null,
             V::Collection(id) if stringify && self.state.lock().unwrap().collections.is_weak(*id) => {
@@ -1348,39 +1449,7 @@ impl Engine {
                 s.as_ref().clone().into()
             }
             V::Str16(_) => return Err(utf16::unrepresentable()),
-            V::Array(id) => {
-                let a = self.array_snapshot(*id)?;
-                self.reserve(a.len().saturating_mul(64))?;
-                let mut out = Vec::with_capacity(a.len());
-                for v in a.iter() {
-                    out.push(self.json_filtered(v, depth + 1, stringify, keys)?);
-                }
-                Value::Array(out)
-            }
-            V::Object(id) => {
-                if let Some(keys) = keys {
-                    let mut out = serde_json::Map::new();
-                    for (key, value) in keys.snapshot(self, *id, depth)? {
-                        out.insert(key.to_owned(), self.json_filtered(&value, depth + 1, stringify, Some(keys))?);
-                    }
-                    return Ok(Value::Object(out));
-                }
-                let o = self.object_snapshot(*id)?;
-                self.reserve(o.len().saturating_mul(128))?;
-                let mut out = serde_json::Map::new();
-                for (k, v) in o.iter() {
-                    if !self.state.lock().unwrap().enumerable(*id,k) {
-                        if stringify { continue; }
-                        return Err(fault("type", "Non-enumerable properties are not host JSON data", usize::MAX, false));
-                    }
-                    if stringify && matches!(v, V::Undefined) {
-                        continue;
-                    }
-                    self.reserve(k.len())?;
-                    out.insert(k.clone(), self.json_filtered(v, depth + 1, stringify, keys)?);
-                }
-                Value::Object(out)
-            }
+            V::Object(_) | V::Array(_) => unreachable!("containers use the iterative JSON walk"),
             _ => {
                 return Err(fault(
                     "type",
@@ -1442,6 +1511,15 @@ impl Engine {
             V::SearchParams(id) => self.search_params_member(id, key),
             V::Array(id) if regex::is_match_property(&key) => self.regexp_match_property(id, &key),
             V::ToolNamespace(prefix) => {
+                // Resolve a search result as data, never by evaluating source.
+                if prefix.is_empty() && (key.starts_with("tools.") || key.starts_with("tools[")) {
+                    for descriptor in self.catalog.iter() {
+                        self.step(0, 0)?;
+                        if tool_expression(&descriptor.path) == key {
+                            return Ok(V::Tool(descriptor.path.clone()));
+                        }
+                    }
+                }
                 let path = if prefix.is_empty() {
                     key
                 } else {
@@ -2908,7 +2986,7 @@ impl Engine {
                 n if n.strip_prefix("#typed-values:").is_some_and(|c| c == "Uint8Array" || crate::members::Wide::named(c).is_some()) =>
                     self.function_type_error(&format!("{}.prototype.values called on incompatible receiver undefined.", &n["#typed-values:".len()..])),
                 n if n.starts_with("#uint8:") => Err(fault("type", "Uint8Array method requires a Uint8Array receiver", usize::MAX, false)),
-                "search" => self.search(first),
+                "search" => self.search(first).await,
                 n if crate::members::error_constructor(n) => self.script_error(n, &args, depth),
                 "Error.isError" => Ok(V::Bool(matches!(first, V::ScriptError(_)))),
                 "describe" => self.describe(first),
@@ -3670,7 +3748,7 @@ impl Engine {
         item.insert("signature".into(), self.string(descriptor.signature.clone())?);
         Ok(item)
     }
-    fn search(&self, options: V) -> R<V> {
+    async fn search(&self, options: V) -> R<V> {
         let V::Object(o) = options else {
             return Err(fault(
                 "type",
@@ -3707,7 +3785,7 @@ impl Engine {
         let offset = integer_option(o.get("offset"), 0)?;
         let mut matches = Vec::new();
         for d in self.catalog.iter() {
-            self.step(0, 0)?;
+            self.checkpoint(0, 0).await?;
             self.reserve(
                 d.path
                     .len()
@@ -4354,8 +4432,8 @@ impl Engine {
                         self.string(output)
                     }
                     "split" => {
-                        let limit = integer_option(args.get(1), self.limits.max_steps as usize)?
-                            .min(self.limits.max_steps as usize);
+                        // At most one match per boundary; each result is metered separately.
+                        let limit = integer_option(args.get(1), s.len() + 1)?.min(s.len() + 1);
                         if limit == 0 { return self.array(Vec::new()); }
                         if matches!(first, V::Undefined) {
                             return self.array(vec![V::Str(s)]);
@@ -4589,120 +4667,134 @@ fn validate_graph(
     value: &V,
     mutation: Option<&Mutation>,
     depth: usize,
-    path: &mut [(u8, usize); 64],
     used: &mut u64,
 ) -> R<()> {
-    *used = used.saturating_add(1);
-    if engine.external.load(Ordering::Relaxed) || engine.local.load(Ordering::Relaxed) {
-        return Err(fault("cancelled", "Execution cancelled", usize::MAX, true));
-    }
-    if Instant::now() >= engine.deadline {
-        return Err(fault(
-            "timeout",
-            "Execution wall-clock limit exceeded",
-            0,
-            true,
-        ));
-    }
-    if depth >= engine.limits.max_depth.min(64)
-        || state.steps.saturating_add(*used) > engine.limits.max_steps
-    {
-        return Err(fault(
-            "limit",
-            "Data graph depth/step limit exceeded",
-            usize::MAX,
-            true,
-        ));
-    }
-    let identity = match value {
-        V::Array(id) => (1, *id),
-        V::Object(id) | V::GetterRecord(id) => (2, *id),
-        V::Collection(id) => (3, *id),
-        V::ScriptError(id) => (4, *id),
-        V::CollectionIterator(id) => {
-            let target = collection::cursor_target(state, *id)?;
-            return validate_graph(engine, state, &target, mutation, depth, path, used);
+    let mut path = Vec::new();
+    let mut pending = vec![(value.clone(), depth)];
+    let mut visited = std::collections::BTreeSet::new();
+    let base = depth;
+    while let Some((current, depth)) = pending.pop() {
+        let value = &current;
+        path.truncate(depth - base);
+        *used = used.saturating_add(1);
+        if engine.external.load(Ordering::Relaxed) || engine.local.load(Ordering::Relaxed) {
+            return Err(fault("cancelled", "Execution cancelled", usize::MAX, true));
         }
-        V::Method(receiver, _) if matches!(receiver.as_ref(), V::Collection(_) | V::CollectionIterator(_) | V::ScriptError(_)) => {
-            return validate_graph(engine, state, receiver, mutation, depth, path, used);
+        if engine.deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(fault(
+                "timeout",
+                "Execution wall-clock limit exceeded",
+                0,
+                true,
+            ));
         }
-        _ => return Ok(()),
-    };
-    if path[..depth].contains(&identity) {
-        return Err(fault(
-            "security",
-            "Cyclic container insertion is unsupported",
-            usize::MAX,
-            false,
-        ));
-    }
-    path[depth] = identity;
-    match value {
-        V::ScriptError(id) => {
-            let entry = &state.script_errors[*id];
-            if let Some(v) = &entry.cause { validate_graph(engine, state, v, mutation, depth + 1, path, used)?; }
-            if let Some(id) = entry.errors { validate_graph(engine, state, &V::Array(id), mutation, depth + 1, path, used)?; }
+        let restricted_depth = engine.limits.max_depth < 64 && depth >= engine.limits.max_depth;
+        if restricted_depth
+            || engine.limits.max_steps.is_some_and(|max| state.steps.saturating_add(*used) > max)
+        {
+            return Err(fault(
+                "limit",
+                if restricted_depth { "Data graph too deep; flatten nested values" } else { "Data walk exceeds host step policy" },
+                usize::MAX,
+                true,
+            ));
         }
-        V::Array(id) => {
-            for (index, v) in state.arrays[*id].iter().enumerate() {
-                let v = match mutation {
-                    Some(Mutation::Array(target, i, replacement))
-                        if target == id && *i == index =>
-                    {
-                        replacement
+        let identity = match value {
+            V::Array(id) => (1, *id),
+            V::Object(id) | V::GetterRecord(id) => (2, *id),
+            V::Collection(id) => (3, *id),
+            V::ScriptError(id) => (4, *id),
+            V::CollectionIterator(id) => {
+                let target = collection::cursor_target(state, *id)?;
+                pending.push((target, depth));
+                continue;
+            }
+            V::Method(receiver, _) if matches!(receiver.as_ref(), V::Collection(_) | V::CollectionIterator(_) | V::ScriptError(_)) => {
+                pending.push(((**receiver).clone(), depth));
+                continue;
+            }
+            _ => continue,
+        };
+        if path.contains(&identity) {
+            return Err(fault(
+                "security",
+                "Cyclic container insertion is unsupported",
+                usize::MAX,
+                false,
+            ));
+        }
+        // A shared subtree can appear exponentially often in a small DAG.
+        // Check active ancestors first, then skip already validated branches.
+        if !visited.insert((identity, if engine.limits.max_depth < 64 { depth } else { 0 })) {
+            continue;
+        }
+        path.push(identity);
+        let mut push = |child: &V| -> R<()> {
+            if pending.len() >= engine.limits.allocation_limit() / std::mem::size_of::<(V, usize)>() {
+                return Err(fault("limit", "Data graph worklist too large", usize::MAX, true));
+            }
+            pending.push((child.clone(), depth + 1));
+            Ok(())
+        };
+        match value {
+            V::ScriptError(id) => {
+                let entry = &state.script_errors[*id];
+                if let Some(v) = &entry.cause { push(v)?; }
+                if let Some(id) = entry.errors { push(&V::Array(id))?; }
+            }
+            V::Array(id) => {
+                for (index, v) in state.arrays[*id].iter().enumerate() {
+                    let v = match mutation {
+                        Some(Mutation::Array(target, i, replacement))
+                            if target == id && *i == index =>
+                        {
+                            replacement
+                        }
+                        Some(Mutation::FillArray(target, range, replacement))
+                            if target == id && range.contains(&index) => replacement,
+                        Some(Mutation::SpliceArray(target, range, _))
+                            if target == id && range.contains(&index) => continue,
+                        _ => v,
+                    };
+                    push(v)?;
+                }
+                if let Some(Mutation::Array(target, index, value)) = mutation {
+                    if target == id && *index >= state.arrays[*id].len() {
+                        push(value)?;
                     }
-                    Some(Mutation::FillArray(target, range, replacement))
-                        if target == id && range.contains(&index) => replacement,
-                    Some(Mutation::SpliceArray(target, range, _))
-                        if target == id && range.contains(&index) => continue,
-                    _ => v,
+                }
+                if let Some(Mutation::ExtendArray(target, items, _) | Mutation::SpliceArray(target, _, items)) = mutation {
+                    if target == id {
+                        for value in items {
+                            push(value)?;
+                        }
+                    }
+                }
+            }
+            V::Object(id) | V::GetterRecord(id) => {
+                let replacement = match mutation {
+                    Some(Mutation::Object(target, key, value)) if target == id => {
+                        Some((key, value))
+                    }
+                    _ => None,
                 };
-                validate_graph(engine, state, v, mutation, depth + 1, path, used)?;
-            }
-            if let Some(Mutation::Array(target, index, value)) = mutation {
-                if target == id && *index >= state.arrays[*id].len() {
-                    validate_graph(engine, state, value, mutation, depth + 1, path, used)?;
+                for (key, v) in &state.objects[*id] {
+                    let v = replacement.filter(|(k, _)| *k == key).map_or(v, |(_, v)| v);
+                    push(v)?;
                 }
-            }
-            if let Some(Mutation::ExtendArray(target, items, _) | Mutation::SpliceArray(target, _, items)) = mutation {
-                if target == id {
-                    for value in items {
-                        validate_graph(
-                            engine,
-                            state,
-                            value,
-                            mutation,
-                            depth + 1,
-                            path,
-                            used,
-                        )?;
+                if let Some((key, v)) = replacement {
+                    if !state.objects[*id].contains_key(key) {
+                        push(v)?;
                     }
                 }
             }
-        }
-        V::Object(id) | V::GetterRecord(id) => {
-            let replacement = match mutation {
-                Some(Mutation::Object(target, key, value)) if target == id => {
-                    Some((key, value))
-                }
-                _ => None,
-            };
-            for (key, v) in &state.objects[*id] {
-                let v = replacement.filter(|(k, _)| *k == key).map_or(v, |(_, v)| v);
-                validate_graph(engine, state, v, mutation, depth + 1, path, used)?;
+            V::Collection(id) => {
+                state.collections.visit_edges(*id, mutation, |v| {
+                    push(v.unwrap_or(&V::Undefined))
+                })?;
             }
-            if let Some((key, v)) = replacement {
-                if !state.objects[*id].contains_key(key) {
-                    validate_graph(engine, state, v, mutation, depth + 1, path, used)?;
-                }
-            }
+            _ => {}
         }
-        V::Collection(id) => {
-            state.collections.visit_edges(*id, mutation, |v| {
-                validate_graph(engine, state, v.unwrap_or(&V::Undefined), mutation, depth + usize::from(v.is_some()), path, used)
-            })?;
-        }
-        _ => {}
     }
     Ok(())
 }
@@ -4716,6 +4808,11 @@ fn clip(s: &mut String, limit: usize) -> bool {
     }
     s.truncate(end);
     true
+}
+
+pub(crate) fn saved_input<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    json_reviver::parse_tree(raw.get(), None).map_err(serde::de::Error::custom)
 }
 fn equal(a: &V, b: &V) -> bool {
     match (a, b) {
@@ -5043,7 +5140,7 @@ async fn execute_inner(
     if catalog_bytes.is_none_or(|n| {
         n.saturating_add(code.len().saturating_mul(64))
             .saturating_add(preflight_bytes)
-            > limits.max_data_bytes
+            > limits.allocation_limit()
     }) {
         result.error = Some(lower::diagnostic(
             code,
@@ -5071,7 +5168,9 @@ async fn execute_inner(
         }
         next = saved.next;
         frames = saved.frames.take();
-        limits.wall_clock = limits.wall_clock.min(saved.limits.wall_clock);
+        limits.wall_clock = limits.wall_clock.into_iter().chain(saved.limits.wall_clock).min();
+        limits.max_steps = limits.max_steps.or(saved.limits.max_steps);
+        limits.max_data_bytes = limits.max_data_bytes.or(saved.limits.max_data_bytes);
         saved.restore()
     } else {
         (State {
@@ -5128,7 +5227,7 @@ async fn execute_inner(
     if let Some((_, _, pause)) = &suspended {
         *pause.observer.0.lock().unwrap() = Arc::downgrade(&state);
     }
-    let deadline = start.checked_add(limits.wall_clock).unwrap_or(start);
+    let deadline = limits.wall_clock.map(|budget| start.checked_add(budget).unwrap_or(start));
     let engine = Engine {
         sync_turn: false,
         raw_reasons,
@@ -5155,7 +5254,7 @@ async fn execute_inner(
         if let Some(input) = input {
             bounded_json(input, MAX_INPUT_BYTES)
                 .map_err(|_| fault("limit", "SillyScript input exceeds 64 KiB", 0, true))?;
-            let input = engine.from_json(input, 0)?;
+            let input = engine.import_host_tree(input)?;
             engine.bind(0, "input", input, true)?;
         }
         let flow = if let Some((output, value, pause)) = suspended {
@@ -5184,7 +5283,7 @@ async fn execute_inner(
         let value = if matches!(v, V::Undefined) {
             Value::Null
         } else {
-            engine.json(&v, 0)?
+            engine.export_tree(&v, false, None, "range")?
         };
         if bounded_json(&value, engine.limits.max_output_bytes).is_err() {
             engine.state.lock().unwrap().truncated = true;
@@ -5439,7 +5538,7 @@ impl Engine {
             }
             match output? {
                 Ok(output) => {
-                    let imported = self.from_json(&output, 0)?;
+                    let imported = self.import_host_tree(&output)?;
                     self.result_aliases(imported, aliases)
                 }
                 Err(mut error) => {
@@ -5484,7 +5583,7 @@ impl Engine {
         self.local.load(Ordering::Relaxed)
             || self.external.load(Ordering::Relaxed)
             || *self.parked.as_ref().unwrap().lock().unwrap()
-            || Instant::now() >= self.deadline
+            || self.deadline.is_some_and(|end| Instant::now() >= end)
     }
 
     fn restore_host_calls(&self, calls: Vec<(usize, PromiseSender)>) {

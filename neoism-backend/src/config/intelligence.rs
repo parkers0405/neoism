@@ -72,61 +72,6 @@ fn suggestion_value(value: &str, kind: Kind) -> Value {
 pub fn config_descriptors() -> Vec<D> {
     let mut rows = vec![
         d(
-            "ui.confirm-before-quit",
-            "Confirm before quit",
-            "Ask before closing Neoism.",
-            Kind::Boolean,
-            json!(false),
-            &[],
-            false,
-            C::General,
-            Control::Toggle,
-        ),
-        d(
-            "terminal.copy-on-select",
-            "Copy on select",
-            "Copy terminal selections to the clipboard.",
-            Kind::Boolean,
-            json!(false),
-            &[],
-            false,
-            C::General,
-            Control::Toggle,
-        ),
-        d(
-            "terminal.hide-mouse-cursor-when-typing",
-            "Hide mouse cursor when typing",
-            "Hide the pointer while typing.",
-            Kind::Boolean,
-            json!(false),
-            &[],
-            false,
-            C::General,
-            Control::Toggle,
-        ),
-        d(
-            "terminal.use-fork",
-            "Use fork",
-            "Spawn new terminals with fork where supported.",
-            Kind::Boolean,
-            json!(true),
-            &[],
-            false,
-            C::General,
-            Control::Toggle,
-        ),
-        d(
-            "terminal.option-as-alt",
-            "Option as Alt",
-            "Treat macOS Option keys as Alt.",
-            Kind::String,
-            json!("none"),
-            &["none", "left", "right", "both"],
-            false,
-            C::General,
-            Control::Select,
-        ),
-        d(
             "appearance.theme",
             "Theme",
             "IDE theme for chrome, editor, and terminal.",
@@ -221,88 +166,11 @@ pub fn config_descriptors() -> Vec<D> {
             Control::Number,
         ),
         d(
-            "appearance.fonts.hinting",
-            "Font hinting",
-            "Hint glyphs to the pixel grid.",
-            Kind::Boolean,
-            json!(true),
-            &[],
-            false,
-            C::Appearance,
-            Control::Toggle,
-        ),
-        d(
-            "appearance.fonts.use-drawable-chars",
-            "Native box drawing",
-            "Draw box and block glyphs natively.",
-            Kind::Boolean,
-            json!(true),
-            &[],
-            false,
-            C::Appearance,
-            Control::Toggle,
-        ),
-        d(
-            "appearance.line-height",
-            "Line height",
-            "Terminal line-height multiplier.",
-            Kind::Number,
-            json!(1.0),
-            &["1.0", "1.1", "1.2", "1.3", "1.4", "1.5"],
-            true,
-            C::Appearance,
-            Control::Number,
-        ),
-        d(
-            "appearance.splash-auto-animate",
-            "Splash startup animation",
-            "Play one random logo animation in each new terminal or agent tab. Clicking the logo always animates it.",
-            Kind::Boolean,
-            json!(false),
-            &[],
-            false,
-            C::Appearance,
-            Control::Toggle,
-        ),
-        d(
-            "appearance.agent-stars",
-            "Agent stars",
-            "Show gently drifting pixel stars behind the Agent input. Reduced motion keeps the stars still.",
-            Kind::Boolean,
-            json!(true),
-            &[],
-            false,
-            C::Appearance,
-            Control::Toggle,
-        ),
-        d(
             "appearance.wordmark-fire",
             "Wordmark flames",
             "Show persistent pixel fire on NEOISM logos in Home and Agent tabs without changing click effects.",
             Kind::Boolean,
             json!(true),
-            &[],
-            false,
-            C::Appearance,
-            Control::Toggle,
-        ),
-        d(
-            "appearance.effects.trail-cursor",
-            "Cursor trail",
-            "Animate a trail behind the caret.",
-            Kind::Boolean,
-            json!(true),
-            &[],
-            false,
-            C::Appearance,
-            Control::Toggle,
-        ),
-        d(
-            "appearance.effects.custom-mouse-cursor",
-            "Custom mouse cursor",
-            "Render Neoism's own pointer.",
-            Kind::Boolean,
-            json!(false),
             &[],
             false,
             C::Appearance,
@@ -340,94 +208,6 @@ pub fn config_descriptors() -> Vec<D> {
             true,
             C::Presence,
             Control::Text,
-        ),
-        d(
-            "presence.cursor-color",
-            "Cursor color",
-            "Collaborative caret color in CSS hex form.",
-            Kind::String,
-            Value::Null,
-            &[],
-            true,
-            C::Presence,
-            Control::Color,
-        ),
-        d(
-            "presence.cursor-style",
-            "Cursor style",
-            "Solid or animated rainbow collaborative caret.",
-            Kind::String,
-            json!("solid"),
-            &["solid", "rainbow"],
-            false,
-            C::Presence,
-            Control::Select,
-        ),
-        d(
-            "ui.status-fps",
-            "Status bar FPS",
-            "Show frame rate in the status bar.",
-            Kind::Boolean,
-            json!(true),
-            &[],
-            false,
-            C::Ui,
-            Control::Toggle,
-        ),
-        d(
-            "ui.agent-tray",
-            "Omarchy agent activity indicator",
-            "Show working and finished agent activity in Neoism's Omarchy bar plugin (Linux).",
-            Kind::Boolean,
-            json!(true),
-            &[],
-            false,
-            C::Ui,
-            Control::Toggle,
-        ),
-        d(
-            "ui.left-sidebar.file-tree",
-            "File tree placement",
-            "Host Files in the shared VS Code-style left sidebar or as its own column.",
-            Kind::String,
-            json!("unified"),
-            &["unified", "independent"],
-            false,
-            C::Ui,
-            Control::Select,
-        ),
-        d(
-            "ui.left-sidebar.notes",
-            "Notes placement",
-            "Host Notes in the shared left sidebar or as its own column.",
-            Kind::String,
-            json!("unified"),
-            &["unified", "independent"],
-            false,
-            C::Ui,
-            Control::Select,
-        ),
-        d(
-            "ui.left-sidebar.conversations",
-            "Conversations placement",
-            "Host Conversations in the shared left sidebar or as its own column.",
-            Kind::String,
-            json!("unified"),
-            &["unified", "independent"],
-            false,
-            C::Ui,
-            Control::Select,
-        ),
-        d(
-            "ui.window.opacity",
-            "Window opacity",
-            "Overall window opacity.",
-            Kind::Number,
-            json!(1.0),
-            &["0.8", "0.9", "0.95", "1.0"],
-            true,
-            C::Ui,
-            Control::Number,
         ),
         d(
             "ui.window.background-image",
@@ -474,100 +254,11 @@ pub fn config_descriptors() -> Vec<D> {
             Control::Toggle,
         ),
         d(
-            "ui.window.blur",
-            "Background blur",
-            "Blur behind translucent windows.",
-            Kind::Boolean,
-            json!(false),
-            &[],
-            false,
-            C::Ui,
-            Control::Toggle,
-        ),
-        d(
-            "ui.navigation.hide-if-single",
-            "Hide tab bar when single",
-            "Hide tabs when only one exists.",
-            Kind::Boolean,
-            json!(true),
-            &[],
-            false,
-            C::Ui,
-            Control::Toggle,
-        ),
-        d(
-            "ui.navigation.use-split",
-            "Enable splits",
-            "Allow split panes.",
-            Kind::Boolean,
-            json!(true),
-            &[],
-            false,
-            C::Ui,
-            Control::Toggle,
-        ),
-        d(
-            "ui.navigation.current-working-directory",
-            "New tab inherits CWD",
-            "Start new tabs in the active terminal directory.",
-            Kind::Boolean,
-            json!(true),
-            &[],
-            false,
-            C::Ui,
-            Control::Toggle,
-        ),
-        d(
             "editor.vim-mode",
             "Vim mode",
             "Use Vim keybindings in code and Markdown editors.",
             Kind::Boolean,
             json!(true),
-            &[],
-            false,
-            C::Editor,
-            Control::Toggle,
-        ),
-        d(
-            "editor.format-on-save",
-            "Format on save",
-            "Run the language-server formatter before save.",
-            Kind::Boolean,
-            json!(true),
-            &[],
-            false,
-            C::Editor,
-            Control::Toggle,
-        ),
-        d(
-            "editor.git-blame",
-            "Inline Git blame",
-            "Show a GitHub avatar, author and relative age after the current code line; hover for commit details. Fetches public GitHub avatars only while enabled.",
-            Kind::Boolean,
-            json!(false),
-            &[],
-            false,
-            C::Editor,
-            Control::Toggle,
-        ),
-        d(
-            "editor.git-blame-delay-ms",
-            "Inline blame delay (ms)",
-            "Hide attribution until the cursor settles. 0 shows immediately; 250 enables a quarter-second delay.",
-            Kind::Integer, json!(0), &[], false, C::Editor, Control::Number,
-        ),
-        d(
-            "editor.git-blame-hide-on-scroll",
-            "Hide inline blame while scrolling",
-            "Hide during scrolling, then restore 150ms after the viewport settles. Independent of cursor delay.",
-            Kind::Boolean, json!(false), &[], false, C::Editor, Control::Toggle,
-        ),
-        d(
-            "editor.minimap",
-            "Minimap",
-            "Show the code editor minimap.",
-            Kind::Boolean,
-            json!(false),
             &[],
             false,
             C::Editor,
@@ -583,17 +274,6 @@ pub fn config_descriptors() -> Vec<D> {
             false,
             C::Editor,
             Control::Toggle,
-        ),
-        d(
-            "editor.external.program",
-            "External editor",
-            "External editor executable.",
-            Kind::String,
-            json!("vi"),
-            &["vi", "vim", "nvim", "code", "zed"],
-            true,
-            C::Editor,
-            Control::Text,
         ),
         d(
             "terminal.shell.program",
@@ -618,17 +298,6 @@ pub fn config_descriptors() -> Vec<D> {
             Control::Toggle,
         ),
         d(
-            "terminal.input-position",
-            "Terminal input position",
-            "Position the terminal input at the bottom, at the top, or flowing with output. Only applies to the block terminal layout.",
-            Kind::String,
-            json!("bottom"),
-            &["bottom", "top", "flow"],
-            false,
-            C::Terminal,
-            Control::Select,
-        ),
-        d(
             "terminal.shell.args",
             "Shell arguments",
             "Arguments passed to the terminal shell.",
@@ -638,105 +307,6 @@ pub fn config_descriptors() -> Vec<D> {
             true,
             C::Terminal,
             Control::StringList,
-        ),
-        d(
-            "terminal.cursor.shape",
-            "Cursor shape",
-            "Terminal caret shape.",
-            Kind::String,
-            json!("block"),
-            &["block", "underline", "beam", "hidden"],
-            false,
-            C::Terminal,
-            Control::Select,
-        ),
-        d(
-            "terminal.cursor.blinking",
-            "Blinking cursor",
-            "Blink the terminal caret.",
-            Kind::Boolean,
-            json!(false),
-            &[],
-            false,
-            C::Terminal,
-            Control::Toggle,
-        ),
-        d(
-            "terminal.cursor.blinking-interval",
-            "Blink interval",
-            "Caret blink half-period in milliseconds.",
-            Kind::Integer,
-            json!(530),
-            &["400", "530", "700", "1000"],
-            true,
-            C::Terminal,
-            Control::Number,
-        ),
-        d(
-            "terminal.enable-scroll-bar",
-            "Scrollbar",
-            "Show the terminal scrollbar.",
-            Kind::Boolean,
-            json!(true),
-            &[],
-            false,
-            C::Terminal,
-            Control::Toggle,
-        ),
-        d(
-            "terminal.scrollback-history-limit",
-            "Scrollback lines",
-            "Maximum retained terminal history.",
-            Kind::Integer,
-            json!(10000),
-            &["1000", "5000", "10000", "50000", "100000"],
-            true,
-            C::Terminal,
-            Control::Number,
-        ),
-        d(
-            "terminal.scroll.multiplier",
-            "Scroll speed",
-            "Terminal wheel multiplier.",
-            Kind::Number,
-            json!(3.0),
-            &["1", "2", "3", "4", "5"],
-            true,
-            C::Terminal,
-            Control::Number,
-        ),
-        d(
-            "terminal.draw-bold-text-with-light-colors",
-            "Bold uses bright colors",
-            "Draw bold ANSI text with bright colors.",
-            Kind::Boolean,
-            json!(false),
-            &[],
-            false,
-            C::Terminal,
-            Control::Toggle,
-        ),
-        d(
-            "terminal.keyboard.ime-cursor-positioning",
-            "IME at cursor",
-            "Position the IME popup at the caret.",
-            Kind::Boolean,
-            json!(true),
-            &[],
-            false,
-            C::Terminal,
-            Control::Toggle,
-        ),
-        d(
-            "terminal.bell.audio",
-            "Audible bell",
-            "Play sound for terminal bell events.",
-            Kind::Boolean,
-            json!(false),
-            &[],
-            false,
-            C::Terminal,
-            Control::Toggle,
         ),
         d(
             "keybinds.keys",
@@ -770,50 +340,6 @@ pub fn config_descriptors() -> Vec<D> {
             true,
             C::Agent,
             Control::Select,
-        ),
-        d(
-            "agent.default-chat-source",
-            "Default chat source",
-            "Source selected for new chats (distinct from the default-agent persona).",
-            Kind::String,
-            json!("neoism"),
-            &["neoism", "opencode", "claude-code", "codex"],
-            false,
-            C::Agent,
-            Control::Select,
-        ),
-        d(
-            "agent.conversations-panel-enabled",
-            "Conversations panel",
-            "Allow the left Conversations panel and open it with the Agent screen.",
-            Kind::Boolean,
-            json!(true),
-            &[],
-            false,
-            C::Agent,
-            Control::Toggle,
-        ),
-        d(
-            "agent.details-panel-enabled",
-            "Conversation details panel",
-            "Allow the in-chat right details panel and its Alt+H toggle.",
-            Kind::Boolean,
-            json!(true),
-            &[],
-            false,
-            C::Agent,
-            Control::Toggle,
-        ),
-        d(
-            "agent.streaming-text-animation",
-            "Streaming reveal animations",
-            "Softly reveal streamed text and tool calls without delaying updates. Disable for reduced motion.",
-            Kind::Boolean,
-            json!(true),
-            &[],
-            false,
-            C::Agent,
-            Control::Toggle,
         ),
         d(
             "agent.defaultAgent",
@@ -929,31 +455,9 @@ pub fn config_descriptors() -> Vec<D> {
             Control::Object,
         ),
         d(
-            "developer.log-level",
-            "Log level",
-            "Tracing verbosity on next launch.",
-            Kind::String,
-            json!("off"),
-            &["off", "error", "warn", "info", "debug", "trace"],
-            false,
-            C::Developer,
-            Control::Select,
-        ),
-        d(
-            "developer.enable-log-file",
-            "Write log file",
-            "Persist Neoism logs to disk.",
-            Kind::Boolean,
-            json!(false),
-            &[],
-            false,
-            C::Developer,
-            Control::Toggle,
-        ),
-        d(
             "developer.enable-fps-counter",
-            "FPS counter",
-            "Show the developer FPS overlay.",
+            "Show FPS",
+            "Show the frame rate in the status bar.",
             Kind::Boolean,
             json!(false),
             &[],
@@ -971,71 +475,61 @@ pub fn config_descriptors() -> Vec<D> {
 
 fn apply_schema_metadata(rows: &mut Vec<D>) {
     // Optional images serialize as null, so their leaves need explicit descriptors.
-    for prefix in [
-        "ui.window",
-        "platform.linux.window",
-        "platform.windows.window",
-        "platform.macos.window",
+    let mut blur = d(
+        "ui.window.background-image.blur",
+        "Image blur",
+        "Approximate Gaussian sigma in source-image pixels (0-100). Zero disables image blur.",
+        Kind::Number,
+        json!(0.0),
+        &[],
+        false,
+        C::Ui,
+        Control::Number,
+    );
+    blur.constraints.min = Some(0.0);
+    blur.constraints.max = Some(100.0);
+    blur.constraints.step = Some(0.5);
+    blur.constraints.unit = Some("px".to_string());
+    rows.push(blur);
+    let fit = d(
+        "ui.window.background-image.fit",
+        "Background image fit",
+        "Cover fills the window with cropping; contain shows the entire image. Both preserve aspect ratio without stretching.",
+        Kind::String,
+        json!("cover"),
+        &["cover", "contain"],
+        false,
+        C::Ui,
+        Control::Select,
+    );
+    rows.push(fit);
+    for (axis, label, description) in [
+        (
+            "x",
+            "Background horizontal position",
+            "Horizontal alignment from 0 (left) to 1 (right); 0.5 centers the image.",
+        ),
+        (
+            "y",
+            "Background vertical position",
+            "Vertical alignment from 0 (top) to 1 (bottom); 0.5 centers the image.",
+        ),
     ] {
-        let mut blur = d(
-            &format!("{prefix}.background-image.blur"),
-            "Image blur",
-            "Approximate Gaussian sigma in source-image pixels (0-100). Zero disables image blur; independent of OS window blur.",
+        let mut position = d(
+            &format!("ui.window.background-image.position-{axis}"),
+            label,
+            description,
             Kind::Number,
-            json!(0.0),
+            json!(0.5),
             &[],
             false,
             C::Ui,
             Control::Number,
         );
-        blur.constraints.min = Some(0.0);
-        blur.constraints.max = Some(100.0);
-        blur.constraints.step = Some(0.5);
-        blur.constraints.unit = Some("px".to_string());
-        blur.settings_visible = prefix == "ui.window";
-        rows.push(blur);
-        let mut fit = d(
-            &format!("{prefix}.background-image.fit"),
-            "Background image fit",
-            "Cover fills the window with cropping; contain shows the entire image. Both preserve aspect ratio without stretching.",
-            Kind::String,
-            json!("cover"),
-            &["cover", "contain"],
-            false,
-            C::Ui,
-            Control::Select,
-        );
-        fit.settings_visible = prefix == "ui.window";
-        rows.push(fit);
-        for (axis, label, description) in [
-            (
-                "x",
-                "Background horizontal position",
-                "Horizontal alignment from 0 (left) to 1 (right); 0.5 centers the image.",
-            ),
-            (
-                "y",
-                "Background vertical position",
-                "Vertical alignment from 0 (top) to 1 (bottom); 0.5 centers the image.",
-            ),
-        ] {
-            let mut position = d(
-                &format!("{prefix}.background-image.position-{axis}"),
-                label,
-                description,
-                Kind::Number,
-                json!(0.5),
-                &[],
-                false,
-                C::Ui,
-                Control::Number,
-            );
-            position.constraints.min = Some(0.0);
-            position.constraints.max = Some(1.0);
-            position.constraints.step = Some(0.05);
-            position.settings_visible = prefix == "ui.window";
-            rows.push(position);
-        }
+        position.constraints.min = Some(0.0);
+        position.constraints.max = Some(1.0);
+        position.constraints.step = Some(0.05);
+        rows.push(position);
     }
     set_kind(
         rows,
@@ -1044,30 +538,6 @@ fn apply_schema_metadata(rows: &mut Vec<D>) {
         Control::Object,
         true,
     );
-    for os in ["linux", "windows", "macos"] {
-        set_kind(
-            rows,
-            &format!("platform.{os}.window.background-image"),
-            Kind::Object,
-            Control::Object,
-            true,
-        );
-    }
-    // `renderer.backend` is intentionally omitted from default serialization,
-    // but it is still a supported setting and must not disappear from hints.
-    if !rows.iter().any(|row| row.path == "renderer.backend") {
-        rows.push(d(
-            "renderer.backend",
-            "Renderer backend",
-            "Graphics API used to render Neoism. Automatic is recommended unless diagnosing a driver issue.",
-            Kind::String,
-            json!("Automatic"),
-            &[],
-            false,
-            C::Renderer,
-            Control::Select,
-        ));
-    }
 
     for (path, options) in [
         ("appearance.force-theme", &["dark", "light"][..]),
@@ -1075,125 +545,9 @@ fn apply_schema_metadata(rows: &mut Vec<D>) {
             "appearance.look.markdown.checkbox",
             &["modern", "retro95"][..],
         ),
-        (
-            "ui.window.mode",
-            &["Maximized", "Fullscreen", "Windowed"][..],
-        ),
-        (
-            "ui.window.decorations",
-            &["Enabled", "Disabled", "Transparent", "Buttonless"][..],
-        ),
-        (
-            "ui.window.colorspace",
-            &["Srgb", "DisplayP3", "Rec2020"][..],
-        ),
-        (
-            "ui.window.windows-corner-preference",
-            &["Default", "DoNotRound", "Round", "RoundSmall"][..],
-        ),
-        ("ui.navigation.mode", navigation_modes()),
-        ("renderer.backend", renderer_backends()),
-        ("renderer.strategy", &["Events", "Game"][..]),
         ("agent.share", &["manual", "auto", "disabled"][..]),
     ] {
         make_select(rows, path, options);
-    }
-
-    let font_styles = &["Normal", "Italic"][..];
-    let font_widths = &[
-        "UltraCondensed",
-        "ExtraCondensed",
-        "Condensed",
-        "SemiCondensed",
-        "Normal",
-        "SemiExpanded",
-        "Expanded",
-        "ExtraExpanded",
-        "UltraExpanded",
-    ][..];
-    for face in ["regular", "bold", "italic", "bold-italic"] {
-        make_select(rows, &format!("appearance.fonts.{face}.style"), font_styles);
-        make_select(rows, &format!("appearance.fonts.{face}.width"), font_widths);
-        set_kind(
-            rows,
-            &format!("appearance.fonts.{face}.weight"),
-            Kind::Integer,
-            Control::Number,
-            true,
-        );
-    }
-
-    for os in ["linux", "windows", "macos"] {
-        let prefix = format!("platform.{os}");
-        for (suffix, options) in [
-            ("window.mode", &["Maximized", "Fullscreen", "Windowed"][..]),
-            (
-                "window.decorations",
-                &["Enabled", "Disabled", "Transparent", "Buttonless"][..],
-            ),
-            ("window.colorspace", &["Srgb", "DisplayP3", "Rec2020"][..]),
-            (
-                "window.windows-corner-preference",
-                &["Default", "DoNotRound", "Round", "RoundSmall"][..],
-            ),
-            ("navigation.mode", navigation_modes()),
-            ("renderer.backend", renderer_backends()),
-            ("renderer.strategy", &["Events", "Game"][..]),
-        ] {
-            make_select(rows, &format!("{prefix}.{suffix}"), options);
-        }
-        for suffix in [
-            "window.blur",
-            "window.background-image-disabled",
-            "window.macos-use-unified-titlebar",
-            "window.macos-use-shadow",
-            "window.windows-use-undecorated-shadow",
-            "window.windows-use-no-redirection-bitmap",
-            "navigation.clickable",
-            "navigation.current-working-directory",
-            "navigation.use-terminal-title",
-            "navigation.hide-if-single",
-            "navigation.use-split",
-            "navigation.open-config-with-split",
-            "renderer.disable-unfocused-render",
-            "renderer.disable-occluded-render",
-        ] {
-            set_kind(
-                rows,
-                &format!("{prefix}.{suffix}"),
-                Kind::Boolean,
-                Control::Toggle,
-                true,
-            );
-        }
-        for suffix in [
-            "window.width",
-            "window.height",
-            "window.columns",
-            "window.rows",
-        ] {
-            set_kind(
-                rows,
-                &format!("{prefix}.{suffix}"),
-                Kind::Integer,
-                Control::Number,
-                true,
-            );
-        }
-        for suffix in [
-            "window.opacity",
-            "window.macos-traffic-light-position-x",
-            "window.macos-traffic-light-position-y",
-            "navigation.unfocused-split-opacity",
-        ] {
-            set_kind(
-                rows,
-                &format!("{prefix}.{suffix}"),
-                Kind::Number,
-                Control::Number,
-                true,
-            );
-        }
     }
 
     for (path, min, max, step, unit) in [
@@ -1214,8 +568,6 @@ fn apply_schema_metadata(rows: &mut Vec<D>) {
         ),
         ("appearance.fonts.size", 6.0, 96.0, 0.5, "pt"),
         ("appearance.fonts.weight", 100.0, 900.0, 100.0, "weight"),
-        ("appearance.line-height", 0.5, 3.0, 0.05, "x"),
-        ("ui.window.opacity", 0.1, 1.0, 0.05, "opacity"),
         (
             "ui.window.background-image.opacity",
             0.0,
@@ -1223,21 +575,6 @@ fn apply_schema_metadata(rows: &mut Vec<D>) {
             0.05,
             "opacity",
         ),
-        (
-            "terminal.cursor.blinking-interval",
-            100.0,
-            5000.0,
-            10.0,
-            "ms",
-        ),
-        (
-            "terminal.scrollback-history-limit",
-            0.0,
-            1_000_000.0,
-            1000.0,
-            "lines",
-        ),
-        ("terminal.scroll.multiplier", 0.1, 20.0, 0.1, "x"),
     ] {
         if let Some(row) = rows.iter_mut().find(|row| row.path == path) {
             row.constraints.min = Some(min);
@@ -1314,22 +651,6 @@ fn set_kind(rows: &mut [D], path: &str, kind: Kind, control: Control, nullable: 
     }
 }
 
-fn navigation_modes() -> &'static [&'static str] {
-    if cfg!(target_os = "macos") {
-        &["Plain", "Tab", "NativeTab"]
-    } else {
-        &["Plain", "Tab"]
-    }
-}
-
-fn renderer_backends() -> &'static [&'static str] {
-    if cfg!(target_os = "macos") {
-        &["Automatic", "GL", "Vulkan", "DX12", "WgpuMetal", "Metal"]
-    } else {
-        &["Automatic", "GL", "Vulkan", "DX12", "WgpuMetal"]
-    }
-}
-
 /// Keep the schema exhaustive as grouped backend structs evolve. Richly
 /// curated rows above win; this fills advanced leaves from the serialized
 /// canonical defaults so a new supported field cannot silently disappear.
@@ -1364,19 +685,6 @@ fn append_grouped_backend_fields(rows: &mut Vec<D>) {
     });
     for prefix in ["agent.agent.*", "agent.mode.*"] {
         collect_defaults(prefix, &agent_definition, &mut generated);
-    }
-    let platform_template = super::PlatformConfig {
-        shell: Some(super::Shell::default()),
-        navigation: Some(super::platform::PlatformNavigation::default()),
-        window: Some(super::platform::PlatformWindow::default()),
-        renderer: Some(super::platform::PlatformRenderer::default()),
-        env_vars: Some(Vec::new()),
-        theme: Some(String::new()),
-    };
-    if let Ok(template) = serde_json::to_value(platform_template) {
-        for os in ["linux", "windows", "macos"] {
-            collect_defaults(&format!("platform.{os}"), &template, &mut generated);
-        }
     }
     let existing = rows
         .iter()
@@ -1432,8 +740,6 @@ fn generated_descriptor(path: &str, default: Value) -> D {
         "presence" => C::Presence,
         "keybinds" => C::Keybinds,
         "agent" => C::Agent,
-        "platform" => C::Platform,
-        "renderer" => C::Renderer,
         "developer" => C::Developer,
         _ => C::General,
     };
@@ -1483,7 +789,6 @@ fn enrich_runtime_suggestions(rows: &mut [D]) {
     for row in rows {
         let (provider, values) = if row.path == "appearance.fonts.family"
             || row.path == "appearance.chat-font-family"
-            || row.path.starts_with("appearance.fonts.") && row.path.ends_with(".family")
         {
             (Some(Provider::SystemFonts), fonts.clone())
         } else {
@@ -1625,32 +930,6 @@ mod tests {
     }
 
     #[test]
-    fn terminal_input_position_is_a_visible_closed_select() {
-        let rows = config_descriptors();
-        let row = rows
-            .iter()
-            .find(|row| row.path == "terminal.input-position")
-            .unwrap();
-        assert_eq!(row.label, "Terminal input position");
-        assert!(row
-            .description
-            .contains("Only applies to the block terminal layout"));
-        assert_eq!(row.value_kind, Kind::String);
-        assert_eq!(row.default, json!("bottom"));
-        assert_eq!(row.category, C::Terminal);
-        assert_eq!(row.control, Control::Select);
-        assert!(row.settings_visible);
-        assert!(!row.extensible);
-        assert_eq!(
-            row.options
-                .iter()
-                .map(|option| option.value.clone())
-                .collect::<Vec<_>>(),
-            vec![json!("bottom"), json!("top"), json!("flow")]
-        );
-    }
-
-    #[test]
     fn wordmark_fire_is_a_visible_default_on_appearance_toggle() {
         let rows = config_descriptors();
         let row = rows.iter().find(|row| row.path == "appearance.wordmark-fire").unwrap();
@@ -1675,51 +954,44 @@ mod tests {
     }
 
     #[test]
-    fn background_fit_and_position_descriptors_are_explicit_for_all_platforms() {
+    fn background_fit_and_position_descriptors_are_explicit() {
         let rows = config_descriptors();
-        for prefix in [
-            "ui.window",
-            "platform.linux.window",
-            "platform.windows.window",
-            "platform.macos.window",
-        ] {
-            let blur_path = format!("{prefix}.background-image.blur");
-            let blur = rows.iter().find(|row| row.path == blur_path).unwrap();
-            assert_eq!(rows.iter().filter(|row| row.path == blur_path).count(), 1);
-            assert_eq!(blur.label, "Image blur");
-            assert_eq!(blur.control, Control::Number);
-            assert_eq!(blur.value_kind, Kind::Number);
-            assert_eq!(blur.default, json!(0.0));
-            assert_eq!(blur.constraints.min, Some(0.0));
-            assert_eq!(blur.constraints.max, Some(100.0));
-            assert_eq!(blur.constraints.step, Some(0.5));
-            assert_eq!(blur.constraints.unit.as_deref(), Some("px"));
-            assert_eq!(blur.settings_visible, prefix == "ui.window");
-            let fit_path = format!("{prefix}.background-image.fit");
-            let fit = rows.iter().find(|row| row.path == fit_path).unwrap();
-            assert_eq!(rows.iter().filter(|row| row.path == fit_path).count(), 1);
-            assert_eq!(fit.control, Control::Select);
-            assert_eq!(fit.default, json!("cover"));
-            assert!(!fit.extensible);
-            assert_eq!(
-                fit.options
-                    .iter()
-                    .map(|option| option.value.clone())
-                    .collect::<Vec<_>>(),
-                vec![json!("cover"), json!("contain")]
-            );
-            assert_eq!(fit.settings_visible, prefix == "ui.window");
-            for axis in ["x", "y"] {
-                let path = format!("{prefix}.background-image.position-{axis}");
-                let row = rows.iter().find(|row| row.path == path).unwrap();
-                assert_eq!(row.control, Control::Number);
-                assert_eq!(row.value_kind, Kind::Number);
-                assert_eq!(row.default, json!(0.5));
-                assert_eq!(row.constraints.min, Some(0.0));
-                assert_eq!(row.constraints.max, Some(1.0));
-                assert_eq!(row.constraints.step, Some(0.05));
-                assert_eq!(row.settings_visible, prefix == "ui.window");
-            }
+        let blur_path = "ui.window.background-image.blur";
+        let blur = rows.iter().find(|row| row.path == blur_path).unwrap();
+        assert_eq!(rows.iter().filter(|row| row.path == blur_path).count(), 1);
+        assert_eq!(blur.label, "Image blur");
+        assert_eq!(blur.control, Control::Number);
+        assert_eq!(blur.value_kind, Kind::Number);
+        assert_eq!(blur.default, json!(0.0));
+        assert_eq!(blur.constraints.min, Some(0.0));
+        assert_eq!(blur.constraints.max, Some(100.0));
+        assert_eq!(blur.constraints.step, Some(0.5));
+        assert_eq!(blur.constraints.unit.as_deref(), Some("px"));
+        assert!(blur.settings_visible);
+        let fit_path = "ui.window.background-image.fit";
+        let fit = rows.iter().find(|row| row.path == fit_path).unwrap();
+        assert_eq!(rows.iter().filter(|row| row.path == fit_path).count(), 1);
+        assert_eq!(fit.control, Control::Select);
+        assert_eq!(fit.default, json!("cover"));
+        assert!(!fit.extensible);
+        assert_eq!(
+            fit.options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect::<Vec<_>>(),
+            vec![json!("cover"), json!("contain")]
+        );
+        assert!(fit.settings_visible);
+        for axis in ["x", "y"] {
+            let path = format!("ui.window.background-image.position-{axis}");
+            let row = rows.iter().find(|row| row.path == path).unwrap();
+            assert_eq!(row.control, Control::Number);
+            assert_eq!(row.value_kind, Kind::Number);
+            assert_eq!(row.default, json!(0.5));
+            assert_eq!(row.constraints.min, Some(0.0));
+            assert_eq!(row.constraints.max, Some(1.0));
+            assert_eq!(row.constraints.step, Some(0.05));
+            assert!(row.settings_visible);
         }
     }
 
@@ -1758,22 +1030,6 @@ mod tests {
     }
 
     #[test]
-    fn default_chat_source_descriptor_is_closed_enum() {
-        let rows = config_descriptors();
-        let row = rows
-            .iter()
-            .find(|row| row.path == "agent.default-chat-source")
-            .unwrap();
-        assert_eq!(row.default, json!("neoism"));
-        assert_eq!(
-            row.static_suggestions,
-            ["neoism", "opencode", "claude-code", "codex"]
-        );
-        assert!(!row.extensible);
-        assert_eq!(row.control, Control::Select);
-    }
-
-    #[test]
     fn descriptors_are_unique_and_cover_golden_groups() {
         let descriptors = config_descriptors();
         let paths = descriptors
@@ -1796,8 +1052,36 @@ mod tests {
                 "missing {prefix}"
             );
         }
-        assert!(paths.contains("platform.windows.renderer.backend"));
-        assert!(paths.contains("renderer.disable-unfocused-render"));
+        for path in [
+            "developer.enable-fps-counter",
+            "keybinds.keys",
+            "terminal.shell.program",
+            "terminal.shell.args",
+            "terminal.block-ui",
+            "appearance.fonts.weight",
+            "ui.window.background-image-disabled",
+        ] {
+            assert!(paths.contains(path), "missing {path}");
+        }
+        for prefix in [
+            "renderer.", "platform.", "ui.navigation.", "ui.left-sidebar.",
+            "ui.panel.", "ui.title.", "terminal.cursor.", "editor.git-blame",
+            "editor.external.", "appearance.fonts.regular.",
+        ] {
+            assert!(
+                !paths.iter().any(|path| path.starts_with(prefix)),
+                "obsolete {prefix}"
+            );
+        }
+        for path in [
+            "ui.status-fps", "terminal.input-position", "agent.default-chat-source",
+            "agent.conversations-panel-enabled", "agent.details-panel-enabled",
+            "agent.streaming-text-animation", "appearance.line-height",
+            "appearance.effects.trail-cursor", "developer.log-level",
+            "editor.minimap", "presence.cursor-color", "ui.window.opacity",
+        ] {
+            assert!(!paths.contains(path), "obsolete {path}");
+        }
         assert!(paths.contains("agent.enabledProviders"));
         assert!(paths.contains("agent.instructions"));
         assert!(paths.contains("agent.mcp"));
@@ -1816,16 +1100,6 @@ mod tests {
             .unwrap();
         assert_eq!(font.provider, Some(Provider::SystemFonts));
         assert!(font.options.iter().all(|option| option.value.is_string()));
-
-        let platform_mode = descriptors
-            .iter()
-            .find(|row| row.path == "platform.windows.window.mode")
-            .unwrap();
-        assert_eq!(platform_mode.control, Control::Select);
-        assert!(platform_mode
-            .options
-            .iter()
-            .any(|option| option.value == json!("Fullscreen")));
 
         let font_size = descriptors
             .iter()
@@ -1849,10 +1123,6 @@ mod tests {
         assert!(visible.iter().any(|row| row.path == "appearance.theme"));
         assert!(visible.iter().any(|row| row.path == "editor.vim-mode"));
         assert!(visible.iter().all(|row| !row.path.contains('*')));
-        assert!(descriptors
-            .iter()
-            .find(|row| row.path == "platform.windows.window.mode")
-            .is_some_and(|row| !row.settings_visible));
         assert!(descriptors
             .iter()
             .find(|row| row.path == "agent.agent.*.model")

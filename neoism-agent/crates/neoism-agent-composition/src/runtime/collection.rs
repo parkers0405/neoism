@@ -345,65 +345,85 @@ impl Heap {
             arrays: &'a [Vec<V>],
             objects: &'a [BTreeMap<String, V>],
             errors: &'a [script_error::Entry],
-            heights: [Vec<u8>; 4], // zero = unseen, MAX = on the current path
+            heights: [Vec<u16>; 4], // zero = unseen, MAX = on the current path
             limit: usize,
         }
         impl Graph<'_> {
-            fn visit(&mut self, value: &V, depth: usize) -> Option<usize> {
-                if depth >= self.limit { return None; }
+            fn identity(&self, value: &V) -> Option<Option<(usize,usize)>> {
                 let (arena, id) = match value {
                     V::Array(id) => (0, *id),
                     V::Object(id) | V::GetterRecord(id) => (1, *id),
                     V::Collection(id) => (2, *id),
                     V::ScriptError(id) => (3, *id),
-                    V::Method(receiver, _) if matches!(receiver.as_ref(), V::ScriptError(_)) => return self.visit(receiver, depth),
+                    V::Method(receiver, _) if matches!(receiver.as_ref(), V::ScriptError(_)) => return self.identity(receiver),
                     // As with a bound method, the handle retains its target without
                     // adding a data-container level of its own.
                     V::CollectionIterator(id) => match self.iterators.get(*id)?.target {
                         Target::Collection(id) => (2, id),
                         Target::Array { array } => (0, array),
-                        Target::Params(_) | Target::Bytes { .. } | Target::Regex { .. } => return Some(1),
+                        Target::Params(_) | Target::Bytes { .. } | Target::Regex { .. } => return Some(None),
                     },
                     V::Method(receiver, name) if matches!(receiver.as_ref(), V::CollectionIterator(_)) => {
                         if name != realm_surface::SELF && !crate::members::allowed(Receiver::CollectionIterator, name) { return None; }
-                        return self.visit(receiver, depth);
+                        return self.identity(receiver);
                     }
                     V::Method(receiver, name) if matches!(receiver.as_ref(), V::Collection(_)) => {
                         let V::Collection(id) = receiver.as_ref() else { unreachable!() };
                         if !collection_method(self.collections.0.get(*id)?.kind.receiver(), name) { return None; }
-                        return self.visit(receiver, depth);
+                        return self.identity(receiver);
                     }
-                    _ => return Some(1),
+                    _ => return Some(None),
                 };
-                match *self.heights[arena].get(id)? {
-                    u8::MAX => return None,
-                    0 => {}
-                    h => return ((h as usize).saturating_add(depth) <= self.limit).then_some(h as usize),
+                Some(Some((arena,id)))
+            }
+
+            fn visit(&mut self, value: &V, depth: usize) -> Option<usize> {
+                let Some(root) = self.identity(value)? else { return Some(0) };
+                let mut pending = vec![(root, false)];
+                let mut heights = vec![depth];
+                while let Some(((arena, id), exiting)) = pending.pop() {
+                    let height = if exiting {
+                        let h = heights.pop()? + 1;
+                        self.heights[arena][id] = h as u16;
+                        h
+                    } else {
+                        match *self.heights[arena].get(id)? {
+                            u16::MAX => return None,
+                            0 => {
+                                if heights.len() > self.limit { return None; }
+                                self.heights[arena][id] = u16::MAX;
+                                pending.push(((arena,id), true));
+                                heights.push(0);
+                                let mut edge = |v: &V| {
+                                    if let Some(child) = self.identity(v)? { pending.push((child,false)); }
+                                    Some(())
+                                };
+                                match arena {
+                                    0 => for v in &self.arrays[id] { edge(v)?; },
+                                    1 => for v in self.objects[id].values() { edge(v)?; },
+                                    3 => {
+                                        if let Some(v) = &self.errors[id].cause { edge(v)?; }
+                                        if let Some(id) = self.errors[id].errors { edge(&V::Array(id))?; }
+                                    }
+                                    _ => for (k,v) in self.collections.0[id].slots.iter().flatten() {
+                                        edge(k)?;
+                                        if self.collections.0[id].kind.map() { edge(v)?; }
+                                    },
+                                }
+                                continue;
+                            }
+                            h => h as usize,
+                        }
+                    };
+                    if height + heights.len() - 1 > self.limit { return None; }
+                    let parent = heights.last_mut()?;
+                    *parent = (*parent).max(height);
                 }
-                self.heights[arena][id] = u8::MAX;
-                let mut height = 1;
-                let mut edge = |this: &mut Self, v: &V| {
-                    height = height.max(1 + this.visit(v, depth + 1)?);
-                    Some(())
-                };
-                match arena {
-                    0 => for v in &self.arrays[id] { edge(self, v)?; },
-                    1 => for v in self.objects[id].values() { edge(self, v)?; },
-                    3 => {
-                        if let Some(v) = &self.errors[id].cause { edge(self, v)?; }
-                        if let Some(id) = self.errors[id].errors { edge(self, &V::Array(id))?; }
-                    }
-                    _ => for (k, v) in self.collections.0[id].slots.iter().flatten() {
-                        edge(self, k)?;
-                        if self.collections.0[id].kind.map() { edge(self, v)?; }
-                    },
-                }
-                self.heights[arena][id] = height as u8;
-                Some(height)
+                heights.pop()
             }
         }
         let mut graph = Graph {
-            collections: self, iterators, arrays, objects, limit: max_depth.min(64),
+            collections: self, iterators, arrays, objects, limit: if max_depth < 64 { max_depth } else { 256 },
             errors, heights: [vec![0; arrays.len()], vec![0; objects.len()], vec![0; self.0.len()], vec![0; errors.len()]],
         };
         (0..arrays.len()).all(|id| graph.visit(&V::Array(id), 0).is_some())
@@ -437,7 +457,7 @@ impl Engine {
     pub(super) fn collection_data_depth(&self, value: &V, depth: usize) -> R<()> {
         let mut state = self.state.lock().unwrap();
         let mut used = 0;
-        let result = validate_graph(self, &state, value, None, depth, &mut [(0, 0); 64], &mut used);
+        let result = validate_graph(self, &state, value, None, depth, &mut used);
         self.charge_steps(&mut state, 0, depth, used)?;
         result
     }
@@ -447,12 +467,11 @@ impl Engine {
             if !prototype::safe_slot(v) && state.prototypes.values().any(|p| p == id) { return Err(prototype::denied()); }
         }
         let mut used = 0;
-        let mut path = [(0, 0); 64];
         let result = (0..state.arrays.len()).map(V::Array)
             .chain((0..state.objects.len()).map(V::Object))
             .chain((0..state.collections.0.len()).map(V::Collection))
             .chain((0..state.script_errors.len()).map(V::ScriptError))
-            .try_for_each(|root| validate_graph(self, state, &root, Some(mutation), 0, &mut path, &mut used));
+            .try_for_each(|root| validate_graph(self, state, &root, Some(mutation), 0, &mut used));
         state.steps = state.steps.saturating_add(used);
         if let Err(error) = &result {
             if error.fatal { self.note_fatal(state, error); }

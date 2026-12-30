@@ -214,36 +214,54 @@ pub(super) async fn bash_tool(
         timeout_ms: Some(timeout_ms),
     };
     let direct_shell = crate::session_actions::shell::is_direct_shell();
-    let result = crate::local_process::run_observed(
-        spec, context.cancel.clone(),
-        crate::session_actions::shell::output_observer(false),
-        crate::session_actions::shell::output_observer(true),
-    ).await?;
-    crate::session_actions::shell::record_exit_code(result.status);
-    let capture_truncated = result.truncated;
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    let mut rendered = String::new();
-    if !stdout.is_empty() {
-        rendered.push_str(&stdout);
-    }
-    if !stderr.is_empty() {
-        if !rendered.is_empty() {
-            rendered.push('\n');
+    let eligible = (|| {
+        let wait = crate::background_job::SHELL_WAIT.try_with(|wait| *wait).ok()?;
+        let state = context.state()?;
+        let session = context.session_scope.as_ref()?;
+        let services = state.services();
+        if direct_shell || services.workspace_worker.is_some()
+            || !crate::caller::local_collaboration_session(services.shared_control_plane(), session)
+        {
+            return None;
         }
-        rendered.push_str(&stderr);
-    }
-    if rendered.is_empty() {
-        rendered.push_str("(no output)");
-    }
-    if capture_truncated {
-        rendered.push_str(
-            "\n\n[process output capture truncated at the 1 MiB per-stream safety limit]",
-        );
-    }
+        context.ensure_allowed("background_task", "*").ok()?;
+        context.ensure_allowed("background_task_result", "*").ok()?;
+        Some((wait, state, session, context.plugin_snapshot.as_ref()?))
+    })();
+    let (status, mut rendered, capture_truncated, snapshot_before) = if let Some((wait, state, session, generation)) = eligible {
+        use crate::background_job::{model_shell, shell_job, ShellOutcome};
+        let job = shell_job(&session.id, description.clone(), command.clone(), cwd.clone(), shell,
+            None, timeout_ms, 1024 * 1024, scan.clone());
+        match model_shell(state, generation.clone(), job, spec, context.cancel.clone(), wait,
+            snapshot_before, _handoff).await? {
+            ShellOutcome::Running(result) => return Ok(result),
+            ShellOutcome::Inline(status, output, truncated, before) => (status, output, truncated, before),
+        }
+    } else {
+        let result = crate::local_process::run_observed(
+            spec, context.cancel.clone(),
+            crate::session_actions::shell::output_observer(false),
+            crate::session_actions::shell::output_observer(true),
+        ).await?;
+        crate::session_actions::shell::record_exit_code(result.status);
+        let mut rendered = String::from_utf8_lossy(&result.stdout).into_owned();
+        if !result.stderr.is_empty() {
+            if !rendered.is_empty() {
+                rendered.push('\n');
+            }
+            rendered.push_str(&String::from_utf8_lossy(&result.stderr));
+        }
+        if rendered.is_empty() {
+            rendered.push_str("(no output)");
+        }
+        if result.truncated {
+            rendered.push_str("\n\n[process output capture truncated at the 1 MiB per-stream safety limit]");
+        }
+        (result.status, rendered, result.truncated, snapshot_before)
+    };
 
-    let exit = Some(result.status);
-    if result.status != 0 && !direct_shell {
+    let exit = Some(status);
+    if status != 0 && !direct_shell {
         let rendered = truncate::truncate_output(&rendered)?.output;
         anyhow::bail!(
             "{} command failed with status {:?}\n{}",
@@ -265,7 +283,7 @@ pub(super) async fn bash_tool(
         "commandPatterns": scan.command_patterns.into_iter().collect::<Vec<_>>(),
         "externalDirectories": scan.external_dirs.into_iter().collect::<Vec<_>>(),
     });
-    if direct_shell && result.status != 0 {
+    if direct_shell && status != 0 {
         metadata["isError"] = json!(true);
         rendered = format!("{} command failed with status {:?}\n{}", runtime.display_name(), exit, rendered);
     }

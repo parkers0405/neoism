@@ -26,10 +26,10 @@ pub(crate) fn ago(updated_ms: u64) -> String {
 /// Rows kept between the keyboard row and the list's edge (`side_panel::SCROLL_OFF_ROWS`).
 const SCROLL_OFF_ROWS: f32 = 3.0;
 
-/// The keyboard stops above the list (`select_new_chat` / `select_projects`): Up from the first
-/// row reaches the directory row, then New chat.
+/// Sidebar stops outside the catalog. Search focus here is navigation, not text editing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConvHeader {
+    Computer, Search, Skills, Automations, Neo, Settings,
     NewChat,
     Projects,
     /// The folder button: add a project.
@@ -64,7 +64,12 @@ pub(crate) fn project_name(directory: &str) -> String {
 }
 
 fn header_rect_key(header: ConvHeader) -> &'static str {
-    match header { ConvHeader::NewChat => "conv-header:new-chat", ConvHeader::Projects => "conv-header:projects", ConvHeader::AddProject => "conv-header:add-project" }
+    use ConvHeader::*;
+    match header {
+        Computer => "mobile-systems", Search => "conv-header:search", Skills => "conv-header:skills",
+        Automations => "conv-header:automations", Neo => "conv-header:neo", Settings => "conv-header:settings",
+        NewChat => "conv-header:new-chat", Projects => "conv-header:projects", AddProject => "conv-header:add-project",
+    }
 }
 
 impl App {
@@ -168,57 +173,59 @@ impl App {
         if !self.collapsed_projects.remove(directory) { self.collapsed_projects.insert(directory.to_owned()); }
     }
 
-    /// Step through New chat, the directory row and the list (`select_next` / `select_prev`):
-    /// the header stops sit above the first row; the list never wraps into them by itself.
-    fn conversation_move(&mut self, delta: isize) {
-        let count = self.conversation_rows().len();
-        match self.conv_header {
-            Some(ConvHeader::NewChat) if delta > 0 => { self.conv_header = Some(ConvHeader::Projects); return; }
-            Some(ConvHeader::Projects) if delta > 0 => {
-                if count == 0 { return; }
-                self.conv_header = None;
-                self.conv_selected = 0;
-                self.conv_follow.request();
-                return;
+    fn visible_stop(&self, stop: ConvHeader) -> bool {
+        use ConvHeader::*;
+        match stop {
+            Projects | AddProject => !self.agent_instance(),
+            Skills => !cfg!(target_os = "ios") && self.chat_chrome.show_skills,
+            Automations => !cfg!(target_os = "ios") && self.chat_chrome.show_automations,
+            Neo => {
+                let query = self.conv_query.text.trim();
+                query.is_empty() || self.neo_lights.name.to_lowercase().contains(&query.to_lowercase())
             }
-            Some(ConvHeader::Projects) if delta < 0 => { self.conv_header = Some(ConvHeader::NewChat); return; }
-            Some(_) => return,
-            // Up from the first row goes to the search field.
-            None if delta < 0 && (count == 0 || self.conv_selected == 0) => { self.conv_query.focused = true; return; }
-            None => {}
+            _ => true,
         }
-        if count == 0 { return; }
-        // A long jump up (Home, gg, Ctrl+U) stops at the first row rather than the header.
-        self.conv_selected = (self.conv_selected as isize).saturating_add(delta).clamp(0, count as isize - 1) as usize;
-        self.conv_follow.request();
     }
 
-    /// Keys while the conversations panel has focus: walk, open, leave.
-    pub fn conversation_key(&mut self, event: &rune::KeyEvent) -> bool {
+    // Flatten only for movement. The catalog and its scroll anchors keep their own indices.
+    fn conversation_move(&mut self, delta: isize) {
+        use ConvHeader::*;
+        let count = self.conversation_rows().len();
+        let stops: Vec<_> = [Computer, Search, Projects, AddProject, NewChat, Skills, Automations, Neo]
+            .into_iter().filter(|s| self.visible_stop(*s)).collect();
+        let first = stops.len();
+        let end = first + count;
+        let current = match self.conv_header {
+            Some(Settings) => end,
+            Some(stop) => stops.iter().position(|s| *s == stop).unwrap_or(first),
+            None => first + self.conv_selected.min(count.saturating_sub(1)),
+        };
+        let mut next = current.saturating_add_signed(delta).min(end);
+        // Page and boundary jumps stay in the catalog when it has rows.
+        if delta.unsigned_abs() > 1 && count > 0 { next = next.clamp(first, end - 1); }
+        self.conv_header = if next == end { Some(Settings) } else { stops.get(next).copied() };
+        if self.conv_header.is_none() { self.conv_selected = next - first; }
+        if matches!(self.conv_header, None | Some(Neo)) { self.conv_follow.request(); }
+    }
+
+    pub fn conversation_key(&mut self, event: &rune::KeyEvent, clock: f64) -> bool {
         use rune::Key;
+        use ConvHeader::*;
         if self.conv_query.focused { return self.conversation_search_key(event); }
-        // The header row reads left to right: search, filter, new chat.
-        if let Some(header) = self.conv_header {
-            if event.mods.ctrl || event.mods.alt { return false; }
+        if event.mods.logo || event.mods.cmd || event.mods.alt { return false; }
+        if let Some(header) = self.conv_header && !event.mods.ctrl {
             let text = match &event.key { Key::Text(t) => t.as_str(), _ => "" };
             match (&event.key, text, header) {
-                (Key::Left, ..) | (_, "h", _) => match header {
-                    ConvHeader::Projects => { self.conv_header = None; self.conv_query.focused = true; }
-                    ConvHeader::AddProject => self.conv_header = Some(ConvHeader::Projects),
-                    ConvHeader::NewChat => self.conv_header = Some(ConvHeader::AddProject),
-                },
-                (Key::Right | Key::Tab, ..) | (_, "l", _) => self.conv_header = Some(if header == ConvHeader::Projects { ConvHeader::AddProject } else { ConvHeader::NewChat }),
-                (Key::Down, ..) | (_, "j", _) => {
-                    self.conv_header = None;
-                    self.conv_selected = 0;
-                    self.conv_follow.request();
+                (Key::Left, _, Projects | AddProject | NewChat) | (_, "h", Projects | AddProject | NewChat) => {
+                    self.conversation_move(-1);
+                    return true;
                 }
-                (Key::Enter, ..) => self.open_selected_conversation(),
-                (Key::Escape, ..) => self.focus = crate::app::Focus::Content,
-                (Key::Up, ..) | (_, "k", _) => {}
-                _ => return false,
+                (Key::Right, _, Search | Projects | AddProject) | (_, "l", Search | Projects | AddProject) | (Key::Tab, _, _) => {
+                    self.conversation_move(1);
+                    return true;
+                }
+                _ => {}
             }
-            return true;
         }
         // Ctrl+D / Ctrl+U move half a page (rows are two lines, measured from the first one).
         if let Some(letter @ ('d' | 'u')) = crate::keys::ctrl_letter(event) {
@@ -234,12 +241,12 @@ impl App {
             Key::Down => self.conversation_move(1),
             Key::Home => self.conversation_move(isize::MIN / 2),
             Key::End => self.conversation_move(isize::MAX / 2),
-            Key::Enter | Key::Right => self.open_selected_conversation(),
+            Key::Enter | Key::Right => self.open_selected_conversation(clock),
             Key::Escape => self.focus = crate::app::Focus::Content,
             Key::Text(t) => match t.as_str() {
                 "k" => self.conversation_move(-1),
                 "j" => self.conversation_move(1),
-                "l" | "o" => self.open_selected_conversation(),
+                "l" | "o" => self.open_selected_conversation(clock),
                 "G" => self.conversation_move(isize::MAX / 2),
                 "g" if pending_g => self.conversation_move(isize::MIN / 2),
                 "g" => self.pending_g = true,
@@ -260,30 +267,40 @@ impl App {
             Key::Escape => self.conv_query.focused = false,
             Key::Down => { self.conv_query.focused = false; self.conv_header = None; self.conv_selected = 0; self.conv_follow.request(); }
             // Along the header: Tab, or Right once there is nothing to move through.
-            Key::Tab => { self.conv_query.focused = false; self.conv_header = Some(ConvHeader::Projects); }
-            Key::Right if self.conv_query.text.is_empty() => { self.conv_query.focused = false; self.conv_header = Some(ConvHeader::Projects); }
+            Key::Up => { self.conv_query.focused = false; self.conv_header = Some(ConvHeader::Computer); }
+            Key::Tab | Key::Right if event.key == Key::Tab || self.conv_query.text.is_empty() => {
+                self.conv_query.focused = false;
+                self.conv_header = Some(if self.agent_instance() { ConvHeader::NewChat } else { ConvHeader::Projects });
+            }
             Key::Enter => {
                 self.conv_query.focused = false;
                 self.conv_header = None;
                 let first = self.conversation_rows().iter().position(|r| matches!(r, ConvRow::Thread { .. }));
-                if let Some(first) = first { self.conv_selected = first; self.open_selected_conversation(); }
+                if let Some(first) = first { self.conv_selected = first; self.open_catalog_row(); }
             }
             _ => return false,
         }
         true
     }
 
-    fn open_selected_conversation(&mut self) {
+    fn open_selected_conversation(&mut self, clock: f64) {
+        use crate::shells::chat_first;
+        if self.conv_header.is_some_and(|s| !self.visible_stop(s)) { return; }
         match self.conv_header {
-            Some(ConvHeader::NewChat) => {
-                self.open_tab(TabKind::Agent { session: None });
-                self.focus = crate::app::Focus::Content;
-                return;
-            }
+            Some(ConvHeader::Computer) => chat_first::open_systems(self),
+            Some(ConvHeader::Search) => { self.conv_header = None; self.conv_query.focused = true; }
+            Some(ConvHeader::Skills) => self.toggle_skills(),
+            Some(ConvHeader::Automations) => self.toggle_automations(),
+            Some(ConvHeader::Neo) => self.press_neo(clock, false),
+            Some(ConvHeader::Settings) => chat_first::open_settings(self),
+            Some(ConvHeader::NewChat) => chat_first::new_chat(self),
             Some(ConvHeader::Projects) => return self.open_project_menu(),
             Some(ConvHeader::AddProject) => return self.open_project_add(),
-            None => {}
+            None => self.open_catalog_row(),
         }
+    }
+
+    fn open_catalog_row(&mut self) {
         enum Pick { Project(String), Thread(String), Child(String, String), More(String) }
         let pick = match self.conversation_rows().get(self.conv_selected) {
             Some(ConvRow::Project { directory, .. }) => Pick::Project(directory.clone()),
@@ -303,9 +320,15 @@ impl App {
     /// Keep the keyboard row three rows inside the list (rows are two lines, so the margin is
     /// measured in the row's own height).
     pub fn conversation_follow(&mut self, tx: &mut rune::Tx) {
+        self.follow_device(tx);
         if !self.conv_follow.pending { return; }
         let key = self.conversation_list_key();
-        let (Some(row), Some(list)) = (self.rects.get(&format!("conv:{}", self.conv_selected)).copied(), self.rects.get(&key).copied()) else {
+        let row_key = match self.conv_header {
+            Some(ConvHeader::Neo) => header_rect_key(ConvHeader::Neo).to_owned(),
+            Some(_) => { self.conv_follow.pending = false; return; }
+            None => format!("conv:{}", self.conv_selected),
+        };
+        let (Some(row), Some(list)) = (self.rects.get(&row_key).copied(), self.rects.get(&key).copied()) else {
             self.conv_follow.pending = false;
             return;
         };
@@ -320,10 +343,15 @@ impl App {
         if self.conv_query.focused { return None; }
         let s = self.ty.scale();
         if let Some(header) = self.conv_header {
-            // Header buttons sit outside the scrolled list: their rects are window-space.
-            let r = *self.rects.get(header_rect_key(header))?;
+            if !self.visible_stop(header) { return None; }
+            let mut r = *self.rects.get(header_rect_key(header))?;
+            if header == ConvHeader::Neo { r[1] -= self.conv_follow.scroll.get().0; }
             let (w, h) = ((14.0 * s * 0.6).max(2.0), 14.0 * s * 1.3);
-            return Some([r[0] - w + 1.0 * s, r[1] + (r[3] - h) / 2.0, w, h]);
+            let x = match header {
+                ConvHeader::Neo | ConvHeader::Settings | ConvHeader::Skills | ConvHeader::Automations => r[0] + s,
+                _ => r[0] - w + s,
+            };
+            return Some([x, r[1] + (r[3] - h) / 2.0, w, h]);
         }
         let row = self.rects.get(&format!("conv:{}", self.conv_selected))?;
         let r = [row[0], row[1] - self.conv_follow.scroll.get().0, row[2], row[3]];
@@ -522,12 +550,12 @@ pub fn conversations(app: &App) -> El {
             ConvRow::More { directory } => more_row(index, format!("more:{directory}"), if app.catalog.loading(directory) { "Loading\u{2026}".into() } else { "Load more".into() }, directory.clone()),
         });
     }
-    let query = app.conv_query.text.trim();
-    let show_neo = query.is_empty() || app.neo_lights.name.to_lowercase().contains(&query.to_lowercase());
+    let show_neo = app.visible_stop(ConvHeader::Neo);
     if rows.is_empty() && !show_neo {
         list = list.child(text("No matching conversations").font(app.ty.chat_sized(13.0)).color(rgb(p.muted)).ml(12.0 * s).mt(14.0 * s));
     }
     let search = rune::text_input(&app.conv_query, app.ty.chat_sized(14.0)).key("conversation-search")
+        .on_layout(|a: &mut App, r| { a.rects.insert(header_rect_key(ConvHeader::Search).into(), r); })
         .caret(rgb(p.fg), crate::ui::cursor::selection(app))
         .placeholder("Search", rgb(p.muted)).color(rgb(p.fg)).grow(1.0).shrink()
         .on_edit(|a: &mut App| &mut a.conv_query)
@@ -561,8 +589,10 @@ pub fn conversations(app: &App) -> El {
     sidebar
         .child(crate::shells::chat_first::device_trigger(app))
         .child(header)
-        .children((!cfg!(target_os = "ios") && app.chat_chrome.show_skills).then(|| crate::shells::chat_first::skills::sidebar(app)))
-        .children((!cfg!(target_os = "ios") && app.chat_chrome.show_automations).then(|| crate::workflows::sidebar(app)))
+        .children(app.visible_stop(ConvHeader::Skills).then(|| crate::shells::chat_first::skills::sidebar(app)
+            .on_layout(|a: &mut App, r| { a.rects.insert(header_rect_key(ConvHeader::Skills).into(), r); })))
+        .children(app.visible_stop(ConvHeader::Automations).then(|| crate::workflows::sidebar(app)
+            .on_layout(|a: &mut App, r| { a.rects.insert(header_rect_key(ConvHeader::Automations).into(), r); })))
         .child(col().key(list_key.clone()).w_full().grow(1.0).shrink().scroll(ScrollSpec { stick_bottom: false })
             .children(show_neo.then(|| col().w_full().px(8.0 * s).py(4.0 * s).child(
             crate::shells::chat_first::neo_sidebar_entry(
@@ -573,6 +603,10 @@ pub fn conversations(app: &App) -> El {
                     .children((!app.neo_lights.name.trim().eq_ignore_ascii_case("Supreme Leader")).then(||
                         text("Supreme Leader").font(meta).color(rgb(p.muted)).truncate())),
             ).key("open-neo").label(app.neo_lights.name.clone()).w_full()
+                .on_layout(|a: &mut App, mut r: [f32; 4]| {
+                    r[1] += a.conv_follow.scroll.get().0;
+                    a.rects.insert(header_rect_key(ConvHeader::Neo).into(), r);
+                })
                 .cursor(rune::Cursor::Pointer)
                 .on_press_tx(|a: &mut App, tx| a.press_neo(tx.clock(),false))
             )))

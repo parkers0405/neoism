@@ -201,7 +201,7 @@ pub fn run(operation: Operation) -> Result<Selection, String> {
             if !directory.is_dir() { return Err("Project folder is not a directory".into()); }
             let port = (9877..9900).find(|port| std::net::TcpListener::bind(("0.0.0.0", *port)).is_ok())
                 .ok_or("No free hosted-server port between 9877 and 9899")?;
-            let spec = HostedServerSpec { state_dir: registry_directory().join("hosted-servers").join(port.to_string()),
+            let spec = HostedServerSpec { state_dir: crate::config::state_tree("hosted-servers").join(port.to_string()),
                 workspace_dir: directory, port, require_auth: optional(&password).is_some() };
             host(&spec, optional(&password))?;
             let saved = (|| {

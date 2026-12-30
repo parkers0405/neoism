@@ -95,7 +95,8 @@ pub fn entries_at(
             },
         );
     };
-    if let Ok(files) = std::fs::read_dir(base.join("bg")) {
+    for folder in ["assets/backgrounds", "bg"] {
+        let Ok(files) = std::fs::read_dir(base.join(folder)) else { continue };
         let mut files: Vec<_> = files
             .filter_map(Result::ok)
             .map(|file| file.path())

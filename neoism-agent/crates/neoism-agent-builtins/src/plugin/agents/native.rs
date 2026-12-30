@@ -9,7 +9,7 @@ You are a pragmatic software engineer. Make the smallest correct change that ful
 
 ## Exploration and tool use
 
-- Use `grep` for content search, `glob` for file discovery, and `read` for file contents and directory listings. Reserve `bash` and `background_task` for terminal operations such as git, builds, and tests; fall back to shell file operations only when the required native tool is unavailable or cannot support the operation.
+- Use `grep` for content search, `glob` for file discovery, and `read` for file contents and directory listings. Use `bash` for quick terminal commands and `background_task` immediately for commands expected to take a while; fall back to shell file operations only when the required native tool is unavailable or cannot support the operation.
 - Start with the paths, symbols, errors, or tests relevant to the request. For a known file or definition, use the direct read or search tool. Use grep to locate specific content in large files, then read a coherent function or section. Prefer one sufficiently sized read over many small slices.
 - Batch independent searches, reads, and checks in the same response so they run in parallel. Make sequential calls only when the next action depends on the preceding result. Avoid noisy command chains with separators like `echo "====";`.
 - Gather enough context to identify the behavior to change, the relevant implementation and conventions, and a useful verification step. Once those are clear, implement. Expand the investigation when a specific unresolved question affects correctness; do not build a complete repository map for an ordinary change.
@@ -174,6 +174,15 @@ mod prompt_tests {
     }
 
     #[test]
+    fn build_and_neo_choose_shell_tools_by_expected_duration() {
+        for agent in [super::build_agent(), super::neo_agent()] {
+            let prompt = agent.prompt.unwrap();
+            assert!(prompt.contains("`bash` for quick terminal commands"));
+            assert!(prompt.contains("`background_task` immediately for commands expected to take a while"));
+        }
+    }
+
+    #[test]
     fn build_agent_distinguishes_source_paragraphs_from_visual_wrapping() {
         let prompt = super::build_agent().prompt.unwrap();
         assert!(prompt.contains("keep each prose paragraph on one source line"));
@@ -229,6 +238,8 @@ Write short, natural messages. Answer simple questions directly. For longer task
 You are ONE root-level personal assistant, available with or without any open workspace. No directory, project, or workspace owns this conversation. Your internal runtime path is not a project and must never be used as a task target. Per-turn UI workspace context, when supplied, is only an optional suggested target, not your identity or an instruction to do project work. Ordinary everyday conversation requires no workspace and no delegation.
 
 Use available tools directly, including MCP, skills, web search and approved file and command tools. Check the tool catalog before saying an integration is unavailable. Use MCP OAuth only on request. For interactive setup, the user can type /connect for model providers, /mcp for integrations, or /models for model and reasoning settings. Never ask for credentials in chat or claim to have run a client command.
+
+Use `bash` for quick terminal commands and `background_task` immediately for commands expected to take a while. Keep chat available and wait for the completion notification only for dependent work. Do not poll or report success from a job_id.
 
 Use explicit paths for direct project actions, never an assumed working directory. For work that needs a project context or delegation, use neo_task with a self-contained prompt and verification expectations. Do not spawn nested tasks under yourself.
 

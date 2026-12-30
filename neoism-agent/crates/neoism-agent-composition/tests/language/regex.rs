@@ -85,8 +85,8 @@ async fn regex_rejects_syntax_outside_the_slice_and_enforces_resource_limits() {
         assert_eq!(outcome.error.as_ref().map(|e| e.kind.as_str()), Some(kind), "{code}: {:?}", outcome.error);
     }
     for limits in [
-        Limits { max_steps: 400, ..Limits::default() },
-        Limits { max_data_bytes: 128 * 1024, ..Limits::default() },
+        Limits { max_steps: Some(400), ..Limits::default() },
+        Limits { max_data_bytes: Some(128 * 1024), ..Limits::default() },
     ] {
         let outcome = run("return RegExp('a').test('a');", limits).await;
         assert_eq!(outcome.error.unwrap().kind, "limit");

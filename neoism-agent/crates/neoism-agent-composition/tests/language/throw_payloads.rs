@@ -152,7 +152,7 @@ async fn fatal_faults_still_skip_promise_and_statement_handlers() {
         } catch (e) { console.log('statement catch'); }
         finally { console.log('statement finally'); }
     ";
-    let limits = Limits { max_steps: 2000, ..Limits::default() };
+    let limits = Limits { max_steps: Some(2000), ..Limits::default() };
     let host = Arc::new(NoTools);
     let plain = execute(code, host.clone(), limits.clone(), cancel()).await;
     let durable = finished(start_durable(code, host, limits, cancel()).await);

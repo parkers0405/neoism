@@ -452,11 +452,9 @@ impl App {
             eprintln!("zoom trace: font size {} -> {}", self.ty.size, size.clamp(8.0, 40.0));
         }
         self.ty.size = size.clamp(8.0, 40.0);
-        if cfg!(target_os = "ios") {
-            crate::shells::chat_first::save_zoom(self.ty.size);
-        } else {
-            self.desktop_zoom = Some(self.ty.size);
-            crate::config::save_desktop_zoom(self.ty.size);
+        let key = if self.uses_shared_desktop_settings() { "appearance.fonts.size" } else { "mobile.font-size" };
+        if let Err(error) = crate::config::update_at(&crate::config::dir(), &[(key, json!(self.ty.size))]) {
+            eprintln!("could not save font size: {error}");
         }
         if let Some(settings) = &mut self.settings { settings.set_local("appearance.fonts.size", json!(self.ty.size)); }
     }
@@ -531,8 +529,7 @@ impl App {
             return;
         }
         self.select_theme(name);
-        let path = crate::shells::chat_first::theme_path();
-        if let Err(error) = self.save_mobile_theme(&path) {
+        if let Err(error) = crate::config::update_at(&crate::config::dir(), &[("mobile.theme", json!(self.theme_selection()))]) {
             self.modal = Some(crate::ui::modal::Modal::notice("Could not save theme", &error.to_string()));
         }
     }

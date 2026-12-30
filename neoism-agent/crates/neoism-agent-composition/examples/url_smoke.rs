@@ -140,8 +140,8 @@ async fn main() {
     let budget_script = "return URL.canParse('https://example.org/' + 'xxxxxxxx'.repeat(300));";
     for result in both(budget_script, &limits).await { expect(result, &json!(true)); }
     for restricted in [
-        Limits { max_steps: 500, ..limits.clone() },
-        Limits { max_data_bytes: 24 * 1024, ..limits.clone() },
+        Limits { max_steps: Some(500), ..limits.clone() },
+        Limits { max_data_bytes: Some(24 * 1024), ..limits.clone() },
     ] {
         for result in both(budget_script, &restricted).await {
             assert!(!result.ok);

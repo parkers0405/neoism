@@ -21,17 +21,35 @@ pub(crate) struct State {
     result: Arc<Mutex<Option<ImportResult>>>,
 }
 
-fn directory() -> PathBuf { crate::config::dir().join("mobile-backgrounds") }
+fn directory() -> PathBuf {
+    let root = crate::config::dir();
+    let legacy = root.join("mobile-backgrounds");
+    let assets = root.join("assets/mobile");
+    if legacy.join("bg").is_dir() && !assets.exists() {
+        if std::fs::create_dir_all(root.join("assets")).and_then(|_| std::fs::rename(&legacy, &assets)).is_err() {
+            return legacy;
+        }
+    }
+    assets
+}
 
-pub(crate) fn catalog() -> Vec<backgrounds::Background> { backgrounds::catalog(&directory(), None) }
+pub(crate) fn catalog() -> Vec<backgrounds::Background> {
+    backgrounds::catalog(&directory(), None)
+}
 
 impl App {
     pub(crate) fn load_mobile_background(&mut self) {
-        self.mobile_backgrounds.config = std::fs::read(directory().join("settings.json")).ok()
-            .and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_else(|| json!({"ui": {"window": {}}}));
+        let local = crate::config::read();
+        let mobile = &local["mobile"];
+        self.mobile_backgrounds.config = json!({"ui": {"window": {
+            "background-image": mobile[IMAGE], "background-image-disabled": mobile[DISABLED]
+        }}});
         // Resolve against the current sandbox; iOS can change its absolute container path.
         if let Some(name) = self.mobile_backgrounds.config["ui"]["window"][IMAGE]["path"].as_str()
-            .and_then(|path| Path::new(path).file_name()).map(|name| directory().join("bg").join(name)) {
+            .and_then(|path| Path::new(path).file_name()).map(|name| {
+                let path = directory().join("bg").join(name);
+                if path.is_file() { path } else { crate::config::dir().join("mobile-backgrounds/bg").join(name) }
+            }) {
             self.mobile_backgrounds.config["ui"]["window"][IMAGE]["path"] = json!(name);
         }
         self.wallpaper = Wallpaper::from_config(&self.mobile_backgrounds.config);
@@ -45,14 +63,11 @@ impl App {
             settings.background_choice = None;
         }
         if commit {
-            let dir = directory();
-            let result = (|| -> std::io::Result<()> {
-                std::fs::create_dir_all(&dir)?;
-                let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-                serde_json::to_writer(file.as_file_mut(), config)?;
-                file.persist(dir.join("settings.json"))?;
-                Ok(())
-            })();
+            let window = &config["ui"]["window"];
+            let result = crate::config::update_at(&crate::config::dir(), &[
+                ("mobile.background-image", window[IMAGE].clone()),
+                ("mobile.background-image-disabled", window[DISABLED].clone()),
+            ]);
             self.mobile_backgrounds.error = result.err().map(|err| format!("Couldn't save background settings: {err}"));
         }
     }
@@ -113,7 +128,7 @@ impl App {
         self.mobile_backgrounds.error = None;
         let result = self.mobile_backgrounds.result.clone();
         let wake = self.waker.clone();
-        let destination = if self.uses_shared_desktop_settings() { crate::config::dir() } else { directory() }.join("bg");
+        let destination = if self.uses_shared_desktop_settings() { crate::config::dir().join("assets/backgrounds") } else { directory().join("bg") };
         std::thread::spawn(move || {
             *result.lock().unwrap() = Some(import_into(source, &destination).map_err(|e| format!("Couldn't import picture: {e}")));
             if let Some(wake) = wake { wake(); }

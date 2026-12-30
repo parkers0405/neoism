@@ -45,7 +45,7 @@ async fn main() {
     assert_eq!(r.value, json!(["security",false]), "{:?}", r.error);
     let r = execute("try {AggregateError({});} catch (e) {return [e.kind, Error.isError(e)];}", host.clone(), limits.clone(), stop()).await;
     assert_eq!(r.value, json!(["type",false]), "{:?}", r.error);
-    let r = execute("try {while(true) {Error();}} catch (e) {return true;}", host, Limits { max_steps: 1000, ..limits }, stop()).await;
+    let r = execute("try {while(true) {Error();}} catch (e) {return true;}", host, Limits { max_steps: Some(1000), ..limits }, stop()).await;
     assert_eq!(r.error.unwrap().kind, "limit");
     println!("Error family differential, durable identity and boundary checks passed");
 }

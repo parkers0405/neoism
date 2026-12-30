@@ -45,6 +45,6 @@ async fn main() {
         assert!(r.ok,"{r:?}");
         assert_eq!(r.value,json!([raw,raw,raw,raw,raw,!raw,raw,!raw,["tool","permission denied"],"permission denied"]));
     }
-    let r = execute("try { await Promise.reject(1).catch(() => {while(true){}}); } catch(e){return 1;}",host,Limits {max_steps:2000,..limits},cancel()).await;
+    let r = execute("try { await Promise.reject(1).catch(() => {while(true){}}); } catch(e){return 1;}",host,Limits {max_steps: Some(2000),..limits},cancel()).await;
     assert_eq!(r.error.unwrap().kind,"limit");
 }

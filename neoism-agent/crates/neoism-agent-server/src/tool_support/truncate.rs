@@ -122,14 +122,7 @@ fn write_full_output_in(dir: PathBuf, text: &str) -> std::io::Result<PathBuf> {
 }
 
 fn truncation_dir() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))
-        })
-        .unwrap_or_else(|| std::env::temp_dir().join("neoism-agent-cache"))
-        .join("neoism")
-        .join("tool-output")
+    neoism_agent_service_api::server_registry::cache_directory().join("tool-output")
 }
 
 pub(crate) fn is_managed_output_path(path: &str) -> bool {

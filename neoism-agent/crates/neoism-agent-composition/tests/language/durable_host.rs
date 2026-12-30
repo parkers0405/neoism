@@ -409,7 +409,7 @@ async fn queued_first_dispatch_uses_original_input_and_current_host_mode_and_per
     let cancelled = Arc::new(AtomicBool::new(true));
     let result = finished(resume_durable(&bytes, host.clone(), limits.clone(), cancelled).await);
     assert_eq!(result.error.unwrap().kind, "cancelled");
-    let expired = Limits { wall_clock: std::time::Duration::ZERO, ..limits };
+    let expired = Limits { wall_clock: Some(std::time::Duration::ZERO), ..limits };
     let result = finished(resume_durable(&bytes, host.clone(), expired, cancel()).await);
     assert_eq!(result.error.unwrap().kind, "timeout");
     assert_eq!(host.ordinary.load(Ordering::Relaxed), 0);
@@ -525,7 +525,7 @@ async fn expired_or_invalid_replay_snapshot_never_dispatches() {
         host, limits.clone(), cancel(), &pause,
     ).await);
     let host = Arc::new(ReadHost::default());
-    let expired = Limits { wall_clock: std::time::Duration::ZERO, ..limits.clone() };
+    let expired = Limits { wall_clock: Some(std::time::Duration::ZERO), ..limits.clone() };
     assert!(!finished(resume_durable(&bytes, host.clone(), expired, cancel()).await).ok);
 
     let mut invalid: Value = serde_json::from_slice(&bytes).unwrap();

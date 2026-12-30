@@ -390,7 +390,9 @@ async fn run_event_stream_inner(
                             let event = normalize_v2_event(value);
                             if catalog {
                                 if event["type"] == "cabinet.changed" {
-                                    tokio::spawn(super::handlers::handle_cabinet(inner.clone(), None));
+                                    if inner.permits_cabinet(false) {
+                                        tokio::spawn(super::handlers::handle_cabinet(inner.clone(), None));
+                                    }
                                     continue;
                                 }
                                 if !inner.tx.catalog_ready().await { return; }

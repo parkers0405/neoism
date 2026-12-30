@@ -7,7 +7,7 @@ use super::task_state;
 use super::tools;
 use crate::app::App;
 use crate::ui::ChildIf;
-use crate::ui::theme::rgb;
+use crate::ui::theme::{is_dark, rgb};
 use neoism_protocol::agent::{HistoryMessage, HistoryMessageKind};
 use rune::{Color, Cx, El, ScrollSpec, Tx, WheelEvent, col, el, row, text};
 use rune_kit::markdown::{CodeFrame, Markdown, MarkdownStyle};
@@ -434,7 +434,7 @@ fn build_row(app: &App, session_id: &str, item: RowItem, tab_id: u64, activity_p
         }
         RowItem::Thought(_) if app.is_neo() => el().h(0.0),
         RowItem::Thought(index) => match messages.get(index) {
-            Some(message) => tracked(reasoning_row(app, message, true, true), session_id, &format!("msg:{}", message.id), tab_id),
+            Some(message) => tracked(reasoning_row(app, session_id, message, true, true), session_id, &format!("msg:{}", message.id), tab_id),
             None => el(),
         },
         RowItem::Group(start, end) => match messages.get(start..end) {
@@ -758,7 +758,7 @@ fn reply_tasks_offsets_survive_streaming() {
 
 pub(crate) fn markdown_style(app: &App) -> MarkdownStyle {
     let p = app.pal;
-    MarkdownStyle::neutral(true)
+    MarkdownStyle::neutral(is_dark(p.bg))
         .text(rgb(p.fg))
         .selection(selection_color(app))
         // List markers and level 4+ headings take `muted`; the original draws bullets blue.
@@ -776,29 +776,52 @@ pub(crate) fn markdown_style(app: &App) -> MarkdownStyle {
         .code_block_font(app.ty.body())
         .inline_code_font(1.0, app.ty.weight)
         .inline_code_pad(0.0)
-        .syntax(Syntax::Keyword, rgb(p.syn_keyword))
-        .syntax(Syntax::String, rgb(p.syn_string))
-        .syntax(Syntax::Number, rgb(p.syn_number))
-        .syntax(Syntax::Comment, rgb(p.syn_comment))
-        .syntax(Syntax::Type, rgb(p.syn_type))
-        .syntax(Syntax::Function, rgb(p.syn_func))
-        .syntax(Syntax::Property, rgb(p.syn_property))
-        .syntax(Syntax::Punctuation, rgb(p.syn_special))
+        .code_block_text(code_ink(p, p.fg))
+        .syntax_theme(syntax_theme(p))
         .rule(rgb(p.border))
         .list(18.0, 6.0)
 }
 
-/// The colours `markdown_style` gives code, for code drawn outside the kit (`code_slabs`).
+fn luminance(c: Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+/// The light card is darker than the page. Keep the palette's hue, but cap the
+/// linear luminance for 4.5:1 contrast even over dark wallpaper (90% fill).
+fn code_ink(p: &crate::ui::theme::Palette, hex: u32) -> Color {
+    let c = rgb(hex);
+    if is_dark(p.surface) { return c; }
+    // Keep ordinary code a step darker than comments and line numbers.
+    let ratio = if hex == p.fg { 7.0 } else { 4.6 };
+    let limit = ((0.90 * luminance(rgb(p.surface)) + 0.05) / ratio - 0.05).max(0.);
+    let y = luminance(c);
+    if y <= limit { return c; }
+    let scale = limit / y;
+    Color { r: c.r * scale, g: c.g * scale, b: c.b * scale, ..c }
+}
+
+/// Use the same syntax colors in Markdown and streamed slabs. Even the kit's
+/// light default for variables (including Bash arguments) is pale on this card.
 fn syntax_theme(p: &crate::ui::theme::Palette) -> SyntaxTheme {
-    SyntaxTheme::from_kit(&rune_kit::Kit::neutral(true))
-        .with(Syntax::Keyword, rgb(p.syn_keyword))
-        .with(Syntax::String, rgb(p.syn_string))
-        .with(Syntax::Number, rgb(p.syn_number))
-        .with(Syntax::Comment, rgb(p.syn_comment))
-        .with(Syntax::Type, rgb(p.syn_type))
-        .with(Syntax::Function, rgb(p.syn_func))
-        .with(Syntax::Property, rgb(p.syn_property))
-        .with(Syntax::Punctuation, rgb(p.syn_special))
+    let ink = |hex| code_ink(p, hex);
+    let theme = SyntaxTheme::neutral(is_dark(p.surface))
+        .with(Syntax::Keyword, ink(p.syn_keyword))
+        .with(Syntax::String, ink(p.syn_string))
+        .with(Syntax::Number, ink(p.syn_number))
+        .with(Syntax::Comment, ink(p.syn_comment))
+        .with(Syntax::Type, ink(p.syn_type))
+        .with(Syntax::Function, ink(p.syn_func))
+        .with(Syntax::Property, ink(p.syn_property))
+        .with(Syntax::Punctuation, ink(p.syn_special));
+    if is_dark(p.surface) { return theme; }
+    let text = ink(p.fg);
+    theme.with(Syntax::Variable, text)
+        .with(Syntax::Parameter, text)
+        .with(Syntax::Operator, text)
+        .with(Syntax::Inserted, ink(p.green))
+        .with(Syntax::Deleted, ink(p.red))
+        .with(Syntax::Heading, ink(p.syn_keyword))
+        .with(Syntax::Link, ink(p.blue))
+        .with(Syntax::Regex, ink(p.syn_string))
+        .with(Syntax::Attribute, ink(p.syn_property))
 }
 
 /// Lines per slab of a long code block.
@@ -813,7 +836,7 @@ const SLAB_LINES: usize = 32;
 /// The lexer runs over the whole block (0.1 to 0.6 ms per thousand lines, cached by the kit
 /// until the text changes), so a comment or string that crosses slabs keeps its colour; a line
 /// still arriving draws plain until it ends, as the kit draws it.
-fn code_slabs(app: &App, id: &str, source: &str, arriving: bool, revision: impl std::hash::Hash + Copy) -> El {
+fn code_slabs(app: &App, session: &str, id: &str, source: &str, arriving: bool, revision: impl std::hash::Hash + Copy) -> El {
     let p = *app.pal;
     let ty = app.ty;
     let mut lines = source.split_inclusive('\n');
@@ -860,51 +883,58 @@ fn code_slabs(app: &App, id: &str, source: &str, arriving: bool, revision: impl 
             let numbers: String = (first_line..(first_line + count).min(numbered + 1)).map(|n| format!("{n:>digits$}")).collect::<Vec<_>>().join("\n");
             let within: Vec<_> = highlights[from..].iter().take_while(|(r, _)| r.start < range.end)
                 .map(|(r, paint)| (r.start.max(range.start) - range.start..r.end.min(range.end) - range.start, *paint)).collect();
-            let mut code = rune::rich(slab.to_owned(), theme.spans(&within, 0)).font(ty.body()).color(rgb(p.fg)).reveal(0.0)
+            let mut code = rune::rich(slab.to_owned(), theme.spans(&within, 0)).font(ty.body()).color(code_ink(&p, p.fg)).reveal(0.0)
                 .selectable(true).selection_color(selection).w_full();
             // A copy across the block's edges leaves a blank line, as the kit's block does.
             if index == 0 || index + 1 == slab_count {
                 code = code.copy_breaks(if index == 0 { 2 } else { 1 }, if index + 1 == slab_count { 2 } else { 1 });
             }
             row().w_full()
-                .child(el().pr(18.0).child(text(numbers).font(ty.body()).color(rgb(p.muted))))
+                .child(el().pr(18.0).child(text(numbers).font(ty.body()).color(code_ink(&p, p.muted))))
                 .child(col().grow(1.0).child(code))
         }));
         at = (range.end + 1).min(shown.len());
         line += count;
     }
     code_surface(&p)
-        .child(row().w_full().h(38.0).pl(22.0).pr(12.0).center_y().justify_between().fill(rgb(p.surface).alpha(0.55))
-            .child(text(language.unwrap_or("text").to_owned()).font(ty.small()).color(rgb(p.yellow)))
-            .child(copy_button(&p, ty, code.to_owned())))
-        .child(code_viewport(id, slabs, app.window[0] < 600.0))
+        .child(code_header(&p, ty, language.unwrap_or("text"), code.to_owned()))
+        .child(code_viewport(id, slabs, app.window[0] < 600.0, Some(&super::table::Horizontal::new(app, session))))
 }
 
-fn code_viewport(id: &str, body: El, compact: bool) -> El {
-    el().key(format!("code-x:{id}")).w_full().scroll_x()
-        .child(row().w_full().px(if compact { 10.0 } else { 22.0 }).py(12.0).child(body))
+fn code_viewport(id: &str, body: El, compact: bool, chat: Option<&super::table::Horizontal>) -> El {
+    let key = format!("code-x:{id}");
+    let content = row().w_full().px(if compact { 10.0 } else { 22.0 }).py(12.0).child(body);
+    match chat {
+        Some(chat) => chat.code(key, content),
+        None => el().key(key).w_full().scroll_x().child(content),
+    }
 }
 
 /// Code blocks: a header with the language and Copy, then numbered lines (`reference/06`).
 pub(crate) fn code_frame(app: &App, scope: String) -> impl Fn(El, &CodeFrame<'_>) -> El + 'static {
+    framed_code(app, scope, None)
+}
+
+fn framed_code(app: &App, scope: String, chat: Option<super::table::Horizontal>) -> impl Fn(El, &CodeFrame<'_>) -> El + 'static {
     let p = *app.pal;
     let ty = app.ty;
     let compact = app.window[0] < 600.0;
     move |code: El, frame: &CodeFrame<'_>| {
         let lines = frame.source.trim_end_matches('\n').lines().count().max(1);
         let mut numbers = col().pr(if compact { 8.0 } else { 18.0 }).items_end();
+        let gutter = code_ink(&p, p.muted);
         for n in 1..=lines {
-            numbers = numbers.child(text(n.to_string()).font(ty.body()).color(rgb(p.muted)));
+            numbers = numbers.child(text(n.to_string()).font(ty.body()).color(gutter));
         }
         let source = frame.source.to_owned();
         code_surface(&p)
             .child(code_header(&p, ty, frame.language.unwrap_or("text"), source))
-            .child(code_viewport(&format!("{scope}:{}", frame.index), row().child(numbers).child(code), compact))
+            .child(code_viewport(&format!("{scope}:{}", frame.index), row().child(numbers).child(code), compact, chat.as_ref()))
     }
 }
 
-fn diagram_frame(app: &App, frames: std::collections::HashMap<usize, El>, scope: String) -> impl Fn(El, &CodeFrame<'_>) -> El + 'static {
-    let code = code_frame(app, scope);
+fn diagram_frame(app: &App, session: &str, frames: std::collections::HashMap<usize, El>, scope: String) -> impl Fn(El, &CodeFrame<'_>) -> El + 'static {
+    let code = framed_code(app, scope, Some(super::table::Horizontal::new(app, session)));
     move |body, frame| {
         if let Some(diagram) = frames.get(&frame.index) { return diagram.clone(); }
         code(body, frame)
@@ -924,7 +954,7 @@ pub(crate) fn code_header_with_action(p: &crate::ui::theme::Palette, ty: crate::
     let mut controls = row().center_y().gap(4.0);
     if let Some(action) = action { controls = controls.child(action); }
     row().w_full().h(38.0).pl(22.0).pr(12.0).center_y().justify_between().fill(rgb(p.surface).alpha(0.55))
-        .child(text(language.to_owned()).font(ty.small()).color(rgb(p.yellow)))
+        .child(text(language.to_owned()).font(ty.small()).color(code_ink(p, p.yellow)))
         .child(controls.child(copy_button(p, ty, source)))
 }
 
@@ -961,7 +991,7 @@ fn workflow_notice(app: &App, message: &HistoryMessage) -> El {
 
 /// A thought: its title over its text. `newest_only` draws just the part being written
 /// (a folded turn's current thought, `focus.rs`).
-fn reasoning_row(app: &App, message: &HistoryMessage, streaming: bool, newest_only: bool) -> El {
+fn reasoning_row(app: &App, session_id: &str, message: &HistoryMessage, streaming: bool, newest_only: bool) -> El {
     let p = app.pal;
     let key = format!("msg:{}", message.id);
     let diagrams = if crate::ui::mermaid::contains_fence(&message.text) { (app.mermaid_cache.epoch(), app.mermaid_view_version) } else { (0, 0) };
@@ -991,7 +1021,7 @@ fn reasoning_row(app: &App, message: &HistoryMessage, streaming: bool, newest_on
         let block = rune::memo(format!("reasoning:{}:{index}", message.id), (piece, look, arriving), || {
             let (rendered, diagrams) = crate::ui::mermaid::prepare(app, piece, &format!("reasoning:{}:{index}", message.id), timeline_width(app));
             Markdown::new(rendered.into_owned()).streaming(arriving).reveal(0.0)
-                .code_frame(diagram_frame(app, diagrams, format!("reasoning:{}:{index}", message.id))).selectable(true)
+                .code_frame(diagram_frame(app, session_id, diagrams, format!("reasoning:{}:{index}", message.id))).selectable(true)
                 .on_link_tx(|a: &mut App, url: &str, _: &mut Tx| a.open_link(url))
                 .render(&style).selection_group(false)
         });
@@ -1079,7 +1109,7 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, after: &[His
             // Keep growing code parts in the existing bounded shaping slabs until done.
             let revision = app.active_session().and_then(|id| app.sessions.get(&id))
                 .and_then(|s| s.message_versions.get(&message.id)).copied().unwrap_or(0);
-            code_slabs(app, &key, &format!("```mermaid\n{}", message.text), true, revision)
+            code_slabs(app, session_id, &key, &format!("```mermaid\n{}", message.text), true, revision)
         } else {
             crate::ui::mermaid::card(app, &key, &message.text, timeline_width(app))
         };
@@ -1097,7 +1127,7 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, after: &[His
     match message.kind {
         HistoryMessageKind::User => super::user::view(app, message, timeline_width(app))
             .key(key).pt(26.0).arrives_whole(),
-        HistoryMessageKind::Reasoning => reasoning_row(app, message, streaming, false),
+        HistoryMessageKind::Reasoning => reasoning_row(app, session_id, message, streaming, false),
         HistoryMessageKind::Tool | HistoryMessageKind::Subtask => tools::row(app, message),
         HistoryMessageKind::Compaction => compaction_divider(app, message, "Compacted"),
         HistoryMessageKind::System if message.title == "Goal Started" => {
@@ -1133,12 +1163,9 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, after: &[His
             // A wide table's scroll bar holds above the composer: only a reply with a table is
             // built from where that is.
             let foot = if message.text.contains('|') { transcript_foot(app, app.active_tab().id) } else { 0.0 };
-            // The table the wheel is over shows its bar: this message's, if it is one of its own.
-            let wheeled = app.table_active.as_ref().map(|(key, _)| key.as_str())
-                .filter(|key| key.starts_with(&format!("table-x:{}:{}:", app.active_tab().id, message.id))).map(str::to_owned);
             let pdf_links = !streaming && super::pdf::may_have_link(&message.text);
             let pdf_version = (pdf_links || message.attachments.iter().any(super::pdf::is_pdf)).then_some(app.attach.pdf.version);
-            let version = (revision, app.pal as *const _ as usize, app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits(), streaming, foot.to_bits(), wheeled, app.table_hover.clone(), diagrams, pdf_version);
+            let version = (revision, app.pal as *const _ as usize, app.ty.size.to_bits(), app.ty.weight.to_bits(), timeline_width(app).to_bits(), streaming, foot.to_bits(), diagrams, pdf_version);
             let tab_id = app.active_tab().id;
             let memo_key = format!("assistant:{tab_id}:{}", message.id);
             let session_id = session_id.to_owned();
@@ -1224,7 +1251,7 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, after: &[His
                             let arriving = streaming && n == last_segment && k == last_piece;
                             let block = if cut == prose::Cut::Code {
                                 // Its slabs are memos of their own, keyed by what each draws.
-                                code_slabs(app, &format!("code:{tab_id}:{}:{n}:{k}", message.id), piece, arriving, revision.0)
+                                code_slabs(app, &session_id, &format!("code:{tab_id}:{}:{n}:{k}", message.id), piece, arriving, revision.0)
                             } else {
                               let diagram_version = if crate::ui::mermaid::contains_fence(piece) { diagrams } else { (0, 0) };
                               let base = piece.as_ptr() as usize - text.as_ptr() as usize;
@@ -1270,7 +1297,7 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, after: &[His
                                  })
                                 .streaming(arriving)
                                 .reveal(0.0)
-                                 .code_frame(diagram_frame(app, diagrams, format!("{tab_id}:{}:{n}:{k}", message.id)))
+                                 .code_frame(diagram_frame(app, &session_id, diagrams, format!("{tab_id}:{}:{n}:{k}", message.id)))
                                 .selectable(true)
                                 // Links show a hand and open on click: web links in the browser, file
                                 // links (`path`, `path:12`, `path#L12`, `file://…`) in the editor.
@@ -1359,8 +1386,8 @@ pub(crate) fn copy_button(p: &crate::ui::theme::Palette, ty: crate::ui::theme::T
     let (pressed_idle, pressed_done) = (idle.clone(), done.clone());
     // As wide as the longer word, so nothing around it moves; both words end at its right edge.
     row().w(ty.small().size * 0.6 * 6.0 + 20.0).h(26.0).radius(6.0).center_y().hover(rgb(p.fg).alpha(0.085))
-        .child(row().center_y().justify_end().pr(10.0).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(label("Copy", rgb(p.muted), &idle)))
-        .child(row().center_y().justify_end().pr(10.0).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(label("Copied", rgb(p.green), &done)))
+        .child(row().center_y().justify_end().pr(10.0).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(label("Copy", code_ink(p, p.muted), &idle)))
+        .child(row().center_y().justify_end().pr(10.0).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(label("Copied", code_ink(p, p.green), &done)))
         .on_press_tx(move |a: &mut App, tx: &mut Tx| {
             tx.copy(source.clone());
             if std::env::var_os("NEOISM_RUNE_TRACE_COPY").is_some() { eprintln!("copied code block ({} bytes)", source.len()); }
@@ -1486,6 +1513,26 @@ mod send_tests {
                 acknowledging_send(flames, size);
             }
         }
+    }
+
+    #[test]
+    fn light_fence_text_and_controls_contrast_with_the_card() {
+        let p = crate::ui::theme::palette("neoism_light");
+        let theme = syntax_theme(p);
+        let bg = 0.90 * luminance(rgb(p.surface));
+        let contrast = |c: Color| (bg + 0.05) / (luminance(c) + 0.05);
+        use Syntax::*;
+        for kind in [Variable, Operator, Parameter, Keyword, String, Number, Comment, Type, Function,
+                     Property, Punctuation, Inserted, Deleted, Heading, Link, Regex, Attribute] {
+            let ratio = contrast(theme.color(kind));
+            assert!(ratio >= 4.5, "{kind:?}: {ratio}");
+        }
+        for color in [p.fg, p.muted, p.yellow, p.green] {
+            assert!(contrast(code_ink(p, color)) >= 4.5);
+        }
+        let dark = crate::ui::theme::palette("neoism_dark");
+        assert_eq!(syntax_theme(dark).color(Variable), SyntaxTheme::neutral(true).color(Variable));
+        assert_eq!(syntax_theme(dark).color(Function), rgb(dark.syn_func));
     }
 
     #[test]
@@ -1995,6 +2042,10 @@ impl App {
         if self.table_active.as_ref().is_some_and(|(_, at)| at.elapsed() > LINGER) { self.table_active = None; }
         let now = self.table_active.as_ref().map(|(key, _)| key.clone());
         let changed = now != self.table_seen;
+        if changed {
+            if let Some(key) = &self.table_seen { self.show_bar(key); }
+            if let Some(key) = &now { self.show_bar(key); }
+        }
         self.table_seen = now;
         (changed, self.table_active.is_some())
     }

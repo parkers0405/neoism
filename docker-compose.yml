@@ -72,6 +72,8 @@ services:
           --workspace "$$repo_dir"
     volumes:
       - neoism-join-state:/var/lib/neoism/state
+      - neoism-join-config:/var/lib/neoism/config
+      - neoism-join-data:/var/lib/neoism/data
       - neoism-join-workspaces:/var/lib/neoism/workspaces
 
   # Self-host YOUR project from a container — the "fast docker setup":
@@ -111,13 +113,13 @@ services:
       NEOISM_AGENT_TOKEN: ${NEOISM_SERVE_TOKEN:?set NEOISM_SERVE_TOKEN}
       # Provider keys for the co-hosted agent — set in .env or the
       # shell; empty is fine (connect via /connect later, auth lands in
-      # the state volume's config dir).
+      # the state volume's state/neoism-agent directory).
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       RUST_LOG: info
       TERM: xterm-256color
       SHELL: /bin/bash
-    entrypoint: ["/usr/bin/tini", "--", "bash", "-c"]
+    entrypoint: ["/usr/bin/tini", "-g", "--", "bash", "-c"]
     command:
       - |
         set -e
@@ -132,19 +134,41 @@ services:
         fi
         # Non-recursive on purpose: the project mount lives UNDER $$home
         # and must keep its host ownership.
-        mkdir -p "$$home/state" "$$home/config" "$$home/data" "$$home/workspaces"
-        chown "$$uid:$$gid" "$$home" "$$home/state" "$$home/config" "$$home/data" "$$home/workspaces"
+        mkdir -p "$$home/state/neoism-agent" "$$home/config" "$$home/data" "$$home/cache" "$$home/workspaces"
+        chown "$$uid:$$gid" "$$home" "$$home/state" "$$home/state/neoism-agent" "$$home/config" "$$home/data" "$$home/cache" "$$home/workspaces"
+        export NEOISM_CONFIG_HOME="$$home/config" NEOISM_CONFIG_DIR="$$home/config"
+        export NEOISM_AGENT_CONFIG_DIR="$$home/config" XDG_CONFIG_HOME="$$home/config"
+        export XDG_STATE_HOME="$$home/state" XDG_CACHE_HOME="$$home/cache"
+        export NEOISM_STATE_HOME="$$home/state" NEOISM_AGENT_STATE_DIR="$$home/state/neoism-agent"
+        export NEOISM_AGENT_AUTH_PATH="$$NEOISM_AGENT_STATE_DIR/auth.json"
+        # Preserve old database directories as a unit, including WAL files.
+        if [ -f "$$home/.local/state/neoism/agent.turso.db" ] && [ ! -f "$$NEOISM_AGENT_STATE_DIR/agent.turso.db" ]; then
+          export NEOISM_AGENT_STATE_DIR="$$home/.local/state/neoism"
+        fi
+        if [ -f "$$home/.local/state/neoism-agent/auth.json" ] && [ ! -f "$$NEOISM_AGENT_AUTH_PATH" ]; then
+          export NEOISM_AGENT_AUTH_PATH="$$home/.local/state/neoism-agent/auth.json"
+        fi
+        export NEOISM_AGENT_CACHE_DIR="$$home/cache" XDG_DATA_HOME="$$home/data"
+        cd "$$project"
         setpriv --reuid "$$uid" --regid "$$gid" --clear-groups \
-          env HOME="$$home" neoism-agent serve --hostname 0.0.0.0 --port 4096 &
-        exec setpriv --reuid "$$uid" --regid "$$gid" --clear-groups \
+          env HOME="$$home" NEOISM_AGENT_STARTUP_WORKSPACE="$$project" neoism-agent serve --hostname 0.0.0.0 --port 4096 &
+        agent=$$!
+        setpriv --reuid "$$uid" --regid "$$gid" --clear-groups \
           env HOME="$$home" \
+              NEOISM_EXTERNAL_AGENT=1 NEOISM_AGENT_SERVER=http://127.0.0.1:4096 \
               NEOISM_DAEMON_DATA_DIR="$$home/data" \
-              NEOISM_CONFIG_DIR="$$home/config" \
               NEOISM_WORKSPACES_DIR="$$home/workspaces" \
           neoism-workspace-daemon \
             --state-dir "$$home/state" \
             --no-unix-socket \
-            --workspace "$$project"
+            --workspace "$$project" &
+        daemon=$$!
+        trap 'kill -TERM "$$agent" "$$daemon" 2>/dev/null || true; wait; exit 0' TERM INT
+        # Do not leave the container looking healthy with only one service alive.
+        wait -n || true
+        kill -TERM "$$agent" "$$daemon" 2>/dev/null || true
+        wait
+        exit 1
     volumes:
       - neoism-serve-state:/var/lib/neoism-serve
       - "${NEOISM_SERVE_DIR:-./}:/var/lib/neoism-serve/project"
@@ -155,5 +179,7 @@ volumes:
   neoism-config:
   neoism-workspaces:
   neoism-join-state:
+  neoism-join-config:
+  neoism-join-data:
   neoism-join-workspaces:
   neoism-serve-state:

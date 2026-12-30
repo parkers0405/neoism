@@ -1,7 +1,7 @@
 # Development-only image for exercising a host-native debug build. Not a portable release image.
 # native-libs is the complete ldd closure of the staged Agent and Lua-runner binaries.
 FROM archlinux:latest AS agent-worker-development
-RUN pacman -Sy --noconfirm --needed ca-certificates curl git jq openssh \
+RUN pacman -Sy --noconfirm --needed ca-certificates curl git jq openssh nodejs npm \
     && pacman -Scc --noconfirm
 COPY worker-artifacts/native-libs/ /usr/lib/
 COPY worker-artifacts/neoism-agent /usr/local/bin/neoism-agent
@@ -17,6 +17,11 @@ ENV HOME=/var/lib/neoism/home \
     XDG_STATE_HOME=/var/lib/neoism/state \
     XDG_CACHE_HOME=/var/lib/neoism/cache \
     XDG_DATA_HOME=/var/lib/neoism/data \
+    NEOISM_CONFIG_HOME=/var/lib/neoism/config \
+    NEOISM_AGENT_CONFIG_DIR=/var/lib/neoism/config \
+    NEOISM_STATE_HOME=/var/lib/neoism/state \
+    NEOISM_AGENT_CACHE_DIR=/var/lib/neoism/cache \
+    NEOISM_AGENT_AUTH_PATH=/var/lib/neoism/state/neoism-agent/auth.json \
     NEOISM_AGENT_STATE_DIR=/var/lib/neoism/state/neoism-agent \
     NEOISM_AGENT_HEADLESS=true \
     TERM=xterm-256color SHELL=/bin/bash

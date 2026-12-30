@@ -474,7 +474,7 @@ mod tests {
         app.conv_header = None;
         app.conv_selected = 0;
         for i in 1..=3 {
-            assert!(app.conversation_key(&rune::Key::Down.into()));
+            assert!(app.conversation_key(&rune::Key::Down.into(), 0.0));
             assert_eq!(app.conv_selected, i);
         }
         assert_eq!(rows(&app)[app.conv_selected], "mp");

@@ -16,7 +16,7 @@ sh packaging/cloud-worker/smoke.sh
 
 Alternatively skip Cargo and copy an existing Linux release binary to the same staging path. Set --platform linux/amd64 on build/run for an x86-64 binary on ARM with emulation. AGENT_BINARY overrides the path relative to the repository root (target/ is ignored). Keep credentials and controller files outside the build context. The smoke test uses Docker and OpenSSL, publishes no ports and removes its temporary volumes.
 
-The image includes Bash, CA certificates, curl, Git, jq, OpenSSH client, tini and runtime libraries including GBM, Wayland client and xkbcommon. No display server, Neovim, browser, Node, Python, compiler or Bubblewrap is supplied. Add needed tools in a derived image. See [DEVELOPMENT.md](DEVELOPMENT.md) for the separate development build.
+The image includes Node.js 24 and npm for JavaScript and TypeScript plugins, Bash, CA certificates, curl, Git, jq, OpenSSH client, tini and runtime libraries including GBM, Wayland client and xkbcommon. No display server, Neovim, browser, Python, compiler or Bubblewrap is supplied. Add needed tools in a derived image. Runtime availability does not grant plugin permissions. See [DEVELOPMENT.md](DEVELOPMENT.md) for the separate development build.
 
 ## Standalone for Rune
 
@@ -174,7 +174,7 @@ The flags require each other. Alternatively supply both `NEOISM_AGENT_WORKER_BOO
 | `/workspace` | Writable working tree; bootstrap root and credential directory prefix |
 | `/var/lib/neoism` | Durable, private single-workspace state mount; never share across tenants |
 | `HOME=/var/lib/neoism/home` | Runtime home |
-| `XDG_CONFIG_HOME=/var/lib/neoism/config` | Agent user configuration under `agent/` |
+| `XDG_CONFIG_HOME=/var/lib/neoism/config` | Also `NEOISM_CONFIG_HOME` and `NEOISM_AGENT_CONFIG_DIR`; standalone Agent config sources can use `agent/` below this root |
 | `XDG_STATE_HOME=/var/lib/neoism/state` | State base |
 | `NEOISM_AGENT_STATE_DIR=/var/lib/neoism/state/neoism-agent` | Explicit Agent session/state directory |
 | `NEOISM_AGENT_AUTH_PATH=/var/lib/neoism/state/neoism-agent/auth.json` | explicit provider authentication file; never a controller signing-seed location |

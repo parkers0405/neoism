@@ -39,8 +39,9 @@ pub(super) fn prepare(engine: &Engine, input: V, replacer: Option<&V>, space: Op
 }
 
 fn render(engine: &Engine, value: &impl Serialize, indent: &str) -> R<V> {
-    let bytes = bounded_json_indent(value, engine.limits.max_data_bytes.min(engine.limits.max_output_bytes), indent)
-        .map_err(|_| fault("limit", "JSON string limit exceeded", usize::MAX, true))?;
+    // Intermediate strings are interpreter data, not retained console/result output.
+    let bytes = bounded_json_indent(value, engine.limits.allocation_limit(), indent)
+        .map_err(|_| fault("limit", "JSON allocation limit exceeded; stringify a smaller value", usize::MAX, true))?;
     engine.string(String::from_utf8(bytes).unwrap())
 }
 
@@ -211,7 +212,7 @@ impl Node {
 
 impl Iteration {
     pub(super) fn next_args(&mut self, engine: &Engine, depth: usize) -> R<Vec<V>> {
-        engine.step(0, depth + self.stack.len() + 1)?;
+        engine.step(0, depth + 1)?;
         match self.stack.last() {
             Some(node) => node.next_args(engine),
             None => Ok(vec![engine.string(String::new())?, self.root.take().unwrap()]),
@@ -219,7 +220,7 @@ impl Iteration {
     }
 
     pub(super) fn accept(&mut self, engine: &Engine, value: V, depth: usize) -> R<Option<V>> {
-        let depth = depth + self.stack.len() + 1;
+        let depth = depth + 1;
         engine.step(0, depth)?;
         let mut output = if matches!(value, V::Undefined) {
             None
@@ -231,6 +232,9 @@ impl Iteration {
                 _ => None,
             };
             if let Some(source) = source {
+                if self.stack.len() >= engine.limits.value_depth() {
+                    return Err(fault("range", "JSON.stringify replacer exceeded the value depth limit", usize::MAX, false));
+                }
                 if self.stack.iter().any(|node| node.source() == source) {
                     return Err(fault("type", "JSON.stringify replacer returned an active ancestor", usize::MAX, false));
                 }
@@ -268,6 +272,7 @@ impl Iteration {
     }
 
     pub(super) fn valid(&self, arrays: &[Vec<V>], objects: &[BTreeMap<String, V>], max_depth: usize, allocated: usize, in_callback: bool, valid_value: &dyn Fn(&V) -> bool) -> bool {
+        let max_depth = if max_depth < 64 { max_depth } else { 256 } + 1;
         if self.stack.len() >= max_depth || self.indent.len() > 30 || self.indent.encode_utf16().count() > 10 {
             return false;
         }

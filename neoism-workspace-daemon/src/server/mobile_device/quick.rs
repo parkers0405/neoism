@@ -132,7 +132,6 @@ mod tests {
     #[tokio::test]
     async fn workspace_requires_both_opt_ins_and_revokes_live_and_persistent_access() {
         use super::super::tests::{serve, state};
-        use crate::server::{AppState, AuthService, CrdtSyncHub, PairedHostStore, PairingTokenStore, SessionRegistry, WorkspaceManager};
         let temp = tempfile::tempdir().unwrap();
         let folder = temp.path().join("selected");
         fs::create_dir(&folder).unwrap();
@@ -146,19 +145,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, "Bearer local".parse().unwrap());
         assert!(!control.allowed(Some(ConnectInfo("192.0.2.1:443".parse().unwrap())), &headers));
-        let host = AppState {
-            // Auth hardens its data directory's ACL. Keep it out of the
-            // selected workspace's ancestor chain, as on a real host.
-            auth: AuthService::bootstrap(&temp.path().join("auth")).unwrap(),
-            sessions: SessionRegistry::shared(),
-            workspaces: WorkspaceManager::bootstrap_isolated(temp.path().into()),
-            pairing_tokens: PairingTokenStore::in_memory(),
-            crdt: CrdtSyncHub::default(),
-            lsp_runtime: neoism_agent_server::language_server::LspRuntime::new(
-                neoism_agent_neoism_adapter::neoism_services(),
-            ),
-            paired_hosts: PairedHostStore::in_memory(),
-        };
+        let host = super::super::tests::isolated_host(temp.path());
         let (local, local_task) = serve(routes().with_state(control)).await;
         let (remote, remote_task) = serve(phone_router(mobile.clone()).merge(workspace_router(mobile.clone(), host.clone()))).await;
         let http = reqwest::Client::builder().no_proxy().build().unwrap();

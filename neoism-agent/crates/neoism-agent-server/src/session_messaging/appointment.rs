@@ -24,9 +24,7 @@ enum Request {
 enum Office { #[default] Minister, Governor }
 
 fn eligible(source: &SessionInfo, chat: &SessionInfo) -> bool {
-    chat.agent.as_deref() == Some("build") && chat.time.archived.is_none()
-        && !chat.directory.is_empty() && local_owner(chat) && can_share(source, chat)
-        && independent_recipient(source, chat)
+    !chat.directory.is_empty() && cabinet::eligible(chat) && can_share(source, chat)
 }
 
 fn avatar() -> u32 {
@@ -37,6 +35,7 @@ fn avatar() -> u32 {
 }
 
 fn local_owner(chat: &SessionInfo) -> bool {
+    if !chat.is_neo() { return cabinet::eligible(chat); }
     chat.workspace_id.is_none()
         && chat.extra.get(crate::caller::TENANT_EXTRA_KEY).is_none_or(|v| v == "local")
         && chat.extra.get(crate::caller::CREATED_BY_EXTRA_KEY).is_none_or(|v| v == crate::neo::OWNER)

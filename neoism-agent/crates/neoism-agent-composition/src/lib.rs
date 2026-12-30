@@ -158,29 +158,40 @@ pub trait ToolHost: Send + Sync {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
-    pub wall_clock: Duration,
-    pub max_steps: u64,
+    /// Explicit host policy, independent of foreground waiting and scheduler fuel.
+    pub wall_clock: Option<Duration>,
+    pub max_steps: Option<u64>,
     pub max_calls: usize,
     pub concurrency: usize,
     pub max_source_bytes: usize,
     pub max_output_bytes: usize,
     pub max_log_bytes: usize,
-    /// Cumulative logical allocation, not just currently live values.
-    pub max_data_bytes: usize,
+    /// Optional cumulative logical allocation policy, including resumed work.
+    pub max_data_bytes: Option<usize>,
     pub max_depth: usize,
     pub cleanup_timeout: Duration,
+}
+impl Limits {
+    fn value_depth(&self) -> usize {
+        if self.max_depth < 64 { self.max_depth } else { 256 }
+    }
+
+    /// Bound individual reservations and native buffers independently of throughput.
+    fn allocation_limit(&self) -> usize {
+        self.max_data_bytes.unwrap_or(16 * 1024 * 1024)
+    }
 }
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            wall_clock: Duration::from_secs(120),
-            max_steps: 100_000,
+            wall_clock: None,
+            max_steps: None,
             max_calls: 64,
             concurrency: 8,
             max_source_bytes: 64 * 1024,
             max_output_bytes: 64 * 1024,
             max_log_bytes: 16 * 1024,
-            max_data_bytes: 16 * 1024 * 1024,
+            max_data_bytes: None,
             max_depth: 64,
             cleanup_timeout: Duration::from_millis(250),
         }
@@ -197,6 +208,7 @@ pub struct Diagnostic {
 pub struct CallRecord {
     pub id: String,
     pub path: String,
+    #[serde(deserialize_with = "runtime::saved_input")]
     pub input: Value,
     pub status: String,
     pub error: Option<String>,

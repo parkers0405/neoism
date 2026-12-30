@@ -357,7 +357,14 @@ pub(crate) async fn handle_socket(
     if device.is_some() || upgrade_auth_reason != Some("valid daemon token") {
         let scope = device.as_ref().and_then(|device| device.workspace_id.as_ref())
             .and_then(|id| agent_workspace_root(&workspace_manager, id).map(|root| (id.clone(), root)));
-        agent_session.authorize_as_peer(scope);
+        // A missing scope can also mean a failed lookup or an unauthenticated Hello.
+        let full_device = match (&device, upgrade_auth_reason) {
+            (Some(record), Some("valid bearer token")) => record.workspace_id.is_none()
+                && record.granted_permissions.contains(&Permission::ReadFiles),
+            (None, Some("valid workspace device token")) => true,
+            _ => false,
+        };
+        agent_session.authorize_as_peer(full_device, scope);
     }
     let mut agent_request_id: u64 = 0;
 

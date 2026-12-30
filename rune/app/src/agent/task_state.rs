@@ -40,7 +40,7 @@ impl Default for Store {
         if cfg!(test) || std::env::var_os("NEOISM_RUNE_OFFLINE").is_some() {
             return Self { path: None, tasks: Tasks::new() };
         }
-        Self::load(crate::config::dir().join("reply-tasks-v1.json"))
+        Self::load(crate::config::state_dir().join("reply-tasks-v1.json"))
     }
 }
 

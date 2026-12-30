@@ -290,7 +290,8 @@ pub(crate) async fn handle_cabinet(inner: Arc<AgentInner>, edit: Option<Value>) 
         Err(_) => AgentServerMessage::CabinetError(Failure::Unavailable),
         Ok(resp) if !resp.status().is_success() => AgentServerMessage::CabinetError(match resp.status().as_u16() {
             401 | 403 => Failure::Unauthorized,
-            400 | 409 | 422 => Failure::InvalidChange,
+            409 => Failure::Ineligible,
+            400 | 422 => Failure::InvalidChange,
             404 | 405 => Failure::Incompatible,
             _ => Failure::Server,
         }),

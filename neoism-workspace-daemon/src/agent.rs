@@ -806,10 +806,11 @@ impl AgentSession {
         *self.inner.host.authority.lock() = AgentAuthority::Operator;
     }
 
-    pub(crate) fn authorize_as_peer(&self, workspace: Option<(String, std::path::PathBuf)>) {
-        *self.inner.host.authority.lock() = match workspace {
-            Some((id, root)) => AgentAuthority::Workspace(id, root),
-            None => AgentAuthority::LocalPeer,
+    pub(crate) fn authorize_as_peer(&self, full_device: bool, workspace: Option<(String, std::path::PathBuf)>) {
+        *self.inner.host.authority.lock() = match (full_device, workspace) {
+            (_, Some((id, root))) => AgentAuthority::Workspace(id, root),
+            (true, None) => AgentAuthority::LocalPeer,
+            (false, None) => AgentAuthority::RestrictedPeer,
         };
     }
 }
@@ -817,7 +818,10 @@ impl AgentSession {
 #[derive(Clone)]
 enum AgentAuthority {
     Operator,
+    // Only the authenticated, allowlisted mobile chat bridge, never general WS dispatch.
+    MobileChat,
     LocalPeer,
+    RestrictedPeer,
     Workspace(String, std::path::PathBuf),
 }
 
@@ -825,8 +829,8 @@ impl AgentInner {
     fn permits_cabinet(&self, editing: bool) -> bool {
         local_bind_target(&self.agent_server).is_some() && match &*self.host.authority.lock() {
             AgentAuthority::Operator => true,
-            AgentAuthority::LocalPeer => !editing,
-            AgentAuthority::Workspace(..) => false,
+            AgentAuthority::MobileChat | AgentAuthority::LocalPeer => !editing,
+            AgentAuthority::RestrictedPeer | AgentAuthority::Workspace(..) => false,
         }
     }
 
@@ -834,20 +838,26 @@ impl AgentInner {
         let authority = self.host.authority.lock().clone();
         let local = local_bind_target(&self.agent_server).is_some();
         let token = match authority {
-            // Keep a failed mint in the signed verifier, even on hosts without a static bearer.
-            AgentAuthority::Operator if local && path == "/cabinet" => Some(crate::server::mint_cabinet_credential()
-                .unwrap_or_else(|_| format!("{}.invalid", neoism_agent_service_api::daemon_credential::PREFIX))),
+            // Never disclose a local capability to a remote server.
+            AgentAuthority::Operator if !local => self.agent_server_token.clone(),
+            _ if !local => Some("invalid-remote-peer-agent-capability".into()),
+            // Never fall back to static or unauthenticated access if signing fails.
+            _ if path == "/cabinet" => {
+                let credential = match authority {
+                    AgentAuthority::Operator => crate::server::mint_cabinet_credential().ok(),
+                    AgentAuthority::MobileChat | AgentAuthority::LocalPeer => crate::server::mint_local_agent_credential().ok(),
+                    AgentAuthority::RestrictedPeer | AgentAuthority::Workspace(..) => None,
+                };
+                Some(credential.unwrap_or_else(|| format!("{}.invalid", neoism_agent_service_api::daemon_credential::PREFIX)))
+            }
             // Desktop account management belongs to the local agent, not a workflow.
-            AgentAuthority::Operator if local && path.starts_with("/v2/providers")
+            AgentAuthority::Operator | AgentAuthority::MobileChat if path.starts_with("/v2/providers")
                 && reqwest::Url::parse(&format!("{}{path}", self.agent_server)).is_ok_and(|url| {
                     url.path() == "/v2/providers" || url.path().starts_with("/v2/providers/")
                 }) => Some(crate::server::mint_local_agent_credential().unwrap_or_else(|_| "invalid-local-agent-capability".into())),
-            AgentAuthority::Operator if local => crate::server::mint_system_agent_credential().ok()
+            AgentAuthority::Operator | AgentAuthority::MobileChat => crate::server::mint_system_agent_credential().ok()
                 .or_else(|| self.agent_server_token.clone()),
-            // Never disclose a local operator capability to a remote server.
-            AgentAuthority::Operator => self.agent_server_token.clone(),
-            _ if !local => Some("invalid-remote-peer-agent-capability".into()),
-            AgentAuthority::LocalPeer => Some(crate::server::mint_local_agent_credential().unwrap_or_else(|_| "invalid-peer-agent-capability".into())),
+            AgentAuthority::LocalPeer | AgentAuthority::RestrictedPeer => Some(crate::server::mint_local_agent_credential().unwrap_or_else(|_| "invalid-peer-agent-capability".into())),
             AgentAuthority::Workspace(id, root) => {
                 let namespace = crate::agent_hosting::namespace(&id, &root).unwrap_or(id);
                 Some(crate::server::mint_agent_credential("paired-agent".into(), &namespace, &root)
@@ -886,6 +896,41 @@ mod readiness_tests {
     use super::*;
 
     #[tokio::test]
+    async fn cabinet_missing_signer_fails_closed() {
+        const CHILD: &str = "NEOISM_TEST_CABINET_NO_SIGNER";
+        let Some(root) = std::env::var_os(CHILD) else {
+            let dir = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_clear();
+            #[cfg(windows)]
+            child.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+            assert!(child.arg("cabinet_missing_signer_fails_closed")
+                .env(CHILD, dir.path()).env("HOME", dir.path()).env("XDG_RUNTIME_DIR", dir.path())
+                .status().unwrap().success());
+            return;
+        };
+        assert!(crate::server::mint_local_agent_credential().is_err());
+        let root = std::path::PathBuf::from(root);
+        let services = neoism_agent_server::standard_services().with_config(Arc::new(
+            neoism_agent_service_api::StandardConfigSourceService::new(&root),
+        ));
+        let db = neoism_agent_server::AppState::open_database_with_services(root.join("agent.db"), services).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, neoism_agent_server::app(db)).await.unwrap() });
+        let (tx, _rx) = reply_queue::channel();
+        let session = AgentSession::with_endpoint(None, String::new(), tx, endpoint.clone());
+        let inner = &session.inner;
+        // No static bearer is configured: an unsigned request would succeed here.
+        assert_eq!(inner.agent_http.get(format!("{endpoint}/cabinet")).send().await.unwrap().status(), 200);
+        for authority in [AgentAuthority::Operator, AgentAuthority::LocalPeer, AgentAuthority::MobileChat] {
+            *inner.host.authority.lock() = authority;
+            assert_eq!(get_json_response(inner, "/cabinet").await.unwrap().status(), 401);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn desktop_cabinet_authenticated_relaunch() {
         const CHILD: &str = "NEOISM_TEST_CABINET_RUNTIME";
         let Some(root) = std::env::var_os(CHILD) else {
@@ -904,17 +949,18 @@ mod readiness_tests {
         };
         let root = std::path::PathBuf::from(root);
         let path = crate::daemon_token::ensure_managed_token(true);
-        let services = neoism_agent_server::standard_services().with_config(Arc::new(
-            neoism_agent_service_api::StandardConfigSourceService::new(&root),
-        ));
-        let state = neoism_agent_server::AppState::open_database_with_services(
-            root.join("test.db"), services,
-        ).await.unwrap();
-        let app = neoism_agent_server::app(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut expected = None;
         for relaunch in [false, true] {
+            let services = neoism_agent_server::standard_services().with_config(Arc::new(
+                neoism_agent_service_api::StandardConfigSourceService::new(&root),
+            ));
+            let state = neoism_agent_server::AppState::open_database_with_services(
+                root.join("test.db"), services,
+            ).await.unwrap();
+            let app = neoism_agent_server::app(state.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             if relaunch {
                 std::fs::remove_file(&path).unwrap();
                 crate::daemon_token::repair_managed_token();
@@ -928,7 +974,15 @@ mod readiness_tests {
             if relaunch {
                 start_catalog_event_stream(inner, None);
             } else {
-                // The previous desktop path sent this paired-agent credential.
+                for (credential, status) in [
+                    (crate::server::mint_agent_credential("paired-agent".into(), "test", &root).unwrap(), 400),
+                    (crate::server::mint_system_agent_credential().unwrap(), 403),
+                ] {
+                    let denied = inner.agent_http.get(format!("http://{address}/cabinet"))
+                        .bearer_auth(credential).send().await.unwrap();
+                    assert_eq!(denied.status(), status);
+                }
+                // Bypass the daemon edit guard and check the server independently.
                 let denied = inner.agent_http.post(format!("http://{address}/cabinet"))
                     .bearer_auth(crate::server::mint_local_agent_credential().unwrap())
                     .json(&json!({"enabled":true})).send().await.unwrap();
@@ -938,24 +992,71 @@ mod readiness_tests {
                 assert_eq!(outside.status(), 403);
                 dispatcher::dispatch(&desktop, AgentClientMessage::SetCabinetEnabled { enabled: true });
             }
-            let mut snapshot = async || {
+            let snapshot = async |rx: &mut reply_queue::AgentReplyReceiver| {
                 loop {
                     match rx.recv().await.unwrap() {
                         AgentServerMessage::Cabinet(catalog) => return catalog,
-                        AgentServerMessage::CatalogReset { .. } => continue,
-                        reply => panic!("{reply:?}"),
+                        AgentServerMessage::CabinetError(reason) => panic!("{reason:?}"),
+                        AgentServerMessage::CabinetUpdateFailed => panic!("Cabinet update failed"),
+                        _ => continue, // Catalog SSE also replays the persisted thread families.
                     }
                 }
             };
-            assert!(tokio::time::timeout(Duration::from_secs(10), snapshot()).await.unwrap().enabled);
+            let initial = tokio::time::timeout(Duration::from_secs(10), snapshot(&mut rx)).await.unwrap();
+            assert!(initial.enabled);
+            if relaunch {
+                assert_eq!(Some(initial.items), expected.take());
+            } else {
+                handlers::handle_create_thread(inner.clone(), Some("NPCs".into()), Some(root.to_string_lossy().into_owned()),
+                    None, None, None, None, None, false).await;
+                let created = rx.recv().await.unwrap();
+                let AgentServerMessage::ThreadCreated { session_id, directory: Some(directory), agent, .. } = created
+                    else { panic!("{created:?}") };
+                assert_eq!(agent.as_deref(), Some("build"));
+                assert!(matches!(rx.recv().await, Some(AgentServerMessage::ProviderState { .. })));
+                let profile = neoism_protocol::agent::Minister {
+                    name: "Minister of NPCs'".into(), responsibility: "Making all NPCs' in the Land of Oo".into(), avatar: 2,
+                };
+                let msg = AgentClientMessage::SetMinister { session_id: session_id.clone(), directory: directory.clone(), minister: Some(profile.clone()) };
+                dispatcher::dispatch(&desktop, serde_json::from_slice(&serde_json::to_vec(&msg).unwrap()).unwrap());
+                let saved = tokio::time::timeout(Duration::from_secs(10), snapshot(&mut rx)).await.unwrap();
+                assert_eq!(saved.items.len(), 1);
+                assert_eq!(saved.items[0].session_id, session_id);
+                assert_eq!(saved.items[0].directory, directory);
+                assert_eq!(saved.items[0].minister, profile);
+                expected = Some(saved.items);
+                handlers::handle_create_thread(inner.clone(), None, Some(directory), Some("plan".into()),
+                    None, None, None, None, false).await;
+                let Some(AgentServerMessage::ThreadCreated { session_id, directory: Some(directory), .. }) = rx.recv().await
+                    else { panic!("expected Plan chat") };
+                assert!(matches!(rx.recv().await, Some(AgentServerMessage::ProviderState { .. })));
+                handle_cabinet(inner.clone(), Some(json!({"session_id":session_id,"directory":directory,"minister":profile}))).await;
+                assert!(matches!(rx.recv().await, Some(AgentServerMessage::CabinetError(neoism_protocol::agent::CabinetFailure::Ineligible))));
+            }
+            let (tx, mut peer_rx) = reply_queue::channel();
+            let peer = AgentSession::with_endpoint(Some("paired".into()), String::new(), tx, format!("http://{address}"));
+            peer.authorize_as_peer(false, None);
+            handle_cabinet(peer.inner.clone(), None).await;
+            assert!(matches!(peer_rx.recv().await, Some(AgentServerMessage::Cabinet(c)) if !c.enabled && c.items.is_empty() && c.governors.is_empty()));
+            peer.authorize_as_peer(true, None);
+            handle_cabinet(peer.inner.clone(), Some(json!({"enabled":false}))).await;
+            assert!(matches!(peer_rx.recv().await.unwrap(), AgentServerMessage::CabinetError(
+                neoism_protocol::agent::CabinetFailure::LocalOnly
+            )));
+            start_catalog_event_stream(&peer.inner, None);
+            assert!(tokio::time::timeout(Duration::from_secs(10), snapshot(&mut peer_rx)).await.unwrap().enabled);
             if relaunch {
                 // A change outside this socket must trigger a fresh snapshot over the catalog SSE stream.
                 http_post_json(inner, "/cabinet", &json!({"enabled":false})).await.unwrap();
-                assert!(tokio::time::timeout(Duration::from_secs(10), snapshot()).await.unwrap().enabled);
+                assert!(tokio::time::timeout(Duration::from_secs(10), snapshot(&mut rx)).await.unwrap().enabled);
+                assert!(tokio::time::timeout(Duration::from_secs(10), snapshot(&mut peer_rx)).await.unwrap().enabled);
                 stop_event_stream(inner, "catalog:all");
             }
+            stop_event_stream(&peer.inner, "catalog:all");
+            server.abort();
+            let _ = server.await;
+            state.shutdown().await.unwrap();
         }
-        server.abort();
     }
 
     #[test]

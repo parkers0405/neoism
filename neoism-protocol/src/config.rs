@@ -114,8 +114,6 @@ pub enum ConfigCategory {
     Presence,
     Keybinds,
     Agent,
-    Platform,
-    Renderer,
     Developer,
 }
 

@@ -38,31 +38,7 @@ pub(crate) fn default_state_dir() -> String {
             return dir;
         }
     }
-    #[cfg(windows)]
-    {
-        return windows_neoism_dir("state", ".neoism/state");
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var("XDG_STATE_HOME")
-            .or_else(|_| std::env::var("HOME").map(|home| format!("{home}/.local/state")))
-            .map(|base| format!("{base}/neoism"))
-            .unwrap_or_else(|_| ".neoism/state".to_string())
-    }
-}
-
-/// Windows state/cache trees use the application-local data root in place of
-/// Unix's separate XDG state and cache roots.
-#[cfg(windows)]
-fn windows_neoism_dir(subdir: &str, fallback: &str) -> String {
-    let Some(home) = dirs::home_dir() else {
-        return fallback.to_string();
-    };
-    let mut dir = home.join("AppData").join("Local").join("neoism");
-    if !subdir.is_empty() {
-        dir = dir.join(subdir);
-    }
-    dir.display().to_string()
+    neoism_agent_service_api::server_registry::state_directory().display().to_string()
 }
 
 pub(crate) fn slug() -> String {

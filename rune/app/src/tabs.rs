@@ -336,9 +336,9 @@ impl App {
     }
 
     pub(crate) fn forget_table_state(&mut self, tab_id: u64) {
-        let prefix = format!("table-x:{tab_id}:");
-        self.table_offsets.borrow_mut().retain(|key, _| !key.starts_with(&prefix));
-        if self.table_hover.as_ref().is_some_and(|key| key.starts_with(&prefix)) { self.table_hover = None; }
+        let mut bars = self.table_offsets.borrow_mut();
+        bars.retain(|_, bar| bar.tab != tab_id);
+        if self.table_hover.as_ref().is_some_and(|key| !bars.contains_key(key)) { self.table_hover = None; }
     }
 
     /// The tab being drawn: the focused pane's active tab, or an unfocused pane's while its

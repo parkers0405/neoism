@@ -455,6 +455,13 @@ async fn listen_impl(
     if actual.ip().is_loopback() {
         let _ = state.inner.wake_listener.set(actual);
     }
+    // Single-workspace containers need scheduler recovery before any client connects.
+    if let Ok(root) = std::env::var("NEOISM_AGENT_STARTUP_WORKSPACE") {
+        anyhow::ensure!(std::path::Path::new(&root).is_absolute() && std::path::Path::new(&root).is_dir(),
+            "NEOISM_AGENT_STARTUP_WORKSPACE must name an absolute workspace directory");
+        state.try_workspace_runtime(&root).await
+            .map_err(|error| anyhow::anyhow!("cannot initialize startup workspace: {error}"))?;
+    }
     let api = app_router::app_with_cors(state.clone(), &options.cors);
     let app = match gui {
         Some(root) => gui::with_gui(api, root.for_listener(actual)),

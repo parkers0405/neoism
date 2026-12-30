@@ -83,9 +83,7 @@ pub enum SavedNode {
 /// Legacy snapshot and recovery namespace: additional windows live in `session.windows/`.
 pub fn path() -> PathBuf {
     if let Some(path) = std::env::var_os("NEOISM_RUNE_STATE_PATH") { return path.into(); }
-    let base = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from)
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/state"));
-    base.join("neoism/rune/session.json")
+    crate::config::state_tree("desktop").join("session.json")
 }
 
 /// Recovery runs with a daemon, or headless when a test names its own state file.

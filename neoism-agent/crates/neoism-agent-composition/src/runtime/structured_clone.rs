@@ -29,7 +29,7 @@ impl Engine {
     fn copy_node(&self, s: &mut State, memo: &mut HashMap<Id,V>, v: &V, depth: usize) -> R<V> {
         self.charge_steps(s, 0, depth, 1)?;
         if self.external.load(Ordering::Relaxed) || self.local.load(Ordering::Relaxed) { return Err(fault("cancelled", "Execution cancelled", 0, true)); }
-        if Instant::now() >= self.deadline { return Err(fault("timeout", "Execution wall-clock limit exceeded", 0, true)); }
+        if self.deadline.is_some_and(|end| Instant::now() >= end) { return Err(fault("timeout", "Execution wall-clock limit exceeded", 0, true)); }
         let Some(key) = identity(v)? else { return Ok(v.clone()) };
         if let Some(copy) = memo.get(&key) { return Ok(copy.clone()) }
         self.admit(s, 256)?; // memo entry, arena header and growth

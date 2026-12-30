@@ -5,24 +5,77 @@ pub const DEFAULT_FONT_SIZE: f32 = 15.0;
 
 use serde_json::Value;
 
-fn desktop_zoom_path() -> std::path::PathBuf { dir().join("desktop-zoom") }
-
-pub(crate) fn desktop_zoom() -> Option<f32> {
-    std::fs::read_to_string(desktop_zoom_path()).ok()?.trim().parse::<f32>().ok()
-        .filter(|size| (8.0..=40.0).contains(size))
+pub fn devices_dir(root: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(target_os = "ios")]
+    { root.to_owned() }
+    #[cfg(not(target_os = "ios"))]
+    { neoism_agent_service_api::server_registry::ConfigGroup::Devices.directory(root) }
 }
 
-pub(crate) fn save_desktop_zoom(size: f32) {
-    use std::io::Write;
-    let result = (|| -> std::io::Result<()> {
-        let dir = dir();
-        std::fs::create_dir_all(&dir)?;
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        writeln!(file, "{size}")?;
-        file.persist(desktop_zoom_path())?;
-        Ok(())
-    })();
-    if let Err(error) = result { eprintln!("could not save desktop zoom: {error}"); }
+pub fn state_for(root: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(target_os = "ios")]
+    { root.join("state") }
+    #[cfg(not(target_os = "ios"))]
+    { neoism_agent_service_api::server_registry::state_for(root) }
+}
+
+pub fn state_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "ios")]
+    { state_for(&dir()) }
+    #[cfg(not(target_os = "ios"))]
+    { neoism_agent_service_api::server_registry::ConfigGroup::State.directory(&dir()) }
+}
+
+pub fn state_tree(name: &str) -> std::path::PathBuf {
+    let root = dir();
+    let dest = state_for(&root).join(name);
+    let mut old = if name == "desktop" { state_for(&root).join("rune") } else { root.join(name) };
+    if name == "desktop" && !old.exists() && cfg!(windows) && std::env::var_os("NEOISM_CONFIG_HOME").is_none()
+        && std::env::var_os("NEOISM_STATE_HOME").is_none()
+        && let Some(home) = dirs::home_dir() {
+        old = std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/state")).join("neoism/rune");
+    }
+    if old != dest && old.is_dir() && !dest.exists() {
+        if let Err(e) = std::fs::create_dir_all(dest.parent().unwrap()).and_then(|_| std::fs::rename(&old, &dest))
+            && !dest.exists() {
+            eprintln!("Keeping {} in place: {e}", old.display());
+            return old;
+        }
+    }
+    dest
+}
+
+use neoism_protocol::jsonc_edit;
+
+pub(crate) fn update_at(root: &std::path::Path, updates: &[(&str, Value)]) -> std::io::Result<()> {
+    use std::{fs, io::{Error, ErrorKind, Write}};
+    let state = state_for(root);
+    fs::create_dir_all(root)?;
+    fs::create_dir_all(&state)?;
+    let lock = fs::File::options().write(true).create(true).truncate(false).open(state.join("config.lock"))?;
+    lock.try_lock().map_err(Error::other)?;
+    let path = root.join("config.json");
+    let path = if path.is_symlink() { path.canonicalize()? } else { path };
+    let original = match fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let mut text = original.as_deref().unwrap_or("{}\n").to_owned();
+    for (key, value) in updates {
+        text = jsonc_edit::set_path(&text, &key.split('.').collect::<Vec<_>>(), value.clone())?;
+    }
+    if original.as_ref() == Some(&text) { return Ok(()); }
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    file.write_all(text.as_bytes())?;
+    if let Some(before) = original {
+        if fs::read_to_string(&path)? != before { return Err(Error::other("config changed during edit")); }
+        file.persist(path)?;
+    } else {
+        file.persist_noclobber(path)?;
+    }
+    Ok(())
 }
 
 pub struct Config {
@@ -47,7 +100,7 @@ pub struct Config {
 /// The shared desktop config directory, or the app's private Application Support on iOS.
 pub fn dir() -> std::path::PathBuf {
     #[cfg(not(target_os = "ios"))]
-    { neoism_agent_service_api::server_registry::registry_directory() }
+    { neoism_agent_service_api::server_registry::config_directory() }
     #[cfg(target_os = "ios")]
     {
         use std::{ffi::{CStr, c_char, c_void}, os::unix::ffi::OsStrExt, path::Path};
@@ -229,7 +282,7 @@ pub fn strip_comments(source: &str) -> String {
 }
 
 /// JSONC permits one dangling comma before an array or object closes.
-fn strip_trailing_commas(source: &str) -> String {
+pub(crate) fn strip_trailing_commas(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut chars = source.chars().peekable();
     while let Some(ch) = chars.next() {

@@ -91,9 +91,9 @@ pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
             ToolOwner::Workspace, owner,
             "bash",
             if cfg!(windows) {
-                "Run a PowerShell command. The tool is named bash for compatibility; this Windows host is PowerShell (pwsh.exe if available). Use curl.exe, not curl.\n\nIMPORTANT: This tool is for terminal operations such as git, builds, tests, package managers, and docker. DO NOT use it for file discovery, searching, reading, or editing when a dedicated tool supports the operation. File search: use glob, not find, ls, or Get-ChildItem. Content search: use grep, not shell grep, rg, or Select-String. Read files and list directories: use read, not cat, head, tail, sed, or Get-Content. File mutations: use the selected native mutation tool (apply_patch, or edit/write), not shell redirection or scripts. Fall back to shell only when the required native tool is unavailable or cannot support the operation."
+                "Run a PowerShell command. The tool is named bash for compatibility; this Windows host is PowerShell (pwsh.exe if available). Use curl.exe, not curl.\n\nIMPORTANT: Use bash for quick terminal commands. For commands expected to take a while, call background_task directly instead of increasing timeout or wrapping bash in compose. Unexpectedly long direct calls may return a running job_id, not a successful exit. DO NOT use it for file discovery, searching, reading, or editing when a dedicated tool supports the operation. File search: use glob, not find, ls, or Get-ChildItem. Content search: use grep, not shell grep, rg, or Select-String. Read files and list directories: use read, not cat, head, tail, sed, or Get-Content. File mutations: use the selected native mutation tool (apply_patch, or edit/write), not shell redirection or scripts. Fall back to shell only when the required native tool is unavailable or cannot support the operation."
             } else {
-                "Run shell commands.\n\nIMPORTANT: This tool is for terminal operations such as git, builds, tests, package managers, and docker. DO NOT use it for file discovery, searching, reading, or editing when a dedicated tool supports the operation. File search: use glob, not find or ls. Content search: use grep, not shell grep or rg. Read files and list directories: use read, not cat, head, tail, or sed. File mutations: use the selected native mutation tool (apply_patch, or edit/write), not shell redirection or scripts. Fall back to shell only when the required native tool is unavailable or cannot support the operation."
+                "Run shell commands.\n\nIMPORTANT: Use bash for quick terminal commands. For commands expected to take a while, call background_task directly instead of increasing timeout or wrapping bash in compose. Unexpectedly long direct calls may return a running job_id, not a successful exit. DO NOT use it for file discovery, searching, reading, or editing when a dedicated tool supports the operation. File search: use glob, not find or ls. Content search: use grep, not shell grep or rg. Read files and list directories: use read, not cat, head, tail, or sed. File mutations: use the selected native mutation tool (apply_patch, or edit/write), not shell redirection or scripts. Fall back to shell only when the required native tool is unavailable or cannot support the operation."
             },
             object_required(
                 &[
@@ -109,7 +109,7 @@ pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
         tool(
             ToolOwner::Workspace, owner,
             "background_task",
-            "Start a long-running terminal command (builds, tests, servers, etc.) in the background and return a job_id immediately. Follow the same native-file-tools-first rule as bash: use glob for file discovery, grep for content search, read for files/directories, and the selected native mutation tool for edits. Do not use background commands to bypass these tools; fall back to shell only when the required native tool is unavailable or cannot support the operation.",
+            "Call directly from the start when a command is expected to take a while, e.g. a full build, large test suite, install, server or watcher. Use bash for quick commands. Returns a job_id, not proof of success. Keep chat available: continue independent work and wait for automatic completion only before dependent actions. Do not poll. Follow the same native-file-tools-first rule as bash: use glob for file discovery, grep for content search, read for files/directories, and the selected native mutation tool for edits. Do not use background commands to bypass these tools; fall back to shell only when the required native tool is unavailable or cannot support the operation.",
             json!({
                 "type": "object",
                 "properties": {
@@ -141,7 +141,7 @@ pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
         tool(
             ToolOwner::Workspace, owner,
             "background_task_result",
-            "Check background shell task status or collect a completed result",
+            "Check background shell task status or collect a completed result when needed. Completion notifications are automatic; do not poll.",
             json!({
                 "type": "object",
                 "properties": {
@@ -799,8 +799,11 @@ mod tests {
         for required in [
             "small Promise.all batches",
             "native, plugin, custom and MCP tools",
-            "Discover exact callable paths with search(",
-            "keep bracket notation when shown",
+            "Call a known exact signature immediately",
+            "search({query, namespace, limit, offset}) once",
+            "await tools[row.path](args)",
+            "preserve bracket notation",
+            "Discover and call in the same script",
             "Await dependent calls",
             "never conflicting mutations",
             "without a model round trip",
@@ -817,7 +820,9 @@ mod tests {
         let bash = tools.iter().find(|tool| tool.id == "bash").unwrap();
         for required in [
             "IMPORTANT:",
-            "terminal operations",
+            "quick terminal commands",
+            "call background_task directly",
+            "running job_id, not a successful exit",
             "DO NOT use it for file discovery",
             "File search: use glob",
             "Content search: use grep",

@@ -28,6 +28,21 @@ use crate::{ensure_tool_permission, now_millis};
 pub(crate) const BACKGROUND_TASK_COMPLETION_SYSTEM_MARKER: &str =
     "Agent runtime notification: background shell task completion.";
 const DEFAULT_TIMEOUT_MS: u64 = 30 * 60 * 1000;
+const MODEL_SHELL_WAIT: Duration = Duration::from_secs(20);
+
+tokio::task_local! {
+    pub(crate) static SHELL_WAIT: Duration;
+}
+
+// Opt in at provider dispatch, not inside the generic tool runtime: a bash
+// child of compose must return its actual output to the calling program.
+pub(crate) async fn model_call<F: std::future::Future>(name: &str, call: F) -> F::Output {
+    if name == "bash" {
+        SHELL_WAIT.scope(MODEL_SHELL_WAIT, call).await
+    } else {
+        call.await
+    }
+}
 const DEFAULT_OUTPUT_LIMIT_BYTES: usize = 256 * 1024;
 const BACKGROUND_TASK_RESULT_INLINE_CHARS: usize = 32_000;
 
@@ -49,8 +64,12 @@ impl BackgroundWorkspaceRuntime {
             let _ = cancel.send(());
         }
         let drained = async {
-            while self.active_jobs.load(Ordering::Acquire) != 0 {
-                self.settled.notified().await;
+            loop {
+                let settled = self.settled.notified();
+                if self.active_jobs.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                settled.await;
             }
         };
         if tokio::time::timeout(Duration::from_secs(10), drained)
@@ -156,6 +175,8 @@ pub(crate) struct BackgroundJob {
     pub(crate) command_patterns: Vec<String>,
     pub(crate) always_patterns: Vec<String>,
     pub(crate) external_dirs: Vec<String>,
+    #[serde(skip)]
+    pub(crate) snapshot_metadata: Option<Arc<Value>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -280,15 +301,32 @@ pub(crate) async fn start_background_task_tool(
         .spawn()
         .with_context(|| format!("failed to spawn shell {shell}"))
         .map_err(|error| error.to_string())?;
-    let pid = child.id();
+    let job = shell_job(session_id, description, command, cwd, shell, child.id(), timeout_ms, output_limit_bytes, scan);
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let execution = shell_execution(child, guard, job.clone(), cancel_rx);
+    register_job(state, generation, background, job, cancel_tx, execution, None)
+        .await.map_err(|error| error.to_string())
+}
+
+pub(crate) fn shell_job(
+    session_id: &Id,
+    description: String,
+    command: String,
+    cwd: PathBuf,
+    shell: String,
+    pid: Option<u32>,
+    timeout_ms: u64,
+    output_limit_bytes: usize,
+    scan: shell_scan::ShellScan,
+) -> BackgroundJob {
     let job_id = create("job", IdDirection::Ascending, None);
-    let job = BackgroundJob {
-        id: job_id.clone(),
+    BackgroundJob {
+        id: job_id,
         session_id: session_id.to_string(),
-        description: description.clone(),
-        command: command.clone(),
+        description,
+        command,
         cwd: cwd.to_string_lossy().to_string(),
-        shell: shell.clone(),
+        shell,
         status: BackgroundJobStatus::Running,
         started_at: now_millis(),
         finished_at: None,
@@ -303,36 +341,103 @@ pub(crate) async fn start_background_task_tool(
         command_patterns: scan.command_patterns.iter().cloned().collect(),
         always_patterns: scan.always_patterns.iter().cloned().collect(),
         external_dirs: scan.external_dirs.iter().cloned().collect(),
-    };
-    {
-        let mut jobs = background.jobs.write().await;
-        jobs.insert(job_id.clone(), job.clone());
-        state
-            .inner
-            .background_jobs_revision
-            .fetch_add(1, Ordering::AcqRel);
+        snapshot_metadata: None,
     }
+}
 
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-    background
-        .cancellations
-        .write()
-        .await
-        .insert(job_id.clone(), cancel_tx);
+pub(crate) enum ShellOutcome {
+    Inline(i32, String, bool, crate::snapshot::BashSnapshot),
+    Running(tool::ToolExecutionResult),
+}
+
+pub(crate) async fn model_shell(
+    state: &AppState,
+    generation: crate::workspace_runtime::PluginGenerationLease,
+    mut job: BackgroundJob,
+    spec: crate::local_process::ProcessSpec,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    wait: Duration,
+    snapshot: crate::snapshot::BashSnapshot,
+    handoff: impl Send + 'static,
+) -> anyhow::Result<ShellOutcome> {
+    let mut workload = crate::workload::Workload::new(&spec.executable, true).await;
+    let command = &mut workload.command;
+    command.args(spec.args).envs(spec.env).current_dir(spec.cwd.context("missing shell directory")?)
+        .kill_on_drop(true).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    process::set_new_process_group(command);
+    let cancelled = || cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst));
+    anyhow::ensure!(!cancelled(), "command aborted");
+    let (child, guard) = workload.spawn().context("failed to spawn process")?;
+    let started = tokio::time::Instant::now();
+    job.started_at = now_millis();
+    job.pid = child.id();
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let process = shell_execution(child, guard, job.clone(), cancel_rx);
+    // Keep the pairing file, timeout, pipes and workload guard in one owned
+    // future. Moving the pin to the supervisor never re-spawns the process.
+    let mut execution = Box::pin(async move {
+        let _handoff = handoff;
+        process.await
+    });
+    let admission = async {
+        tokio::time::sleep_until(started + wait).await;
+        // Termination can outlast the timeout. Don't promote cleanup work.
+        if started.elapsed() >= Duration::from_millis(job.timeout_ms) {
+            std::future::pending::<()>().await;
+        }
+        let admission = crate::execution_activity::admission_guard(state, &job.session_id).await;
+        let background = generation.background().map_err(|err| anyhow::anyhow!(err.to_string()))?;
+        Ok::<_, anyhow::Error>((admission, background))
+    };
+    tokio::select! {
+        biased;
+        _ = process::wait_for_cancel(cancel.clone()) => anyhow::bail!("command aborted"),
+        finish = &mut execution => {
+            if finish.status == BackgroundJobStatus::TimedOut {
+                anyhow::bail!("process timed out after {}ms", job.timeout_ms);
+            }
+            Ok(ShellOutcome::Inline(finish.exit_code.unwrap_or(-1), finish.output, finish.output_truncated, snapshot))
+        }
+        ready = admission => {
+            let (_admission, background) = ready?;
+            anyhow::ensure!(!cancelled(), "command aborted");
+            let result = register_job(state, generation, background, job, cancel_tx, execution, Some(snapshot)).await?;
+            Ok(ShellOutcome::Running(result))
+        }
+    }
+}
+
+async fn register_job(
+    state: &AppState,
+    generation: crate::workspace_runtime::PluginGenerationLease,
+    background: Arc<BackgroundWorkspaceRuntime>,
+    job: BackgroundJob,
+    cancel_tx: oneshot::Sender<()>,
+    execution: impl std::future::Future<Output = JobFinish> + Send + 'static,
+    snapshot: Option<crate::snapshot::BashSnapshot>,
+) -> anyhow::Result<tool::ToolExecutionResult> {
+    // No suspension between publishing ownership and spawning its supervisor.
+    let mut cancellations = background.cancellations.write().await;
+    let mut jobs = background.jobs.write().await;
+    anyhow::ensure!(!background.closed.load(Ordering::SeqCst), "workspace is shutting down");
+    cancellations.insert(job.id.clone(), cancel_tx);
+    jobs.insert(job.id.clone(), job.clone());
+    state.inner.background_jobs_revision.fetch_add(1, Ordering::AcqRel);
     background.active_jobs.fetch_add(1, Ordering::AcqRel);
-    publish_background_jobs_updated(state, &job.session_id).await;
-    tokio::spawn(run_background_job(
-        state.clone(),
-        background,
-        job.clone(),
-        child,
-        guard,
-        cancel_rx,
-        generation,
-    ));
+    drop(jobs);
+    drop(cancellations);
+    let owner = state.clone();
+    let running = job.clone();
+    tokio::spawn(async move {
+        let (_, finish) = tokio::join!(
+            publish_background_jobs_updated(&owner, &running.session_id),
+            execution,
+        );
+        run_background_job(owner, background, running, finish, generation, snapshot).await;
+    });
 
     Ok(tool::ToolExecutionResult {
-        title: description,
+        title: job.description.clone(),
         output: background_task_started_output(&job),
         metadata: Some(job_metadata(&job)),
     })
@@ -350,10 +455,14 @@ pub(crate) async fn background_task_result_tool(
                 )
             })?;
         ensure_job_belongs_to_session(&job, session_id)?;
+        let mut metadata = job_metadata(&job);
+        if let (Some(target), Some(snapshot)) = (metadata.as_object_mut(), job.snapshot_metadata.as_deref().and_then(Value::as_object)) {
+            target.extend(snapshot.clone());
+        }
         return Ok(tool::ToolExecutionResult {
             title: job.description.clone(),
             output: background_task_result_output(&job),
-            metadata: Some(job_metadata(&job)),
+            metadata: Some(metadata),
         });
     }
 
@@ -413,6 +522,7 @@ pub(crate) async fn stop_background_task(
             session_id,
             description: "Interrupted background task".to_string(),
             command: "(process ownership was lost during restart)".to_string(),
+            snapshot_metadata: None,
             cwd: "(unknown)".to_string(),
             shell: "(unknown)".to_string(),
             status: BackgroundJobStatus::Error,
@@ -466,20 +576,51 @@ pub(crate) async fn stop_background_task(
     }))
 }
 
-async fn run_background_job(
-    state: AppState,
-    background: std::sync::Arc<BackgroundWorkspaceRuntime>,
-    mut job: BackgroundJob,
+struct KillGroup(Option<u32>);
+
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        process::kill_process_group(self.0);
+    }
+}
+
+fn shell_execution(
     mut child: tokio::process::Child,
     guard: crate::workload::Guard,
+    job: BackgroundJob,
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
+) -> impl std::future::Future<Output = JobFinish> {
+    let cleanup = KillGroup(child.id());
+    async move {
+        let _cleanup = cleanup;
+        tokio::select! {
+            result = wait_for_background_job(&mut child, &job, cancel_rx) => result,
+            never = guard.regulate() => match never {},
+        }
+    }
+}
+
+async fn run_background_job(
+    state: AppState,
+    background: Arc<BackgroundWorkspaceRuntime>,
+    mut job: BackgroundJob,
+    finish: JobFinish,
     generation: crate::workspace_runtime::PluginGenerationLease,
+    snapshot: Option<crate::snapshot::BashSnapshot>,
 ) {
-    let finish = tokio::select! {
-        result = wait_for_background_job(&mut child, &job, cancel_rx) => result,
-        never = guard.regulate() => match never {},
-    };
     background.cancellations.write().await.remove(&job.id);
+    if let Some(before) = snapshot {
+        let mut metadata = json!({});
+        crate::snapshot::add_metadata_snapshots(&mut metadata, crate::snapshot::bash_after(before));
+        if let Ok(Some(session)) = state.inner.store.get_session(&job.session_id).await {
+            match crate::snapshot::externalize_metadata_snapshots(
+                &state, crate::caller::session_tenant(&session), &job.session_id, &mut metadata,
+            ).await {
+                Ok(()) => job.snapshot_metadata = Some(Arc::new(metadata)),
+                Err(error) => tracing::warn!(job_id = %job.id, %error, "failed to store shell job snapshots"),
+            }
+        }
+    }
     job.status = finish.status;
     job.finished_at = Some(now_millis());
     job.exit_code = finish.exit_code;
@@ -1047,6 +1188,7 @@ mod tests {
     fn test_job(status: BackgroundJobStatus, output: &str) -> BackgroundJob {
         BackgroundJob {
             id: "job_test".to_string(),
+            snapshot_metadata: None,
             session_id: "ses_test".to_string(),
             description: "Build project".to_string(),
             command: "cargo build".to_string(),

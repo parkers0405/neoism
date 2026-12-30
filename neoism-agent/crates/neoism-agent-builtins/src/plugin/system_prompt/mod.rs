@@ -63,8 +63,9 @@ impl SystemContextService for WorkspaceContext {
         let shell = if cfg!(windows) {
             "The bash tool runs PowerShell on this Windows host (pwsh.exe if available), not bash. Commands are UTF-16 encoded, so JSON, quotes, and braces survive. Use PowerShell syntax: curl.exe instead of curl (curl is often Invoke-WebRequest), and --data-raw or here-strings for JSON bodies"
         } else {
-            "Use bash for project commands"
+            "Use bash for quick project commands"
         };
+        let shell = format!("{shell}. For commands expected to take a while (such as full builds, large test suites, installs, servers and watchers), use background_task directly from the start, not a longer bash timeout or a compose wrapper. Judge by expected duration, not command name. A job_id means running, not success. Keep chat available: continue independent work, wait for automatic completion only before dependent actions and end the turn if blocked. Do not poll or rerun the command. Use bash for quick commands");
         let mut content = format!(
             "You are an interactive coding agent running in a real workspace.\nWorkspace directory: {directory}\nYou can inspect and modify this workspace with tools. grep searches file contents and glob finds files with fuzzy path and query constraints. Start with relevant paths or symbols, search before reading large files, and issue independent searches or reads together so they execute in parallel. read also lists directories. Gather the context needed for the requested task; when the relevant behavior, implementation, and verification are clear, proceed with the authorized work. Reuse prior findings and working commands. {editing} {shell}, and ask before risky or unclear actions. Keep CLI responses concise and directly useful.\n\n## Native file tools first\n\nIMPORTANT: bash and background_task are for terminal operations such as git, builds, tests, package managers, and docker. DO NOT use shell commands for file operations when a dedicated tool supports the operation.\n- File discovery: use glob, not find, ls, or Get-ChildItem.\n- Content search: use grep, not shell grep, rg, or Select-String.\n- Read files and list directories: use read, not cat, head, tail, sed, or Get-Content.\n- File mutations: use the selected native mutation tool, not shell redirection or scripts. {editing}\n- Fall back to shell only when the required native tool is unavailable or cannot support the operation. A familiar shell command or combining file operations into one pipeline is not a reason to bypass native tools. This rule applies to primary agents and subagents alike."
         );
@@ -157,6 +158,11 @@ mod tests {
             for required in [
                 "Native file tools first",
                 "bash and background_task are for terminal operations",
+                "Use bash for quick commands",
+                "use background_task directly from the start",
+                "not a longer bash timeout or a compose wrapper",
+                "only before dependent actions",
+                "Do not poll or rerun",
                 "File discovery: use glob",
                 "Content search: use grep",
                 "Read files and list directories: use read",

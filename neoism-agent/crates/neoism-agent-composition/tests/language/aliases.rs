@@ -85,7 +85,7 @@ async fn result_aliases_share_existing_arena_and_serialize_selected_views() {
 #[tokio::test]
 async fn large_payload_is_imported_once_not_once_per_alias() {
     let payload = "x".repeat(262_144);
-    let result=run("const r=await tools.test.result({});return r.data===r.canonical.payload&&r.structuredContent===r.data;",json!({"canonical":{"payload":payload}}),ALIASES,Limits{max_data_bytes:300_000,..Limits::default()}).await;
+    let result=run("const r=await tools.test.result({});return r.data===r.canonical.payload&&r.structuredContent===r.data;",json!({"canonical":{"payload":payload}}),ALIASES,Limits{max_data_bytes: Some(300_000),..Limits::default()}).await;
     assert!(result.ok, "{:?}", result.error);
     assert_eq!(result.value, json!(true));
 }
@@ -195,7 +195,7 @@ async fn alias_count_depth_and_data_limits_are_enforced() {
         json!({"canonical":{"payload":"x".repeat(20000)}}),
         ALIASES,
         Limits {
-            max_data_bytes: 10_000,
+            max_data_bytes: Some(10_000),
             ..Limits::default()
         },
     )

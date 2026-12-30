@@ -212,7 +212,7 @@ fn open_chat_draft(app: &mut App, reuse: bool) {
     app.focus = Focus::Content;
 }
 
-pub(super) fn open_settings(app: &mut App) {
+pub(crate) fn open_settings(app: &mut App) {
     app.cancel_paired_neo();
     app.mobile_pairing.devices = false;
     app.close_project_menu();
@@ -229,6 +229,7 @@ pub(super) fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if app.modal.is_none() && app.picker.is_none() && app.theme_key(event) { return true; }
     if app.capture_binding(event, tx) { return true; }
     if app.modal.is_none() && crate::keys::zoom_shortcut(app, event, tx) { return true; }
+    if app.modal.is_none() && app.picker.is_none() && super::pairing::device_key(app, event) { return true; }
     if app.settings.is_some() && app.modal.is_none() && app.composer.picker.is_some() {
         return app.picker_key(event, tx);
     }

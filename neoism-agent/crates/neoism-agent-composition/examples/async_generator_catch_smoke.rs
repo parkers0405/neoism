@@ -104,7 +104,7 @@ async fn finally_case(host: &Arc<NoHost>, limits: &Limits) {
         async function* g() { try { while (true) {} } finally { return 'wrong'; } }
         return await g().next();
     "#;
-    let tight = Limits { max_steps: 1000, ..limits.clone() };
+    let tight = Limits { max_steps: Some(1000), ..limits.clone() };
     assert_eq!(finished(start_durable(fatal, host.clone(), tight, cancel()).await).error.unwrap().kind, "limit");
 }
 
@@ -314,7 +314,7 @@ async fn omitted_binding_case(host: &Arc<NoHost>, limits: &Limits) {
     expect(finished(resume_durable_with_value(&second, &json!(3), host.clone(), limits.clone(), cancel()).await),
         &json!([1, 2, 3, "caught", true, "recovered", ["outer", "finally"]]));
 
-    let tight = Limits { max_steps: 1000, ..limits.clone() };
+    let tight = Limits { max_steps: Some(1000), ..limits.clone() };
     for source in [
         "function* g() { try { while (true) {} } catch { return 'wrong'; } } return g().next();",
         "async function* g() { try { while (true) {} } catch { return 'wrong'; } finally { return 'wrong'; } } return await g().next();",
@@ -409,7 +409,7 @@ async fn main() {
     expect(finished(start_durable(boundaries, host.clone(), limits.clone(), cancel()).await), &expected);
 
     let fatal = "async function* g() { try { while (true) {} } catch (e) { yield 'wrong'; } } return await g().next();";
-    let tight = Limits { max_steps: 1000, ..limits.clone() };
+    let tight = Limits { max_steps: Some(1000), ..limits.clone() };
     for result in [execute(fatal, host.clone(), tight.clone(), cancel()).await,
         finished(start_durable(fatal, host.clone(), tight, cancel()).await)] {
         assert_eq!(result.error.unwrap().kind, "limit");

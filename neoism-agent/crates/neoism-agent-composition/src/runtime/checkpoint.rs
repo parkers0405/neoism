@@ -142,7 +142,7 @@ impl Snapshot {
     fn valid_integrity(&self) -> bool {
         let h = &self.heap;
         if self.format.contains("+integrity") != !h.integrity.is_empty() { return false; }
-        let mut budget = h.allocated.min(self.limits.max_data_bytes);
+        let mut budget = h.allocated.min(self.limits.allocation_limit());
         if self.format.contains("+attrs") != !h.attributes.is_empty() || !descriptors::valid(&h.attributes,&h.objects,&mut budget) { return false; }
         h.integrity.iter().all(|(kind, entries)| !entries.is_empty() && entries.keys().all(|&id| {
             let Some(rest) = budget.checked_sub(integrity::ENTRY + kind.len()) else { return false }; budget = rest;
@@ -182,6 +182,9 @@ impl Snapshot {
     pub(super) fn compatible(&self, catalog: &[ToolDescriptor], limits: &Limits, body: &[Stmt], getter_defs: &[(String, Arc<Function>)], methods: &lower::MethodDefs, class_defs: &lower::ClassDefs) -> bool {
         let mut expected = limits.clone();
         expected.wall_clock = self.limits.wall_clock;
+        // Pre-optional checkpoints encoded the old finite policy directly.
+        expected.max_steps = limits.max_steps.or(self.limits.max_steps);
+        expected.max_data_bytes = limits.max_data_bytes.or(self.limits.max_data_bytes);
         self.catalog == catalog
             && self.program_revision.is_none_or(|rev| rev == PROGRAM_REVISION)
             && self.limits == expected
@@ -210,8 +213,8 @@ impl Snapshot {
             && match self.feature_format() {
                  REPLAY_FORMAT | REACTION_FORMAT | SELECTION_FORMAT | QUEUED_FORMAT => self.run_id.is_some_and(|id| !id.is_nil())
                     && self.frames.as_ref().is_some_and(|frames| !frames.is_empty())
-                    && self.heap.steps <= self.limits.max_steps
-                    && self.heap.allocated <= self.limits.max_data_bytes,
+                    && self.limits.max_steps.is_none_or(|max| self.heap.steps <= max)
+                    && self.limits.max_data_bytes.is_none_or(|max| self.heap.allocated <= max),
                 FORMAT | PENDING_FORMAT | JOB_FORMAT => self.run_id.is_none()
                     && self.frames.as_ref().is_some_and(|frames| !frames.is_empty()),
                 LEGACY_FORMAT => self.frames.is_none() && self.next > 0
@@ -409,7 +412,7 @@ impl Snapshot {
             let Ok(body) = bounded_json(function, MAX_CHECKPOINT_BYTES) else { return false; };
             allowed.insert((name.as_str(), body));
         }
-        let mut budget = h.allocated.min(self.limits.max_data_bytes);
+        let mut budget = h.allocated.min(self.limits.allocation_limit());
         h.getters.iter().all(|(id, keys)| {
             let Some(object) = h.objects.get(*id) else { return false; };
             !h.caught_errors.contains(id) && keys.iter().all(|key| {
@@ -432,7 +435,7 @@ impl Snapshot {
         // With collections the shared DAG walk has already visited every error.
         if h.collections.is_none() && !collection::Heap::default().valid(h.allocated, &h.arrays, &h.objects,
             &h.envs, h.regex.as_ref(), self.limits.max_depth, h.collection_iterators.as_deref().unwrap_or_default(), &h.script_errors) { return false; }
-        let mut budget = self.heap.allocated.min(self.limits.max_data_bytes);
+        let mut budget = self.heap.allocated.min(self.limits.allocation_limit());
         self.heap.script_errors.iter().all(|e| {
             let Some(left) = budget.checked_sub(256usize.saturating_add(e.message.as_ref().map_or(0, |s| s.len()))) else { return false; };
             budget = left;
@@ -445,7 +448,7 @@ impl Snapshot {
     fn valid_urls(&self) -> bool {
         let heap = &self.heap;
         let urls = heap.urls.as_ref();
-        if urls.is_some_and(|urls| heap.allocated > self.limits.max_data_bytes || !urls.valid(heap.allocated)) {
+        if urls.is_some_and(|urls| !urls.valid(heap.allocated)) {
             return false;
         }
         let valid = |mut value: &V| {
@@ -543,7 +546,7 @@ impl Snapshot {
                      }
                      scheduler::Work::Branch { function, frames, .. } => pull_owners.frames(&function.body, frames),
                      scheduler::Work::Select { depth, selection } => matches!(format, SELECTION_FORMAT | QUEUED_FORMAT)
-                         && *depth < max_depth && selection.valid(id, self.limits.max_data_bytes, arrays, objects),
+                         && *depth < max_depth && selection.valid(id, self.limits.allocation_limit(), arrays, objects),
                        scheduler::Work::OpenResolver => format == QUEUED_FORMAT,
                        scheduler::Work::OpenThenableResolver { root, depth } => format == QUEUED_FORMAT
                            && *root <= id && *depth < max_depth.saturating_sub(1) && self.heap.promises.get(id + 1).is_some_and(|job| {
@@ -805,7 +808,7 @@ impl Snapshot {
             instances: h.instances,
             envs: h.envs,
             steps: h.steps,
-            yield_at: h.yield_at,
+            yield_at: h.steps.saturating_add(128),
             allocated: h.allocated,
             logs: h.logs,
             console: h.console,
@@ -920,7 +923,7 @@ pub(super) fn capture(
         promises.push(saved);
     }
     let mut limits = (*engine.limits).clone();
-    limits.wall_clock = engine.deadline.saturating_duration_since(Instant::now());
+    limits.wall_clock = engine.deadline.map(|end| end.saturating_duration_since(Instant::now()));
     let format = if promises.iter().any(|promise| matches!(promise,
             SavedPromise::Native(scheduler::Work::GeneratorPull { request, .. }) if !request.is_default_next())) {
             GENERATOR_REQUEST_FORMAT
@@ -1013,7 +1016,7 @@ pub(super) fn capture(
     drop(state);
     // Serde's decoder has its own recursion limit. Never publish an unreadable snapshot.
     decode(&bytes).map_err(|_| fault("checkpoint", "Checkpoint exceeds the snapshot format limits", at, true))?;
-    if Instant::now() >= engine.deadline {
+    if engine.deadline.is_some_and(|end| Instant::now() >= end) {
         return Err(fault("timeout", "Execution wall-clock limit exceeded", at, true));
     }
     if engine.local.load(Ordering::Relaxed) || engine.external.load(Ordering::Relaxed) {

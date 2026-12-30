@@ -975,7 +975,7 @@ pub(super) async fn resume_function(
                 .and_then(|count| count.checked_sub(usize::from(pending.is_some())))
                 .ok_or_else(invalid)?;
             if (parameters.rest.is_none() && args.len() > remaining)
-                || args.len() > engine.limits.max_data_bytes / 64
+                || args.len() > engine.limits.allocation_limit() / 64
                 || !args.iter().all(|arg| valid_saved_value(arg, &state, max_depth))
             {
                 return Err(invalid());

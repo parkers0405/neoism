@@ -288,10 +288,23 @@ pub(crate) async fn handle_cabinet(inner: Arc<AgentInner>, edit: Option<Value>) 
     // Never forward server response text, paths or transport details to the UI.
     let message = match response {
         Err(_) => AgentServerMessage::CabinetError(Failure::Unavailable),
+        Ok(resp) if matches!(resp.status().as_u16(), 400 | 409 | 422) && edit.is_some() => {
+            use neoism_protocol::agent::CabinetRejection;
+            let change = edit.as_ref().unwrap();
+            let reason = resp.json::<Value>().await.ok().and_then(|body| {
+                let code = body.get("code")?.as_str()?.strip_prefix("cabinet.")?;
+                serde_json::from_value(Value::String(code.into())).ok()
+            }).unwrap_or(CabinetRejection::Conflict);
+            match (change["session_id"].as_str(), change["directory"].as_str()) {
+                (Some(id), Some(path)) => AgentServerMessage::CabinetRejected {
+                    session_id: id.into(), directory: path.into(), reason,
+                },
+                _ => AgentServerMessage::CabinetError(Failure::InvalidChange),
+            }
+        }
         Ok(resp) if !resp.status().is_success() => AgentServerMessage::CabinetError(match resp.status().as_u16() {
             401 | 403 => Failure::Unauthorized,
-            409 => Failure::Ineligible,
-            400 | 422 => Failure::InvalidChange,
+            400 | 409 | 422 => Failure::InvalidChange,
             404 | 405 => Failure::Incompatible,
             _ => Failure::Server,
         }),

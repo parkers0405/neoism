@@ -60,6 +60,14 @@ impl ApiError {
         }
     }
 
+    pub(crate) fn cabinet_rejection(code: &'static str, message: &'static str) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: message.into(),
+            classification: Some((code, false)),
+        }
+    }
+
     pub(crate) fn session_not_idle() -> Self {
         Self {
             status: StatusCode::PRECONDITION_FAILED,

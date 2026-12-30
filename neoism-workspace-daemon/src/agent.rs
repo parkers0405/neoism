@@ -950,6 +950,7 @@ mod readiness_tests {
         let root = std::path::PathBuf::from(root);
         let path = crate::daemon_token::ensure_managed_token(true);
         let mut expected = None;
+        let mut existing = None;
         for relaunch in [false, true] {
             let services = neoism_agent_server::standard_services().with_config(Arc::new(
                 neoism_agent_service_api::StandardConfigSourceService::new(&root),
@@ -997,6 +998,7 @@ mod readiness_tests {
                     match rx.recv().await.unwrap() {
                         AgentServerMessage::Cabinet(catalog) => return catalog,
                         AgentServerMessage::CabinetError(reason) => panic!("{reason:?}"),
+                        AgentServerMessage::CabinetRejected { reason, .. } => panic!("{reason:?}"),
                         AgentServerMessage::CabinetUpdateFailed => panic!("Cabinet update failed"),
                         _ => continue, // Catalog SSE also replays the persisted thread families.
                     }
@@ -1006,6 +1008,21 @@ mod readiness_tests {
             assert!(initial.enabled);
             if relaunch {
                 assert_eq!(Some(initial.items), expected.take());
+                let change: Value = existing.take().unwrap();
+                let stored = http_get_json(inner, &format!("/v2/sessions/{}", change["session_id"].as_str().unwrap())).await.unwrap();
+                assert_eq!(stored["neoismCreatedBy"], "daemon:local-agent");
+                assert_eq!(stored["neoismTenantId"], "local");
+                assert_eq!(stored["neoismDirectoryPrefixes"], json!([]));
+                assert!(stored["workspaceId"].is_null() && stored["parentId"].is_null());
+                let msg = AgentClientMessage::SetMinister {
+                    session_id: change["session_id"].as_str().unwrap().into(),
+                    directory: change["directory"].as_str().unwrap().into(),
+                    minister: Some(serde_json::from_value(change["minister"].clone()).unwrap()),
+                };
+                dispatcher::dispatch(&desktop, serde_json::from_slice(&serde_json::to_vec(&msg).unwrap()).unwrap());
+                let saved = tokio::time::timeout(Duration::from_secs(10), snapshot(&mut rx)).await.unwrap();
+                assert_eq!(saved.items.len(), 2);
+                assert!(saved.items.iter().any(|entry| json!(entry) == change));
             } else {
                 handlers::handle_create_thread(inner.clone(), Some("NPCs".into()), Some(root.to_string_lossy().into_owned()),
                     None, None, None, None, None, false).await;
@@ -1031,7 +1048,9 @@ mod readiness_tests {
                     else { panic!("expected Plan chat") };
                 assert!(matches!(rx.recv().await, Some(AgentServerMessage::ProviderState { .. })));
                 handle_cabinet(inner.clone(), Some(json!({"session_id":session_id,"directory":directory,"minister":profile}))).await;
-                assert!(matches!(rx.recv().await, Some(AgentServerMessage::CabinetError(neoism_protocol::agent::CabinetFailure::Ineligible))));
+                assert!(matches!(rx.recv().await, Some(AgentServerMessage::CabinetRejected {
+                    reason: neoism_protocol::agent::CabinetRejection::Agent, ..
+                })));
             }
             let (tx, mut peer_rx) = reply_queue::channel();
             let peer = AgentSession::with_endpoint(Some("paired".into()), String::new(), tx, format!("http://{address}"));
@@ -1039,6 +1058,21 @@ mod readiness_tests {
             handle_cabinet(peer.inner.clone(), None).await;
             assert!(matches!(peer_rx.recv().await, Some(AgentServerMessage::Cabinet(c)) if !c.enabled && c.items.is_empty() && c.governors.is_empty()));
             peer.authorize_as_peer(true, None);
+            if !relaunch {
+                // A chat created on this host via the historical full-device local peer route.
+                handlers::handle_create_thread(peer.inner.clone(), Some("Existing project".into()),
+                    Some(root.to_string_lossy().into_owned()), None, None, None, None, None, false).await;
+                let created = peer_rx.recv().await.unwrap();
+                let AgentServerMessage::ThreadCreated { session_id, directory: Some(directory), agent, .. } = created
+                    else { panic!("{created:?}") };
+                assert_eq!(agent.as_deref(), Some("build"));
+                assert!(matches!(peer_rx.recv().await, Some(AgentServerMessage::ProviderState { .. })));
+                let change = json!({"session_id":session_id, "directory":directory,
+                    "minister":{"name":"Minister of NPCs'", "responsibility":"Making all NPCs'", "avatar":2}});
+                handle_cabinet(peer.inner.clone(), Some(change.clone())).await;
+                assert!(matches!(peer_rx.recv().await, Some(AgentServerMessage::CabinetError(neoism_protocol::agent::CabinetFailure::LocalOnly))));
+                existing = Some(change);
+            }
             handle_cabinet(peer.inner.clone(), Some(json!({"enabled":false}))).await;
             assert!(matches!(peer_rx.recv().await.unwrap(), AgentServerMessage::CabinetError(
                 neoism_protocol::agent::CabinetFailure::LocalOnly

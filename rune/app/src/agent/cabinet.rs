@@ -49,7 +49,7 @@ impl App {
             && !self.catalog.minister_saves.get(id).is_some_and(|p| p.role != role && p.in_flight())
             && !self.is_neo_session(id) && !self.families.is_child(id)
             && self.threads.iter().any(|t| t.session_id == id && t.external_provider.is_none()
-                && t.agent.as_deref().is_none_or(|agent| agent == "build")
+                && t.agent.as_deref().is_none_or(|agent| agent.eq_ignore_ascii_case("build"))
                 && t.directory.as_deref().is_some_and(|dir| !dir.is_empty()))
     }
 

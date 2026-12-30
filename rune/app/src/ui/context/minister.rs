@@ -201,6 +201,17 @@ impl App {
         changed
     }
 
+    pub(crate) fn minister_rejected(&mut self, id: &str, directory: &str, error: &'static str) {
+        if let Some(pending) = self.catalog.minister_saves.get_mut(id) {
+            if pending.directory != directory || pending.link != self.catalog.cabinet_link { return; }
+            pending.error = Some(error);
+            if self.minister_studio().is_some_and(|d| d.session == id) { return; }
+        }
+        if self.modal.is_none() {
+            self.modal = Some(crate::ui::modal::Modal::notice("Cabinet update failed", error));
+        }
+    }
+
     pub(crate) fn minister_save_failed(&mut self, error: &'static str) {
         self.catalog.cabinet_error = Some(error);
         // An error has no session ID. Never guess which write to replay.

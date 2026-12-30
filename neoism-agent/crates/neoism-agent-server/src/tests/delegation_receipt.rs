@@ -65,7 +65,7 @@ async fn idle_build_receipt() {
     });
     let setup = app(state.clone()).oneshot(request(Method::POST, "/cabinet", Some(json!({"enabled":true})))).await.unwrap();
     assert!(setup.status().is_success());
-    assert!(state.inner.store.cabinet(None, None).await.unwrap().items.is_empty());
+    assert!(state.cabinet(None, None).await.unwrap().items.is_empty());
     let id = Id::ascending(IdKind::Message);
     let mut req = request(Method::POST, &format!("/v2/sessions/{sid}/prompt"), Some(json!({
         "messageId":id,"agent":"neo","delivery":"steer","parts":[{"type":"text","text":id.as_str()}]

@@ -542,7 +542,7 @@ pub(crate) async fn append_prompt_admission(
     }
     if !create_stub_reply {
         if let Some((id, _, delivery)) = admission {
-            if info.is_neo() && delivery == "steer" {
+            if delivery == "steer" {
                 if let Some(run) = state.inner.session_coordinator.active_run(&session_id_text).await {
                     crate::session_messaging::bind_direct_run(state, &session_id, &message_id, &run.id).await;
                 }
@@ -589,9 +589,7 @@ pub(crate) async fn append_prompt_admission(
             .store
             .handoff_prompt_admission(id, &session_id_text, &run_id)
             .await?;
-        if info.is_neo() {
-            crate::session_messaging::bind_direct_run(state, &session_id, &message_id, &run_id).await;
-        }
+        crate::session_messaging::bind_direct_run(state, &session_id, &message_id, &run_id).await;
         // This prompt is now the running turn, not a waiting queue item.
         // Emit before any provider work, not when the entire reply returns.
         crate::session_queue::publish_prompt_queue_changed(
@@ -872,7 +870,7 @@ pub(crate) async fn append_prompt_admission(
             &session_id,
             &session_id_text,
             &run_id,
-            if info.is_neo() { reply_to.as_ref().unwrap_or(&parent_message_id) } else { &parent_message_id },
+            if info.is_neo() || crate::state::cabinet::governor(state, &info).await?.is_some() { reply_to.as_ref().unwrap_or(&parent_message_id) } else { &parent_message_id },
             &info,
             &agent_info,
             &reply_model,
@@ -887,7 +885,7 @@ pub(crate) async fn append_prompt_admission(
         .await?;
     }
 
-    if let Some(request) = reply_to.filter(|id| id.as_str().starts_with("msg_peer_neo_")) {
+    if let Some(request) = reply_to.filter(|id| id.as_str().starts_with("msg_peer_")) {
         if let Err(error) = Box::pin(crate::session_messaging::reply_to_delegation(
             state, &session_id_text, &run_id, &request, &final_assistant_message, &tool_permissions,
         )).await {

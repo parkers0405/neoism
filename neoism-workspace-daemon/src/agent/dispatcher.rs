@@ -501,6 +501,11 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
         AgentClientMessage::SetCabinetEnabled { enabled } => {
             session.spawn_request(handle_cabinet(inner, Some(json!({"enabled": enabled}))));
         }
+        AgentClientMessage::SetGovernor { session_id, directory, governor } => {
+            session.spawn_request(handle_cabinet(inner, Some(json!({
+                "session_id": session_id, "directory": directory, "governor": governor,
+            }))));
+        }
         AgentClientMessage::SetMinister { session_id, directory, minister } => {
             session.spawn_request(handle_cabinet(inner, Some(json!({
                 "session_id": session_id, "directory": directory, "minister": minister,

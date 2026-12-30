@@ -951,7 +951,7 @@ mod readiness_tests {
             if relaunch {
                 // A change outside this socket must trigger a fresh snapshot over the catalog SSE stream.
                 http_post_json(inner, "/cabinet", &json!({"enabled":false})).await.unwrap();
-                assert!(!tokio::time::timeout(Duration::from_secs(10), snapshot()).await.unwrap().enabled);
+                assert!(tokio::time::timeout(Duration::from_secs(10), snapshot()).await.unwrap().enabled);
                 stop_event_stream(inner, "catalog:all");
             }
         }

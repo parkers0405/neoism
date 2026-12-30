@@ -113,7 +113,10 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     }
     // A sub-agent's conversation is read, not written to: no input bar under it.
     let child = app.families.is_child(session_id);
-    let rows_key: RowsKey = (session.map_or(0, |s| s.structure), messages.len(), live_from, activity, app.focused_view || app.is_neo());
+    // Waiting work can outlast the foreground turn. Keep the queue visible
+    // without starting another activity animation or showing typing dots.
+    let waiting = session.is_some_and(|s| s.queued_prompts > 0) && app.is_neo_session(session_id);
+    let rows_key: RowsKey = (session.map_or(0, |s| s.structure), messages.len(), live_from, activity || waiting, app.focused_view || app.is_neo());
     let items = session.filter(|s| !(super::skeleton::unanchored(s) && super::skeleton::showing(s, available - 2.0 * pad)))
         .map_or_else(Default::default, |s| s.row_items(rows_key));
     let question_rows = session.map_or_else(Default::default, |s| s.question_rows.borrow().clone());
@@ -147,7 +150,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
     let rows = match session.and_then(|s| s.turn_floor()) { Some(floor) => rows.min_h(floor), None => rows };
     let mut growth = rune::GrowthSpec::default();
     // A side portrait must stay opaque at the painted bottom of a growing reply.
-    let minister = app.minister(session_id).is_some();
+    let minister = app.cabinet_profile(session_id).is_some();
     if app.is_neo() || minister {
         growth.edge = rune::edge::NO_MASK;
         growth.edge.clip = true;
@@ -416,6 +419,11 @@ fn build_row(app: &App, session_id: &str, item: RowItem, tab_id: u64, activity_p
     let Some(session) = app.sessions.get(session_id) else { return el() };
     let messages = session.messages.as_slice();
     match item {
+        RowItem::Activity if session.queued_prompts > 0 && app.is_neo_session(session_id)
+            && app.activity_state(session_id).is_none() => {
+            el().key("activity").w_full().h(app.activity_row_height()).instant_changes()
+                .child(super::activity::queued_line(app, session.queued_prompts, false))
+        }
         // Pinned above the composer, the line keeps its room here so text never runs under it.
         RowItem::Activity if activity_pinned || app.activity.is_none() =>
             el().key("activity").w_full().h(app.activity_row_height()).instant_changes(),
@@ -1060,7 +1068,7 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, after: &[His
     let p = app.pal;
     let key = format!("msg:{}", message.id);
     let minister = if message.kind == HistoryMessageKind::Assistant && !app.is_neo() && !app.is_neo_session(session_id) {
-        app.minister(session_id).map(|m| (m.name.as_str(), m.avatar, super::focus::reply_continues(after)))
+        app.cabinet_profile(session_id).map(|m| (m.name.as_str(), m.avatar, super::focus::reply_continues(after)))
     } else { None };
     // Some providers project code parts as raw text plus a language, not a fence.
     // Their completion boundary is the stream state, rather than Markdown syntax.

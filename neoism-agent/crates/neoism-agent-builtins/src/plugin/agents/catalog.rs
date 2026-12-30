@@ -251,6 +251,16 @@ mod tests {
             assert!(prompt.contains(cue), "missing Neo guidance: {cue}");
         }
         assert!(!catalog.get("build").unwrap().prompt.unwrap().contains("USER.md"));
+        assert!(prompt.contains("best role fit"));
+        for guidance in [prompt, crate::plugin::agents::governor_guidance()] {
+            assert!(guidance.contains("Strongly recommend one Governor"));
+            assert!(guidance.contains("office=governor"));
+            assert!(guidance.contains("Governor of {directory basename}"));
+            assert!(guidance.contains("Minister of {portfolio}"));
+            assert!(guidance.contains("Minister of General Affairs"));
+            assert!(guidance.contains("omit role on edits"));
+            assert!(!guidance.contains("enable_cabinet"));
+        }
     }
 
     #[test]

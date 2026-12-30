@@ -876,12 +876,23 @@ fn preview_for_platform(app: &App, [top, right, bottom, left]: [f32; 4], phone: 
     let count = app.attach.preview_gallery.len();
     let mut modal = col().key("image-preview").w(w).h(h).absolute(0.0, 0.0).fill(rgb(0x000000).alpha(0xdd as f32 / 255.0))
         .on_press(|s: &mut App| s.attach.close_preview())
-        .on_wheel(|a: &mut App, e: rune::WheelEvent, _: &mut Tx| {
+        .on_wheel(move |a: &mut App, e: rune::WheelEvent, tx: &mut Tx| {
+            let zoom = &a.attach.photo_zoom;
+            let scale = zoom.scale.get();
+            if !phone && e.precise && scale > 1.0 {
+                // Finger and momentum deltas belong to the photo, even at its edges.
+                if let Some(photo) = photo_size {
+                    let [x, y] = zoom.offset.get();
+                    zoom.place(scale, [x + e.dx, y + e.dy], photo, view);
+                }
+                tx.live_only();
+                return true;
+            }
             if e.dx.abs() > e.dy.abs() || e.mods.shift {
                 if e.momentum { return true; }
                 let delta = -if e.dx.abs() > e.dy.abs() { e.dx } else { e.dy };
                 let step = a.attach.swipe.entry("image-preview".into()).or_default().step(if e.precise { delta } else { delta * 48.0 }, std::time::Instant::now());
-                if step != 0 && a.attach.photo_zoom.scale.get() == 1.0 { a.step_image_preview(step); }
+                if step != 0 && scale == 1.0 { a.step_image_preview(step); }
             }
             true
         })
@@ -945,6 +956,71 @@ fn preview_for_platform(app: &App, [top, right, bottom, left]: [f32; 4], phone: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_photo_precise_wheel_pans_until_fit_then_browses() {
+        use rune::GesturePhase::{Began, Moved, Ended};
+        let mut app = App::new();
+        app.window = [800., 600.];
+        let cache = rune::ImageCache::new(Arc::new(|| {}));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(200, 100).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let image = cache.load(png.into_inner());
+        image.wait().unwrap();
+        let first = app.gallery_preview("first".into(), "First".into(), Some(image.clone()));
+        let second = app.gallery_preview("second".into(), "Second".into(), Some(image));
+        app.open_image_gallery(vec![first, second], 0);
+        let mut rt = rune::Runtime::new(app, |a, _| {
+            el().w_full().h_full().on_wheel(|_: &mut App, _: rune::WheelEvent, _: &mut Tx| panic!("wheel escaped preview"))
+                .child(preview_for_platform(a, [0.; 4], false))
+        }, (800., 600.), rune::Env::default());
+        rt.frame(1. / 120.);
+        let wheel = |rt: &mut rune::Runtime<App>, phase, dx, dy| {
+            rt.wheel_event(rune::WheelEvent::new(dx, dy).at(400., 316.).phase(phase).precise(true));
+            rt.frame(1. / 120.);
+        };
+        let pinch = |rt: &mut rune::Runtime<App>, delta| {
+            for phase in [Began, Moved, Ended] {
+                rt.magnify_event(rune::MagnifyEvent::new(delta).at(400., 316.).phase(phase));
+            }
+            rt.frame(1. / 120.);
+        };
+        pinch(&mut rt, 1.);
+        // A 736x368 fit in a 736x504 viewport has 368x116 pan room per side at 2x.
+        for (phase, dx, dy, expected) in [
+            (Began, 0., 36., [0., 36.]),
+            (Moved, 0., -50., [0., -14.]),
+            (Moved, 80., 0., [80., -14.]),
+            (Moved, -12., 25., [68., 11.]),
+            (Ended, 0., 0., [68., 11.]),
+            // Rune recognizes the immediate restart after lift as momentum.
+            (Began, -8., 5., [60., 16.]),
+            (Moved, 900., 500., [368., 116.]),
+            (Moved, 50., 5., [368., 116.]),
+            (Moved, -900., -500., [-368., -116.]),
+            (Ended, 0., 0., [-368., -116.]),
+        ] {
+            wheel(&mut rt, phase, dx, dy);
+            assert_eq!(rt.find("image-preview-photo"), Some((400. + expected[0], 316. + expected[1])));
+            assert_eq!(rt.state.attach.photo_zoom.scale.get(), 2.);
+            assert_eq!(rt.state.attach.preview.as_ref().unwrap().key, "first");
+        }
+        assert!(!rt.state.attach.swipe.contains_key("image-preview"));
+        pinch(&mut rt, -0.5);
+        assert_eq!(rt.state.attach.photo_zoom.offset.get(), [0.; 2]);
+        wheel(&mut rt, Began, -60., 0.);
+        assert_eq!(rt.state.attach.preview.as_ref().unwrap().key, "second");
+        pinch(&mut rt, 0.25);
+        wheel(&mut rt, Moved, 25., 70.);
+        assert_eq!(rt.state.attach.photo_zoom.offset.get(), [25., 0.]);
+        let (x, y) = rt.find("image-preview-close").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1. / 120.);
+        assert!(rt.state.attach.preview.is_none());
+        assert_eq!(rt.state.attach.photo_zoom.offset.get(), [0.; 2]);
+        assert_eq!(rt.state.attach.photo_zoom.scale.get(), 1.);
+    }
 
     #[test]
     fn desktop_photo_locks_each_pinch_to_its_start_even_after_pan_and_cursor_drift() {

@@ -19,7 +19,14 @@ pub(super) async fn memory_tool(
         .ok_or_else(|| anyhow::anyhow!("memory operation is required"))?;
     let neo = context.session_scope.as_ref().is_some_and(|info| info.is_neo())
         && context.state().is_some_and(|state| !state.services().hosted && state.services().workspace_worker.is_none());
-    let scope = if neo {
+    let governor = match (context.state(), context.session_scope.as_ref()) {
+        (Some(state), Some(info)) => crate::state::cabinet::governor(state, info).await?.is_some(),
+        _ => false,
+    };
+    let scope = if governor {
+        anyhow::ensure!(arguments.get("scope").is_none_or(|scope| matches!(scope.as_str(), Some("project" | "auto"))), "Governor memory is project only");
+        "project".to_owned()
+    } else if neo {
         "user".to_owned()
     } else {
         optional_string(&arguments, "scope").unwrap_or_else(|| service.default_scope_id().to_string())

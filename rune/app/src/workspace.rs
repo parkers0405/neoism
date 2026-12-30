@@ -683,7 +683,7 @@ impl App {
                     *active = tabs.len();
                 }
                 tabs.push(Tab { id: chat, kind: TabKind::Agent { session: None }, draft: rune::TextEdit::new(""),
-                    pastes: Default::default(), pending_prompt: None, creating_since: None, selection: None });
+                    pastes: Default::default(), pending_prompt: None, project: None, creating_since: None, selection: None });
             }
         };
         let previous = self.active;
@@ -750,6 +750,7 @@ impl App {
         self.conversations_hidden();
         self.close_project_menu();
         self.swap_workspace(index);
+        self.refresh_personal_selection();
         self.retain_window_rects();
         self.tab_hover = None;
         self.field_tab = None;

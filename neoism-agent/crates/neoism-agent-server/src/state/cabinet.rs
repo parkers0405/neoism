@@ -25,10 +25,13 @@ fn authorized(state: &AppState, claims: Option<&caller::CallerClaims>) -> bool {
         && !claims.is_some_and(caller::CallerClaims::is_system_workflow)
 }
 
-fn eligible(chat: &SessionInfo) -> bool {
+pub(crate) fn eligible(chat: &SessionInfo) -> bool {
     caller::session_tenant(chat) == "local"
         && chat.workspace_id.is_none()
         && neo::legacy_owned(chat)
+        && chat.extra.get(caller::CREATED_BY_EXTRA_KEY).is_none_or(|v| v == neo::OWNER)
+        && chat.extra.get(caller::TENANT_EXTRA_KEY).is_none_or(|v| v == "local")
+        && !chat.extra.contains_key("neoSessionId")
         && chat.parent_id.is_none()
         && chat.task_parent_id().is_none()
         && chat.agent.as_deref() == Some("build")
@@ -37,15 +40,34 @@ fn eligible(chat: &SessionInfo) -> bool {
         && chat.time.archived.is_none()
 }
 
+// An assignment generation, not a session flag. Removal and reassignment never
+// revive an earlier turn's authority. A stale row is not an ordinary chat.
+pub(crate) async fn governor(state: &AppState, chat: &SessionInfo) -> anyhow::Result<Option<String>> {
+    let Some(row) = state.inner.store.db.fetch_optional(
+        "SELECT c.governor,c.directory,c.minister,s.tenant_id FROM session_cabinet c JOIN sessions s ON s.id=c.session_id WHERE c.session_id=? AND c.governor!=''",
+        vec![text(chat.id.as_str())],
+    ).await? else { return Ok(None) };
+    let current = state.inner.store.get_session(chat.id.as_str()).await?.ok_or_else(|| anyhow::anyhow!("Missing Governor"))?;
+    let profile: Minister = decode_json(row.get_str("minister")?)?;
+    anyhow::ensure!(can_receive_invalidation(state, None) && !state.is_retired() && profile.valid()
+        && row.get_str("tenant_id")? == "local" && eligible(chat) && eligible(&current)
+        && current.id == chat.id && !chat.directory.is_empty() && current.directory == chat.directory
+        && row.get_str("directory")? == chat.directory, "Invalid Governor identity");
+    Ok(Some(row.get_str("governor")?))
+}
+
 pub(crate) async fn profile_context(state: &AppState, chat: &SessionInfo) -> Option<String> {
     if !can_receive_invalidation(state, None) || !eligible(chat) || chat.directory.is_empty() {
         return None;
+    }
+    if governor(state, chat).await.ok()?.is_some() {
+        return Some(neoism_agent_builtins::plugin::agents::governor_guidance());
     }
     let row = state.inner.store.db.fetch_optional(
         "SELECT c.minister FROM session_cabinet c JOIN sessions s ON s.id = c.session_id
          WHERE c.session_id = ? AND c.directory = ? AND s.tenant_id = 'local'
          AND json_extract(s.info_json, '$.directory') = c.directory
-         AND EXISTS (SELECT 1 FROM cabinet_setting WHERE id = 1 AND enabled = 1)",
+          AND c.governor = ''",
         vec![text(chat.id.as_str()), text(&chat.directory)],
     ).await.ok()??;
     let minister: Minister = decode_json(row.get_str("minister").ok()?).ok()?;
@@ -63,8 +85,8 @@ pub(crate) async fn profile_context(state: &AppState, chat: &SessionInfo) -> Opt
 
 pub(super) fn invalidate_moved(info: &SessionInfo) -> (String, Vec<SqlValue>) {
     (
-        "DELETE FROM session_cabinet WHERE session_id = ? AND directory != ?".into(),
-        vec![text(info.id.as_str()), text(&info.directory)],
+        "DELETE FROM session_cabinet WHERE session_id = ? AND (directory != ? OR governor != '' AND ? = 0)".into(),
+        vec![text(info.id.as_str()), text(&info.directory), int(i64::from(eligible(info)))],
     )
 }
 
@@ -73,6 +95,12 @@ pub(super) fn invalidate_moved(info: &SessionInfo) -> (String, Vec<SqlValue>) {
 pub(crate) enum Change {
     Setting {
         enabled: bool,
+    },
+    Governor {
+        session_id: String,
+        directory: String,
+        #[serde(deserialize_with = "Option::deserialize")]
+        governor: Option<Minister>,
     },
     Assignment {
         session_id: String,
@@ -84,32 +112,55 @@ pub(crate) enum Change {
 }
 
 impl SessionStore {
+    // Resolve a direct appointment without exposing unrelated chat titles in
+    // the Governor's Minister-only index. Missing and ambiguous are identical.
+    pub(crate) async fn appointment_target(&self, source: &SessionInfo, title: &str) -> anyhow::Result<Option<String>> {
+        let rows = self.db.fetch_all(
+            "SELECT s.id FROM sessions s LEFT JOIN session_messaging_settings m ON m.session_id=s.id
+             WHERE s.tenant_id='local' AND s.id!=?1 AND json_extract(s.info_json,'$.directory')=?2
+             AND json_extract(s.info_json,'$.title')=?3 AND COALESCE(m.enabled,1)=1
+             AND NOT EXISTS (SELECT 1 FROM session_cabinet c WHERE c.session_id=s.id AND c.governor!='')",
+            vec![text(source.id.as_str()),text(&source.directory),text(title)]).await?;
+        let mut found = None;
+        for row in rows {
+            let id = row.get_str("id")?;
+            if let Some(chat) = self.get_session(&id).await? {
+                if eligible(&chat) && chat.id.as_str() == id && chat.directory == source.directory && chat.title == title {
+                    if found.is_some() { return Ok(None); }
+                    found = Some(id);
+                }
+            }
+        }
+        Ok(found)
+    }
+
     pub(super) async fn init_cabinet(&self) -> anyhow::Result<()> {
-        self.db.execute("CREATE TABLE IF NOT EXISTS cabinet_setting (id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL)", vec![]).await?;
         self.db.execute("CREATE TABLE IF NOT EXISTS session_cabinet (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, directory TEXT NOT NULL, minister TEXT NOT NULL)", vec![]).await?;
+        if !self.table_has_column("session_cabinet", "governor").await? {
+            self.db.execute("ALTER TABLE session_cabinet ADD COLUMN governor TEXT NOT NULL DEFAULT ''", vec![]).await?;
+        }
+        self.db.execute("DROP INDEX IF EXISTS governor_directory", vec![]).await?;
         Ok(())
     }
 
-    async fn change_cabinet(&self, change: Change) -> Result<(), ApiError> {
+    pub(crate) async fn change_cabinet(&self, change: Change) -> Result<(), ApiError> {
+        let governor = matches!(change, Change::Governor { .. });
         match change {
             Change::Setting { enabled } => {
-                self.db.execute("INSERT OR REPLACE INTO cabinet_setting (id, enabled) VALUES (1, ?)", vec![int(i64::from(enabled))]).await?;
+                let _ = enabled; // Legacy clients only. Never consult cabinet_setting.
             }
-            Change::Assignment {
+            Change::Governor { session_id, directory, governor: minister } | Change::Assignment {
                 session_id,
                 directory,
                 minister,
             } => {
-                if !self.cabinet_enabled().await? {
-                    return Err(ApiError::bad_request("Cabinet is disabled"));
-                }
                 let invalid = || {
                     ApiError::bad_request(
                         "Expected an independent local Build in this exact directory",
                     )
                 };
                 let chat = self.get_session(&session_id).await?.ok_or_else(invalid)?;
-                if directory.is_empty() || chat.directory != directory || !eligible(&chat)
+                if directory.is_empty() || chat.id.as_str() != session_id || chat.directory != directory || !eligible(&chat)
                 {
                     return Err(invalid());
                 }
@@ -127,29 +178,23 @@ impl SessionStore {
                             .collect();
                     }
                     // Check the directory again inside the write in case a move raced validation.
+                    let generation = if governor { neoism_agent_core::new_session_id().to_string() } else { String::new() };
                     let changed = self.db.execute(
-                        "INSERT OR REPLACE INTO session_cabinet (session_id, directory, minister)
-                         SELECT id, ?, ? FROM sessions WHERE id = ? AND tenant_id = 'local' AND json_extract(info_json, '$.directory') = ?
-                         AND EXISTS (SELECT 1 FROM cabinet_setting WHERE id = 1 AND enabled = 1)",
-                        vec![text(&directory), text(serde_json::to_string(&minister).map_err(anyhow::Error::from)?), text(session_id), text(directory)],
+                        "INSERT INTO session_cabinet (session_id, directory, minister, governor)
+                         SELECT id, ?1, ?2, ?3 FROM sessions WHERE id = ?4 AND tenant_id = 'local' AND json_extract(info_json, '$.directory') = ?1
+                         ON CONFLICT(session_id) DO UPDATE SET minister=excluded.minister, governor=excluded.governor
+                         WHERE session_cabinet.directory=excluded.directory AND (session_cabinet.governor='')=(excluded.governor='')",
+                        vec![text(&directory), text(serde_json::to_string(&minister).map_err(anyhow::Error::from)?), text(generation), text(session_id)],
                     ).await?;
                     if changed == 0 {
                         return Err(invalid());
                     }
                 } else {
-                    self.db.execute("DELETE FROM session_cabinet WHERE session_id = ? AND directory = ? AND EXISTS (SELECT 1 FROM cabinet_setting WHERE id = 1 AND enabled = 1)", vec![text(session_id), text(directory)]).await?;
+                    self.db.execute("DELETE FROM session_cabinet WHERE session_id = ? AND directory = ? AND (governor!='') = ?", vec![text(session_id), text(directory), int(i64::from(governor))]).await?;
                 }
             }
         }
         Ok(())
-    }
-
-    async fn cabinet_enabled(&self) -> anyhow::Result<bool> {
-        Ok(self
-            .db
-            .fetch_optional("SELECT enabled FROM cabinet_setting WHERE id = 1", vec![])
-            .await?
-            .is_some_and(|row| row.get_i64("enabled").ok() == Some(1)))
     }
 
     pub(crate) async fn cabinet(
@@ -157,20 +202,19 @@ impl SessionStore {
         source: Option<&SessionInfo>,
         directory: Option<&str>,
     ) -> anyhow::Result<CabinetCatalog> {
-        let enabled = self.cabinet_enabled().await?;
-        let mut catalog = CabinetCatalog {
-            enabled,
-            items: Vec::new(),
-        };
-        if !enabled {
-            return Ok(catalog);
+        let mut catalog = CabinetCatalog { enabled: true, ..Default::default() };
+        let scoped = source.filter(|s| !s.is_neo());
+        if let Some(s) = scoped {
+            anyhow::ensure!(eligible(s) && !s.directory.is_empty() && directory == Some(s.directory.as_str()), "Invalid Cabinet scope");
         }
         let rows = self.db.fetch_all(
-            "SELECT c.session_id, c.directory, c.minister, s.info_json, COALESCE(m.enabled, 1) AS messaging
+            "SELECT c.session_id, c.directory, c.minister, c.governor, s.info_json, COALESCE(m.enabled, 1) AS messaging
              FROM session_cabinet c JOIN sessions s ON s.id = c.session_id
              LEFT JOIN session_messaging_settings m ON m.session_id = c.session_id
-             WHERE s.tenant_id = 'local' AND (?1 = '' OR c.directory = ?1) ORDER BY s.updated DESC, s.id",
-            vec![text(directory.unwrap_or_default())],
+             WHERE s.tenant_id = 'local' AND (?1 = '' OR c.directory = ?1)
+             AND (?2='' OR (c.governor='' AND EXISTS (SELECT 1 FROM session_cabinet g WHERE g.session_id=?2 AND g.directory=c.directory AND g.governor!='')))
+             ORDER BY s.updated DESC, s.id",
+            vec![text(directory.unwrap_or_default()), text(scoped.map_or("", |s| s.id.as_str()))],
         ).await?;
         let mut chats = Vec::<SessionInfo>::with_capacity(rows.len());
         for row in &rows {
@@ -194,7 +238,8 @@ impl SessionStore {
             if !minister.valid() {
                 continue;
             }
-            catalog.items.push(CabinetEntry {
+            let entries = if row.get_str("governor")?.is_empty() { &mut catalog.items } else { &mut catalog.governors };
+            entries.push(CabinetEntry {
                 session_id,
                 directory: chat.directory,
                 minister,
@@ -230,7 +275,49 @@ pub(crate) async fn post(
             "Cabinet requires the local root operator",
         ));
     }
+    let guard = state.inner.session_messaging.lock().await;
     state.inner.store.change_cabinet(change).await?;
+    drop(guard);
     state.inner.cabinet_changes.send_replace(());
     get(State(state), claims).await
+}
+
+#[tokio::test]
+async fn cabinet_migrates_legacy_disabled_store_without_losing_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.db");
+    let state = AppState::open_database(&path).await.unwrap();
+    let store = &state.inner.store;
+    let db = &store.db;
+    let mut chat = neo::session(&state, None).await.unwrap();
+    chat.id = neoism_agent_core::new_session_id();
+    chat.agent = Some("build".into());
+    chat.extra.clear();
+    chat.directory = dir.path().to_string_lossy().into_owned();
+    store.insert_session(&chat).await.unwrap();
+    db.execute("CREATE TABLE cabinet_setting (id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL)", vec![]).await.unwrap();
+    db.execute("INSERT INTO cabinet_setting VALUES(1,0)", vec![]).await.unwrap();
+    db.execute("ALTER TABLE session_cabinet DROP COLUMN governor", vec![]).await.unwrap();
+    db.execute("INSERT INTO session_cabinet VALUES(?,?,?)", vec![text(chat.id.as_str()),text(&chat.directory),text(r#"{"name":"Original","responsibility":"Docs","avatar":40}"#)]).await.unwrap();
+    state.shutdown().await.unwrap();
+    drop(state);
+    let state = AppState::open_database(&path).await.unwrap();
+    let catalog = state.inner.store.cabinet(None, None).await.unwrap();
+    assert!(catalog.enabled && catalog.governors.is_empty());
+    assert_eq!(catalog.items[0].minister.name, "Original");
+    assert!(profile_context(&state, &chat).await.unwrap().contains("Original"));
+    let mut other = chat.clone();
+    other.id = neoism_agent_core::new_session_id();
+    state.inner.store.insert_session(&other).await.unwrap();
+    state.inner.store.change_cabinet(Change::Governor { session_id:other.id.to_string(), directory:other.directory.clone(), governor:Some(catalog.items[0].minister.clone()) }).await.unwrap();
+    assert!(governor(&state, &other).await.unwrap().is_some());
+    state.inner.store.db.execute("CREATE UNIQUE INDEX governor_directory ON session_cabinet(directory) WHERE governor != ''", vec![]).await.unwrap();
+    state.shutdown().await.unwrap();
+    drop(state);
+    let state = AppState::open_database(&path).await.unwrap();
+    other.id = neoism_agent_core::new_session_id();
+    state.inner.store.insert_session(&other).await.unwrap();
+    state.inner.store.change_cabinet(Change::Governor { session_id:other.id.to_string(), directory:other.directory.clone(), governor:Some(catalog.items[0].minister.clone()) }).await.unwrap();
+    assert_eq!(state.inner.store.cabinet(None,None).await.unwrap().governors.len(),2);
+    state.shutdown().await.unwrap();
 }

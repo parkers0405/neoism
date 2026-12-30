@@ -114,6 +114,12 @@ mod tests {
         let AgentClientMessage::SetMinister { minister: Some(loaded), .. } = serde_json::from_slice(&bytes).unwrap() else { panic!() };
         assert_eq!(loaded, saved);
         assert_eq!(NeoLook::from_minister_avatar(loaded.avatar), Some(look));
+        let governor = AgentClientMessage::SetGovernor {
+            session_id: "test".into(), directory: "/fixture".into(), governor: Some(saved.clone()),
+        };
+        let bytes = serde_json::to_vec(&governor).unwrap();
+        let AgentClientMessage::SetGovernor { governor: Some(profile), .. } = serde_json::from_slice(&bytes).unwrap() else { panic!() };
+        assert_eq!(profile, saved);
     }
 
     #[test]

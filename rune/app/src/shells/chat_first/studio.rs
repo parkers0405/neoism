@@ -8,7 +8,7 @@ fn update(app: &mut App, change: impl FnOnce(&mut Look)) {
         let Some(mut look) = Look::from_minister_avatar(draft.avatar) else { return };
         change(&mut look);
         if let Some(id) = look.to_minister_avatar() { draft.avatar = id; }
-        app.autosave_minister();
+        app.save_minister_artwork();
         app.neo_lights.colour_edit = None;
         return;
     }
@@ -227,12 +227,26 @@ pub(super) fn panel(app: &App, width: f32) -> El {
                 .child(label(app, title, true))
                 .child(row().w_full().h(44.0).px(10.0).center_y().radius(8.0).fill(rgb(p.surface))
                     .child(rune::text_input(edit, app.ty.sans(14.0, 450.0)).key(key)
-                        .label(title).w_full().single_line()
+                        .label(title).grow(1.0).shrink().min_w(0.0).single_line()
                         .color(rgb(p.fg)).caret(rgb(p.fg),crate::ui::cursor::selection(app))
                         .on_edit(move |a: &mut App| {
                             let draft = a.minister_draft.as_mut().unwrap();
                             if name { &mut draft.name } else { &mut draft.responsibility }
-                        }).on_input_change(|a: &mut App, _| a.autosave_minister())))
+                        })
+                        .on_input_key(move |a: &mut App, e: &rune::KeyEvent, _| {
+                            e.key == rune::Key::Escape && a.cancel_minister_field(name)
+                        })
+                        .on_submit(move |a: &mut App, _| a.save_minister_field(name)))
+                    .children(d.field_change(app, name).map(|value| {
+                        let valid = value.valid() && !d.conflict(app);
+                        row().key(format!("{key}-save")).label(format!("Save {title}"))
+                            .w(44.0).h(44.0).center().cursor(rune::Cursor::Pointer)
+                            .child(feather::view(app, Icon::Check, 20.0, if valid { p.blue } else { p.dim }))
+                            .on_press_tx(move |a: &mut App, tx| {
+                                if valid { a.save_minister_field(name); }
+                                tx.focus(key, false);
+                            })
+                    })))
         };
         body.child(field("Name", "minister-name", &d.name, true))
             .child(field("Role description", "minister-responsibility", &d.responsibility, false))
@@ -312,7 +326,7 @@ pub(super) fn panel(app: &App, width: f32) -> El {
         .child(body)
         .children(draft.and_then(|d| d.save_error(app).map(|error| (error, d))).map(|(error, d)| row().w_full().center_y().px(14.0).py(6.0).gap(8.0)
             .child(text(error).font(app.ty.sized(12.0)).color(rgb(p.red)).wrap().grow(1.0).shrink())
-            .children((!d.conflict(app) && d.value().valid()).then(|| row().key("minister-retry").h(44.0).center().cursor(rune::Cursor::Pointer)
+            .children((!d.conflict(app) && (!d.appointing() || d.value().valid())).then(|| row().key("minister-retry").h(44.0).center().cursor(rune::Cursor::Pointer)
                 .child(text("Retry").font(font).color(rgb(p.blue))).on_press(App::retry_minister)))))
         .children(draft.filter(|d| d.appointing() && d.save_error(app).is_none()).map(|d| {
             let pending = d.saving(app);
@@ -321,7 +335,8 @@ pub(super) fn panel(app: &App, width: f32) -> El {
                 .child(row().key("minister-cancel").h(44.0).center().cursor(rune::Cursor::Pointer)
                     .child(text(if pending { "Close" } else { "Cancel" }).font(font).color(rgb(p.dim))).on_press(App::close_minister_studio))
                 .child(row().key("minister-save").h(44.0).center().cursor(rune::Cursor::Pointer)
-                    .child(text(if pending { "Appointing..." } else { "Appoint Minister" }).font(font).color(rgb(if valid { p.blue } else { p.dim })))
+                    .child(text(if pending { "Appointing..." } else if d.role == crate::agent::CabinetRole::Governor { "Appoint Governor" }
+                        else { "Appoint Minister" }).font(font).color(rgb(if valid { p.blue } else { p.dim })))
                     .on_press(move |a: &mut App| if valid { a.save_minister_studio(); }))
         }))
         .children(title.map(|name| sheet(app,look,name,short)))
@@ -329,10 +344,23 @@ pub(super) fn panel(app: &App, width: f32) -> El {
 
 #[test]
 fn minister_shape_autosaves_after_close() {
+    profile_shape_autosave(false);
+}
+
+#[test]
+fn governor_shape_autosaves_after_close() {
+    profile_shape_autosave(true);
+}
+
+#[cfg(test)]
+fn profile_shape_autosave(governor: bool) {
     use neoism_protocol::agent::AgentClientMessage;
     for size in [(1120., 900.), (320., 844.)] {
         let mut app = App::new_surface(String::new());
         super::launch::minister_chat(&mut app, false);
+        if governor {
+            app.catalog.cabinet.governors = std::mem::take(&mut app.catalog.cabinet.items);
+        }
         let neo = app.neo_lights.look;
         let original = app.catalog.cabinet.clone();
         let fonts = rune::text::TextSystem::new(crate::FONTS, (crate::ui::fonts::CHAT_SLOT, crate::ui::fonts::MONO));
@@ -353,7 +381,8 @@ fn minister_shape_autosaves_after_close() {
             rt.frame(0.016);
         };
         let sent = |app: &App| app.agent_sent.borrow().iter().filter_map(|raw| match serde_json::from_str(raw).ok()? {
-            AgentClientMessage::SetMinister { minister: Some(m), .. } => Some(m.avatar),
+            AgentClientMessage::SetMinister { minister: Some(m), .. } if !governor => Some(m.avatar),
+            AgentClientMessage::SetGovernor { governor: Some(m), .. } if governor => Some(m.avatar),
             _ => None,
         }).collect::<Vec<_>>();
         {
@@ -383,7 +412,8 @@ fn minister_shape_autosaves_after_close() {
             assert_eq!(rt.state.neo_lights.look, neo);
             for i in 0..2 {
                 let mut catalog = original.clone();
-                catalog.items[0].minister.avatar = sent(&rt.state)[i];
+                let entries = if governor { &mut catalog.governors } else { &mut catalog.items };
+                entries[0].minister.avatar = sent(&rt.state)[i];
                 let reply = neoism_protocol::agent::AgentServerMessage::Cabinet(catalog);
                 let bytes = serde_json::to_vec(&reply).unwrap();
                 rt.state.apply_agent(serde_json::from_slice(&bytes).unwrap());

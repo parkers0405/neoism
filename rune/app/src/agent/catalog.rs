@@ -438,6 +438,61 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_groups_governors_and_pins_with_their_project_pages() {
+        use crate::agent::sidebar::ConvRow;
+        use neoism_protocol::agent::{CabinetEntry, Minister};
+        let mut app = App::new_surface("/a".into());
+        let entry = |id: &str, directory: &str, name: &str| CabinetEntry {
+            session_id: id.into(), directory: directory.into(),
+            minister: Minister { name: name.into(), responsibility: String::new(), avatar: 5 },
+        };
+        app.catalog.cabinet.enabled = true;
+        app.catalog.cabinet.governors = vec![entry("g", "/a", "Governor of A"), entry("gp", "/a", "Governor of Ops"),
+            entry("other", "/b", "Governor of B")];
+        app.catalog.cabinet.items = vec![entry("mp", "/a", "Minister of Design"), entry("m", "/a", "Minister of Releases")];
+        let mut page = vec![thread("mp", "/a", 5), thread("p", "/a", 30), thread("gp", "/a", 4),
+            thread("new", "/a", 50), thread("m", "/a", 40), thread("g", "/a", 2)];
+        for t in &mut page[..3] { t.pinned = true; }
+        let order = |a: &App| a.conversation_order().iter().map(|t| t.session_id.clone()).collect::<Vec<_>>();
+        app.threads = page.clone();
+        assert_eq!(order(&app), ["gp", "g", "mp", "p", "new", "m"]);
+        assert_eq!(app.threads, page);
+        app.conv_all = true;
+        let pins = [("only", "/c", 10), ("mp", "/a", 5), ("p", "/a", 30), ("gp", "/a", 4), ("bp", "/b", 7)]
+            .map(|(id, directory, time)| serde_json::json!({"id":id,"directory":directory,"title":id,"time":{"updated":time}}));
+        app.apply_session_projects(IDENTITY, ["/a", "/b", "/c"].map(|d| SessionProjectSummary { directory:d.into(), updated_ms:1 }).into(), pins.into());
+        app.apply_project_page(IDENTITY, "/a", None, page, Some("next".into()));
+        app.apply_project_page(IDENTITY, "/b", None, vec![thread("other", "/b", 20)], None);
+        let rows = |a: &App| a.conversation_rows().into_iter().map(|r| match r {
+            ConvRow::Project { directory, .. } => directory,
+            ConvRow::Thread { thread, nested } => { assert!(nested); thread.session_id.clone() },
+            ConvRow::More { directory } => format!("more:{directory}"),
+            ConvRow::Child { .. } => unreachable!(),
+        }).collect::<Vec<_>>();
+        assert_eq!(rows(&app), ["/a", "gp", "g", "mp", "p", "new", "m", "more:/a", "/b", "other", "bp", "/c", "only"]);
+        assert_eq!(order(&app), ["gp", "g", "mp", "p", "new", "m", "other", "bp", "only"]);
+        app.conv_header = None;
+        app.conv_selected = 0;
+        for i in 1..=3 {
+            assert!(app.conversation_key(&rune::Key::Down.into()));
+            assert_eq!(app.conv_selected, i);
+        }
+        assert_eq!(rows(&app)[app.conv_selected], "mp");
+        app.toggle_project("/a");
+        app.toggle_project("/c");
+        assert_eq!(rows(&app), ["/a", "/b", "other", "bp", "/c"]);
+        app.toggle_project("/a");
+        app.conv_query.replace_text("Governor of");
+        assert_eq!(rows(&app), ["/b", "other", "/a", "gp", "g"]);
+        app.conv_query.replace_text("Design");
+        assert_eq!(rows(&app), ["/a", "mp"]);
+        app.conv_query.replace_text("");
+        app.load_more_chats("/a");
+        app.apply_project_page(IDENTITY, "/a", Some("next".into()), vec![thread("tail", "/a", 1)], None);
+        assert_eq!(order(&app), ["gp", "g", "mp", "p", "new", "m", "tail", "other", "bp"]);
+    }
+
+    #[test]
     fn projects_load_five_at_a_time_and_a_refresh_keeps_what_was_loaded() {
         let mut app = App::new();
         app.conv_all = true;

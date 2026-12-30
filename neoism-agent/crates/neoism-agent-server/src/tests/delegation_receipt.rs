@@ -49,7 +49,7 @@ async fn idle_build_receipt() {
     drop(state);
     let state = AppState::open_database_with_services(dir.path().join("agent.db"), services.clone()).await.unwrap();
     assert_eq!(crate::neo::session(&state, None).await.unwrap().id, neo.id);
-    assert!(state.inner.direct_prompt.lock().await.is_none());
+    assert!(state.inner.direct_prompt.lock().await.is_empty());
     state.inner.session_coordinator.install_run(sid, crate::state::SessionRun {
         id: "isolated".into(), started_at: 0, cancel: Default::default(),
     }).await;
@@ -84,7 +84,7 @@ async fn idle_build_receipt() {
     assert_eq!(saved["minister"]["responsibility"], selected.title);
     drop(state);
     let state = AppState::open_database_with_services(dir.path().join("agent.db"), services).await.unwrap();
-    assert!(state.inner.direct_prompt.lock().await.is_none());
+    assert!(state.inner.direct_prompt.lock().await.is_empty());
     let roster = crate::session_messaging::execute(&state, sid, &json!({"action":"list"}), &rules)
         .await.unwrap().metadata.unwrap();
     assert_eq!(roster["cabinet"], json!([saved]));
@@ -224,7 +224,7 @@ async fn release_chat_routing(state: &AppState, neo: &SessionInfo, token: &str, 
     let change = |body| app(state.clone()).oneshot(request(Method::POST, "/cabinet", Some(body)));
     let appointment = json!({"session_id":tid,"directory":chat.directory,
         "minister":{"name":"Release","responsibility":"Packaging","avatar":40}});
-    for (n, status) in ["disabled", "no_matches", "matches"].into_iter().enumerate() {
+    for (n, status) in ["no_matches", "no_matches", "matches"].into_iter().enumerate() {
         if n == 1 { assert!(change(json!({"enabled":true})).await.unwrap().status().is_success()); }
         if n == 2 { assert!(change(appointment.clone()).await.unwrap().status().is_success()); }
         let id = Id::parse(IdKind::Message, format!("msg_rune_20{n}")).unwrap();

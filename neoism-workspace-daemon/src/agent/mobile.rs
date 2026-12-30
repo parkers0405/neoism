@@ -150,7 +150,7 @@ impl MobileAgent {
         let author = self.label.clone();
         self.prompts.spawn(async move {
             let result = tokio::time::timeout(Duration::from_secs(30), async {
-                let choice = validate_selection(&inner, model, connection_id, thinking, Some(&session_id)).await?;
+                let choice = validate_selection(&inner, model, connection_id, thinking, Some(&session_id), false).await?;
                 let body = prompt_body(&message_id, text, Some(author), sender, attachments, None, choice.model, choice.connection_id, choice.thinking, delivery);
                 post_mobile_prompt(&inner, &session_id, &message_id, body).await
             }).await.unwrap_or(Err(Retry("Mobile prompt timed out")));
@@ -295,16 +295,25 @@ impl MobileAgent {
                         }
                     }
                     Request::SubmitPrompt { session_id, message_id, text, sender, attachments, delivery, model, connection_id, thinking, .. } => {
-                        if let Ok(choice) = validate_selection(&inner, model, connection_id, thinking, Some(&session_id)).await {
-                            handle_submit_prompt(inner, session_id, message_id, text, Some(author), sender, attachments, None, choice.model, choice.connection_id, choice.thinking, delivery).await;
-                        } else {
-                            // Personal chat over a workspace uses Agent, not MobilePrompt receipts.
-                            let _ = inner.tx.send(Reply::SessionEvent {
-                                session_id, kind: "prompt.rejected".into(),
-                                properties: json!({"messageId": message_id, "message": MODEL_ERROR}),
-                            });
-                            let _ = inner.tx.send(Reply::Error { message: MODEL_ERROR.into() });
-                        }
+                        // Agent has no MobilePrompt receipt. Reserve time for a correlated
+                        // failure before the outer deadline; never replay a possible write.
+                        let check = validate_selection(&inner, model, connection_id, thinking, Some(&session_id), true);
+                        let choice = match tokio::time::timeout(Duration::from_secs(25), check).await {
+                            Ok(Ok(choice)) => choice,
+                            failure => {
+                                let reason = match failure {
+                                    Ok(Err(PromptFailure::Terminal(reason) | PromptFailure::Retry(reason))) => reason,
+                                    _ => SETTINGS_ERROR,
+                                };
+                                let _ = inner.tx.send(Reply::SessionEvent {
+                                    session_id, kind: "prompt.rejected".into(),
+                                    properties: json!({"messageId": message_id, "message": reason}),
+                                });
+                                let _ = inner.tx.send(Reply::Error { message: reason.into() });
+                                return;
+                            }
+                        };
+                        handle_submit_prompt(inner, session_id, message_id, text, Some(author), sender, attachments, None, choice.model, choice.connection_id, choice.thinking, delivery).await;
                     }
                     Request::CreateThread { title, directory, model, connection_id, thinking, .. } => {
                         // Only the default is resolved by the host; explicit paths must be known projects.
@@ -353,18 +362,31 @@ struct Selection {
 }
 
 const MODEL_ERROR: &str = "Model, reasoning level, or connection is not available on this host";
+const SETTINGS_ERROR: &str = "Could not check host model settings";
 
 async fn validated_selection(inner: &AgentInner, model: Option<String>, connection_id: Option<String>, thinking: Option<String>, session_id: Option<&str>) -> Option<Selection> {
-    let selection = validate_selection(inner, model, connection_id, thinking, session_id).await.ok();
+    let selection = validate_selection(inner, model, connection_id, thinking, session_id, false).await.ok();
     if selection.is_none() {
         let _ = inner.tx.send(Reply::Error { message: MODEL_ERROR.into() });
     }
     selection
 }
 
-async fn validate_selection(inner: &AgentInner, model: Option<String>, connection_id: Option<String>, thinking: Option<String>, session_id: Option<&str>) -> Result<Selection, PromptFailure> {
+async fn selection_read(inner: &AgentInner, path: &str, refresh: &mut bool) -> Result<Value, PromptFailure> {
+    // One extra read across the whole validation, after HTTP's quiet retries.
+    // Keep any already resolved session model pinned during account lookup.
+    match http_get_json(inner, path).await {
+        Ok(value) => Ok(value),
+        Err(_) if std::mem::take(refresh) => {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            http_get_json(inner, path).await.map_err(|_| PromptFailure::Retry(SETTINGS_ERROR))
+        }
+        Err(_) => Err(PromptFailure::Retry(SETTINGS_ERROR)),
+    }
+}
+
+async fn validate_selection(inner: &AgentInner, model: Option<String>, connection_id: Option<String>, thinking: Option<String>, session_id: Option<&str>, mut refresh: bool) -> Result<Selection, PromptFailure> {
     const INVALID: PromptFailure = PromptFailure::Terminal(MODEL_ERROR);
-    let unavailable = |_| PromptFailure::Retry("Could not check host model settings");
     let mut model = model.filter(|m| !m.is_empty());
     let connection_id = connection_id.filter(|id| !id.is_empty());
     let thinking = thinking.filter(|t| !t.is_empty());
@@ -374,7 +396,7 @@ async fn validate_selection(inner: &AgentInner, model: Option<String>, connectio
     if model.is_none() {
         // The caller can override reasoning/account for an existing session
         // without restating its model. New chats must name one explicitly.
-        let session = http_get_json(inner, &format!("/v2/sessions/{}", session_id.ok_or(INVALID)?)).await.map_err(unavailable)?;
+        let session = selection_read(inner, &format!("/v2/sessions/{}", session_id.ok_or(INVALID)?), &mut refresh).await?;
         let current = &session["model"];
         model = Some(format!("{}/{}", current["providerId"].as_str().ok_or(INVALID)?, current["id"].as_str().or_else(|| current["modelId"].as_str()).ok_or(INVALID)?));
     }
@@ -382,7 +404,7 @@ async fn validate_selection(inner: &AgentInner, model: Option<String>, connectio
     if !safe_segment(&provider) || id.len() > 256 || id.chars().any(char::is_control) {
         return Err(INVALID);
     }
-    let catalog = http_get_json(inner, "/v2/providers/configured").await.map_err(unavailable)?;
+    let catalog = selection_read(inner, "/v2/providers/configured", &mut refresh).await?;
     let models = catalog["providers"].as_array().ok_or(INVALID)?.iter()
         .find(|p| p["id"].as_str() == Some(provider.as_str())).ok_or(INVALID)?["models"].as_object().ok_or(INVALID)?;
     let model_info = models.iter().find_map(|(key, entry)| (entry["id"].as_str().unwrap_or(key) == id).then_some(entry)).ok_or(INVALID)?;
@@ -391,7 +413,7 @@ async fn validate_selection(inner: &AgentInner, model: Option<String>, connectio
     }
     if let Some(connection_id) = connection_id.as_deref() {
         if !safe_segment(connection_id) { return Err(INVALID); }
-        let accounts = http_get_json(inner, &format!("/v2/providers/{provider}/connections")).await.map_err(unavailable)?;
+        let accounts = selection_read(inner, &format!("/v2/providers/{provider}/connections"), &mut refresh).await?;
         if !accounts.as_array().ok_or(INVALID)?.iter().any(|account| account["providerId"].as_str() == Some(provider.as_str())
             && account["connectionId"].as_str() == Some(connection_id)) { return Err(INVALID); }
     }
@@ -431,6 +453,56 @@ mod tests {
     use tokio::{net::TcpListener, sync::mpsc, time::timeout};
 
     mod sender_tests;
+
+    #[tokio::test]
+    async fn desktop_selection_recovery_never_replays_a_post() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let (posts, mut recorded) = mpsc::unbounded_channel();
+        let app = Router::new()
+            .route("/v2/health", get(|| async { Json(json!({"healthy":true,"version":"test","providerCredentialStore":"test"})) }))
+            .route("/v2/providers/configured", get(move || {
+                let n = counter.fetch_add(1, SeqCst);
+                async move {
+                    if matches!(n, 0 | 2 | 3) { return Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR); }
+                    Ok(Json(json!({"providers":[{"id":"fixture","models":{"current":{"variants":{"high":{}}}}}]})))
+                }
+            }))
+            .route("/v2/sessions/personal/prompt", post(move |Json(body): Json<Value>| async move {
+                let failed = body["messageId"] == "uncertain";
+                posts.send(body).unwrap();
+                if failed { Err(axum::http::StatusCode::SERVICE_UNAVAILABLE) } else { Ok(Json(json!({}))) }
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, mut rx) = super::super::reply_queue::channel();
+        let mut agent = MobileAgent::new(format!("http://{}", listener.local_addr().unwrap()), "Desktop".into(), tx);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        for (id, expected_reads) in [("recover", 2), ("offline", 4), ("stale", 5), ("uncertain", 6), ("next", 7)] {
+            let model = if id == "stale" { "fixture/old" } else { "fixture/current" };
+            agent.admit(serde_json::from_value(json!({"SubmitPrompt":{
+                "session_id":"personal", "message_id":id, "text":"fixture", "mode":"neo", "delivery":"steer",
+                "model":model, "thinking":"high"
+            }})).unwrap()).unwrap();
+            timeout(Duration::from_secs(5), agent.reap()).await.unwrap();
+            assert_eq!(reads.load(SeqCst), expected_reads, "{id}");
+            if matches!(id, "offline" | "stale" | "uncertain") {
+                let Some(Reply::SessionEvent { session_id, kind, properties }) = timeout(Duration::from_secs(1), rx.recv()).await.unwrap() else { panic!("missing rejection") };
+                assert_eq!((session_id.as_str(), kind.as_str()), ("personal", "prompt.rejected"));
+                assert_eq!(properties["messageId"], id);
+                assert_eq!(properties["message"] == MODEL_ERROR, id == "stale");
+                if id == "offline" { assert_eq!(properties["message"], "Could not check host model settings"); }
+                assert!(matches!(rx.recv().await, Some(Reply::Error { message }) if message == properties["message"]));
+            }
+            if !matches!(id, "offline" | "stale") {
+                let body = recorded.try_recv().unwrap();
+                assert_eq!(body["messageId"], id);
+                assert_eq!(body["model"], json!({"providerId":"fixture","modelId":"current","variant":"high","connectionId":null}));
+            }
+            assert!(recorded.try_recv().is_err());
+        }
+        server.abort();
+    }
 
     #[tokio::test]
     async fn neo_task_hydrates_exact_build_outside_loaded_pages() {
@@ -480,11 +552,12 @@ mod tests {
         let mut agent = MobileAgent::new(endpoint, "Phone".into(), tx);
         assert_eq!(agent.admit(Request::SetCabinetEnabled { enabled: true }), Err(DENIED));
         assert_eq!(agent.admit(Request::SetMinister { session_id: "chat".into(), directory: "/project".into(), minister: None }), Err(DENIED));
+        assert_eq!(agent.admit(Request::SetGovernor { session_id: "chat".into(), directory: "/project".into(), governor: None }), Err(DENIED));
         super::super::handlers::handle_cabinet(agent.agent.inner.clone(), None).await;
         assert!(matches!(rx.recv().await, Some(Reply::Cabinet(snapshot)) if snapshot.enabled && snapshot.items[0].minister.name == "Piper"));
         agent.agent.authorize_as_peer(Some(("tenant".into(), "/project".into())));
         super::super::handlers::handle_cabinet(agent.agent.inner.clone(), None).await;
-        assert!(matches!(rx.recv().await, Some(Reply::Cabinet(snapshot)) if !snapshot.enabled && snapshot.items.is_empty()));
+        assert!(matches!(rx.recv().await, Some(Reply::Cabinet(snapshot)) if !snapshot.enabled && snapshot.items.is_empty() && snapshot.governors.is_empty()));
         server.abort();
     }
 

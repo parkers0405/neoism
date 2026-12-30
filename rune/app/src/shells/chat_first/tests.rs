@@ -13,10 +13,10 @@ mod send;
 mod image_tables;
 
 #[test]
-fn cabinet_agents_toggle_requires_host_opt_in() {
+fn cabinet_is_not_a_setting_even_on_an_authorized_host() {
     use neoism_protocol::agent::{AgentServerMessage, CabinetCatalog};
     let mut app = App::new_surface("/example".into());
-    assert!(!app.cabinet_enabled());
+    app.apply_agent(AgentServerMessage::Cabinet(CabinetCatalog { enabled: true, items: vec![], governors: vec![] }));
     app.window = [1120.0, 740.0];
     let mut rt = chat_runtime(app, (1120.0, 740.0));
     rt.on_key = Some(super::navigation::on_key);
@@ -28,7 +28,7 @@ fn cabinet_agents_toggle_requires_host_opt_in() {
     for _ in 0..12 { rt.frame(1.0 / 60.0); }
     assert!(rt.find("show-home").is_some() && rt.find("show-fps").is_some());
     assert!(rt.find("cabinet").is_none());
-    for query in ["agents", "models", "provider", "minister", "cabinet"] {
+    for query in ["agents", "models", "provider"] {
         rt.update(|app, _| app.settings.as_mut().unwrap().category_search = rune::TextEdit::new(query));
         rt.frame(1.0 / 60.0);
         assert!(rt.find("mobile-settings-models").is_some(), "{query}");
@@ -40,21 +40,12 @@ fn cabinet_agents_toggle_requires_host_opt_in() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("settings-default-model").is_some());
     assert!(rt.find("settings-model-providers").is_some());
-    for enabled in [true, false] {
-        for _ in 0..12 { rt.frame(1.0 / 60.0); }
-        let (x,y) = rt.find("cabinet").unwrap();
-        rt.pointer_move(x,y);
-        rt.pointer_down(x,y);
-        rt.pointer_up(x,y);
-        for _ in 0..12 { rt.frame(1.0 / 60.0); }
-        assert_eq!(rt.state.cabinet_enabled(), !enabled);
-        assert!(rt.state.agent_sent.borrow().iter().any(|s| s == &serde_json::json!({"SetCabinetEnabled":{"enabled":enabled}}).to_string()), "{enabled}: {:?}", rt.state.agent_sent);
-        rt.update(|app, _| { app.apply_agent(AgentServerMessage::CabinetError(neoism_protocol::agent::CabinetFailure::Unauthorized)); });
-        assert_eq!(rt.state.cabinet_enabled(), !enabled);
-        assert!(rt.state.catalog.cabinet_error.unwrap().contains("access denied"));
-        rt.update(|app, _| { app.apply_agent(AgentServerMessage::Cabinet(CabinetCatalog { enabled, items: vec![] })); });
-        assert!(rt.state.catalog.cabinet_error.is_none());
-        assert_eq!(rt.state.cabinet_enabled(), enabled);
+    assert!(rt.find("cabinet").is_none());
+    for query in ["cabinet", "minister", "governor", "delegation"] {
+        rt.update(|app, _| app.settings.as_mut().unwrap().category_search = rune::TextEdit::new(query));
+        for _ in 0..24 { rt.frame(1.0 / 60.0); }
+        assert!(rt.find("mobile-settings-models").is_none(), "{query}");
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("No matching settings")), "{query}");
     }
 }
 
@@ -147,6 +138,182 @@ fn minister_profile_menu_keeps_selected_chat_and_yields_compact_drawer() {
     }
 }
 
+fn cabinet_renderer() -> impl FnMut(&mut rune::Runtime<App>, &str) {
+    use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
+    let mut output = std::env::var_os("RUNE_CABINET_CAPTURE").map(|dir| {
+        let gpu = Gpu::headless();
+        let target = Offscreen::with_format(&gpu.device, 1280, 900, OFFSCREEN_FORMAT);
+        let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        (std::path::PathBuf::from(dir), gpu, target, renderer)
+    });
+    move |rt, name| {
+        let Some((dir, gpu, target, renderer)) = &mut output else { return };
+        renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (1280, 900));
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0., 0., 0., 1.]);
+        target.copy(&mut enc);
+        renderer.submit(&gpu.queue, enc);
+        write_png(&dir.join(name), 1280, 900, &target.read(&gpu.device)).unwrap();
+    }
+}
+
+#[test]
+fn cabinet_fresh_and_upgraded_governor_visibility() {
+    let mut capture_cabinet = cabinet_renderer();
+    use neoism_protocol::agent::{AgentServerMessage as M, CabinetCatalog, CabinetEntry, Minister};
+    let mut app = App::new_surface("/projects/studio".into());
+    app.load_fixture("build", "Check releases", "[]");
+    app.threads[0].agent = Some("build".into());
+    open_history(&mut app);
+    let mut rt = chat_runtime(app, (1280., 900.));
+    let settle = |rt: &mut rune::Runtime<App>| { for _ in 0..30 { rt.frame(0.016); } };
+    settle(&mut rt);
+    assert!(!rt.state.can_promote("build"));
+    let mut catalog = CabinetCatalog { enabled: true, items: vec![], governors: vec![] };
+    rt.update(|a, _| { a.apply_agent(M::Cabinet(catalog.clone())); });
+    settle(&mut rt);
+    let (x,y) = rt.find("thread:build").unwrap();
+    rt.secondary_down(x,y); rt.secondary_up(x,y);
+    settle(&mut rt);
+    for label in ["Appoint Minister", "Appoint Governor"] {
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(label)));
+    }
+    capture_cabinet(&mut rt, "menu.png");
+    let (x,y) = rt.find("context-row:3").unwrap();
+    rt.pointer_down(x,y); rt.pointer_up(x,y);
+    settle(&mut rt);
+    assert!(rt.find("minister-save").is_some());
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Appoint Governor")));
+    rt.update(|a,_| a.close_minister_studio());
+    // A pre-Governor snapshot can still carry the old unavailable flag. Only
+    // the host's refreshed, authorized snapshot should surface the saved chat.
+    let mut previous: CabinetCatalog = serde_json::from_value(serde_json::json!({
+        "enabled": false, "items": [{ "session_id": "build", "directory": "/projects/studio",
+            "minister": { "name": "Piper", "avatar": 12, "responsibility": "Release checks" } }]
+    })).unwrap();
+    for available in [false, true] {
+        previous.enabled = available;
+        rt.update(|a, _| { a.apply_agent(M::Cabinet(previous.clone())); });
+        settle(&mut rt);
+        assert_eq!(rt.elements().iter().any(|e| !e.exiting && e.text.as_deref() == Some("Piper")), available);
+        assert_eq!(rt.find("minister-avatar:build").is_some(), available);
+    }
+    catalog.governors.push(CabinetEntry { session_id: "build".into(), directory: "/projects/studio".into(),
+        minister: Minister { name: "Rowan".into(), avatar: 5, responsibility: "Review releases".into() } });
+    for (available, directory, visible) in [(false, "/projects/studio", false), (true, "/projects/studio", true),
+        (true, "/projects/studio/sub", false)] {
+        catalog.enabled = available;
+        catalog.governors[0].directory = directory.into();
+        rt.update(|a, _| { a.apply_agent(M::Cabinet(catalog.clone())); });
+        settle(&mut rt);
+        assert_eq!(rt.find("minister-avatar:build").is_some(), visible);
+        assert_eq!(rt.elements().iter().any(|e| !e.exiting && e.text.as_deref() == Some("Rowan")), visible);
+        assert_eq!(rt.elements().iter().any(|e| !e.exiting && e.text.as_deref() == Some("Check releases")), !visible);
+        if available { capture_cabinet(&mut rt, if visible { "governor.png" } else { "other-directory.png" }); }
+    }
+}
+
+#[test]
+fn two_governors_share_a_project_not_a_profile() {
+    let mut capture_cabinet = cabinet_renderer();
+    use neoism_protocol::agent::{AgentClientMessage, AgentServerMessage as M, CabinetEntry};
+    let mut app = App::new_surface("/projects/studio".into());
+    app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    app.load_fixture("release", "Review releases", "[]");
+    app.threads[0].agent = Some("build".into());
+    super::launch::minister_chat(&mut app, false);
+    let mut catalog = app.catalog.cabinet.clone();
+    let original = catalog.items.remove(0);
+    catalog.governors.push(original.clone());
+    app.apply_agent(M::Cabinet(catalog.clone()));
+    open_history(&mut app);
+    let mut rt = chat_runtime(app, (1280., 900.));
+    let settle = |rt: &mut rune::Runtime<App>| { for _ in 0..30 { rt.frame(0.016); } };
+    let press = |rt: &mut rune::Runtime<App>, key: &str| {
+        let (x,y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_move(x,y); rt.pointer_down(x,y); rt.pointer_up(x,y);
+        settle(rt);
+    };
+    let menu = |rt: &mut rune::Runtime<App>| {
+        let (x,y) = rt.find("thread:release").unwrap();
+        rt.secondary_down(x,y); rt.secondary_up(x,y);
+        settle(rt);
+    };
+    let writes = |a: &App| a.agent_sent.borrow().iter().filter_map(|s| match serde_json::from_str(s).ok()? {
+        AgentClientMessage::SetGovernor { session_id, directory, governor } => {
+            assert_eq!((&*session_id, &*directory), ("release", "/projects/studio"));
+            Some(governor)
+        }
+        _ => None,
+    }).collect::<Vec<_>>();
+    settle(&mut rt);
+    menu(&mut rt);
+    for label in ["Appoint Minister", "Appoint Governor"] {
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(label)));
+    }
+    capture_cabinet(&mut rt, "second-menu.png");
+    press(&mut rt, "context-row:3");
+    rt.update(|a,_| {
+        let d = a.minister_draft.as_mut().unwrap();
+        d.name.replace_text("Rowan");
+        d.avatar = 12;
+    });
+    settle(&mut rt);
+    assert!(writes(&rt.state).is_empty());
+    capture_cabinet(&mut rt, "appoint.png");
+    press(&mut rt, "minister-save");
+    assert!(rt.state.cabinet_profile("release").is_none());
+    let mut second = writes(&rt.state)[0].clone().unwrap();
+    assert_eq!(second.name, "Rowan");
+    catalog.governors.push(CabinetEntry { directory: original.directory.clone(), session_id: "release".into(), minister: second.clone() });
+    let acknowledge = |rt: &mut rune::Runtime<App>, snapshot: &neoism_protocol::agent::CabinetCatalog| {
+        let saved = serde_json::to_vec(snapshot).unwrap();
+        rt.update(|a,_| { a.apply_agent(M::Cabinet(serde_json::from_slice(&saved).unwrap())); });
+        settle(rt);
+        assert_eq!(rt.state.cabinet_profile("preview-piper"), Some(&original.minister));
+        assert_eq!(rt.state.active_session().as_deref(), Some("preview-piper"));
+    };
+    acknowledge(&mut rt, &catalog);
+    assert!(!rt.state.minister_studio().unwrap().appointing());
+    press(&mut rt, "neo-close");
+    for id in ["release", "preview-piper"] { assert!(rt.find(&format!("minister-avatar:{id}")).is_some()); }
+    let (x,y) = rt.find("minister-reply:a2").unwrap();
+    rt.pointer_move(x,y);
+    settle(&mut rt);
+    assert!(rt.find("minister-tip:a2").is_some());
+    capture_cabinet(&mut rt, "two-governors.png");
+    menu(&mut rt);
+    press(&mut rt, "context-row:2");
+    rt.update(|a,_| {
+        let d = a.minister_draft.as_mut().unwrap();
+        d.name.replace_text("Maple");
+        d.responsibility.replace_text("Review desktop releases");
+    });
+    settle(&mut rt);
+    capture_cabinet(&mut rt, "edit.png");
+    press(&mut rt, "minister-name-save");
+    second.name = "Maple".into();
+    assert_eq!(writes(&rt.state)[1].as_ref(), Some(&second));
+    catalog.governors[1].minister = second.clone();
+    acknowledge(&mut rt, &catalog);
+    press(&mut rt, "minister-responsibility-save");
+    second.responsibility = "Review desktop releases".into();
+    assert_eq!(writes(&rt.state)[2].as_ref(), Some(&second));
+    catalog.governors[1].minister = second.clone();
+    acknowledge(&mut rt, &catalog);
+    press(&mut rt, "neo-close");
+    menu(&mut rt);
+    press(&mut rt, "context-row:3");
+    rt.update(|a,_| a.accept_prompt());
+    assert_eq!(writes(&rt.state)[3], None);
+    assert_eq!(rt.state.cabinet_profile("release"), Some(&second));
+    catalog.governors.pop();
+    acknowledge(&mut rt, &catalog);
+    assert!(rt.state.can_promote("release") && rt.find("minister-avatar:release").is_none());
+    capture_cabinet(&mut rt, "removed.png");
+}
+
 #[test]
 fn minister_context_appointment_persists_while_editing_another_chat() {
     use neoism_protocol::agent::{AgentClientMessage, AgentServerMessage, CabinetEntry};
@@ -215,6 +382,9 @@ fn minister_context_appointment_persists_while_editing_another_chat() {
     assert_eq!(first.minister.responsibility, "Check releases");
     catalog.items.push(first);
     rt.update(|a,_| { a.apply_agent(AgentServerMessage::Cabinet(catalog.clone())); });
+    settle(&mut rt);
+    assert_eq!(writes(&rt.state).len(), 3);
+    press(&mut rt, "minister-responsibility-save");
     assert_eq!(writes(&rt.state).len(), 4);
     catalog.items[1] = writes(&rt.state).remove(3);
     rt.update(|a,_| { a.apply_agent(AgentServerMessage::Cabinet(catalog.clone())); });
@@ -280,49 +450,100 @@ fn minister_profile_opens_exact_chat_and_refreshes_from_host() {
         }).collect::<Vec<_>>();
         let mut catalog = rt.state.catalog.cabinet.clone();
         rt.key(rune::Key::Text("A".into()).into());
+        settle(&mut rt);
+        assert_eq!(rt.state.minister_studio().unwrap().name.text, "A");
+        assert!(writes(&rt.state).is_empty(), "typing sent {:?}", writes(&rt.state));
         rt.key(rune::Key::Text("tl".into()).into());
         settle(&mut rt);
+        assert!(writes(&rt.state).is_empty());
+        assert!(rt.find("minister-responsibility-save").is_none());
+        press(&mut rt, "minister-name-save", 1.4);
         assert_eq!(writes(&rt.state).len(), 1);
-        assert_eq!(writes(&rt.state)[0].name, "A");
+        let mut expected = catalog.items[1].minister.clone();
+        expected.name = "Atl".into();
+        assert_eq!(writes(&rt.state)[0], expected);
+        assert!(rt.find("minister-name-save").is_none());
+        rt.key(rune::Key::Text("as".into()).into());
         for echo in [false, true] {
             if echo { catalog.items[1].minister = writes(&rt.state)[0].clone(); }
             rt.update(|a,_| { a.apply_agent(AgentServerMessage::Cabinet(catalog.clone())); });
             settle(&mut rt);
             let field = &rt.state.minister_studio().unwrap().name;
-            assert!(field.focused && field.text == "Atl" && field.focus == 3);
+            assert!(field.focused && field.text == "Atlas" && field.focus == 5, "{size:?} {} {} {}", field.focused, field.text, field.focus);
         }
-        rt.key(rune::Key::Text("as".into()).into());
-        press(&mut rt, "neo-option-Molar", 2.0);
-        press(&mut rt, "minister-responsibility", 3.0);
+        press(&mut rt, "minister-responsibility", 1.6);
         rt.key(rune::KeyEvent { key: rune::Key::Command('a'), mods: rune::Mods { ctrl: !cfg!(target_os = "macos"), cmd: true, ..Default::default() } });
-        rt.key(rune::Key::Text("Check releases".into()).into());
+        for part in ["C", "heck releases"] {
+            rt.key(rune::Key::Text(part.into()).into());
+            settle(&mut rt);
+            assert!(rt.state.minister_studio().unwrap().responsibility.focused);
+            assert!(rt.find("minister-name-save").is_some() && rt.find("minister-responsibility-save").is_some());
+            assert_eq!(writes(&rt.state).len(), 1);
+        }
+        press(&mut rt, "neo-option-Molar", 2.0);
+        expected.avatar = rt.state.minister_studio().unwrap().avatar;
+        assert_eq!(writes(&rt.state)[1], expected);
+        press(&mut rt, "minister-responsibility-save", 2.2);
+        assert!(rt.find("minister-name-save").is_some());
+        assert_eq!(writes(&rt.state).len(), 2);
+        catalog.items[1].minister = expected.clone();
+        rt.update(|a,_| { a.apply_agent(AgentServerMessage::Cabinet(catalog.clone())); });
+        settle(&mut rt);
+        expected.responsibility = "Check releases".into();
+        assert_eq!(writes(&rt.state)[2], expected);
+        rt.key(rune::Key::Text(" later".into()).into());
+        settle(&mut rt);
+        press(&mut rt, "minister-name-save", 2.4);
+        assert_eq!(rt.state.minister_studio().unwrap().responsibility.text, "Check releases later");
+        for _ in 0..2 {
+            catalog.items[1].minister = expected.clone();
+            rt.update(|a,_| { a.apply_agent(AgentServerMessage::Cabinet(catalog.clone())); });
+            settle(&mut rt);
+        }
+        expected.name = "Atlas".into();
+        assert_eq!(writes(&rt.state).len(), 4);
+        assert_eq!(writes(&rt.state)[3], expected);
+        rt.update(|a,_| { a.apply_agent(AgentServerMessage::CabinetUpdateFailed); });
+        settle(&mut rt);
+        press(&mut rt, "minister-retry", 2.6);
+        assert_eq!(writes(&rt.state)[4], expected);
+        assert_eq!(rt.state.minister_studio().unwrap().responsibility.text, "Check releases later");
+        press(&mut rt, "minister-name", 2.8);
+        rt.key(rune::KeyEvent { key: rune::Key::Command('a'), mods: rune::Mods { ctrl: !cfg!(target_os = "macos"), cmd: true, ..Default::default() } });
+        rt.key(rune::Key::Text(" ".into()).into());
+        settle(&mut rt);
+        press(&mut rt, "minister-name-save", 3.0);
+        rt.key(rune::Key::Escape.into());
+        settle(&mut rt);
+        assert_eq!(rt.state.minister_studio().unwrap().name.text, "Atlas");
+        assert!(rt.find("minister-responsibility-save").is_some());
+        let previous = catalog.clone();
+        catalog.items[1].minister = expected.clone();
+        for snapshot in [catalog.clone(), previous] {
+            rt.update(|a,_| { a.apply_agent(AgentServerMessage::Cabinet(snapshot.clone())); });
+            settle(&mut rt);
+            assert_eq!(rt.state.minister("preview-piper"), Some(&expected));
+            assert_eq!(rt.state.minister_studio().unwrap().responsibility.text, "Check releases later");
+        }
         press(&mut rt, "neo-close", 4.0);
         assert!(rt.find("neo-studio").is_none());
         assert_eq!((rt.state.neo_lights.name.clone(), rt.state.neo_lights.look), neo);
-        assert_eq!(writes(&rt.state).len(), 2);
-        catalog.items[1].minister = writes(&rt.state)[1].clone();
-        rt.update(|a,_| { a.apply_agent(AgentServerMessage::Cabinet(catalog.clone())); });
-        let saved = writes(&rt.state)[2].clone();
-        assert_eq!(saved.name, "Atlas");
-        assert_ne!(saved.avatar, 5);
-        assert_eq!(saved.responsibility, "Check releases");
-        catalog.items[1].minister = saved;
-        rt.update(|a,_| { a.apply_agent(AgentServerMessage::Cabinet(catalog.clone())); });
-        settle(&mut rt);
-        assert_eq!(rt.elements().iter().filter(|e| e.text.as_deref() == Some("Atlas")).count(), 1);
+        assert_eq!(writes(&rt.state).len(), 5);
+        assert_eq!(rt.elements().iter().filter(|e| !e.exiting && e.text.as_deref() == Some("Atlas")).count(), 1);
         press(&mut rt, "minister-profile", 4.2);
+        assert_eq!(rt.state.minister_studio().unwrap().value(), expected);
         press(&mut rt, "neo-option-Brain", 4.4);
         press(&mut rt, "neo-close", 4.6);
         assert!(rt.find("neo-studio").is_none());
         assert_eq!(rt.state.minister("preview-piper"), Some(&catalog.items[1].minister));
         press(&mut rt, "minister-profile", 4.8);
-        assert_eq!(rt.state.minister_studio().unwrap().value(), writes(&rt.state)[3]);
+        assert_eq!(rt.state.minister_studio().unwrap().value(), writes(&rt.state)[5]);
         rt.update(|a, _| { a.open_conversation("other"); });
         settle(&mut rt);
         assert!(rt.find("neo-studio").is_none());
         assert!(rt.state.minister_draft.is_none());
         assert_eq!(rt.state.minister("other").unwrap().name, "Piper");
-        assert_eq!(writes(&rt.state).len(), 4);
+        assert_eq!(writes(&rt.state).len(), 6);
         rt.update(|a,_| { a.server.link.current = Some(crate::servers::Selection::default()); });
         settle(&mut rt);
         press(&mut rt, "minister-profile", 5.0);
@@ -402,7 +623,7 @@ fn minister_avatar_follows_stream_history_and_current_appointment() {
     for size in [(1120.0, 900.0), (320.0, 844.0)] {
         let mut app = App::new_surface("/demo".into());
         app.load_fixture("build", "Review", "[]");
-        let mut catalog = CabinetCatalog { enabled: true, items: vec![CabinetEntry {
+        let mut catalog = CabinetCatalog { governors: vec![], enabled: true, items: vec![CabinetEntry {
             session_id: "build".into(), directory: app.cwd.clone(),
             minister: Minister { name: "Piper".into(), avatar: 5, responsibility: "Review".into() },
         }] };
@@ -3826,6 +4047,8 @@ fn added_project_button_is_visible_and_tappable_without_chats() {
         assert!(rt.find("project-add").is_some());
     }
 }
+
+mod composer_project;
 
 #[test]
 fn mobile_project_filter_taps_request_the_selected_project() {

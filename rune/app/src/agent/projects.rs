@@ -3,8 +3,7 @@
 //! up to six 46 pt rows, each a name over its path. Rows (`conversation_project_rows`): the `~` dashboard, the current
 //! root, the window's other workspace roots, confirmed folder choices and projects with chats (most recent
 //! first), then "Add workspace…" on the dashboard. The current one carries a check badge; the
-//! highlight and the list glide on the navigator's 0.12 s springs. Choosing a row re-roots the
-//! workspace (the dashboard is the home directory).
+//! highlight and the list glide on the navigator's 0.12 s springs. Only the sidebar re-roots the workspace.
 
 use crate::app::App;
 use crate::workspace::normalize_root;
@@ -36,9 +35,14 @@ pub struct ProjectRow {
     pub disabled: bool,
 }
 
+enum Purpose {
+    Workspace,
+    Draft { tab: u64, host: String },
+}
+
 pub struct ProjectMenu {
     rows: Vec<ProjectRow>,
-    anchor: &'static str,
+    purpose: Purpose,
     pub query: TextEdit,
     pub selected: usize,
     pub top: usize,
@@ -101,8 +105,8 @@ impl App {
         paths.truncate(100);
 
         // The filter may already be open when the host confirms the directory change.
-        if self.project_menu.is_some() {
-            let rows = self.project_rows();
+        if let Some(menu) = &self.project_menu {
+            let rows = self.rows_for(&menu.purpose);
             if let Some(menu) = &mut self.project_menu {
                 menu.rows = rows;
                 menu.reset_selection();
@@ -110,15 +114,54 @@ impl App {
         }
     }
 
-    pub(crate) fn new_chat_directory(&self) -> Option<String> {
-        if self.paired_chat_device() && (self.cwd == "/" || !crate::startup::absolute(&self.cwd)) { None }
+    fn draft_project(&self, index: usize) -> Option<&crate::tabs::DraftProject> {
+        self.tabs.get(index)?.project.as_ref().filter(|p| p.host == super::task_state::host(self))
+    }
+
+    fn chat_directory(&self, index: usize) -> Option<String> {
+        if let Some(project) = self.draft_project(index) {
+            return project.path.clone().or_else(|| (!self.server.remote()).then(crate::startup::home));
+        }
+        if self.paired_chat_device() && (self.conv_all || self.cwd == "/" || !crate::startup::absolute(&self.cwd)) { None }
         else { Some(self.cwd.clone()) }
     }
 
+    pub(crate) fn new_chat_directory(&self) -> Option<String> {
+        self.chat_directory(self.render_tab.get().unwrap_or(self.active))
+    }
+
+    pub(super) fn begin_chat_directory(&mut self, index: usize) -> Option<String> {
+        let path = self.chat_directory(index);
+        // Freeze the workspace default too: the user can navigate before the reply arrives.
+        self.tabs[index].project = Some(crate::tabs::DraftProject { host: super::task_state::host(self), path: path.clone() });
+        path
+    }
+
+    pub(super) fn pending_chat(&self, directory: Option<&str>) -> Option<usize> {
+        // ThreadCreated has no request id. Prefer an exact directory over a host-resolved default.
+        let host = super::task_state::host(self);
+        let pending = self.tabs.iter().enumerate().filter_map(|(index, tab)| {
+            let project = tab.project.as_ref()?;
+            (project.host == host && tab.pending_prompt.is_some() && matches!(tab.kind, crate::tabs::TabKind::Agent { session: None }))
+                .then_some((index, project.path.as_deref()))
+        });
+        let mut matches = pending.clone().filter(|(_, path)| directory.is_none_or(|actual|
+            path.is_some_and(|p| project_key(actual) == project_key(p))));
+        if let Some((index, _)) = matches.next() {
+            return matches.next().is_none().then_some(index);
+        }
+        let mut defaults = pending.filter(|(_, path)| path.is_none());
+        let (index, _) = defaults.next()?;
+        defaults.next().is_none().then_some(index)
+    }
+
     pub(crate) fn new_chat_folder_label(&self) -> String {
+        if let Some(project) = self.draft_project(self.render_tab.get().unwrap_or(self.active)) {
+            return project.path.as_deref().map(super::sidebar::project_name).unwrap_or_else(|| "All Projects".into());
+        }
         // A remote workspace title can be the machine name, not the selected folder.
         match self.new_chat_directory() {
-            None => "Home".into(),
+            None => "All Projects".into(),
             Some(path) if self.server.link.current.is_some() => super::sidebar::project_name(&path),
             Some(_) => self.workspace_name.clone(),
         }
@@ -127,7 +170,11 @@ impl App {
     /// The project rows (`openProjectPicker`): `~`, then the current root, the window's other
     /// roots and the projects chats live in (newest first), then "Add workspace…" on `~`.
     pub fn project_rows(&self) -> Vec<ProjectRow> {
-        let remote = self.remote_project_workspace();
+        self.rows_for(&Purpose::Workspace)
+    }
+
+    fn rows_for(&self, purpose: &Purpose) -> Vec<ProjectRow> {
+        let remote = self.server.remote();
         let home = if remote { "~".into() } else { normalize_root(&crate::startup::home()) };
         let current = normalize_root(&self.cwd);
         let mut rows = vec![ProjectRow {
@@ -136,10 +183,6 @@ impl App {
             footer: if home.is_empty() { "Unavailable".into() } else { String::new() },
             current: if remote { self.conv_all && self.workspace_ready } else { self.conv_all || (!home.is_empty() && project_key(&current) == project_key(&home)) }, disabled: false,
         }];
-        if cfg!(target_os = "ios") && self.paired_chat_device() && self.sidebar.is_none() {
-            rows[0] = ProjectRow { value: "project:~".into(), title: "Home".into(), description: "Host's default folder".into(),
-                footer: String::new(), current: self.new_chat_directory().is_none(), disabled: false };
-        }
         let mut discovered: Vec<(u64, String)> = Vec::new();
         for thread in &self.threads {
             let Some(directory) = thread.directory.as_deref().map(normalize_root) else { continue };
@@ -161,21 +204,35 @@ impl App {
             let title = super::sidebar::project_name(&path);
             rows.push(ProjectRow { value: format!("project:{path}"), title, description: path.clone(), footer: String::new(), current: !self.conv_all && path == current, disabled: false });
         }
+        if let Purpose::Draft { tab, .. } = purpose {
+            let project = self.tabs.iter().position(|t| t.id == *tab).and_then(|i| self.draft_project(i));
+            rows[0].title = "All Projects".into();
+            rows[0].disabled = home.is_empty();
+            let selected = match project {
+                Some(p) => p.path.as_deref(),
+                None if self.conv_all || rows[0].current => None,
+                None => Some(current.as_str()),
+            };
+            for row in &mut rows[1..] {
+                row.current = selected.is_some_and(|path| project_key(path) == project_key(&row.description));
+            }
+            rows[0].current = !rows[1..].iter().any(|r| r.current);
+        }
         rows
     }
 
     pub fn open_project_menu(&mut self) {
-        self.open_project_menu_at("conv-header:projects");
+        self.open_project_menu_at(Purpose::Workspace);
     }
 
     pub(crate) fn open_composer_project_menu(&mut self) {
-        self.open_project_menu_at("mobile-composer-folder");
+        self.open_project_menu_at(Purpose::Draft { tab: self.active_tab().id, host: super::task_state::host(self) });
     }
 
-    fn open_project_menu_at(&mut self, anchor: &'static str) {
+    fn open_project_menu_at(&mut self, purpose: Purpose) {
         let mut query = TextEdit::new("");
         query.focused = !cfg!(target_os = "ios");
-        let mut menu = ProjectMenu { rows: self.project_rows(), anchor, query, selected: 0, top: 0 };
+        let mut menu = ProjectMenu { rows: self.rows_for(&purpose), purpose, query, selected: 0, top: 0 };
         menu.reset_selection();
         self.project_menu = Some(menu);
     }
@@ -184,7 +241,15 @@ impl App {
 
     /// Choose a project root, or browse for a folder without switching workspace tabs.
     pub fn activate_project(&mut self, value: &str) {
-        self.project_menu = None;
+        if let Some(ProjectMenu { purpose: Purpose::Draft { tab, host }, rows, .. }) = self.project_menu.take() {
+            if host != super::task_state::host(self) || !rows.iter().any(|r| r.value == value && !r.disabled) { return; }
+            if let Some(t) = self.tabs.get_mut(self.active) && t.id == tab && t.pending_prompt.is_none()
+                && matches!(t.kind, crate::tabs::TabKind::Agent { session: None }) {
+                let path = value.strip_prefix("project:").map(str::to_owned);
+                t.project = Some(crate::tabs::DraftProject { host, path });
+            }
+            return;
+        }
         self.conv_selected = 0;
         self.conv_header = None;
         if value == ALL_PROJECTS {
@@ -238,7 +303,8 @@ impl App {
 /// field over an accent rule, then the projects, the current one badged with a check.
 pub fn view(app: &App) -> El {
     let Some(menu) = &app.project_menu else { return el() };
-    let Some(anchor) = app.rects.get(menu.anchor).copied() else { return el() };
+    let key = match menu.purpose { Purpose::Workspace => "conv-header:projects", Purpose::Draft { .. } => "mobile-composer-folder" };
+    let Some(anchor) = app.rects.get(key).copied() else { return el() };
     let p = app.pal;
     let s = app.ty.scale();
     let pad = PADDING * s;
@@ -246,7 +312,7 @@ pub fn view(app: &App) -> El {
     let margin = 8.0 * s;
     let w = (WIDTH * s).min((app.window[0] - 2.0 * margin).max(0.0));
     let row_h = ROW_H * s;
-    let add_new = !app.paired_chat_device();
+    let add_new = matches!(menu.purpose, Purpose::Workspace) && !app.paired_chat_device();
     let fixed = 2.0 + INPUT_H * s + SEPARATOR * s + 2.0 * pad + if add_new { row_h } else { 0.0 };
     let gap = 6.0 * s;
     let below = anchor[1] + anchor[3] + gap;
@@ -362,7 +428,7 @@ mod tests {
         app.window = [390.0, 844.0];
         app.rects.insert("conv-header:projects".into(), [134.0, 110.0, 40.0, 40.0]);
         app.project_menu = Some(ProjectMenu {
-            anchor: "conv-header:projects",
+            purpose: Purpose::Workspace,
             rows: std::iter::once(row(ALL_PROJECTS, false, false))
                 .chain((1..16).map(|i| row(&format!("project-{i}"), false, false))).collect(),
             query: TextEdit::new(""), selected: 0, top: 0,
@@ -400,7 +466,7 @@ mod tests {
 
     #[test]
     fn opens_on_the_current_row_and_skips_disabled_ones() {
-        let mut menu = ProjectMenu { rows: vec![row("~", false, true), row("a", false, false), row("b", true, false)], anchor: "conv-header:projects", query: TextEdit::new(""), selected: 0, top: 0 };
+        let mut menu = ProjectMenu { rows: vec![row("~", false, true), row("a", false, false), row("b", true, false)], purpose: Purpose::Workspace, query: TextEdit::new(""), selected: 0, top: 0 };
         menu.reset_selection();
         assert_eq!(menu.selected, 2);
         menu.step(true);

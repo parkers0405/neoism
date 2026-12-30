@@ -392,7 +392,7 @@ impl App {
             if let SavedTab::Agent { session, draft, pills } = saved {
                 let mut edit = rune::TextEdit::new(&draft);
                 let pastes = restore_pills(&mut edit, pills);
-                self.chat_navigation.drafts.insert(session, crate::tabs::ChatDraft { edit, pastes, selection: None, attachments: Vec::new() });
+                self.chat_navigation.drafts.insert(session, crate::tabs::ChatDraft { edit, pastes, project: None, selection: None, attachments: Vec::new() });
             }
         }
         if let Some(layout) = rebuild(&saved.layout, &ids) { self.layout = layout; }
@@ -682,7 +682,7 @@ mod tests {
         assert_eq!(panes[0].tabs, vec![10, 11]);
         assert_eq!(panes[0].active, 1);
         assert_eq!(layout.focused().tabs, vec![12]);
-        let tabs: Vec<Tab> = [10, 11, 12].iter().map(|id| Tab { id: *id, kind: TabKind::Home, draft: rune::TextEdit::new(""), pastes: Default::default(), pending_prompt: None, creating_since: None, selection: None }).collect();
+        let tabs: Vec<Tab> = [10, 11, 12].iter().map(|id| Tab { id: *id, kind: TabKind::Home, draft: rune::TextEdit::new(""), pastes: Default::default(), pending_prompt: None, project: None, creating_since: None, selection: None }).collect();
         let back = capture_workspace("w", "/", &tabs, 2, &layout, None, BTreeMap::new(), &Default::default());
         assert_eq!(back.layout, saved);
     }

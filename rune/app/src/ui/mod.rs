@@ -57,7 +57,7 @@ pub(crate) fn agent_tab_mark(app: &App, kind: &crate::tabs::TabKind, key: &str) 
         let look = if app.is_neo_session(id) {
             Some(app.neo_lights.look)
         } else {
-            app.minister(id).and_then(|m| neo::Look::from_minister_avatar(m.avatar))
+            app.cabinet_profile(id).and_then(|m| neo::Look::from_minister_avatar(m.avatar))
         };
         if let Some(look) = look {
             // Paint into the existing padding without moving the title or mounting a live pose.

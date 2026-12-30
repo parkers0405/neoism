@@ -48,18 +48,17 @@ pub(crate) fn window() -> rune::App<App> {
             ("instance-chats", |app| { fixture(app); open_history(app); super::pairing::preview_instance(app); }),
             ("splash-replay", |app| { app.replay_empty_wordmark(); }),
             ("settings", |app| { fixture(app); open_history(app); open_settings(app); }),
-            ("cabinet-settings", |app| {
-                fixture(app);
-                open_settings(app);
-                app.settings.as_mut().unwrap().category = crate::settings::Category::Ui;
-            }),
-            ("cabinet-off", |app| { fixture(app); open_history(app); }),
             ("minister-picker", |app| {
                 fixture(app);
                 app.catalog.cabinet.enabled = true;
                 app.run_slash("/minister", &mut rune::Tx::default());
             }),
             ("minister-chat", |app| minister_chat(app, false)),
+            ("minister-edit", |app| {
+                minister_chat(app, false);
+                app.edit_minister("preview-piper");
+                app.minister_draft.as_mut().unwrap().name.replace_text("Minister of Releases");
+            }),
             ("minister-delegation", |app| {
                 minister_chat(app, false);
                 let prompt = &mut app.sessions.get_mut("preview-piper").unwrap().messages[0];
@@ -87,7 +86,7 @@ pub(crate) fn window() -> rune::App<App> {
                             _ => "Map agent events",
                         }.into() },
                     }).collect();
-                app.apply_agent(neoism_protocol::agent::AgentServerMessage::Cabinet(CabinetCatalog { enabled: true, items }));
+                app.apply_agent(neoism_protocol::agent::AgentServerMessage::Cabinet(CabinetCatalog { governors: vec![], enabled: true, items }));
                 open_history(app);
             }),
             ("layout-settings", |app| { open_settings(app); app.settings.as_mut().unwrap().category = crate::settings::Category::Layout; }),
@@ -732,7 +731,7 @@ pub(super) fn minister_chat(app: &mut App, streaming: bool) {
         {"id":"a2","kind":"Assistant","role":"Assistant","text":"From the app directory, run:\n\n```sh\ncargo test sidebar\n```"}
     ]"#);
     app.sessions.get_mut("preview-piper").unwrap().streaming = streaming;
-    app.apply_agent(AgentServerMessage::Cabinet(CabinetCatalog { enabled: true, items: vec![CabinetEntry {
+    app.apply_agent(AgentServerMessage::Cabinet(CabinetCatalog { governors: vec![], enabled: true, items: vec![CabinetEntry {
         session_id: "preview-piper".into(), directory: app.cwd.clone(),
         minister: Minister { name: "Piper".into(), avatar: 5, responsibility: "Verify builds".into() },
     }] }));

@@ -1,5 +1,7 @@
 //! Cached vector and clay layers; the frame clock only changes live transforms.
 mod clay;
+#[cfg(test)]
+pub(crate) use clay::PLATE_COST;
 pub(crate) use clay::CLAY;
 mod presets;
 mod profile;

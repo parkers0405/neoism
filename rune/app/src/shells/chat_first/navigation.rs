@@ -244,7 +244,7 @@ pub(super) fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         if app.minister_tip.take().is_some() { return true; }
         if app.minister_draft.is_some() {
             if app.neo_lights.customizing.is_some() { super::studio::dismiss(app); }
-            else { app.minister_draft = None; }
+            else { app.close_minister_studio(); }
             return true;
         }
         if app.neo_lights.open && app.neo_lights.rename.take().is_some() { return true; }

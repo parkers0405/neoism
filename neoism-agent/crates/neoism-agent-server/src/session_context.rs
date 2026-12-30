@@ -1984,7 +1984,7 @@ fn plugin_run_system_message(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[tokio::test]
@@ -3511,6 +3511,20 @@ mod tests {
             permission: None,
             extra: std::collections::BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn minister_turn(info: &SessionInfo, compacted: bool) -> Vec<MessageWithParts> {
+        let model = default_user_model();
+        let prompt = text_user_message(info, &model, "Review examples");
+        if !compacted {
+            return vec![prompt];
+        }
+        let old = text_user_message(info, &model, "old raw head");
+        let marker = compaction_user_message(info, &model, "auto", None, 2);
+        let summary = compaction_assistant_message(
+            info, &model, &message_id(&marker), "summary of old head", 2, 3,
+        ).unwrap();
+        vec![old, marker, summary, prompt]
     }
 
     fn text_user_message(

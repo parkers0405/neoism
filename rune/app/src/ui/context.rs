@@ -14,7 +14,7 @@ use neoism_protocol::agent::AgentClientMessage;
 use rune::{Color, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 
 mod minister;
-pub(crate) use minister::Draft as MinisterDraft;
+pub(crate) use minister::{Draft as MinisterDraft, MinisterSave};
 
 const WIDTH: f32 = 196.0;
 const ITEM_H: f32 = 26.0;
@@ -29,7 +29,7 @@ pub enum Target {
     /// A row of the file or notes tree (`path`), or the tree itself (`None`). `directory` is
     /// where a new file lands: the row when it is a folder, else its folder.
     Tree { notes: bool, path: Option<String>, is_dir: bool, directory: String },
-    Chat { session: String, title: String, pinned: bool },
+    Chat { session: String, title: String, pinned: bool, directory: Option<String>, link: Option<(u32, u64)> },
     Spelling(crate::editor::markdown::spelling::WordTarget),
 }
 
@@ -160,12 +160,13 @@ impl App {
     /// Right-click on a conversation row.
     fn chat_target(&self, session: &str) -> Option<Target> {
         let thread = self.threads.iter().find(|t| t.session_id == session)?;
-        Some(Target::Chat { session: session.to_owned(), title: thread.title.clone(), pinned: thread.pinned })
+        Some(Target::Chat { session: session.to_owned(), title: thread.title.clone(), pinned: thread.pinned,
+            directory: thread.directory.clone(), link: self.catalog.cabinet_link })
     }
 
     pub(crate) fn edit_minister(&mut self, session: &str) {
         if self.active_session().as_deref() != Some(session) { return; }
-        if self.minister_studio().is_some() { self.minister_draft = None; }
+        if self.minister_studio().is_some() { self.close_minister_studio(); }
         else { self.open_minister_studio(session, false); }
     }
 
@@ -230,8 +231,10 @@ impl App {
             (Target::Chat { title, .. }, Command::RenameChat) => Some(Prompt {
                 title: "Rename Chat".into(), body: format!("Rename \u{201c}{title}\u{201d}."), meta: "Changes the conversation title everywhere.".into(),
                 accept: "Rename", input: field(title), minister: None, target, command }),
-            (Target::Chat { session, .. }, Command::Appoint | Command::EditMinister) => {
-                self.open_minister_studio(session, command == Command::Appoint);
+            (Target::Chat { session, directory, link, .. }, Command::Appoint | Command::EditMinister) => {
+                if *link == self.catalog.cabinet_link && self.threads.iter().any(|t| t.session_id == *session && t.directory == *directory) {
+                    self.open_minister_studio(session, command == Command::Appoint);
+                }
                 None
             }
             (Target::Chat { .. }, Command::RemoveMinister) => minister::removal(self, target),

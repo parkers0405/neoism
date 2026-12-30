@@ -75,6 +75,7 @@ impl App {
                     if content.text().is_empty() { return; }
                     field.paste(content.text());
                     if composing { a.composer_changed(); }
+                    else if a.minister_studio().is_some_and(|d| d.name.focused || d.responsibility.focused) { a.autosave_minister(); }
                 }
                 None => a.paste_window_content(content),
             }
@@ -95,6 +96,7 @@ impl App {
         let text = field.selected().to_owned();
         if text.is_empty() { return; }
         field.paste("");
+        if self.minister_studio().is_some_and(|d| d.name.focused || d.responsibility.focused) { self.autosave_minister(); }
         tx.copy(text);
     }
 }

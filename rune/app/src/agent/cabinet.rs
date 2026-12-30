@@ -28,7 +28,9 @@ impl App {
     }
 
     pub(crate) fn can_promote(&self, id: &str) -> bool {
-        self.cabinet_enabled() && self.can_manage_cabinet() && self.minister(id).is_none()
+        // A partial thread summary can lack agent metadata. Only the host can
+        // establish the stored Build agent, ownership and task parentage.
+        self.cabinet_enabled() && self.can_manage_cabinet() && !self.catalog.cabinet.items.iter().any(|e| e.session_id == id)
             && !self.is_neo_session(id) && !self.families.is_child(id)
             && self.threads.iter().any(|t| t.session_id == id && t.external_provider.is_none()
                 && t.agent.as_deref().is_none_or(|agent| agent == "build")
@@ -39,6 +41,7 @@ impl App {
         if !self.can_manage_cabinet() || minister.as_ref().is_some_and(|m| !m.valid()) { return; }
         if self.minister(id).is_none() && (minister.is_none() || !self.can_promote(id)) { return; }
         if let Some(directory) = self.threads.iter().find(|t| t.session_id == id).and_then(|t| t.directory.clone()) {
+            if minister.is_none() { self.catalog.minister_saves.remove(id); }
             self.send_agent(AgentClientMessage::SetMinister { session_id: id.into(), directory, minister });
         }
     }

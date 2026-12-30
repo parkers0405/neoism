@@ -153,6 +153,7 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let changed = changed | app.poll_workflows();
     let changed = changed | app.poll_neo_until(tx, deadline);
     let changed = changed | app.poll_neo_profile(tx);
+    let changed = changed | app.poll_minister_saves(tx, std::time::Instant::now());
     let changed = changed | app.poll_mobile_outbox(tx, std::time::Instant::now());
     let changed = changed | app.poll_skill_attachments();
     let changed = changed | app.poll_personal_skill();

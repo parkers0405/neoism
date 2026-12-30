@@ -39,6 +39,9 @@ struct PersonalChat {
     connected: bool,
 }
 
+#[cfg(test)]
+mod switch_cost;
+
 impl State {
     pub(crate) fn personal_backlog(&self) -> usize {
         self.chat.as_ref().map_or(0, |chat| chat.inbox.lock().unwrap().len())

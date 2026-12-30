@@ -60,6 +60,15 @@ pub(crate) fn window() -> rune::App<App> {
                 app.run_slash("/minister", &mut rune::Tx::default());
             }),
             ("minister-chat", |app| minister_chat(app, false)),
+            ("minister-delegation", |app| {
+                minister_chat(app, false);
+                let prompt = &mut app.sessions.get_mut("preview-piper").unwrap().messages[0];
+                prompt.kind = neoism_protocol::agent::HistoryMessageKind::System;
+                prompt.role = neoism_protocol::agent::Role::System;
+                prompt.tool = "neo_message".into();
+                app.edit_minister("preview-piper");
+                open_history(app);
+            }),
             ("minister-shapes", |app| {
                 minister_chat(app, false);
                 app.edit_minister("preview-piper");

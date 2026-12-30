@@ -112,7 +112,7 @@ pub(crate) async fn refresh_request(
     state: &AppState,
     session_id: &str,
     messages: &mut Vec<neoism_agent_core::ProviderMessage>,
-) -> Result<(), ApiError> {
+) -> Result<SessionInfo, ApiError> {
     let mut info = state
         .inner
         .store
@@ -129,7 +129,7 @@ pub(crate) async fn refresh_request(
             messages.push(update);
         }
     }
-    Ok(())
+    Ok(info)
 }
 
 pub(crate) fn public_epoch(epoch: &ContextEpoch) -> Value {

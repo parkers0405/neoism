@@ -64,6 +64,7 @@ class GhosttyTests(unittest.TestCase):
             self.assertTrue((cwd / 'zig-pkg' / self.pin['arocc']['package'] / 'build.zig.zon').is_file())
             self.assertIn('-Demit-lib-vt', args)
             self.assertIn('-Demit-xcframework=false', args)
+            self.assertEqual('-Dcpu=baseline' in args, self.b.SYSTEM == 'linux' and self.b.ARCH == 'x86_64')
             directory = cwd / 'zig-out' / ('bin' if self.b.SYSTEM == 'windows' else 'lib')
             directory.mkdir(parents=True)
             (directory / self.b.GHOSTTY).write_bytes(self.library)

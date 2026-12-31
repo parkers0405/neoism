@@ -155,7 +155,9 @@ def build_ghostty():
         package = source / 'zig-pkg' / pin['arocc']['package']
         package.mkdir(parents=True)
         run('tar', '-xf', arocc, '--strip-components=1', '-C', package)
-        run(zig, 'build', '-Demit-lib-vt', '-Demit-xcframework=false', '-Doptimize=ReleaseFast', cwd=source, env=build_env)
+        # The cached library must run on CPUs other than the build runner's.
+        cpu = [f'-Dcpu={release["cpu"]}'] if 'cpu' in release else []
+        run(zig, 'build', '-Demit-lib-vt', '-Demit-xcframework=false', '-Doptimize=ReleaseFast', *cpu, cwd=source, env=build_env)
         built = source / 'zig-out' / ('bin' if SYSTEM == 'windows' else 'lib') / GHOSTTY
         # Dereference versioned symlinks before publishing. Commit the stamp last.
         for src, dest in ((built, output), (source / 'LICENSE', license_file)):

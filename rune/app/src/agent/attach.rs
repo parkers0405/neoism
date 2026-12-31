@@ -963,7 +963,9 @@ mod tests {
     fn desktop_photo_precise_wheel_pans_until_fit_then_browses() {
         use rune::GesturePhase::{Began, Moved, Ended};
         let mut app = App::new();
-        app.window = [800., 600.];
+        // Center the 736x504 preview at (400, 316) with symmetric chrome.
+        app.window = [800., 632.];
+        app.dialog_insets = [0., 32.];
         let cache = rune::ImageCache::new(Arc::new(|| {}));
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(200, 100).write_to(&mut png, image::ImageFormat::Png).unwrap();
@@ -975,7 +977,7 @@ mod tests {
         let mut rt = rune::Runtime::new(app, |a, _| {
             el().w_full().h_full().on_wheel(|_: &mut App, _: rune::WheelEvent, _: &mut Tx| panic!("wheel escaped preview"))
                 .child(preview_for_platform(a, [0.; 4], false))
-        }, (800., 600.), rune::Env::default());
+        }, (800., 632.), rune::Env::default());
         rt.frame(1. / 120.);
         let wheel = |rt: &mut rune::Runtime<App>, phase, dx, dy| {
             rt.wheel_event(rune::WheelEvent::new(dx, dy).at(400., 316.).phase(phase).precise(true));
@@ -1028,7 +1030,8 @@ mod tests {
     fn desktop_photo_locks_each_pinch_to_its_start_even_after_pan_and_cursor_drift() {
         use rune::GesturePhase::{Began, Moved, Ended};
         let mut app = App::new();
-        app.window = [800., 600.];
+        app.window = [800., 632.];
+        app.dialog_insets = [0., 32.];
         let cache = rune::ImageCache::new(Arc::new(|| {}));
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(184, 126).write_to(&mut png, image::ImageFormat::Png).unwrap();
@@ -1036,7 +1039,7 @@ mod tests {
         image.wait().unwrap();
         let photo = app.gallery_preview("photo".into(), "Photo".into(), Some(image));
         app.open_image_gallery(vec![photo], 0);
-        let mut rt = rune::Runtime::new(app, |a, _| preview_for_platform(a, [0.; 4], false), (800., 600.), rune::Env::default());
+        let mut rt = rune::Runtime::new(app, |a, _| preview_for_platform(a, [0.; 4], false), (800., 632.), rune::Env::default());
         rt.frame(1. / 120.);
         let magnify = |rt: &mut rune::Runtime<App>, phase, delta, x, y| {
             rt.pointer_move(x, y);

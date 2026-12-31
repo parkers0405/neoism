@@ -6,7 +6,7 @@ use crate::ui::feather::{self, Icon};
 pub(super) fn history_commands(catalog: &Catalog) -> Vec<(usize, Command)> {
     catalog.workflows.iter().enumerate().filter_map(|(i,w)| {
         let hash = w.source_hash.as_ref()?;
-        Some((i, Command { operation: Operation::History, id: w.definition.id.clone(),
+        Some((i, Command { operation: Operation::History, project: None, id: w.definition.id.clone(),
             revision: format!("sha256:{hash}"), source: w.source_path.clone(), origin: w.source_origin.clone() }))
     }).collect()
 }
@@ -60,13 +60,15 @@ impl App {
             || panel.root != self.cwd || self.pending_cd.is_some() { return; }
         let Some(w) = panel.catalog.as_ref().and_then(|c| c.workflows.get(index)) else { return };
         let local = w.project.is_none() && !self.server.remote();
-        // A cached row can be inspected during refresh, but isn't a fresh edit target.
-        let edit = prefer_edit && local && panel.pending.is_none() && w.editable();
+        // Pin the clicked revision even during refresh. Writes recheck it on the daemon.
+        let edit = prefer_edit && !self.server.remote() && w.editable();
         if panel.pending.take().is_some() { panel.last_runs = None; }
         panel.hover = None;
         panel.confirmation = None;
         panel.forward_detail = false;
-        panel.forward_draft = None;
+        if let Some(draft) = panel.forward_draft.take().filter(|d| d.original.is_none()) {
+            panel.new_draft = Some(draft);
+        }
         panel.history = None;
         panel.notice = None;
         panel.error = None;
@@ -75,20 +77,21 @@ impl App {
         panel.inspecting = true;
         if edit {
             self.workflow_operation(Operation::Update);
-            if let Some(panel) = &mut self.workflows && panel.draft.is_some() {
-                panel.edit_from_list = true;
-                return;
+            if let Some(panel) = &mut self.workflows {
+                panel.edit_from_list = panel.draft.is_some();
+                if !panel.edit_from_list { panel.error = Some("Could not open this automation. Refresh the catalog and try again.".into()); }
             }
+            return;
         }
         if local { self.workflow_operation(Operation::History); }
     }
 
     pub(crate) fn draft_automation(&mut self) {
-        if let Some(panel) = &mut self.workflows && !panel.mutation_pending {
+        if let Some(panel) = &mut self.workflows && !panel.mutation_pending && panel.draft.is_none() {
             panel.forward_detail = false;
-            panel.forward_draft = None;
+            let previous = panel.forward_draft.take().filter(|d| d.original.is_none()).or_else(|| panel.new_draft.take());
             panel.edit_from_list = false;
-            panel.draft = Some(create::Draft::new());
+            panel.draft = Some(previous.map_or_else(create::Draft::new, |draft| *draft));
             panel.error = None;
             panel.notice = None;
         }
@@ -115,7 +118,8 @@ pub(crate) fn page(app: &App, panel: &Panel, width: f32) -> El {
     if panel.inspecting {
         header = header.child(button(app, "Back", panel.can_step(false), |a| if let Some(w) = &mut a.workflows { w.step_inside(false); }));
     } else {
-        header = header.child(crate::shells::chat_first::skills::add_button(app, "New Automation")
+        header = header.child(button(app, "Refresh", !busy && !app.server.remote(), App::workflow_request))
+            .child(crate::shells::chat_first::skills::add_button(app, "New Automation")
             .on_press(App::draft_automation).disabled(panel.mutation_pending || app.server.remote()));
     }
     let mut page = col().key("automations-page").fill(rgb(p.bg)).min_w(0.0).min_h(0.0).px(if compact { 8.0*s } else { 20.0*s })
@@ -172,9 +176,9 @@ pub(crate) fn page(app: &App, panel: &Panel, width: f32) -> El {
                     .child(text(timing).font(app.ty.sized(12.0)).color(rgb(p.fg)).truncate())
                     .child_if(d.schedule.frequency != "event", || caption(&d.schedule.timezone))))
                 .child(col().gap(3.0*s).grow(1.0).shrink().child(text(last).font(app.ty.chat_sized(14.0)).color(rgb(p.fg)).truncate())
-                    .child(caption(status).color(rgb(if w.active && w.project.is_none() { p.green } else { p.dim }))));
+                    .child(caption(status).color(rgb(if w.active && w.editable() { p.green } else { p.dim }))));
         }
-        let editable = w.editable() && !busy && !app.server.remote() && app.pending_cd.is_none();
+        let editable = w.editable() && !panel.mutation_pending && !app.server.remote() && app.pending_cd.is_none();
         list = list.child(row().key(format!("automation-hover:{i}")).w_full().center_y().hover(rgb(p.hover)).radius(7.0*s)
             .on_hover_change(move |a: &mut App, inside, _| {
                 if let Some(p) = &mut a.workflows && (inside || p.hover == Some(i)) { p.hover = inside.then_some(i); }

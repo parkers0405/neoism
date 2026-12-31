@@ -60,8 +60,15 @@ fn written(message: &HistoryMessage) -> bool {
 }
 
 /// Tools and empty stream placeholders don't end or take ownership of a reply.
-pub(super) fn reply_continues(after: &[HistoryMessage]) -> bool {
-    after.iter().take_while(|m| !starts_turn(m)).any(|m| written(m) && tools::visible(m, 0, 0))
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub(super) enum ReplyPart { Earlier, Pending, Final }
+
+pub(super) fn reply_part(after: &[HistoryMessage], live: bool) -> ReplyPart {
+    for m in after {
+        if starts_turn(m) { return ReplyPart::Final; }
+        if written(m) && tools::visible(m, 0, 0) { return ReplyPart::Earlier; }
+    }
+    if live { ReplyPart::Pending } else { ReplyPart::Final }
 }
 
 /// The transcript's rows with each turn folded, except those in `open` (by the id of the

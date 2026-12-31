@@ -138,14 +138,17 @@ impl Trail {
     pub fn animating(&self) -> bool { self.animating }
 
     /// Aim at `rect` (`[x, y, w, h]`); a changed target starts a trail from where it is now.
-    pub fn target(&mut self, rect: [f32; 4]) {
+    #[cfg(test)]
+    pub fn target(&mut self, rect: [f32; 4]) { self.target_at(rect, Instant::now()); }
+
+    fn target_at(&mut self, rect: [f32; 4], now: Instant) {
         let center = [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5];
         self.size = [rect[2], rect[3]];
         self.center = center;
         if (center[0] - self.previous_center[0]).abs() > 0.01 || (center[1] - self.previous_center[1]).abs() > 0.01 {
             self.jump_from = self.previous_center;
             self.previous_center = center;
-            self.moved_at = Some(Instant::now());
+            self.moved_at = Some(now);
             self.jumped = true;
         }
     }
@@ -204,6 +207,7 @@ impl Trail {
 /// The one window cursor (`ChromeFocusCursor` + `ComposerCaret`): it sits on the focused tab,
 /// workspace or sidebar row, and trails into the text caret when focus returns to content.
 pub struct Cursor {
+    pub management: Option<&'static str>,
     pub liquid_glass: bool,
     /// Backend ownership, not target visibility. Change via `set_native_glass`.
     pub native_glass: bool,
@@ -247,11 +251,25 @@ struct Drawn {
 impl Default for Cursor {
     fn default() -> Cursor {
         Cursor { liquid_glass: false, native_glass: false, carry_delta: 0.0, caret_line: Default::default(), caret_font: std::cell::Cell::new(15.0), trail: Trail::default(), shown: None, hidden_at: None, epoch: Instant::now(), visible: false, blink: rune::Live::new(1.0),
-            base: [0.0; 2], shape: None, offset: rune::Live::new([0.0, 0.0]), riding: None, resting: None }
+            management: None, base: [0.0; 2], shape: None, offset: rune::Live::new([0.0, 0.0]), riding: None, resting: None }
     }
 }
 
 impl Cursor {
+    #[cfg(test)]
+    pub(crate) fn frame_time(&self, clock: f64) -> Instant { self.epoch + Duration::from_secs_f64(clock) }
+
+    pub(crate) fn management_focus(&mut self, field: Option<&'static str>) {
+        if self.management == field { return; }
+        // Don't apply the brief hidden-caret grace period across input owners.
+        self.management = field;
+        self.shown = None;
+        self.hidden_at = None;
+        self.shape = None;
+        self.riding = None;
+        self.sync_opacity();
+    }
+
     /// Renderer ownership is independent of whether this layout has a target yet.
     /// Hide even an already-mounted Rune quad before native encoding can begin.
     pub fn set_native_glass(&mut self, active: bool) -> bool {
@@ -329,7 +347,7 @@ impl Cursor {
             self.shown = None;
         }
         if self.shown != Some(target) {
-            self.trail.target(target);
+            self.trail.target_at(target, now);
             if fresh { self.trail.snap(); }
             self.shown = Some(target);
         }

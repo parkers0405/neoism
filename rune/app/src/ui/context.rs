@@ -394,7 +394,8 @@ pub fn prompt_view(app: &App) -> El {
     let Some(prompt) = &app.prompt else { return el() };
     let p = app.pal;
     let s = app.ty.scale();
-    let mut card = col().key("context-prompt").w((420.0 * s).min(app.window[0] - 16.0)).padding(18.0 * s).radius(13.0 * s).gap(8.0 * s)
+    let [w, h] = super::modal::available(app, 8.0);
+    let mut card = col().key("context-prompt").w((420.0 * s).min(w)).max_h(h).padding(18.0 * s).radius(13.0 * s).gap(8.0 * s)
         .fill(rgb(p.bg)).border(1.0, rgb(p.border))
         .on_press(|_: &mut App| {})
         .child(text(prompt.title.clone()).font(app.ty.sans(15.0, 600.0)).color(rgb(p.fg)))
@@ -421,11 +422,10 @@ pub fn prompt_view(app: &App) -> El {
     card = card.child(row().w_full().justify_end().gap(6.0 * s).mt(6.0 * s)
         .child(button("Cancel", "Esc", p.dim, false))
         .child(button(prompt.accept, "Enter", if danger { p.red } else { p.fg }, true)));
-    col().key("context-prompt-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).items_center()
+    super::modal::layer("context-prompt-scrim")
         .fill(Color::BLACK.alpha(0.35))
         .on_press(|a: &mut App| a.prompt = None)
-        .child(el().h(92.0 * s))
-        .child(card)
+        .child(super::modal::scroll_body(card))
 }
 
 #[cfg(test)]

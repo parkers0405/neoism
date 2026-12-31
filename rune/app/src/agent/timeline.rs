@@ -1051,31 +1051,21 @@ pub(super) fn incoming(p: &crate::ui::theme::Palette) -> Incoming {
     }
 }
 
-fn build_reply(app: &App, session: &str, message: &HistoryMessage, minister: Option<(&str, u32, bool)>, body: El) -> El {
+fn build_reply(app: &App, session: &str, message: &HistoryMessage, minister: Option<(&str, u32, super::focus::ReplyPart)>, body: El) -> El {
+    use super::focus::ReplyPart;
     let id = message.id.as_str();
     let key = format!("msg:{id}");
-    let Some((name, avatar, continues)) = minister else { return body.pt(24.0).key(key).child_meta(app, message, None) };
+    let Some((name, avatar, part)) = minister else { return body.pt(24.0).key(key).child_meta(app, message, None) };
     let scale = app.ty.scale();
     let gutter = crate::ui::neo::REPLY_LANE * scale;
     // Keep the footer out of the horizontal flex calculation, including when its actions are hidden.
     let mut column = col().key(key).w_full();
     let body = body.key(format!("minister-body:{id}"));
-    if continues { return column.pt(24.0).pl(gutter).child(body); }
+    if part == ReplyPart::Earlier { return column.pt(24.0).pl(gutter).child(body); }
     let size = crate::ui::neo::REPLY_AVATAR * scale;
-    let target = (session.to_owned(), id.to_owned());
-    let tap = target.clone();
-    let icon = el().key(format!("minister-reply:{id}")).label(name.to_owned()).w(size).h(size)
-        .child(crate::ui::neo::chat_portrait(app, avatar, size, session, &format!("reply:{id}"), None))
-        .on_hover_change(move |a: &mut App, inside, _: &mut rune::Tx| {
-            if cfg!(target_os = "ios") || a.window[0] < 640.0 { return; }
-            if inside { a.minister_tip = Some(target.clone()); }
-            else if a.minister_tip.as_ref() == Some(&target) { a.minister_tip = None; }
-        })
-        .on_press(move |a: &mut App| {
-            if cfg!(target_os = "ios") || a.window[0] < 640.0 {
-                a.minister_tip = (a.minister_tip.as_ref() != Some(&tap)).then(|| tap.clone());
-            }
-        });
+    // Reserve the same flex slot (including in the footer) without mounting a motion rig.
+    let icon = if part == ReplyPart::Pending { el().w(size).h(size) }
+        else { cabinet_icon(app, session, id, name, avatar, size) };
     if message.status.contains(" · ") {
         return column.pt(24.0).child(col().w_full().pl(gutter).child(body))
             .child_meta(app, message, Some(icon));
@@ -1092,13 +1082,34 @@ fn build_reply(app: &App, session: &str, message: &HistoryMessage, minister: Opt
     column.child(reply.child(icon.growth_bottom()).child(body))
 }
 
+fn cabinet_icon(app: &App, session: &str, id: &str, name: &str, avatar: u32, size: f32) -> El {
+    let target = (session.to_owned(), id.to_owned());
+    let tap = target.clone();
+    el().key(format!("minister-reply:{id}")).label(name.to_owned()).w(size).h(size)
+        .child(crate::ui::neo::chat_portrait(app, avatar, size, session, &format!("reply:{id}"), None))
+        .on_hover_change(move |a: &mut App, inside, _: &mut rune::Tx| {
+            if cfg!(target_os = "ios") || a.window[0] < 640.0 { return; }
+            if inside { a.minister_tip = Some(target.clone()); }
+            else if a.minister_tip.as_ref() == Some(&target) { a.minister_tip = None; }
+        })
+        .on_press(move |a: &mut App| {
+            if cfg!(target_os = "ios") || a.window[0] < 640.0 {
+                a.minister_tip = (a.minister_tip.as_ref() != Some(&tap)).then(|| tap.clone());
+            }
+        })
+}
+
 
 fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, after: &[HistoryMessage], streaming: bool, tasks: Vec<super::focus::Handoff>) -> El {
     use crate::shells::chat_first::NeoPlacement;
     let p = app.pal;
     let key = format!("msg:{}", message.id);
     let minister = if message.kind == HistoryMessageKind::Assistant && !app.is_neo() && !app.is_neo_session(session_id) {
-        app.cabinet_profile(session_id).map(|m| (m.name.as_str(), m.avatar, super::focus::reply_continues(after)))
+        app.cabinet_profile(session_id).map(|m| {
+            // Row streaming stops as soon as a tool follows the text. The turn doesn't.
+            let live = crate::shells::chat_first::desktop_chat(app) && app.session_live(session_id);
+            (m.name.as_str(), m.avatar, super::focus::reply_part(after, live))
+        })
     } else { None };
     // Some providers project code parts as raw text plus a language, not a fence.
     // Their completion boundary is the stream state, rather than Markdown syntax.

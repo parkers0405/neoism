@@ -39,6 +39,7 @@ struct Workflow {
     active: bool,
     source_hash: Option<String>,
     source_origin: Option<String>,
+    can_edit: Option<bool>,
     #[serde(default)]
     can_activate: bool,
     #[serde(rename = "activationID")]
@@ -47,16 +48,16 @@ struct Workflow {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub enum Operation { Activate, History, Pause, Run, Source, Update }
+pub enum Operation { Activate, Delete, History, Pause, Run, Source, Update }
 
 impl Operation {
     pub(crate) fn label(self) -> &'static str {
-        match self { Self::Activate => "Activate", Self::History => "History", Self::Pause => "Pause", Self::Run => "Run now", Self::Source => "Open source", Self::Update => "Edit" }
+        match self { Self::Activate => "Activate", Self::Delete => "Delete", Self::History => "History", Self::Pause => "Pause", Self::Run => "Run now", Self::Source => "Open source", Self::Update => "Edit" }
     }
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize)]
-struct Command { operation: Operation, id: String, revision: String, source: String, origin: Option<String> }
+struct Command { operation: Operation, id: String, revision: String, source: String, origin: Option<String>, #[serde(skip)] project: Option<String> }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,7 +72,7 @@ impl RunSummary {
     }
 }
 
-enum Reply { Catalog(Catalog), History(String, Vec<RunSummary>), Activated(String, String), Paused(String), Accepted(String), Source(String), Drafted(String) }
+enum Reply { Catalog(Catalog), History(String, Vec<RunSummary>), Activated(String, String), Paused(String), Accepted(String), Source(String), Drafted(String), Deleted(Command) }
 
 #[derive(Deserialize)]
 struct Definition {
@@ -129,13 +130,15 @@ impl Workflow {
 
     // local-prompt updates require the source origin as well as the revision.
     fn editable(&self) -> bool {
-        self.project.is_none() && self.versioned() && !self.source_path.trim().is_empty()
+        self.can_edit != Some(false)
+            && self.project.as_ref().is_none_or(|root| std::path::Path::new(&self.source_path).starts_with(root))
+            && self.versioned() && !self.source_path.trim().is_empty()
             && self.source_origin.as_deref().is_some_and(|origin| !origin.trim().is_empty())
             && create::supports_schedule(&self.definition.schedule)
     }
 
     fn status(&self) -> &'static str {
-        if self.project.is_some() { return "Read-only"; }
+        if !self.editable() { return "Read-only"; }
         if self.active { "Active" }
         else if self.activation_id.is_some() { "Paused" }
         else { "Inactive" }
@@ -151,12 +154,21 @@ async fn fetch(base: (url::Url, Option<String>), command: Option<Command>) -> Re
 }
 
 async fn request(base: (url::Url, Option<String>), command: Option<Command>, draft: Option<serde_json::Value>) -> Result<Reply, String> {
+    let project = command.as_ref().and_then(|c| c.project.clone());
+    scoped_request(base, project.as_deref(), command, draft).await
+}
+
+async fn scoped_request(base: (url::Url, Option<String>), project: Option<&str>, command: Option<Command>, draft: Option<serde_json::Value>) -> Result<Reply, String> {
         let (mut url, token) = base;
         if !matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")) {
             return Err("Workflows are available only on the local daemon.".into());
         }
         let mut path = url.path_segments_mut().map_err(|_| "Invalid workflow endpoint")?;
-        path.extend(["v2", "plugins", PLUGIN, if command.is_some() || draft.is_some() { "local-prompt" } else { "local-catalog" }]);
+        let endpoint = match (project.is_some(), command.is_some() || draft.is_some()) {
+            (true, true) => "local-project-prompt", (true, false) => "local-project-catalog",
+            (false, true) => "local-prompt", (false, false) => "local-catalog",
+        };
+        path.extend(["v2", "plugins", PLUGIN, endpoint]);
         drop(path);
         let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(125)).build().map_err(|_| "Could not start the workflow client")?;
@@ -171,6 +183,7 @@ async fn request(base: (url::Url, Option<String>), command: Option<Command>, dra
         } else if let Some(command) = &command {
             client.post(url).header("content-type", "application/json").body(serde_json::to_vec(command).map_err(|_| "Invalid workflow request")?)
         } else { client.get(url) };
+        if let Some(root) = project { request = request.header("x-neoism-workflow-project", root); }
         if let Some(token) = token { request = request.bearer_auth(token); }
         let mut response = request.header("accept", "application/json").send().await
             .map_err(|e| if e.is_timeout() { "Workflow request timed out." } else { "Could not reach the daemon's workflow API." })?;
@@ -201,6 +214,7 @@ async fn request(base: (url::Url, Option<String>), command: Option<Command>, dra
         let Some(command) = command else { return serde_json::from_slice(&body).map(Reply::Catalog).map_err(|_| invalid()); };
         let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| invalid())?;
         match command.operation {
+            Operation::Delete if value["deleted"] == true && value["id"] == command.id => Ok(Reply::Deleted(command)),
             Operation::Activate if value["active"] == true => value["activationID"].as_str().map(|id| Reply::Activated(command.id, id.into())).ok_or_else(invalid),
             Operation::History => serde_json::from_value(value["runs"].clone()).map(|runs| Reply::History(command.id, runs)).map_err(|_| invalid()),
             Operation::Pause if value["active"] == false => Ok(Reply::Paused(command.id)),
@@ -213,9 +227,9 @@ async fn request(base: (url::Url, Option<String>), command: Option<Command>, dra
 pub struct Panel {
     forward_detail: bool,
     forward_draft: Option<Box<create::Draft>>,
+    new_draft: Option<Box<create::Draft>>,
     hover: Option<usize>,
     edit_from_list: bool,
-    reopen: Option<String>,
     draft: Option<create::Draft>,
     last_runs: Option<oneshot::Receiver<Vec<(usize, RunSummary)>>>,
     all: bool,
@@ -265,7 +279,7 @@ impl Panel {
     }
 
     fn new(app: &App) -> Self {
-        Self { forward_detail: false, forward_draft: None, hover: None, edit_from_list: false, reopen: None, draft: None, last_runs: None, all: app.conversations_dashboard(), inspecting: false,
+        Self { forward_detail: false, forward_draft: None, new_draft: None, hover: None, edit_from_list: false, draft: None, last_runs: None, all: app.conversations_dashboard(), inspecting: false,
             workspace: app.workspace_id.clone(), root: app.cwd.clone(), query: TextEdit::default(),
             catalog: None, selected: 0, pending: None, mutation_pending: false, confirmation: None, history: None, notice: None, error: None }
     }
@@ -291,9 +305,10 @@ impl Panel {
     fn command(&self, operation: Operation) -> Option<Command> {
         let matching = self.matching();
         let workflow = matching.get(self.selected)?;
-        if workflow.project.is_some() || !workflow.versioned() { return None; }
-        if operation == Operation::Update && !workflow.editable() { return None; }
-        Some(Command { operation, id: workflow.definition.id.clone(), revision: format!("sha256:{}", workflow.source_hash.as_deref()?), source: workflow.source_path.clone(), origin: workflow.source_origin.clone() })
+        if matches!(operation, Operation::Update | Operation::Delete) {
+            if !workflow.editable() || (workflow.project.is_some() && !self.all) { return None; }
+        } else if workflow.project.is_some() || !workflow.versioned() { return None; }
+        Some(Command { operation, id: workflow.definition.id.clone(), revision: format!("sha256:{}", workflow.source_hash.as_deref()?), source: workflow.source_path.clone(), origin: workflow.source_origin.clone(), project: workflow.project.clone() })
     }
 }
 
@@ -343,7 +358,7 @@ impl App {
         let target = daemon.http_target();
         let workspace = panel.workspace.clone();
         let wake = self.waker.clone();
-        let mutation = draft.is_some() || command.as_ref().is_some_and(|command| matches!(command.operation, Operation::Activate | Operation::Pause | Operation::Run));
+        let mutation = draft.is_some() || command.as_ref().is_some_and(|command| matches!(command.operation, Operation::Activate | Operation::Delete | Operation::Pause | Operation::Run));
         let (mut send, receive) = oneshot::channel();
         let (mut summaries, last_runs) = oneshot::channel();
         if command.is_none() && !mutation { panel.last_runs = Some(last_runs); }
@@ -363,8 +378,8 @@ impl App {
                                 },
                                 Err(message) => return Err(message),
                             };
-                            history = Some((base, automations::history_commands(&catalog)));
-                            dashboard::append(&mut catalog, roots).await;
+                            history = Some((base.clone(), automations::history_commands(&catalog)));
+                            dashboard::append(&mut catalog, roots, base).await;
                             Ok(Reply::Catalog(catalog))
                         } => result,
                         () = send.closed() => Err("Workflow request cancelled.".into()),
@@ -439,6 +454,21 @@ impl App {
         panel.pending = None;
         let mutation = std::mem::take(&mut panel.mutation_pending);
         match reply {
+            Ok(Reply::Deleted(command)) => {
+                panel.last_runs = None;
+                if let Some(catalog) = &mut panel.catalog {
+                    catalog.workflows.retain(|w| w.project != command.project || w.source_path != command.source);
+                }
+                panel.draft = None;
+                panel.inspecting = false;
+                panel.edit_from_list = false;
+                panel.history = None;
+                panel.selected = 0;
+                self.submit_to_panel(parked, None, None);
+                if let Some(panel) = self.workflows.as_mut().or(self.chat_navigation.automations.as_deref_mut()) {
+                    panel.notice = Some(format!("Deleted {}. Run history kept.", command.id));
+                }
+            }
             Ok(Reply::Drafted(id)) => {
                 let direct = panel.draft.as_ref().is_some_and(|draft| draft.operator_only());
                 panel.draft = None;
@@ -447,7 +477,7 @@ impl App {
                     panel.catalog = None;
                     panel.selected = 0;
                     panel.inspecting = false;
-                    panel.reopen = Some(id.clone());
+                    panel.edit_from_list = false;
                 }
                 self.submit_to_panel(parked, None, None);
                 if let Some(panel) = self.workflows.as_mut().or(self.chat_navigation.automations.as_deref_mut()) { panel.notice = Some(if direct {
@@ -457,19 +487,6 @@ impl App {
             Ok(Reply::Catalog(catalog)) => {
                 panel.history = None;
                 panel.apply(Ok(catalog));
-                if let Some(id) = panel.reopen.take() && let Some(index) = panel.matching().iter()
-                    .position(|w| w.project.is_none() && w.definition.id == id) {
-                    if parked {
-                        panel.selected = index;
-                        panel.inspecting = true;
-                        if let Some(command) = panel.command(Operation::History) {
-                            self.submit_to_panel(true, Some(command), None);
-                        }
-                    } else { self.inspect_automation(index); }
-                    if let Some(panel) = self.workflows.as_mut().or(self.chat_navigation.automations.as_deref_mut()) {
-                        panel.notice = Some("Changes saved. Automation paused.".into());
-                    }
-                }
             }
             Ok(Reply::History(id, runs)) => panel.history = Some((id, runs)),
             Ok(Reply::Activated(id, activation)) => {
@@ -519,6 +536,7 @@ impl App {
     }
 
     fn workflow_operation(&mut self, operation: Operation) {
+        if operation == Operation::Delete { return; } // Only the editor confirmation can delete.
         let Some(panel) = self.workflows.as_mut().filter(|panel| panel.pending.is_none() && panel.draft.is_none()) else { return };
         let Some(command) = panel.command(operation) else { return };
         if operation == Operation::Update {
@@ -547,8 +565,15 @@ impl App {
     }
 
     pub fn confirm_workflow_operation(&mut self, operation: Operation) {
-        let command = self.workflows.as_mut().and_then(|panel| panel.confirmation.take()).filter(|command| command.operation == operation);
-        if let Some(command) = command { self.workflow_send(Some(command)); }
+        let Some(panel) = self.workflows.as_mut() else { return };
+        let Some(command) = panel.confirmation.take().filter(|c| c.operation == operation) else { return };
+        if self.server.remote() || self.pending_cd.is_some() || panel.workspace != self.workspace_id
+            || panel.root != self.cwd || panel.pending.is_some() || panel.command(operation).as_ref() != Some(&command)
+            || (operation == Operation::Delete && panel.draft.as_ref().and_then(|d| d.original.as_ref()) != panel.command(Operation::Update).as_ref()) {
+            panel.error = Some("Automation changed. Reopen it before continuing.".into());
+            return;
+        }
+        self.workflow_send(Some(command));
     }
 
     pub fn workflows_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -689,7 +714,7 @@ fn detail(app: &App, panel: &Panel) -> El {
             .child(caption(format!("Source   {}", display_source(w.project.as_deref().unwrap_or(&panel.root), &w.source_path))))
             .child(caption(format!("Directory   {}", d.directory.as_deref().or(w.project.as_deref()).unwrap_or("Workspace root"))));
         if let Some(root) = &w.project {
-            info = info.child(caption(format!("Open {root} to edit, run, or view history.")));
+            info = info.child(caption(format!("Open {root} to run or view history.")));
         }
         if let Some(agent) = &d.agent { info = info.child(caption(format!("Agent   {agent}"))); }
         if let Some(id) = d.conversation.as_ref().filter(|v| v["mode"] != "new").and_then(|v| v["sessionId"].as_str()) {
@@ -758,8 +783,25 @@ pub fn design_scene(app: &mut App, layout: u8) {
 }
 
 pub fn edit_scene(app: &mut App) {
-    detail_scene(app);
-    app.workflow_operation(Operation::Update);
+    app.open_automation_row(0);
+}
+
+pub fn delete_scene(app: &mut App) {
+    edit_scene(app);
+    app.ask_delete_automation();
+}
+
+pub fn project_scene(app: &mut App) {
+    app.conv_all = true;
+    let panel = app.workflows.as_mut().unwrap();
+    panel.all = true;
+    let row = &mut panel.catalog.as_mut().unwrap().workflows[1];
+    row.project = Some("/projects/Field Notes".into());
+    row.source_path = "/projects/Field Notes/.agent/workflow/review.md".into();
+    row.source_hash = Some("weekly-content".into());
+    row.source_origin = Some("weekly-file".into());
+    row.definition.schedule.time = Some("2:30:15 PM".into());
+    app.open_automation_row(1);
 }
 
 #[cfg(test)]
@@ -801,6 +843,103 @@ mod tests {
         assert!(panel.inspecting && panel.selected == 1);
         assert!(panel.history.is_none() && panel.pending.is_none());
         assert!(panel.command(Operation::Run).is_none());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn project_click_during_refresh_and_scoped_delete() {
+        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("Field Notes");
+        let source = root.join(".agent/workflow/different.md");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let root = root.to_str().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = (url::Url::parse(&format!("http://{}/agent/workspaces/studio", listener.local_addr().unwrap())).unwrap(), Some("synthetic".to_owned()));
+        let server = async {
+            for endpoint in ["GET local-project-catalog", "POST local-project-prompt"] {
+                let (method, route) = endpoint.split_once(' ').unwrap();
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") { headers.push(stream.read_u8().await.unwrap()); }
+                let headers = String::from_utf8(headers).unwrap();
+                assert!(headers.starts_with(&format!("{method} /agent/workspaces/studio/v2/plugins/{PLUGIN}/{route} HTTP/1.1")));
+                assert!(headers.contains(&format!("x-neoism-workflow-project: {root}\r\n")));
+                let reply = if method == "GET" {
+                    serde_json::json!({"diagnostics":[],"workflows":[{"definition":{"name":"Project report","id":"daily-summary","prompt":"Review notes",
+                        "schedule":{"frequency":"weekly","timezone":"local","weekdays":["Friday"],"time":"2:15:10 PM"}},
+                        "active":false,"activationID":"paused","writable":false,"canEdit":true,"sourcePath":source,"sourceHash":"other","sourceOrigin":"project-file"}]})
+                } else {
+                    let len = headers.lines().find_map(|l| l.strip_prefix("content-length: ")?.parse().ok()).unwrap();
+                    let mut body = vec![0;len];
+                    stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), serde_json::json!({
+                        "operation":"delete","id":"daily-summary","source":source,"revision":"sha256:other","origin":"project-file"}));
+                    serde_json::json!({"id":"daily-summary","deleted":true})
+                }.to_string();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}",reply.len()).as_bytes()).await.unwrap();
+            }
+        };
+        let client = async {
+            let mut app = App::new_surface(String::new());
+            app.window = [1050.0,720.0];
+            app.chat_chrome.show_automations = true;
+            app.conv_all = true;
+            scene(&mut app);
+            let cwd = app.cwd.clone();
+            let panel = app.workflows.as_mut().unwrap();
+            let catalog = panel.catalog.as_mut().unwrap();
+            catalog.workflows.truncate(1);
+            dashboard::append(catalog, vec![root.to_owned()], base.clone()).await;
+            let (refresh, pending) = oneshot::channel();
+            panel.pending = Some(pending);
+            let mut rt = rune::Runtime::new(app, |a: &App, _: &mut rune::Cx<App>| col().w_full().h_full()
+                .child(page(a, a.workflows.as_ref().unwrap(), 1050.0).w_full().h_full()).child(crate::ui::modal::view(a)),
+                (1050.0,720.0), rune::Env::default());
+            let click = |rt: &mut rune::Runtime<App>, key: &str| {
+                for _ in 0..20 { rt.frame(0.016); }
+                let (x,y) = rt.find(key).unwrap_or_else(|| panic!("Missing {key}"));
+                rt.pointer_down(x,y);
+                rt.pointer_up(x,y);
+                rt.frame(0.016);
+            };
+            click(&mut rt, "workflow-row:1");
+            assert!(refresh.is_closed() && rt.find("automation-input:Name").is_some());
+            assert!(rt.find("automation-input:Prompt").is_some() && rt.find("automation-schedule").is_some());
+            click(&mut rt, "automation-delete");
+            let modal = rt.state.modal.as_ref().unwrap();
+            assert!(modal.body.contains("Project report") && modal.body.contains(root));
+            let command = rt.state.workflows.as_ref().unwrap().confirmation.clone().unwrap();
+            // Change the pinned row after opening the dialog. Actual confirmation
+            // must reject this before even attempting the offline connection.
+            let row = &mut rt.state.workflows.as_mut().unwrap().catalog.as_mut().unwrap().workflows[1];
+            row.source_hash = Some("replacement".into());
+            for _ in 0..20 { rt.frame(0.016); }
+            let [x,y,w,h] = rt.elements().iter().filter(|e| !e.exiting && e.text.as_deref() == Some("Delete"))
+                .max_by(|a,b| a.rect[1].total_cmp(&b.rect[1])).unwrap().rect;
+            rt.pointer_down(x+w/2.0,y+h/2.0);
+            rt.pointer_up(x+w/2.0,y+h/2.0);
+            rt.frame(0.016);
+            let panel = rt.state.workflows.as_mut().unwrap();
+            assert!(rt.state.modal.is_none() && panel.editing_draft() && panel.pending.is_none());
+            assert!(panel.error.as_deref().unwrap().contains("changed"));
+            panel.catalog.as_mut().unwrap().workflows[1].source_hash = Some("other".into());
+            panel.error = None;
+            let reply = request(base, Some(command), None).await;
+            let (tx,rx) = oneshot::channel();
+            let panel = rt.state.workflows.as_mut().unwrap();
+            panel.pending = Some(rx);
+            panel.mutation_pending = true;
+            assert!(tx.send(reply).is_ok());
+            assert!(rt.state.poll_workflows());
+            let panel = rt.state.workflows.as_ref().unwrap();
+            assert!(!panel.editing_draft() && !panel.inspecting);
+            assert_eq!(panel.matching().len(),1);
+            assert_eq!(panel.matching()[0].definition.name,"Daily summary");
+            assert_eq!(rt.state.cwd,cwd);
+            assert!(rt.state.pending_cd.is_none());
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server,client) }).await.unwrap();
     }
 
     #[tokio::test]

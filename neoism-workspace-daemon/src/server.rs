@@ -339,6 +339,14 @@ pub fn router(state: AppState) -> Router {
             any(agent_workspace_proxy_root),
         )
         .route(
+            "/agent/workspaces/:workspace_id/v2/plugins/dev.neoism.workflows/local-project-catalog",
+            any(local_workflow_catalog_proxy).layer(axum::extract::DefaultBodyLimit::max(0)),
+        )
+        .route(
+            "/agent/workspaces/:workspace_id/v2/plugins/dev.neoism.workflows/local-project-prompt",
+            any(local_workflow_catalog_proxy).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
             "/agent/workspaces/:workspace_id/v2/plugins/dev.neoism.workflows/local-catalog",
             any(local_workflow_catalog_proxy).layer(axum::extract::DefaultBodyLimit::max(0)),
         )
@@ -530,6 +538,45 @@ async fn agent_workspace_proxy(
     .await
 }
 
+// Only the loopback desktop master can request a project scope. Never accept a
+// directory override on the ordinary workspace endpoints or reuse their claims.
+fn workflow_project(headers: &HeaderMap, body: &[u8]) -> Option<std::path::PathBuf> {
+    let mut values = headers.get_all("x-neoism-workflow-project").iter();
+    let path = std::str::from_utf8(values.next()?.as_bytes()).ok()?;
+    let root = std::path::Path::new(path);
+    if values.next().is_some() || path.len() > 4096 || !root.is_absolute() || root.parent().is_none()
+        || root.components().any(|c| matches!(c, std::path::Component::ParentDir)) { return None; }
+    // Agent independently requires an exact canonical root and resolves the
+    // definition from its own direct, no-follow scan, not the requested path.
+    if !body.is_empty() {
+        let command: serde_json::Value = serde_json::from_slice(body).ok()?;
+        if !matches!(command["operation"].as_str()?, "update" | "delete") { return None; }
+        let source = std::path::Path::new(command["source"].as_str()?);
+        let mut relative = source.strip_prefix(root).ok()?.iter();
+        if !matches!(relative.next()?.to_str()?, ".neoism" | ".agent")
+            || !matches!(relative.next()?.to_str()?, "workflows" | "workflow")
+            || !relative.next()?.to_str()?.ends_with(".md") || relative.next().is_some() { return None; }
+    }
+    Some(root.to_owned())
+}
+
+#[test]
+fn workflow_project_binds_only_direct_definition_edits() {
+    let mut headers = HeaderMap::new();
+    let key = "x-neoism-workflow-project";
+    assert!(workflow_project(&headers, b"").is_none());
+    headers.insert(key, "/work/team".parse().unwrap());
+    let edit = br#"{"operation":"delete","source":"/work/team/.agent/workflow/other-name.md"}"#;
+    assert_eq!(workflow_project(&headers, edit).unwrap(), std::path::Path::new("/work/team"));
+    for source in ["/work/team2/.agent/workflow/a.md", "/work/team/.agent/workflow/../a.md", "/work/team/notes/a.md"] {
+        let body = serde_json::json!({"source":source,"operation":"update"});
+        assert!(workflow_project(&headers, body.to_string().as_bytes()).is_none());
+    }
+    assert!(workflow_project(&headers, br#"{"operation":"run","source":"/work/team/.agent/workflow/a.md"}"#).is_none());
+    headers.append(key, "/work/a".parse().unwrap());
+    assert!(workflow_project(&headers, edit).is_none());
+}
+
 async fn local_workflow_catalog_proxy(
     State(state): State<AppState>,
     Path(workspace_id): Path<String>,
@@ -541,7 +588,8 @@ async fn local_workflow_catalog_proxy(
     body: axum::body::Bytes,
 ) -> Response {
     use neoism_agent_service_api::daemon_credential::{DaemonCredentialClaims, LOCAL_WORKFLOW_CATALOG_PATH, LOCAL_PROMPT_WORKFLOW_PATH};
-    let management = uri.path().ends_with(LOCAL_PROMPT_WORKFLOW_PATH);
+    let project = uri.path().ends_with("/local-project-catalog") || uri.path().ends_with("/local-project-prompt");
+    let management = uri.path().ends_with(LOCAL_PROMPT_WORKFLOW_PATH) || uri.path().ends_with("/local-project-prompt");
     if query.is_some() || if management { method != axum::http::Method::POST || body.is_empty() }
         else { method != axum::http::Method::GET || !body.is_empty() }
     {
@@ -560,6 +608,12 @@ async fn local_workflow_catalog_proxy(
     let Some(root) = agent_workspace_root(&state.workspaces, &workspace_id) else {
         return (StatusCode::NOT_FOUND, "unknown workspace").into_response();
     };
+    let root = if project {
+        let Some(project) = workflow_project(&headers, &body) else {
+            return (StatusCode::BAD_REQUEST, "Invalid workflow project scope").into_response();
+        };
+        project
+    } else { root };
     let Ok(base) = reqwest::Url::parse(&agent_handler::configured_agent_server()) else { return StatusCode::BAD_GATEWAY.into_response() };
     if !matches!(base.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
         || !matches!(base.scheme(), "http" | "https") || base.query().is_some() || base.fragment().is_some()

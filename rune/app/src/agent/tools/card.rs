@@ -285,16 +285,11 @@ fn symbol(cx: &Cx, m: &HistoryMessage) -> El {
         if let Some(image) = icons.agent(m.agent_kind.as_deref()) { return image_slot(image); }
     }
     let mcp = m.mcp.is_some() || m.tool == "execute" || m.tool.starts_with("mcp__");
-    let icon = if mcp {
-        if let Some(value) = &m.mcp {
-            return crate::agent::mcp::view(cx.app, value["server"].as_str().unwrap_or_default(), &value["presentation"], cx.pt(18.0))
-                .key(format!("mcp-tool-icon:{}", m.id)).absolute(cx.pt(20.0), 0.0);
-        }
-        Icon::Plug
-    } else {
-        let tool = if m.tool == "tool_group" { m.title.split_once('(').map_or(m.tool.as_str(), |(t, _)| t) } else { m.tool.as_str() };
-        tool_symbol(tool)
-    };
+    if mcp {
+        return crate::agent::mcp::tool_icon(cx.app, m, cx.pt(18.0)).absolute(cx.pt(20.0), 0.0);
+    }
+    let tool = if m.tool == "tool_group" { m.title.split_once('(').map_or(m.tool.as_str(), |(t, _)| t) } else { m.tool.as_str() };
+    let icon = tool_symbol(tool);
     // Drawn lines, not font glyphs: one weight and one size whatever the call.
     el().w(cx.pt(18.0)).h(cx.pt(22.0)).center().absolute(cx.pt(20.0), -cx.pt(2.0))
         .child(crate::ui::feather::view(cx.app, icon, cx.pt(15.0), cx.p.muted))

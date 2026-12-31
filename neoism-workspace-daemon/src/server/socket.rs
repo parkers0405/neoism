@@ -998,6 +998,7 @@ pub(crate) async fn handle_socket(
                         | FilesClientMessage::CreateFile { .. }
                         | FilesClientMessage::CreateDir { .. }
                         | FilesClientMessage::Rename { .. }
+                        | FilesClientMessage::DeleteSkill { .. }
                         | FilesClientMessage::Delete { .. } => Permission::WriteFiles,
                         FilesClientMessage::ListDir { .. }
                         | FilesClientMessage::ListBrowserLocations
@@ -2278,6 +2279,7 @@ pub(crate) async fn handle_socket(
                 | FilesClientMessage::CreateFile { .. }
                 | FilesClientMessage::CreateDir { .. }
                 | FilesClientMessage::Rename { .. }
+                | FilesClientMessage::DeleteSkill { .. }
                 | FilesClientMessage::Delete { .. } => Permission::WriteFiles,
                 FilesClientMessage::ListDir { .. }
                 | FilesClientMessage::ListBrowserLocations

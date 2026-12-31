@@ -305,7 +305,8 @@ pub fn view(app: &App) -> El {
     // Behind the folder browser while a location is being chosen.
     if app.browser.is_some() { return el(); }
     let (p, s) = (app.pal, app.ty.scale());
-    let width = (560.0 * s).min((app.window[0] - 32.0).max(1.0));
+    let [w, h] = crate::ui::modal::available(app, 16.0);
+    let width = (560.0 * s).min(w);
     // The window's own background: black on the dark themes, as the other full cards are.
     let panel = rgb(p.bg);
     let icon = |glyph: &'static str, size: f32, color: u32| text(glyph).font(TextStyle::new(size * s, 400.0).family(NERD)).color(rgb(color));
@@ -389,15 +390,14 @@ pub fn view(app: &App) -> El {
         for key in keys { hint = hint.child(keycap(app, key)); }
         footer = footer.child(hint.child(text(label).font(app.ty.sans(12.0, 400.0)).color(rgb(p.muted)).ml(2.0 * s)));
     }
-    let card = col().key("project-add").w(width).radius(16.0 * s).clip_rounded(16.0 * s).fill(panel)
+    let card = col().key("project-add").w(width).max_h(h).radius(16.0 * s).clip_rounded(16.0 * s).fill(panel)
         .shadow(12.0 * s, 40.0 * s, Color::BLACK.alpha(0.5))
         .on_press(|_: &mut App| {})
         .child(header)
-        .child(body)
+        .child(crate::ui::modal::scroll_body(body.key("project-add-body")))
         .child(footer)
         .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(16.0 * s).border(1.0, rgb(p.fg).alpha(0.1)));
-    col().key("project-add-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).items_center()
-        .pt((app.window[1] * 0.16).max(40.0)).fill(Color::BLACK.alpha(0.35))
+    crate::ui::modal::layer("project-add-scrim").fill(Color::BLACK.alpha(0.35))
         .on_press(|a: &mut App| a.close_project_add())
         .child(card)
 }

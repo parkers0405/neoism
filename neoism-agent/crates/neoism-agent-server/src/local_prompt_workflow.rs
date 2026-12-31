@@ -17,7 +17,7 @@ async fn request(state: &crate::AppState, root: PathBuf, body: Body) -> Result<a
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    enum Operation { Activate, History, Pause, Run, Source, #[serde(skip)] Update(Box<Edit>) }
+    enum Operation { Activate, Delete, History, Pause, Run, Source, #[serde(skip)] Update(Box<Edit>) }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Command { operation: Operation, id: String, revision: String, source: String, origin: Option<String> }
@@ -68,7 +68,8 @@ async fn request(state: &crate::AppState, root: PathBuf, body: Body) -> Result<a
         },
     };
     let workspace = root.to_str().ok_or_else(|| ApiError::bad_request("Invalid workspace root"))?.to_owned();
-    let _management = if matches!(command.operation, Operation::Update(_)) { Some(state.inner.management_lock.lock().await) } else { None };
+    let mutates_file = matches!(command.operation, Operation::Update(_) | Operation::Delete);
+    let _management = if mutates_file { Some(state.inner.management_lock.lock().await) } else { None };
     let guard = state.inner.workflow_reconcile.lock().await;
     let source = workflow::local_prompt_source(state, root.clone(), &command.id).await?;
     if command.revision != format!("sha256:{}", source.source_hash) || command.source != source.source_path {
@@ -117,16 +118,27 @@ async fn request(state: &crate::AppState, root: PathBuf, body: Body) -> Result<a
     if existing.as_ref().is_some_and(|prior| prior.source_hash != source.source_hash) {
         return Err(ApiError::conflict("Stored workflow revision differs from the current source"));
     }
-    if let Operation::Update(edit) = command.operation {
+    if mutates_file {
         if source.local_origin.is_none() || source.local_origin != command.origin {
             return Err(ApiError::conflict("Workflow origin changed. Refresh and inspect the source."));
         }
+        if !source.local_editable {
+            return Err(ApiError::forbidden("Workflow source is not editable by the local user"));
+        }
+        if matches!(command.operation, Operation::Delete) {
+            workflow::delete_local_prompt(state, root, source, existing).await?;
+            return Ok(axum::Json(json!({"id": command.id, "deleted": true})));
+        }
+    }
+    if let Operation::Update(edit) = command.operation {
         let mut definition = source.definition.clone();
         definition.name = edit.name;
         definition.prompt = edit.prompt;
         definition.schedule = edit.schedule;
         if let Some(conversation) = edit.conversation {
-            definition.conversation = conversation.map(|target| workflow::WorkflowConversation::existing(target.session_id));
+            definition.conversation = workflow::WorkflowConversation::edit_target(
+                definition.conversation, conversation.map(|target| target.session_id),
+            );
         }
         definition.active = false;
         workflow::update_local_prompt(state, root, source, definition, existing).await?;

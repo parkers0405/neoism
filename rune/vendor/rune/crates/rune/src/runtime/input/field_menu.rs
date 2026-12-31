@@ -31,6 +31,7 @@ impl<S: 'static> Runtime<S> {
         let (single, secure) = (input.single_line, input.edit.is_secure());
         let spell = input.spellcheck && !secure;
         let layout = self.nodes[i].text_layout.clone();
+        let geometry = input.geometry.clone();
         let scroll = self.input_scroll.get(&path).copied().unwrap_or(0.0);
         let s = self.env.scale;
         let toggle = std::iter::successors(Some(i), |&j| self.nodes[j].parent).find_map(|j| self.nodes[j].handlers.on_spellcheck.clone());
@@ -43,7 +44,7 @@ impl<S: 'static> Runtime<S> {
         if let (Some((x, y)), Some(l)) = (local, layout.as_deref())
             && e.preedit().is_none()
         {
-            let caret = hit(e, l, x + scroll, y, s, single).caret;
+            let caret = hit(e, l, x + scroll, y, s, single, geometry.as_ref()).caret;
             let (a, b) = e.range();
             // A press in the selection keeps it for Cut and Copy. Elsewhere it moves the caret
             // there, and on a misspelled word selects the word, as Chromium does.

@@ -277,6 +277,13 @@ impl App {
     pub fn cursor_riding(&self) -> Option<(String, f32)> {
         if self.attach.preview.is_some() || self.attach.pdf.is_open() || self.menu.is_some() || self.settings.is_some() || self.browser.is_some()
             || self.finder.is_some() || self.project_menu.is_some() || self.picker.is_some() { return None; }
+        if matches!(self.active_tab().kind, TabKind::Skills | TabKind::Automations) {
+            let cursor = self.markdown_cursor()?;
+            // Scroll notifications can precede layout. Use the same scrolled origin
+            // as the target, so the two deltas cancel even on fractional movement.
+            let y = self.rects.get("management-markdown")?[1];
+            return Some((cursor.scroll.to_owned(), -y));
+        }
         if self.focus != Focus::Content || !matches!(self.active_tab().kind, TabKind::Editor { .. }) { return None; }
         let buffer = self.active_buffer().filter(|b| b.prompt.is_none())?;
         Some((buffer.path.clone(), buffer.scroll.get().0))
@@ -305,7 +312,7 @@ impl App {
         }
         // The project filter and the add-project card draw their own caret and highlight.
         if self.project_menu.is_some() || self.project_add.is_some() { return None; }
-        if self.mobile_pairing.devices && self.picker.is_none() { return self.device_cursor(); }
+        if self.mobile_pairing.device_keyboard_active() && self.picker.is_none() { return self.device_cursor(); }
         if let Some(picker) = &self.picker {
             let r = self.palette_row_rect(picker)?;
             let s = self.ty.scale();
@@ -329,9 +336,11 @@ impl App {
                 self.rects.get(&key).map(|r| tab_bar(*r, 6.0, scale, i >= self.workspaces.len()))
             }
             Focus::Content if matches!(self.active_tab().kind, TabKind::Editor { .. }) => self.active_buffer().and_then(|b| crate::editor::view::cursor_rect(self, b)),
-            // Form inputs paint their own caret, including the projected Vi block. Never
-            // trail the window (or native glass) cursor from the previous file into one.
-            Focus::Content if matches!(self.active_tab().kind, TabKind::Skills | TabKind::Automations) => None,
+            Focus::Content if matches!(self.active_tab().kind, TabKind::Skills | TabKind::Automations) => {
+                let cursor = self.markdown_cursor()?;
+                self.rects.get(cursor.scroll)?;
+                cursor.field.target(self)
+            }
             Focus::Sidebar if self.active_tree().is_some_and(|tree| tree.query.focused) => None,
             Focus::Sidebar if self.active_tree().is_some() => self.rects.get("tree-row").map(|r| crate::tree::view::cursor_rect(self, *r)),
             Focus::Sidebar if self.sidebar == Some(crate::app::Sidebar::Conversations) => self.conversation_cursor(),
@@ -356,12 +365,19 @@ impl App {
             } else { "picker-results" }).copied();
         }
         if self.project_menu.is_some() { return self.project_menu_clip(); }
-        if self.mobile_pairing.devices { return self.rects.get(self.mobile_pairing.device_clip()).copied(); }
+        if self.mobile_pairing.device_keyboard_active() { return self.rects.get(self.mobile_pairing.device_clip()).copied(); }
         match self.focus {
             Focus::Details if self.git_panel.open && self.git_panel.message.focused => self.rects.get(crate::git::COMMIT_SCROLL_KEY).copied(),
             Focus::Buffers(_) => self.rects.get(&format!("pane-tab-strip:{}", self.layout.focus)).copied(),
             Focus::Workspaces(_) => self.rects.get("workspace-tabs").copied(),
             Focus::Content if matches!(self.active_tab().kind, TabKind::Editor { .. }) => self.active_buffer().and_then(|b| b.view_rect),
+            Focus::Content if matches!(self.active_tab().kind, TabKind::Skills | TabKind::Automations) => {
+                let cursor = self.markdown_cursor()?;
+                let [x,y,w,h] = *self.rects.get(cursor.scroll)?;
+                let [a,b,u,v] = *self.rects.get("management-markdown")?;
+                let (left,top) = (x.max(a),y.max(b));
+                Some([left,top,((x+w).min(a+u)-left).max(0.0),((y+h).min(b+v)-top).max(0.0)])
+            }
             Focus::Content if matches!(self.active_tab().kind, TabKind::Agent { .. }) && self.active_tab().draft.focused => {
                 let id = self.active_tab().id;
                 let [x, y, w, h] = self.rects.get(&format!("composer:{id}")).copied()?;

@@ -106,7 +106,8 @@ pub(crate) fn device_trigger(app: &App) -> El {
         })
         .child(crate::ui::feather::view(app, if open { Icon::Up } else { Icon::Down }, 14.0, p.dim))
         .on_layout(|a: &mut App, r| { a.rects.insert("mobile-systems".into(), r); })
-        .on_press(open_systems)
+        .preserve_focus_on_press(!cfg!(target_os = "ios"))
+        .on_press(|a: &mut App| open_systems(a, false))
 }
 
 pub(in super::super) fn device_picker(app: &App, top: f32, bottom: f32) -> El {
@@ -117,7 +118,7 @@ pub(in super::super) fn device_picker(app: &App, top: f32, bottom: f32) -> El {
     let state = &app.mobile_pairing;
     let mirror = state.device_follow.scroll.clone();
     let fill = |index, selected| {
-        if !cfg!(target_os = "ios") && state.device_focus == index { rgb(p.blue).alpha(0.16) }
+        if !cfg!(target_os = "ios") && state.device_keyboard_active() && state.device_focus == index { rgb(p.blue).alpha(0.16) }
         else if selected { rgb(p.fg).alpha(0.07) } else { rune::Color::TRANSPARENT }
     };
     let mut devices = col().key(super::DEVICE_LIST).w_full().max_h(list_h).shrink().scroll(rune::ScrollSpec { stick_bottom: false })
@@ -171,5 +172,6 @@ pub(in super::super) fn device_picker(app: &App, top: f32, bottom: f32) -> El {
             .child(text("Pair").font(app.ty.sans(13.0, 550.0)).color(rgb(p.fg)))
             .on_press(super::pair_another));
     el().key("mobile-devices-scrim").transition(rune::Transition::none()).pin(Some(0.0), Some(top), Some(0.0), Some(0.0))
+        .preserve_focus_on_press(!cfg!(target_os = "ios"))
         .on_press(|a: &mut App| a.mobile_pairing.devices = false).child(panel)
 }

@@ -198,6 +198,10 @@ pub async fn handle_with_root(
         FilesClientMessage::CreateDir { dir, name } => create_dir(root, dir, name).await,
         FilesClientMessage::Rename { from, to } => rename(root, from, to).await,
         FilesClientMessage::Delete { path } => delete(root, path).await,
+        FilesClientMessage::DeleteSkill { path, original } => match delete_skill(root, &path, &original).await {
+            Ok(()) => vec![FilesServerMessage::Deleted { path, was_dir: false }],
+            Err(e) => err(e.to_string()),
+        },
         FilesClientMessage::ReadShellHistory { max_entries } => {
             read_shell_history(max_entries.unwrap_or(500) as usize).await
         }
@@ -508,6 +512,52 @@ async fn rename(root: &Path, from: String, to: String) -> Vec<FilesServerMessage
         Ok(()) => vec![FilesServerMessage::Renamed { from, to }],
         Err(e) => err(format!("rename {from} -> {to}: {e}")),
     }
+}
+
+async fn delete_skill(root: &Path, rel: &str, original: &str) -> std::io::Result<()> {
+    use std::io::Error;
+    let mut parts = rel.split('/');
+    if !matches!(parts.next(), Some(".neoism" | ".agents" | ".agent"))
+        || parts.next() != Some("skills")
+        || !parts.next().is_some_and(|s| !matches!(s, "" | "." | "..") && !s.contains(['\\', ':']))
+        || parts.next() != Some("SKILL.md") || parts.next().is_some()
+    {
+        return Err(Error::other("Outside workspace skills folders."));
+    }
+    let path = fs::canonicalize(root).await?.join(rel);
+    if fs::canonicalize(&path).await? != path || !fs::symlink_metadata(&path).await?.is_file() {
+        return Err(Error::other("Cannot delete a linked skill or directory."));
+    }
+    if fs::read_to_string(&path).await? != original {
+        return Err(Error::other("The skill changed on disk. Reopen it before deleting."));
+    }
+    fs::remove_file(path).await
+}
+
+#[tokio::test]
+async fn delete_skill_only_removes_unchanged_document() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let rel = ".agents/skills/review/SKILL.md";
+    let path = root.join(rel);
+    let notes = path.with_file_name("notes.md");
+    fs::create_dir_all(path.parent().unwrap()).await?;
+    fs::write(&notes, "keep").await?;
+    fs::write(&path, "current").await?;
+    assert!(delete_skill(root, rel, "old").await.is_err());
+    assert!(delete_skill(root, ".agents/skills/review/notes.md", "keep").await.is_err());
+    delete_skill(root, rel, "current").await?;
+    assert!(!path.exists());
+    #[cfg(unix)] {
+        std::os::unix::fs::symlink(&notes, &path)?;
+        assert!(delete_skill(root, rel, "keep").await.is_err());
+        fs::remove_file(&path).await?;
+    }
+    fs::create_dir(&path).await?;
+    assert!(delete_skill(root, rel, "").await.is_err());
+    assert!(path.is_dir());
+    assert_eq!(fs::read_to_string(notes).await?, "keep");
+    Ok(())
 }
 
 async fn delete(root: &Path, rel: String) -> Vec<FilesServerMessage> {

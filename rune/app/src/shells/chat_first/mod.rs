@@ -24,7 +24,7 @@ pub(crate) use navigation::{
 };
 pub(crate) use pairing::{
     Pairing, accept_scanned_invite, device_trigger, forget_device, pairing_wordmark, poll_pairing,
-    open_systems, restore_device,
+    device_key, open_systems, restore_device,
 };
 pub(crate) use preferences::{
     DEFAULT_FONT_SIZE, DesktopChrome, HeaderStyle, InputBarStyle, NeoPlacement, header_palette,

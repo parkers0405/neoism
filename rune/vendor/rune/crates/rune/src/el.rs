@@ -263,6 +263,7 @@ pub(crate) const DEFAULT_SELECTION: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0
 /// A text field bound to a [`TextEdit`] in app state.
 #[derive(Clone)]
 pub struct InputSpec {
+    pub(crate) geometry: Option<InputGeometry>,
     /// Text edits are immediate, but dependent layout (e.g. filtered results) may animate.
     pub animate_layout: bool,
     pub edit: TextEdit,
@@ -291,6 +292,12 @@ pub struct InputSpec {
     /// [`El::selection_style`]: the selection's highlight and ink, by window focus, over `selection`.
     pub(crate) selection_style: Option<SelectionStyle>,
     pub(crate) touch_edit_menu: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct InputGeometry {
+    pub caret: Option<[f32; 4]>,
+    pub hit: Rc<dyn Fn(f32, f32) -> usize>,
 }
 
 impl std::fmt::Debug for InputSpec {
@@ -680,6 +687,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         t.redacted = edit.is_secure();
     }
     e.cold_mut().input = Some(Box::new(InputSpec {
+        geometry: None,
         animate_layout: false,
         edit,
         placeholder: String::new(),

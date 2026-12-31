@@ -9,7 +9,6 @@ use crate::ui::theme::rgb;
 use rune::{Color, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 
 const WIDTH: f32 = 560.0;
-const MARGIN_TOP: f32 = 92.0;
 const RADIUS: f32 = 13.0;
 const PAD: f32 = 18.0;
 const TITLE: f32 = 15.0;
@@ -275,7 +274,8 @@ pub fn view(app: &App) -> El {
     let actions = col().w_full().mt(14.0 * s).border_sides([1.0, 0.0, 0.0, 0.0], rgb(p.border)).pt(8.0 * s)
         .child(action(form.submit, "Enter", focus == Focus::Submit, |a, tx| a.submit_form(tx)))
         .child(action("Cancel", "Esc", focus == Focus::Cancel, |a, _| a.form = None));
-    let card = col().key("form-modal").w((WIDTH * s).min(app.window[0] - 16.0)).padding(PAD * s).radius(RADIUS * s)
+    let [w, h] = crate::ui::modal::available(app, 8.0);
+    let card = col().key("form-modal").w((WIDTH * s).min(w)).max_h(h).padding(PAD * s).radius(RADIUS * s)
         .fill(rgb(p.bg)).border(1.0, rgb(p.border))
         .on_press(|_: &mut App| {})
         .child(row().w_full().center_y().justify_between()
@@ -283,10 +283,9 @@ pub fn view(app: &App) -> El {
             .child(el().w(24.0 * s).h(24.0 * s).center()
                 .child(text("\u{00d7}").font(app.ty.sized(18.0)).color(rgb(p.muted)))
                 .on_press(|a: &mut App| a.form = None)))
-        .child(body)
+        .child(crate::ui::modal::scroll_body(body.key("form-body")))
         .child(actions);
-    col().key("form-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).items_center()
-        .pt(MARGIN_TOP * s)
+    crate::ui::modal::layer("form-scrim")
         .on_press(|a: &mut App| a.form = None)
         .child(card)
 }

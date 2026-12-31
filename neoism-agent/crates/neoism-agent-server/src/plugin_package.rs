@@ -441,7 +441,7 @@ mod tests {
         let options = std::collections::BTreeMap::from([("trust".into(), serde_json::to_value(trust).unwrap())]);
         authorized(package, workspace, &options).unwrap();
         let args = &package.manifest.agent.as_ref().unwrap().command;
-        if Command::new("node").args(["-e", "process.exit(typeof require('node:module').stripTypeScriptTypes === 'function' ? 0 : 1)"]).status().is_ok_and(|s| s.success()) {
+        if Command::new("node").args(["-e", "process.exit(typeof require('node:module').registerHooks === 'function' ? 0 : 1)"]).status().is_ok_and(|s| s.success()) {
             let mut child = Command::new(&args[0]).args(&args[1..]).current_dir(&plugins)
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
             let mut input = child.stdin.take().unwrap();

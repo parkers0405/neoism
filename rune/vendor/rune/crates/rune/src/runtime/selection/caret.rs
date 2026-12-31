@@ -39,6 +39,9 @@ impl<S: 'static> Runtime<S> {
         let s = self.env.scale;
         let t = sticky::anchored_target(nodes, &self.scrolls, i, self.viewport);
         let y = t[1] + self.stack_row_dy(nodes, i);
+        if let Some(g) = &inp.geometry {
+            return g.caret.map(|[cx,cy,w,h]| [t[0]+n.inset[0]+cx,y+n.inset[1]+cy,w,h]);
+        }
         let tw = layout.full_width().ceil() / s;
         let (x0, x1) = (t[0] + n.inset[0], t[2] - n.inset[2]);
         let mut x = text_x(spec, x0, x1, tw, crate::el::Flow::of_layout(layout));

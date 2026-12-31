@@ -41,7 +41,6 @@ pub enum Icon {
     Branch,
     Hierarchy,
     Checklist,
-    Plug,
     Wrench,
     // The diff's view options (`git/review.rs`).
     Columns,
@@ -99,7 +98,6 @@ impl Icon {
             Icon::Branch => r#"<line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>"#,
             Icon::Hierarchy => r#"<path d="M12 8v4M5 16v-4h14v4"/><circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/>"#,
             Icon::Checklist => r#"<polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>"#,
-            Icon::Plug => r#"<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z"/>"#,
             Icon::Columns => r#"<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/>"#,
             Icon::Rows => r#"<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="12" x2="21" y2="12"/>"#,
             Icon::Fold => r#"<polyline points="7 20 12 15 17 20"/><polyline points="7 4 12 9 17 4"/>"#,

@@ -471,6 +471,8 @@ pub struct State {
     conv_header: Option<crate::agent::ConvHeader>,
     conv_all: bool,
     catalog: crate::agent::Catalog,
+    // Background Cabinet broadcasts must reconcile only their own workspace's draft.
+    minister_draft: Option<crate::ui::context::MinisterDraft>,
     thread_paging: crate::agent::ThreadPaging,
     collapsed_projects: std::collections::HashSet<String>,
     pending_g: bool,
@@ -547,6 +549,7 @@ impl State {
             conv_header: app.conv_header,
             conv_all: app.conv_all,
             catalog: app.catalog,
+            minister_draft: app.minister_draft,
             thread_paging: app.thread_paging,
             collapsed_projects: app.collapsed_projects,
             pending_g: app.pending_g,
@@ -603,6 +606,7 @@ impl State {
         std::mem::swap(&mut self.conv_header, &mut app.conv_header);
         std::mem::swap(&mut self.conv_all, &mut app.conv_all);
         std::mem::swap(&mut self.catalog, &mut app.catalog);
+        std::mem::swap(&mut self.minister_draft, &mut app.minister_draft);
         std::mem::swap(&mut self.thread_paging, &mut app.thread_paging);
         std::mem::swap(&mut self.collapsed_projects, &mut app.collapsed_projects);
         std::mem::swap(&mut self.pending_g, &mut app.pending_g);

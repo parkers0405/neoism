@@ -11,6 +11,7 @@ mod phone_neo;
 #[path = "send_tests.rs"]
 mod send;
 mod image_tables;
+mod modal_bounds;
 
 #[test]
 fn cabinet_is_not_a_setting_even_on_an_authorized_host() {
@@ -637,6 +638,11 @@ fn minister_reply_reveals_without_reflow() {
             let mut rt = chat_runtime(app, size);
             for _ in 0..20 { rt.frame(0.016); }
             let before = rt.presented("minister-body:a2").unwrap().0;
+            if streaming && size.0 == 1120.0 {
+                assert!(rt.find("minister-reply:a2").is_none());
+                assert!(rt.find("minister-reply:a1").is_some());
+                continue;
+            }
             let face = rt.presented("minister-reply:a2").unwrap().0;
             let (x,y) = rt.find("minister-reply:a2").unwrap();
             for step in 0..=2 {
@@ -665,6 +671,8 @@ fn minister_reply_reveals_without_reflow() {
 }
 
 mod minister_reply;
+mod cabinet_motion;
+mod cabinet_broadcast;
 
 #[test]
 fn minister_avatar_follows_stream_history_and_current_appointment() {
@@ -709,7 +717,8 @@ fn minister_avatar_follows_stream_history_and_current_appointment() {
             });
             for _ in 0..15 { rt.frame(0.016); }
             let avatars = rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("minister-reply:"))).count();
-            assert_eq!(avatars, usize::from(!matches!(stage, 4 | 6)), "stage {stage}, {size:?}");
+            let visible = !matches!(stage, 4 | 6) && (stage >= 2 || size.0 == 320.0);
+            assert_eq!(avatars, usize::from(visible), "stage {stage}, {size:?}");
             if avatars == 1 {
                 let body = rt.presented("minister-body:r").unwrap().0;
                 let icon = rt.presented("minister-reply:r").unwrap().0;
@@ -3766,39 +3775,29 @@ fn management_markdown_paints_one_caret_after_file_switch() {
     use rune::Key;
     use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
     type Rt = rune::Runtime<App>;
-    fn settle(rt: &mut Rt) { for _ in 0..12 { rt.frame(1.0/60.0); } }
+    fn settle(rt: &mut Rt) { for _ in 0..28 { rt.frame(1.0/60.0); } }
     fn click(rt: &mut Rt, key: &str) {
         let (x,y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
         rt.pointer_move(x,y);
         rt.pointer_down(x,y);
         rt.pointer_up(x,y);
         rt.frame(1.0/60.0);
-        if matches!(rt.state.active_tab().kind, TabKind::Skills | TabKind::Automations) {
+        if matches!(rt.state.active_tab().kind, TabKind::Skills | TabKind::Automations) && rt.state.markdown_cursor().is_none() {
             let old = rt.presented("window-cursor");
-            assert!(!rt.state.cursor.placed() && old.is_none_or(|(_, alpha)| alpha == 0.0), "{key} first frame: {old:?}");
+            // Input dispatch can precede the next poll. The presented cursor must already be gone.
+            assert!(old.is_none_or(|(_, alpha)| alpha == 0.0), "{key} first frame: {old:?}");
         }
         settle(rt);
     }
-    let mut capture = std::env::var_os("NEOISM_RUNE_CARET_PNG").map(|dir| {
+    let capture = std::env::var_os("NEOISM_RUNE_CARET_PNG").map(|dir| {
         let gpu = Gpu::headless();
         let target = Offscreen::with_format(&gpu.device, 1200, 900, OFFSCREEN_FORMAT);
         let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
         (std::path::PathBuf::from(dir), gpu, target, renderer)
     });
-    let mut check = |rt: &mut Rt, key: &str, mode: &str| {
-        settle(rt);
-        let fields: Vec<_> = rt.elements().into_iter().filter(|e| e.caret.is_some()).collect();
-        assert_eq!(fields.len(), 1);
-        assert_eq!(fields[0].key.as_deref(), Some(key));
-        assert!(rt.state.active_buffer().is_none() && rt.state.cursor_target().is_none());
-        assert!(rt.presented("window-cursor").is_none() && !rt.state.cursor.placed());
-        let [x,y,w,h] = fields[0].rect;
-        let marks: Vec<_> = rt.instances.iter().filter(|i| {
-            let [a,b,width,height] = i.rect;
-            i.params[1] == 0.0 && i.fill[3] > 0.95 && a>x && a<x+w && b>y && b<y+h
-                && width > 0.0 && width < 30.0 && height > 9.0
-        }).map(|i| i.rect).collect();
-        if let Some((dir, gpu, target, renderer)) = &mut capture {
+    let capture = std::cell::RefCell::new(capture);
+    let snap = |rt: &mut Rt, key: &str, mode: &str| {
+        if let Some((dir, gpu, target, renderer)) = &mut *capture.borrow_mut() {
             renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (1200,900));
             renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
             let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -3808,8 +3807,23 @@ fn management_markdown_paints_one_caret_after_file_switch() {
             let path = dir.join(format!("{}-{mode}.png",key.split(':').next().unwrap()));
             write_png(&path,1200,900,&target.read(&gpu.device)).unwrap();
         }
-        assert_eq!(marks.len(), 1, "{key} {mode}: {marks:?}");
-        assert_eq!(marks[0][2] > 2.0, matches!(mode, "normal" | "visual"), "{key} {mode}: {marks:?}");
+    };
+    let check = |rt: &mut Rt, key: &str, mode: &str| {
+        settle(rt);
+        let fields: Vec<_> = rt.elements().into_iter().filter(|e| e.caret.is_some()).collect();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].key.as_deref(), Some(key));
+        assert!(rt.state.active_buffer().is_none());
+        let cursor = visible_markdown_cursor(rt);
+        assert_eq!(cursor[2] > 2.0, matches!(mode, "normal" | "visual"), "{key} {mode}: {cursor:?}");
+        let [x,y,w,h] = fields[0].rect;
+        let marks: Vec<_> = rt.instances.iter().filter(|i| {
+            let [a,b,width,height] = i.rect;
+            i.params[1] == 0.0 && i.fill[3] > 0.95 && a>x && a<x+w && b>y && b<y+h
+                && width > 0.0 && width < 30.0 && height > 9.0
+        }).map(|i| i.rect).collect();
+        snap(rt,key,mode);
+        assert!(marks.is_empty(), "second static caret {key} {mode}: {marks:?}");
     };
     let mut app = App::new_surface(String::new());
     open_history(&mut app);
@@ -3817,16 +3831,38 @@ fn management_markdown_paints_one_caret_after_file_switch() {
     app.chat_chrome.show_automations = true;
     app.editor_vi = true;
     app.open_file("notes.md",None);
-    app.apply_opened_file("notes.md", b"# File cursor");
+    app.apply_opened_file("notes.md", b"Review the **changes**.");
     let file = format!("pane-tab:{}",app.active_tab().id);
     let mut rt = Rt::with_text(app,root,(1200.0,900.0),rune::Env::new(true,1.0),
         rune::text::TextSystem::new(crate::FONTS,(crate::ui::fonts::CHAT_SLOT,crate::ui::fonts::MONO)));
     rt.on_key = Some(super::navigation::on_key);
-    rt.poll = Some(|a,_,_| {
-        a.cursor.tick(a.cursor_target(),std::time::Instant::now());
+    rt.poll = Some(|a,clock,_| {
+        crate::ui::window_cursor::tick(a, a.cursor.frame_time(clock));
         a.cursor.place(a.cursor_clip())
     });
     settle(&mut rt);
+    let motion = |rt: &mut Rt, key: &str| {
+        let start = visible_markdown_cursor(rt);
+        rt.key(Key::Text("w".into()).into());
+        let mut frames = Vec::new();
+        for frame in 0..70 {
+            rt.frame(0.008);
+            if matches!(frame, 0|2|4|8|16|32|69) { snap(rt,key,&format!("motion-{frame:02}")); }
+            let (rect, alpha) = rt.presented("window-cursor").unwrap();
+            if rt.state.cursor.trail.animating() { assert!(alpha > 0.95); }
+            let quad = rt.state.cursor.trail.quad();
+            assert!((rect[0] - quad.iter().map(|p|p[0]).fold(f32::MAX,f32::min)).abs()<1.1);
+            frames.push(quad.map(|p| [p[0]-start[0],p[1]-start[1]]));
+        }
+        let end = visible_markdown_cursor(rt);
+        assert!(end[0]-start[0]>20.0 && frames.windows(2).filter(|f| (f[0][0][0]-f[1][0][0]).abs()>0.1).count()>4,
+            "{start:?} -> {end:?} without intermediate movement");
+        assert!(frames.iter().any(|q| q[0][0]>1.0 && q[2][0]-q[0][0]>start[2]+1.0), "no stretched intermediate quad");
+        rt.key(Key::Text("0".into()).into());
+        settle(rt);
+        frames
+    };
+    let reference = motion(&mut rt,"notes");
     for (sidebar,add,key) in [("sidebar-skills","add:New Skill","skill-input:Instructions"),
         ("sidebar-automations","add:New Automation","automation-input:Prompt")] {
         assert!(rt.state.cursor.placed() && rt.find("window-cursor").is_some());
@@ -3839,6 +3875,12 @@ fn management_markdown_paints_one_caret_after_file_switch() {
         rt.key(Key::Escape.into());
         rt.key(Key::Text("0".into()).into());
         check(&mut rt,key,"normal");
+        let frames = motion(&mut rt,key);
+        assert_eq!(frames.len(), reference.len());
+        for (i,(file,field)) in reference.iter().zip(&frames).enumerate() {
+            assert!(file.iter().flatten().zip(field.iter().flatten()).all(|(a,b)| (a-b).abs()<1.1),
+                "{key} frame {i}: {field:?} != file {file:?}");
+        }
         rt.key(Key::Text("v".into()).into());
         rt.key(Key::Text("l".into()).into());
         check(&mut rt,key,"visual");
@@ -3847,9 +3889,126 @@ fn management_markdown_paints_one_caret_after_file_switch() {
         check(&mut rt,key,"insert");
         rt.update(|a,_| { a.set_editor_vi(false); });
         check(&mut rt,key,"off");
+        let mut dark = false;
+        for _ in 0..110 {
+            rt.frame(0.016);
+            let (_,alpha) = rt.presented("window-cursor").unwrap();
+            if alpha == 0.0 { dark = true; }
+            if dark && alpha > 0.95 { break; }
+        }
+        assert!(dark && rt.state.cursor.visible, "blink never went dark and relit");
+        rt.ime(rune::Ime::Preedit("あ".into(),Some((3,3))));
+        settle(&mut rt);
+        assert!(rt.state.focused_field_mut().unwrap().is_composing());
+        assert!(!rt.state.cursor.placed() && rt.presented("window-cursor").is_none());
+        rt.ime(rune::Ime::Commit("あ".into()));
+        settle(&mut rt);
+        assert!(rt.state.focused_field_mut().unwrap().text.contains('あ'));
+        visible_markdown_cursor(&mut rt);
+        click(&mut rt, &format!("{}:Name",key.split(':').next().unwrap()));
+        assert!(rt.presented("window-cursor").is_none());
+        assert_eq!(rt.elements().iter().filter(|e| e.caret.is_some()).count(),1);
+        click(&mut rt,key);
+        rt.update(|a,_| a.modal = Some(crate::ui::modal::Modal::notice("Test", "Synthetic notice")));
+        settle(&mut rt);
+        assert!(!rt.state.cursor.placed() && rt.presented("window-cursor").is_none());
+        rt.update(|a,_| a.dismiss_modal());
+        settle(&mut rt);
+        click(&mut rt,key);
+        check_markdown_geometry(&mut rt, key);
         rt.update(|a,_| { a.set_editor_vi(true); });
         click(&mut rt,&file);
         assert!(rt.elements().iter().all(|e| e.caret.is_none()));
+    }
+}
+
+fn visible_markdown_cursor(rt: &mut rune::Runtime<App>) -> [f32;4] {
+    assert!(!rt.state.cursor.trail.animating(), "didn't settle");
+    for _ in 0..36 {
+        if rt.state.cursor.visible { break; }
+        rt.frame(0.016);
+    }
+    assert_eq!(rt.elements().iter().filter(|e| e.key.as_deref()==Some("window-cursor")).count(), 1);
+    let (rect,alpha) = rt.presented("window-cursor").unwrap();
+    let target = rt.state.cursor_target().unwrap();
+    assert!(alpha > 0.95 && rect.iter().zip(target).all(|(a,b)| (a-b).abs()<1.1), "{rect:?} alpha={alpha} target={target:?}");
+    rect
+}
+
+fn check_markdown_geometry(rt: &mut rune::Runtime<App>, key: &str) {
+    use crate::editor::{Mode, markdown, vim::Pos};
+    use rune::Key;
+    let settle = |rt: &mut rune::Runtime<App>| { for _ in 0..32 { rt.frame(0.016); } };
+    let field = |rt: &rune::Runtime<App>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+    let mut source = format!("# Heading\n> Review **café** now\n{}\n- **end**", "wrapping words ".repeat(25));
+    let select_all = |rt: &mut rune::Runtime<App>| {
+        rt.key(rune::KeyEvent { key: Key::Command('a'), mods: rune::Mods { ctrl: !cfg!(target_os = "macos"), cmd: true, ..Default::default() } });
+        rt.frame(0.016);
+    };
+    select_all(rt);
+    rt.key(Key::Text(source.clone()).into());
+    settle(rt);
+    assert_eq!(rt.state.focused_field_mut().unwrap().text, source);
+    for (line,col) in [(1, 14), (2, 160), (43, 14)] {
+        if line == 43 {
+            let tail = "\n> Review **café** now".repeat(42);
+            source.push_str(&tail);
+            select_all(rt);
+            rt.key(Key::Text(source.clone()).into());
+            settle(rt);
+            assert!(field(rt).rect[1] < 0.0, "expected caret-follow scroll");
+        }
+        let expected = |rt: &rune::Runtime<App>, text: &str, col, mode| {
+            let [x,y,w,_] = field(rt).rect;
+            let s = rt.state.ty.scale();
+            let mut b = markdown::field_buffer(text);
+            b.view_rect = Some([x-22.0*s,y-14.0*s,w+44.0*s,900.0]);
+            b.doc.mode = mode;
+            b.doc.set_cursor(Pos { line, col });
+            markdown::cursor_rect(&rt.state,&b).unwrap()
+        };
+        let [x,y,_,h] = expected(rt,&source,col,Mode::Normal);
+        rt.pointer_move(x,y+h/2.0);
+        rt.pointer_down(x,y+h/2.0);
+        rt.pointer_up(x,y+h/2.0);
+        settle(rt);
+        let index = rt.state.focused_field_mut().unwrap().line_range(line).start + col;
+        assert_eq!(rt.state.focused_field_mut().unwrap().focus,index,"{key} line {line}");
+        for typed in ["", "✓"] {
+            if !typed.is_empty() {
+                source.insert_str(index,typed);
+                rt.key(Key::Text(typed.into()).into());
+                settle(rt);
+            }
+            assert_eq!(rt.state.focused_field_mut().unwrap().text,source);
+            let [a,b,w,h] = expected(rt,&source,col+typed.len(),Mode::Insert);
+            let rect = field(rt).rect;
+            let painted: Vec<_> = rt.instances.iter().filter(|i| {
+                let [x,y,width,height] = i.rect;
+                i.params[1]==0.0 && i.fill[3]>0.95 && width==w && height>9.0 && x>rect[0] && x<rect[0]+rect[2] && y>rect[1] && y<rect[1]+rect[3]
+            }).map(|i| i.rect).collect();
+            assert!(painted.is_empty(),"static caret {key}: {painted:?}");
+            let [x,y,width,height] = visible_markdown_cursor(rt);
+            assert!((width-w).abs()<0.1);
+            assert!((x-a).abs()<1.1 && (y-b).abs()<1.1 && (height-h).abs()<1.1,"{key} {painted:?} expected {a},{b},{w},{h}");
+        }
+        if line == 43 {
+            let [_,top,_,h] = rt.state.cursor_clip().unwrap();
+            let [_,y,_,height] = rt.state.cursor_target().unwrap();
+            assert!(top>0.0 && y>=top && y+height<=top+h);
+            let cursor = rt.state.markdown_cursor().unwrap();
+            let scroll = cursor.scroll;
+            let origin = field(rt).rect[1];
+            rt.update(|_,tx| tx.scroll_to_y(scroll,0.0));
+            for _ in 0..8 {
+                rt.frame(0.016);
+                assert!(!rt.state.cursor.trail.animating(), "scroll restarted trail");
+            }
+            let dy = field(rt).rect[1] - origin;
+            assert!(dy > 100.0 && (rt.state.cursor.trail.quad()[0][1]-y-dy).abs()<1.1, "cursor did not ride scroll {dy}");
+            let [_,top,_,h] = rt.state.cursor_clip().unwrap();
+            assert!(rt.state.cursor.trail.quad()[0][1] > top+h, "cursor should now be clipped");
+        }
     }
 }
 
@@ -3977,6 +4136,35 @@ fn skill_live_markdown() {
 }
 
 #[test]
+fn automations_schedule_is_a_field_below_name_on_create_and_edit() {
+    for width in [410.0, 882.0, 1440.0] {
+        for editing in [false, true] {
+            let mut app = App::new_surface(String::new());
+            fixture(&mut app);
+            if width > 640.0 { open_history(&mut app); }
+            app.chat_chrome.show_automations = true;
+            crate::workflows::scene(&mut app);
+            if editing { crate::workflows::edit_scene(&mut app); } else { app.draft_automation(); }
+            let mut rt = rune::Runtime::new(app, root, (width, 820.0), rune::Env::default());
+            for _ in 0..16 { rt.frame(0.016); }
+            let elements = rt.elements();
+            let rect = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+            let [_,ny,_,nh] = rect("automation-input:Name");
+            let [x,y,w,h] = rect("automation-schedule");
+            let [px,py,pw,_] = rect("automation-input:Prompt");
+            assert!(y > ny+nh && y+h < py && y-ny-nh < 60.0, "schedule between Name and Prompt: {width} {editing}");
+            assert!((x-px).abs() < 1.0 && (w-pw).abs() < 1.0 && x+w <= width);
+            assert_eq!(elements.iter().filter(|e| e.key.as_deref() == Some("automation-schedule")).count(), 1);
+            rt.pointer_move(x+12.0, y+h/2.0);
+            rt.pointer_down(x+12.0, y+h/2.0);
+            rt.pointer_up(x+12.0, y+h/2.0);
+            for _ in 0..12 { rt.frame(0.016); }
+            assert!(rt.find("schedule-apply").is_some());
+        }
+    }
+}
+
+#[test]
 fn automations_inspect_then_create_native_draft() {
     let mut app = App::new_surface(String::new());
     app.editor_vi = false;
@@ -4003,16 +4191,25 @@ fn automations_inspect_then_create_native_draft() {
     rt.pointer_down(x,y);
     rt.pointer_up(x,y);
     rt.frame(0.016);
-    tap(&mut rt, "workflow-button:Cancel");
+    tap(&mut rt, "workflow-button:Back");
     tap(&mut rt, "workflow-row:0");
     exercise_live_markdown(&mut rt, "automation-input:Prompt", "**changes**", "- Include");
-    tap(&mut rt, "workflow-button:Cancel");
+    tap(&mut rt, "automation-delete");
+    let modal = rt.state.modal.as_ref().unwrap();
+    assert!(modal.body.contains("Daily summary") && modal.body.contains("history"));
+    assert_eq!(modal.buttons[modal.selected].label, "Cancel");
+    let [x,y,w,h] = rt.elements().iter().find(|e| !e.exiting && e.text.as_deref() == Some("Cancel")).unwrap().rect;
+    rt.pointer_down(x+w/2.0, y+h/2.0);
+    rt.pointer_up(x+w/2.0, y+h/2.0);
+    for _ in 0..24 { rt.frame(0.016); }
+    assert!(rt.state.modal.is_none() && rt.state.workflows.as_ref().unwrap().editing_draft());
+    tap(&mut rt, "workflow-button:Back");
     tap(&mut rt, "automation-details:0");
     assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("workflow-detail:daily-summary")));
     tap(&mut rt, "automation-more");
     tap(&mut rt, "context-row:0");
-    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("workflow-button:Save and pause")));
-    tap(&mut rt, "workflow-button:Cancel");
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("workflow-button:Save")));
+    tap(&mut rt, "workflow-button:Back");
     tap(&mut rt, "automation-more");
     tap(&mut rt, "context-row:2");
     assert!(rt.state.context.is_none() && rt.state.modal.is_some());
@@ -4020,6 +4217,7 @@ fn automations_inspect_then_create_native_draft() {
     rt.frame(0.016);
     tap(&mut rt, "workflow-button:Back");
     tap(&mut rt, "add:New Automation");
+    assert!(rt.find("automation-delete").is_none());
     assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("automation-create")));
     tap(&mut rt, "automation-input:Prompt");
     let prompt_y = |rt: &rune::Runtime<App>| rt.elements().iter().find(|e| e.key.as_deref()==Some("automation-input:Prompt")).unwrap().rect[1];
@@ -4043,7 +4241,7 @@ fn automations_inspect_then_create_native_draft() {
     assert!(rt.elements().iter().any(|e| e.key.as_deref()==Some(day.as_str())));
     tap(&mut rt, "automation-option:weekly");
     tap(&mut rt, "schedule-apply");
-    tap(&mut rt, "workflow-button:Cancel");
+    tap(&mut rt, "workflow-button:Back");
     assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("workflow-row:0")));
     assert!(rt.state.active_tab().pending_prompt.is_none());
 }

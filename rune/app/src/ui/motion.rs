@@ -10,7 +10,8 @@ fn cursor_in_overlay(app: &App) -> bool {
 
 #[cfg(target_os = "macos")]
 pub fn glass_cursor_allowed(app: &App) -> bool {
-    if app.context.is_some() || app.prompt.is_some() || app.modal.is_some() || app.form.is_some() || app.workflows.is_some()
+    if app.context.is_some() || app.prompt.is_some() || app.modal.is_some() || app.form.is_some()
+        || (app.workflows.is_some() && app.markdown_cursor().is_none())
         || app.diag_popup.is_some() || app.tab_drag.is_some() || app.tree_dnd.is_some()
         || app.server.progress().is_some() { return false; }
     // Slash/mention suggestions sit above the composer; other composer pickers own

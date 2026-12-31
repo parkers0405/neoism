@@ -3,11 +3,21 @@
 use crate::{app::App, tabs::TabKind, ui::{ChildIf, theme::rgb}};
 use rune::{Cx, El, el, text};
 
+pub(crate) fn tick(app: &mut App, now: std::time::Instant) -> (Option<[f32; 4]>, Option<std::time::Duration>) {
+    let owner = app.markdown_cursor().map(|c| c.scroll);
+    app.cursor.management_focus(owner);
+    let riding = app.cursor_riding();
+    app.cursor.carry(riding.as_ref().map(|(key, offset)| (key.as_str(), *offset)));
+    let target = app.cursor_target();
+    (target, app.cursor.tick(target, now))
+}
+
 /// Report the focused field's caret line (and its font) so `poll` can trail the block to it.
 pub(crate) fn track_caret(app: &App, cx: &mut Cx<App>) {
     let line = if app.picker.is_none() && app.finder.is_none() {
         match app.active_tab().kind {
             TabKind::Agent { .. } => cx.caret(&format!("composer:{}", app.active_tab().id)),
+            // Markdown supplies the full measured beam/block directly to cursor_target.
             TabKind::Skills | TabKind::Automations => None,
             _ => cx.caret("app-shell"),
         }
@@ -29,6 +39,8 @@ pub(crate) fn track_caret(app: &App, cx: &mut Cx<App>) {
 
 /// The trailing cursor in the accent colour.
 pub(crate) fn cursor_quad(app: &App) -> El {
+    // A focus dispatch can commit before the next cursor tick.
+    if app.cursor.management != app.markdown_cursor().map(|c| c.scroll) { return el(); }
     let quad = app.cursor.trail.quad();
     let (qx, qy) = quad.iter().fold((f32::MAX, f32::MAX), |(x, y), p| (x.min(p[0]), y.min(p[1])));
     let (x1, y1) = quad.iter().fold((f32::MIN, f32::MIN), |(x, y), p| (x.max(p[0]), y.max(p[1])));
@@ -38,9 +50,14 @@ pub(crate) fn cursor_quad(app: &App) -> El {
     let [x0, y0] = app.cursor.base;
     let quad = rune::canvas(rune::Shape::new().view_box(w, h).fill(points, rgb(app.pal.accent))).w(w).h(h);
     // Settled on an editor cell, the block shows its character in the background colour.
-    let glyph = app.editor_cursor_glyph().filter(|_| !app.cursor.trail.animating());
-    let cursor_font = app.active_buffer().filter(|b| crate::editor::markdown::enabled(b) && b.prompt.is_none())
-        .map_or_else(|| app.ty.code(), |b| crate::editor::markdown::cursor_font(app, b));
+    let (glyph, cursor_font) = if app.cursor.trail.animating() { (None, app.ty.code()) }
+        else if let Some(cursor) = app.markdown_cursor() {
+            cursor.field.glyph(app).map_or((None, app.ty.code()), |(g,f)| (Some(g),f))
+        } else {
+            let font = app.active_buffer().filter(|b| crate::editor::markdown::enabled(b) && b.prompt.is_none())
+                .map_or_else(|| app.ty.code(), |b| crate::editor::markdown::cursor_font(app, b));
+            (app.editor_cursor_glyph(), font)
+        };
     // Mounted while placed and blinking by a live opacity: a half period repaints the block
     // alone. Re-running the views for it cost a whole commit twice a second, a missed refresh
     // whenever something else was moving.

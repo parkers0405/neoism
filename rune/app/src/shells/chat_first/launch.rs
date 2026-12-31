@@ -132,6 +132,7 @@ pub(crate) fn window() -> rune::App<App> {
             ("skills", super::skills::scene),
             ("skill-new", |a| { super::skills::scene(a); a.new_skill(); }),
             ("skill-edit", super::skills::edit_scene),
+            ("skill-delete", super::skills::delete_scene),
             ("tabs-skills", |a| management_tabs(a, true)),
             ("tabs-automations", |a| management_tabs(a, false)),
             ("split-management", |app| {
@@ -143,6 +144,8 @@ pub(crate) fn window() -> rune::App<App> {
             }),
             ("automation-detail", |app| { automations(app); crate::workflows::detail_scene(app); }),
             ("automation-edit", |app| { automations(app); crate::workflows::edit_scene(app); }),
+            ("automation-delete", |app| { automations(app); crate::workflows::delete_scene(app); }),
+            ("automation-project-edit", |app| { automations(app); crate::workflows::project_scene(app); }),
             ("automation-new", |app| { automations(app); app.draft_automation(); }),
             ("automation-split", |app| { automations(app); crate::workflows::design_scene(app,0); }),
             ("automation-dropdown", |app| { automations(app); crate::workflows::design_scene(app,3); }),

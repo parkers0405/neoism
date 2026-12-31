@@ -34,10 +34,10 @@ impl Draft {
 
 pub(super) fn summary(app: &App, draft: &Draft) -> El {
     let (s,p) = (app.ty.scale(),app.pal);
-    row().key("automation-schedule").label("Schedule").role("button").w_full().center_y().gap(10.0*s)
-        .px(9.0*s).py(10.0*s).hover(rgb(p.hover)).radius(8.0*s).cursor(rune::Cursor::Pointer)
+    row().key("automation-schedule").label("Schedule").role("button").w_full().min_w(0.0).center_y().gap(8.0*s)
+        .min_h(38.0*s).px(10.0*s).py(8.0*s).radius(7.0*s).fill(rgb(p.surface)).hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
         .child(feather::view(app,Icon::Clock,17.0,p.blue))
-        .child(text(draft.summary()).font(app.ty.chat_sized(14.0)).color(rgb(p.fg)).grow(1.0).shrink().wrap())
+        .child(text(draft.summary()).font(app.ty.chat_sized(14.0)).color(rgb(p.fg)).grow(1.0).shrink().min_w(0.0).wrap().wrap_anywhere())
         .child(text("›").font(app.ty.chat_sized(18.0)).color(rgb(p.dim)))
         .on_press(|a: &mut App| edit(a).open_schedule())
 }
@@ -50,9 +50,10 @@ pub(crate) fn schedule_modal(app: &App) -> Option<El> {
     let d = app.workflows.as_ref()?.draft.as_ref()?;
     d.options.previous.as_ref()?;
     let (p,s) = (app.pal, app.ty.scale());
-    let w = (app.window[0]-24.0).min(520.0*s);
+    let [width, height] = crate::ui::modal::available(app, 12.0);
+    let w = width.min(520.0*s);
     let narrow = w < 430.0*s;
-    let h = (app.window[1]-40.0).min(if narrow {610.0*s} else {450.0*s});
+    let h = height.min(if narrow {610.0*s} else {450.0*s});
     let label = |value: &str| text(value).font(app.ty.chat_sized(12.0)).color(rgb(p.dim));
     let input = |name: &'static str, value: &TextEdit, get: fn(&mut Draft)->&mut TextEdit| {
         col().grow(1.0).shrink().min_w(0.0).gap(5.0*s).child(label(name))
@@ -137,6 +138,6 @@ pub(crate) fn schedule_modal(app: &App) -> Option<El> {
             .child(button(app,"Cancel",true,cancel).key("schedule-cancel"))
             .child(button(app,"Apply",true,|a| edit(a).options.previous=None).key("schedule-apply")))
         .modal(true,cancel).on_key(App::workflows_key);
-    Some(col().key("schedule-backdrop").pin(Some(0.0),Some(0.0),Some(0.0),Some(0.0)).center()
+    Some(crate::ui::modal::layer("schedule-backdrop")
         .fill(Color::BLACK.alpha(0.6)).on_press(cancel).child(card))
 }

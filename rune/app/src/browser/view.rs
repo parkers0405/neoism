@@ -41,8 +41,9 @@ pub fn view(app: &App) -> El {
     let p = app.pal;
     let s = app.ty.scale();
     let narrow = app.window[0] < 520.0;
-    let w = (WIDTH * s).min(app.window[0] - 2.0 * MARGIN * s).max(1.0);
-    let h = ((HEADER_H + TOOLBAR_H + FOOTER_H + ROW_H * ROWS) * s).min(app.window[1] - 2.0 * MARGIN * s).max(1.0);
+    let [max_w, max_h] = crate::ui::modal::available(app, MARGIN * s);
+    let w = (WIDTH * s).min(max_w);
+    let h = ((HEADER_H + TOOLBAR_H + FOOTER_H + ROW_H * ROWS) * s).min(max_h);
     let wash = |a: f32| rgb(p.fg).alpha(a);
     let font = app.ty.chat_sized(FONT);
 
@@ -165,7 +166,7 @@ pub fn view(app: &App) -> El {
         .child(header)
         .child(middle)
         .child(footer);
-    col().key("browser-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().fill(rgb(p.bg).alpha(0.72))
+    crate::ui::modal::layer("browser-scrim").fill(rgb(p.bg).alpha(0.72))
         .on_press(|a: &mut App| a.browser = None)
         .child(card)
 }

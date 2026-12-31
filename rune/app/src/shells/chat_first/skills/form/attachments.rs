@@ -95,7 +95,7 @@ impl Attachments {
 }
 
 impl Form {
-    pub(super) fn saving(&self) -> bool { (self.local_io.is_some() && self.original.is_some()) || matches!(self.pending,Some((_,Step::Create | Step::Reserve(_) | Step::Copy(_) | Step::Write))) }
+    pub(super) fn saving(&self) -> bool { (self.local_io.is_some() && self.original.is_some()) || matches!(self.pending,Some((_,Step::Create | Step::Reserve(_) | Step::Copy(_) | Step::Write | Step::Delete))) }
 
     pub(super) fn attachment_path(&self, i: usize) -> String {
         format!("{}/{}",self.path.trim_end_matches("/SKILL.md"),self.files.items[i].path)

@@ -229,7 +229,7 @@ pub(super) fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if app.modal.is_none() && app.picker.is_none() && app.theme_key(event) { return true; }
     if app.capture_binding(event, tx) { return true; }
     if app.modal.is_none() && crate::keys::zoom_shortcut(app, event, tx) { return true; }
-    if app.modal.is_none() && app.picker.is_none() && super::pairing::device_key(app, event) { return true; }
+    if super::pairing::device_key(app, event) { return true; }
     if app.settings.is_some() && app.modal.is_none() && app.composer.picker.is_some() {
         return app.picker_key(event, tx);
     }

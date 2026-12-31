@@ -80,7 +80,11 @@ impl InputClick {
     }
 }
 
-pub(super) fn hit(e: &crate::edit::TextEdit, l: &Layout<Ink>, x: f32, y: f32, s: f32, single: bool) -> Hit {
+pub(super) fn hit(e: &crate::edit::TextEdit, l: &Layout<Ink>, x: f32, y: f32, s: f32, single: bool, geometry: Option<&crate::el::InputGeometry>) -> Hit {
+    if let Some(g) = geometry {
+        let caret = e.text.floor_char_boundary((g.hit)(x,y).min(e.text.len()));
+        return Hit { caret, cluster: caret };
+    }
     let h = (l.height() - 1e-3).max(0.0);
     let ys = if single || x < 0.0 { (y * s).clamp(0.0, h) } else { (y * s).max(0.0) };
     let cur = crate::text::cursor_from_point(l, x * s, ys);
@@ -230,6 +234,7 @@ impl<S: 'static> Runtime<S> {
         };
         let single = self.node(&path).and_then(|n| n.input.as_ref()).is_some_and(|i| i.single_line);
         let layout = self.node(&path).and_then(|n| n.text_layout.clone());
+        let geometry = self.node(&path).and_then(|n| n.input.as_ref()?.geometry.clone());
         let s = self.env.scale;
         let scroll = self.input_scroll.get(&path).copied().unwrap_or(0.0);
         match step {
@@ -245,7 +250,7 @@ impl<S: 'static> Runtime<S> {
                     return true;
                 }
                 if let Some(l) = layout {
-                    let h = hit(e, &l, x + scroll, y, s, single);
+                    let h = hit(e, &l, x + scroll, y, s, single, geometry.as_ref());
                     if shift {
                         let anchor = e.anchor;
                         self.input_click.unit = Unit::Char;
@@ -278,7 +283,7 @@ impl<S: 'static> Runtime<S> {
                     return false;
                 }
                 let Some(l) = layout else { return false };
-                let h = hit(e, &l, x + scroll, y, s, single);
+                let h = hit(e, &l, x + scroll, y, s, single, geometry.as_ref());
                 let at = unit_at(e, h, self.input_click.unit);
                 let (anchor, focus) = extend(self.input_click.origin, at);
                 let before = (e.anchor, e.focus);

@@ -4,6 +4,8 @@ Build agent-powered applications on the same runtime that powers Neoism's local-
 
 Use `@neoism/sdk` to connect applications to the Agent API and `@neoism/plugin` to author supervised `neoism-plugin/2` process plugins. These are distinct contracts: the generated HTTP client describes server requests, while the plugin authoring API defines extensions hosted by the runtime. Start with the [agent framework guide](../../README.md), [plugin authoring](../../../docs/plugins.md), or the [complete Agent reference](../../../docs/agent-plugins.md) for trust, capabilities, scope, lifecycle, limits, and remote resources.
 
+For a [standalone script](scripts/script-plugin-fixture.ts), import `definePlugin` from `@neoism/plugin/script` and default-export the definition. The runner provides this helper on Node 22.15+ or 24 without installing packages on the host. The script types omit process-only features such as host services and HTTP routes. Plain default exports remain supported.
+
 ```sh
 npm install @neoism/sdk
 ```

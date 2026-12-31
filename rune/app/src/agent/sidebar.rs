@@ -289,7 +289,7 @@ impl App {
         use crate::shells::chat_first;
         if self.conv_header.is_some_and(|s| !self.visible_stop(s)) { return; }
         match self.conv_header {
-            Some(ConvHeader::Computer) => chat_first::open_systems(self),
+            Some(ConvHeader::Computer) => chat_first::open_systems(self, true),
             Some(ConvHeader::Search) => { self.conv_header = None; self.conv_query.focused = true; }
             Some(ConvHeader::Skills) => self.toggle_skills(),
             Some(ConvHeader::Automations) => self.toggle_automations(),
@@ -566,7 +566,7 @@ pub fn conversations(app: &App) -> El {
         .on_edit(|a: &mut App| &mut a.conv_query)
         .on_input_change(|a: &mut App, _: &mut rune::Tx| { a.conv_selected = 0; })
         .on_input_key(|a: &mut App, e: &rune::KeyEvent, tx: &mut rune::Tx| {
-            if crate::keys::shortcut(a, e, tx) { return true; }
+            if crate::shells::chat_first::device_key(a, e) || crate::keys::shortcut(a, e, tx) { return true; }
             if !cfg!(target_os = "ios") && matches!(e.key, rune::Key::Down | rune::Key::Tab) {
                 a.focus = crate::app::Focus::Sidebar;
             }

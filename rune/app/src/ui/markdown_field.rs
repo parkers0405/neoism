@@ -18,6 +18,7 @@ pub fn rendered(app: &App, scope: &'static str, source: &str) -> El {
 /// including edits made while Vi is off or while the field is in Insert mode.
 #[derive(Clone, Default)]
 pub(crate) struct Vi {
+    field: markdown::Field,
     mode: Mode,
     vim: Box<VimState>,
     prompt: Option<Prompt>,
@@ -37,9 +38,32 @@ impl FormScroll {
         col().key(key).w_full().grow(1.0).shrink().min_h(0.0)
             .scroll(rune::ScrollSpec { stick_bottom: false })
             .on_scroll_offset(move |pos| mirror.set(pos.offset[1]))
-            .on_layout_tx(move |_: &mut App, _, tx| {
+            .on_layout_tx(move |a: &mut App, rect, tx| {
+                a.rects.insert(key.into(), rect);
                 if saved > 0.0 { tx.scroll_to_y(key, saved); }
             })
+    }
+}
+
+pub(crate) struct Cursor<'a> {
+    pub field: &'a markdown::Field,
+    pub scroll: &'static str,
+}
+
+impl App {
+    pub(crate) fn markdown_cursor(&self) -> Option<Cursor<'_>> {
+        use crate::tabs::TabKind;
+        if cfg!(target_os = "ios") || self.focus != crate::app::Focus::Content
+            || self.modal.is_some() || self.context.is_some() || self.prompt.is_some() || self.form.is_some()
+            || self.mobile_pairing.device_keyboard_active()
+            || self.attach.preview.is_some() || self.attach.pdf.is_open() || self.menu.is_some() || self.settings.is_some()
+            || self.browser.is_some() || self.finder.is_some() || self.project_menu.is_some() || self.project_add.is_some()
+            || self.picker.is_some() { return None; }
+        match self.active_tab().kind {
+            TabKind::Skills => self.composer.picker.as_ref()?.skill_form.as_ref()?.markdown_cursor(),
+            TabKind::Automations => self.workflows.as_ref()?.markdown_cursor(),
+            _ => None,
+        }
     }
 }
 
@@ -51,6 +75,10 @@ fn pos(edit: &TextEdit, byte: usize) -> Pos {
 }
 
 impl Vi {
+    pub(crate) fn cursor(&self, edit: &TextEdit, key: &'static str) -> Option<Cursor<'_>> {
+        (edit.focused && !edit.is_composing()).then_some(Cursor { field: &self.field, scroll: key })
+    }
+
     fn status(&self) -> String {
         if let Some(p) = &self.prompt { return format!("{}{}", p.kind, p.text); }
         let mode = match self.mode {
@@ -86,8 +114,12 @@ impl Vi {
                 markdown::normalize(&mut b);
             }
         }
+        let movement = if b.prompt.is_none() && b.doc.vim.pending.showcmd().is_empty() {
+            self.field.vertical(edit,key)
+        } else { None };
         let outcome = if markdown::source_key(&mut b, key, shift) { Outcome::Handled }
             else { b.doc.key(key, &mut b.prompt, clipboard) };
+        if let Some(pos) = movement { b.doc.set_cursor(pos); }
         markdown::normalize(&mut b);
         self.mode = b.doc.mode;
         self.goal = b.doc.goal_visual_col;
@@ -137,7 +169,15 @@ pub(crate) fn key(app: &mut App, event: &KeyEvent, tx: &mut Tx, access: Access, 
     if key == Key::Ctrl('s') { if !tx.key_repeat() { save(app); } return true; }
     let inserting = !enabled || vi.mode == Mode::Insert;
     if inserting && !(enabled && key == Key::Esc) {
-        // Leave typing, selection replacement, wrapped navigation and composition to Rune.
+        if matches!(key, Key::Up | Key::Down) && !event.mods.cmd && !event.mods.alt && !event.mods.ctrl
+            && let Some(pos) = vi.field.vertical(edit,key) {
+            let byte = edit.line_range(pos.line).start + pos.col;
+            if event.mods.shift { edit.set_selection(edit.anchor, byte); } else { edit.set_caret(byte); }
+            tx.instant();
+            tx.follow_input_caret();
+            return true;
+        }
+        // Leave typing, selection replacement and composition to Rune.
         if !matches!(key, Key::Enter | Key::Tab | Key::Char('|')) || edit.anchor != edit.focus { return false; }
         vi.mode = Mode::Insert;
     }
@@ -246,7 +286,7 @@ pub(crate) fn field(app: &App, label: &'static str, value: &TextEdit, input: El,
     });
     col().w_full().min_w(0.0).gap(5.0*s)
         .child(header)
-        .child(markdown::live_input(app, value, input, inserting, block).wrap_anywhere()
-            .min_h(98.0*s).padding(10.0*s).radius(7.0*s).fill(rgb(p.surface))
+        .child(markdown::live_input(app, value, input.wrap_anywhere(), block, &vi.field)
+            .radius(7.0*s).fill(rgb(p.surface))
             .border(1.0, rgb(if value.focused { p.blue } else { p.border })))
 }

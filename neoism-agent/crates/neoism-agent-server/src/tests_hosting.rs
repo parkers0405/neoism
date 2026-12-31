@@ -160,6 +160,20 @@ async fn local_workflow_update_preserves_identity_and_fences_activation() {
         }
         router.clone().oneshot(req)
     };
+    for mode in [0o440, 0o1640, 0o640] {
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        let catalog = crate::workflow::local_workspace_catalog(&state, workspace.clone()).await.unwrap();
+        let row = &catalog["workflows"][0];
+        assert_eq!(row["canEdit"], mode == 0o640);
+        if mode != 0o640 {
+            let mut cmd = json!({"operation":"delete","id":"review","source":file,"revision":format!("sha256:{}",row["sourceHash"].as_str().unwrap()),"origin":row["sourceOrigin"]});
+            assert_eq!(post(cmd.clone()).await.unwrap().status(), StatusCode::FORBIDDEN);
+            cmd["operation"] = json!("update");
+            cmd["definition"] = json!({"id":"review","name":"Edited","prompt":"Changed","schedule":{"frequency":"daily"}});
+            assert_eq!(post(cmd).await.unwrap().status(), StatusCode::FORBIDDEN);
+            assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+        }
+    }
     let source = crate::workflow::local_prompt_source(&state, workspace.clone(), "review").await.unwrap();
     let mut update = json!({"operation":"activate","id":"review","source":file,"revision":format!("sha256:{}",source.source_hash),"origin":source.local_origin});
     assert_eq!(post(update.clone()).await.unwrap().status(), StatusCode::OK);
@@ -199,15 +213,56 @@ async fn local_workflow_update_preserves_identity_and_fences_activation() {
     assert_eq!(post(update.clone()).await.unwrap().status(), StatusCode::CONFLICT);
     update["revision"] = json!(format!("sha256:{}",saved.source_hash));
     update["origin"] = json!(saved.local_origin);
+    update["definition"]["name"] = json!("Edited twice");
+    assert_eq!(post(update.clone()).await.unwrap().status(), StatusCode::OK);
+    let twice = crate::workflow::local_prompt_source(&state, workspace.clone(), "review").await.unwrap();
+    assert_ne!(twice.source_hash, saved.source_hash);
+    assert_eq!(state.inner.store.get_workflow(&id).await.unwrap().unwrap().source_hash, twice.source_hash);
+    assert_eq!(json!(twice.definition)["permissions"]["bash"], "deny");
+    update["revision"] = json!(format!("sha256:{}", twice.source_hash));
+    update["origin"] = json!(twice.local_origin);
+    let mut delete = json!({"operation":"delete","id":"review","source":file,"revision":update["revision"],"origin":update["origin"]});
     let outside = root.join("outside.md");
     fs::rename(&file, &outside).unwrap();
     let contents = fs::read(&outside).unwrap();
     fs::write(&file, &contents).unwrap();
     assert_eq!(post(update.clone()).await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(post(delete.clone()).await.unwrap().status(), StatusCode::CONFLICT);
     fs::remove_file(&file).unwrap();
     symlink(&outside, &file).unwrap();
     assert_eq!(post(update).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(post(delete.clone()).await.unwrap().status(), StatusCode::NOT_FOUND);
     assert!(file.is_symlink());
+    fs::remove_file(&file).unwrap();
+    fs::hard_link(&outside, &file).unwrap();
+    assert_eq!(post(delete.clone()).await.unwrap().status(), StatusCode::NOT_FOUND);
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, &contents).unwrap();
+    let current = crate::workflow::local_prompt_source(&state, workspace.clone(), "review").await.unwrap();
+    delete["origin"] = json!(current.local_origin);
+    let mut activate = delete.clone();
+    activate["operation"] = json!("activate");
+    assert_eq!(post(activate).await.unwrap().status(), StatusCode::OK);
+    let active = state.inner.store.get_workflow(&id).await.unwrap().unwrap();
+    let run = crate::workflow::claim_manual_run_with_trigger(&state, &active, "rune-manual").await.unwrap();
+    let epoch = state.inner.store.rune_prompt_pin(&id).await.unwrap().unwrap().0;
+    for (key, value) in [("source", json!(outside)), ("revision", json!("sha256:bad")), ("origin", Value::Null)] {
+        let mut bad = delete.clone();
+        bad[key] = value;
+        assert_eq!(post(bad).await.unwrap().status(), StatusCode::CONFLICT);
+    }
+    assert!(state.inner.store.get_workflow(&id).await.unwrap().unwrap().active);
+    assert_eq!(fs::read(&file).unwrap(), contents);
+    let sibling = sources.join("notes.txt");
+    fs::write(&sibling, "keep").unwrap();
+    let result: Value = response_json(post(delete.clone()).await.unwrap()).await;
+    assert_eq!(result, json!({"id":"review","deleted":true}));
+    assert!(!file.exists());
+    assert!(!state.inner.store.get_workflow(&id).await.unwrap().unwrap().active);
+    assert!(state.inner.store.rune_prompt_pin(&id).await.unwrap().unwrap().0 > epoch);
+    assert_eq!(state.inner.store.list_workflow_runs(&id, 50).await.unwrap()[0].id, run.id);
+    assert_eq!(post(delete).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(fs::read_to_string(sibling).unwrap(), "keep");
     assert_eq!(fs::read(outside).unwrap(), contents);
 }
 
@@ -291,6 +346,7 @@ async fn local_workflow_catalog_is_exact_signed_and_read_only() {
     let data = |operation: &str, revision: &str, path: &std::path::Path| json!({"operation": operation, "revision": revision, "source": path, "id": "local-only"});
     for token in [&legacy, &hosted, &capability, &system] {
         assert_eq!(command(token, data("history", &current, &source)).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(command(token, data("delete", &current, &source)).await.unwrap().status(), StatusCode::FORBIDDEN);
     }
     assert_eq!(send(&management, PATH, Method::GET, workspace_path, "workspace").await.unwrap().status(), StatusCode::FORBIDDEN);
     let history = command(&management, data("history", &current, &source)).await.unwrap();
@@ -301,7 +357,7 @@ async fn local_workflow_catalog_is_exact_signed_and_read_only() {
     assert_eq!(opened.status(), StatusCode::OK);
     let opened: Value = response_json(opened).await;
     assert_eq!(opened["path"], ".agent/workflows/local.md");
-    for operation in ["pause", "run"] {
+    for operation in ["pause", "run", "delete"] {
         assert_eq!(command(&management, data(operation, "sha256:stale", &source)).await.unwrap().status(), StatusCode::CONFLICT);
         assert_eq!(command(&management, data(operation, &current, &other.join("secret.md"))).await.unwrap().status(), StatusCode::CONFLICT);
     }

@@ -38,14 +38,14 @@ const FOOT: f32 = 159.0;
 
 #[cfg(test)]
 pub fn pane(app: &App, session: Option<&str>, _cx: &mut Cx<App>) -> El {
-    pane_at_width(app, session, None)
+    pane_at_width(app, session, None, 0.0)
 }
 
 pub(crate) fn mobile_pane(app: &App, session: Option<&str>, width: f32) -> El {
-    pane_at_width(app, session, Some(width))
+    pane_at_width(app, session, Some(width), 0.0)
 }
 
-fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
+pub(crate) fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>, title_inset: f32) -> El {
     let p = app.pal;
     let tab_id = app.active_tab().id;
     let available = width.unwrap_or_else(|| app.rects.get(&format!("agent-area:{tab_id}")).map_or(app.window[0], |r| r[2]));
@@ -93,8 +93,14 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         && session.is_some_and(|s| super::skeleton::showing(s, available - 2.0 * pad));
     let composer_pin = loading_crafting || (activity && !app.families.is_child(session_id) && app.activity_pinned
         && (app.is_neo() || app.activity.as_ref().is_some_and(|a| a.state.composer_status())));
+    let minister = app.cabinet_profile(session_id).is_some();
+    // Keep Crafting in the same growth stack as the moving portrait. As the
+    // transcript fills, stick_bottom holds both at the composer's edge; an
+    // independent overlay would jump there a wrap before the text catches up.
+    let follow_reply = minister && !app.is_neo() && !composer_pin && app.session_live(session_id)
+        && messages.last().is_some_and(|m| m.kind == HistoryMessageKind::Assistant && !m.status.contains(" · "));
     let activity_pin = composer_top(app, tab_id).zip(app.rects.get(&format!("agent-area:{tab_id}")))
-        .filter(|_| activity && app.activity_pinned && !composer_pin)
+        .filter(|_| activity && app.activity_pinned && !composer_pin && !follow_reply)
         .map(|(card_top, area)| (card_top - area[1] - app.activity_row_height() - 6.0).max(0.0));
     if cfg!(any(target_os = "ios", test)) && app.paired_chat_device() {
         let link = app.daemon.as_ref().map_or(0, |d| d.link_number);
@@ -143,14 +149,13 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         + if app.active_tab().draft.text.is_empty() { 0.0 } else { extra };
     // Sends grow from zero. Shrink the space they replace on that same
     // spring, not by dropping the padding in full before either row has opened.
-    let rows = col().key(format!("timeline:{session_id}")).w_full().pl(left_pad).pr(rows_pad).pt(12.0)
+    let rows = col().key(format!("timeline:{session_id}")).w_full().pl(left_pad).pr(rows_pad).pt(12.0 + title_inset)
         .pb(foot - extra + if compact { 0.0 } else { gap }).gap(0.0);
     // A just-sent message rests at the top of the view: room for that, whatever the reply
     // under it has come to so far (`turn.rs`). No floor at all otherwise.
     let rows = match session.and_then(|s| s.turn_floor()) { Some(floor) => rows.min_h(floor), None => rows };
     let mut growth = rune::GrowthSpec::default();
     // A side portrait must stay opaque at the painted bottom of a growing reply.
-    let minister = app.cabinet_profile(session_id).is_some();
     if app.is_neo() || minister {
         growth.edge = rune::edge::NO_MASK;
         growth.edge.clip = true;
@@ -160,7 +165,11 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         .virtual_rows(items.len() + usize::from(compact), 120.0,
             move |a: &App, i| if i == key_items.len() { "composer-gap".into() } else { row_key(a, &key_id, key_items[i]).into() },
             move |a: &App, i| if i == build_items.len() { el().key("composer-gap").h(gap).w_full() }
-                else { build_row(a, &build_id, build_items[i], tab_id, composer_pin || activity_pin.is_some()) })
+                else {
+                    let item = build_items[i];
+                    let row = build_row(a, &build_id, item, tab_id, composer_pin || activity_pin.is_some());
+                    if follow_reply && matches!(item, RowItem::Activity) { row.growth_bottom() } else { row }
+                })
         // The keys only change with the row list: a commit that leaves it alone (a reply's
         // text growing, the caret moving) doesn't ask every row for its key again.
         .virtual_rows_version(rows_key)
@@ -297,7 +306,7 @@ fn pane_at_width(app: &App, session: Option<&str>, width: Option<f32>) -> El {
         // Outside virtual rows and the scroll view: never seed heights, anchors or scroll range.
         .children(session.and_then(|s| super::skeleton::view(app, s, available - 2.0 * pad))
             .map(|loading| loading.pin(Some(pad), Some(fade_top), Some(pad), Some(skeleton_bottom))))
-        .child({
+        .child_if(title_inset == 0.0, || {
             let bg = rgb(p.bg);
             el().key("mobile-chat-title-fade").pin(Some(0.0), Some(fade_top), Some(0.0), None).h(14.0)
                 .gradient(bg.alpha(if app.wallpaper.active() { 0.5 } else { 1.0 }), bg.alpha(0.0))
@@ -1051,21 +1060,31 @@ pub(super) fn incoming(p: &crate::ui::theme::Palette) -> Incoming {
     }
 }
 
-fn build_reply(app: &App, session: &str, message: &HistoryMessage, minister: Option<(&str, u32, super::focus::ReplyPart)>, body: El) -> El {
-    use super::focus::ReplyPart;
+fn build_reply(app: &App, session: &str, message: &HistoryMessage, minister: Option<(&str, u32, bool)>, body: El) -> El {
     let id = message.id.as_str();
     let key = format!("msg:{id}");
-    let Some((name, avatar, part)) = minister else { return body.pt(24.0).key(key).child_meta(app, message, None) };
+    let Some((name, avatar, continues)) = minister else { return body.pt(24.0).key(key).child_meta(app, message, None) };
     let scale = app.ty.scale();
     let gutter = crate::ui::neo::REPLY_LANE * scale;
     // Keep the footer out of the horizontal flex calculation, including when its actions are hidden.
     let mut column = col().key(key).w_full();
     let body = body.key(format!("minister-body:{id}"));
-    if part == ReplyPart::Earlier { return column.pt(24.0).pl(gutter).child(body); }
+    if continues { return column.pt(24.0).pl(gutter).child(body); }
     let size = crate::ui::neo::REPLY_AVATAR * scale;
-    // Reserve the same flex slot (including in the footer) without mounting a motion rig.
-    let icon = if part == ReplyPart::Pending { el().w(size).h(size) }
-        else { cabinet_icon(app, session, id, name, avatar, size) };
+    let target = (session.to_owned(), id.to_owned());
+    let tap = target.clone();
+    let icon = el().key(format!("minister-reply:{id}")).label(name.to_owned()).w(size).h(size)
+        .child(crate::ui::neo::chat_portrait(app, avatar, size, session, &format!("reply:{id}"), None))
+        .on_hover_change(move |a: &mut App, inside, _: &mut rune::Tx| {
+            if cfg!(target_os = "ios") || a.window[0] < 640.0 { return; }
+            if inside { a.minister_tip = Some(target.clone()); }
+            else if a.minister_tip.as_ref() == Some(&target) { a.minister_tip = None; }
+        })
+        .on_press(move |a: &mut App| {
+            if cfg!(target_os = "ios") || a.window[0] < 640.0 {
+                a.minister_tip = (a.minister_tip.as_ref() != Some(&tap)).then(|| tap.clone());
+            }
+        });
     if message.status.contains(" · ") {
         return column.pt(24.0).child(col().w_full().pl(gutter).child(body))
             .child_meta(app, message, Some(icon));
@@ -1082,34 +1101,13 @@ fn build_reply(app: &App, session: &str, message: &HistoryMessage, minister: Opt
     column.child(reply.child(icon.growth_bottom()).child(body))
 }
 
-fn cabinet_icon(app: &App, session: &str, id: &str, name: &str, avatar: u32, size: f32) -> El {
-    let target = (session.to_owned(), id.to_owned());
-    let tap = target.clone();
-    el().key(format!("minister-reply:{id}")).label(name.to_owned()).w(size).h(size)
-        .child(crate::ui::neo::chat_portrait(app, avatar, size, session, &format!("reply:{id}"), None))
-        .on_hover_change(move |a: &mut App, inside, _: &mut rune::Tx| {
-            if cfg!(target_os = "ios") || a.window[0] < 640.0 { return; }
-            if inside { a.minister_tip = Some(target.clone()); }
-            else if a.minister_tip.as_ref() == Some(&target) { a.minister_tip = None; }
-        })
-        .on_press(move |a: &mut App| {
-            if cfg!(target_os = "ios") || a.window[0] < 640.0 {
-                a.minister_tip = (a.minister_tip.as_ref() != Some(&tap)).then(|| tap.clone());
-            }
-        })
-}
-
 
 fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, after: &[HistoryMessage], streaming: bool, tasks: Vec<super::focus::Handoff>) -> El {
     use crate::shells::chat_first::NeoPlacement;
     let p = app.pal;
     let key = format!("msg:{}", message.id);
     let minister = if message.kind == HistoryMessageKind::Assistant && !app.is_neo() && !app.is_neo_session(session_id) {
-        app.cabinet_profile(session_id).map(|m| {
-            // Row streaming stops as soon as a tool follows the text. The turn doesn't.
-            let live = crate::shells::chat_first::desktop_chat(app) && app.session_live(session_id);
-            (m.name.as_str(), m.avatar, super::focus::reply_part(after, live))
-        })
+        app.cabinet_profile(session_id).map(|m| (m.name.as_str(), m.avatar, super::focus::reply_continues(after)))
     } else { None };
     // Some providers project code parts as raw text plus a language, not a fence.
     // Their completion boundary is the stream state, rather than Markdown syntax.
@@ -1184,7 +1182,7 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, after: &[His
             let arriving = app.neo_lights.arriving.as_deref() == Some(message.id.as_str());
             let source = message.text.as_str();
             // Keep the same text nodes on idle so their last few words finish painting.
-            let fade = portrait.is_some() && !app.neo_lights.reduced
+            let fade = (portrait.is_some() || minister.is_some()) && !app.neo_lights.reduced
                 && app.stream_pace.live_append.as_ref().is_some_and(|(s, m, v)| s == &session_id && m == &message.id && *v == revision.1)
                 && !crate::glass_cursor::reduce_motion();
             let placement = (!tasks.is_empty()).then_some(app.chat_chrome.neo_placement);
@@ -1330,9 +1328,9 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, after: &[His
             if pdf_links {
                 for card in super::pdf::link_cards(app, &message.id, &message.text, width) { body = body.child(card); }
             }
+            if fade { body = body.fade_appends(0.30); }
             if portrait.is_some() {
                 let ease = fade && placement.is_none() && photos.is_empty() && message.attachments.is_empty() && !pdf_links;
-                if fade { body = body.fade_appends(0.30); }
                 if ease { body = body.growth_fill().clip_rounded(0.0); }
                 let bubble_width = width + 2.0 * pad;
                 let activity = |choice| super::focus::activity(app, &tasks, choice, bubble_width);

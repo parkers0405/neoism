@@ -166,7 +166,19 @@ impl<S: 'static> Runtime<S> {
                 // Worked out from this frame's offsets, which the viewport above already applied.
                 // Exclude this node's own `prop::OFFSET` (`live_offset`) so it translates from the
                 // stuck place rather than being clamped away by the sticky edge.
-                let (frame, viewport) = self.sticky_frame_of(i, edge);
+                let (mut frame, viewport) = self.sticky_frame_of(i, edge);
+                if edge == crate::el::StickyEdge::Bottom && viewport.is_some()
+                    && let Some(key) = n.sticky.as_ref().and_then(|s| s.above.as_deref())
+                {
+                    // A fixed overlay can paint after us. Use this commit's layout,
+                    // not last frame's drawn rect or a deferred layout callback.
+                    self.key_index.prepare(&self.nodes, self.commit_gen, 1);
+                    let anchor = match self.key_index_for(&self.nodes) {
+                        Some(index) => index.first(&self.nodes, key),
+                        None => key_index::scan_first(&self.nodes, key),
+                    };
+                    if let Some(j) = anchor { frame[1] = frame[1].min(self.nodes[j].target[1]); }
+                }
                 let own_off = self.scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
                 let (top, left) = (p.rect.y - own_off.y + pinh.dy, p.rect.x - own_off.x + pinh.dx);
                 let h = if self.row_h[i] >= 0.0 { self.row_h[i] } else { p.rect.h };

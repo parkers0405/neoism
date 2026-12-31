@@ -638,11 +638,6 @@ fn minister_reply_reveals_without_reflow() {
             let mut rt = chat_runtime(app, size);
             for _ in 0..20 { rt.frame(0.016); }
             let before = rt.presented("minister-body:a2").unwrap().0;
-            if streaming && size.0 == 1120.0 {
-                assert!(rt.find("minister-reply:a2").is_none());
-                assert!(rt.find("minister-reply:a1").is_some());
-                continue;
-            }
             let face = rt.presented("minister-reply:a2").unwrap().0;
             let (x,y) = rt.find("minister-reply:a2").unwrap();
             for step in 0..=2 {
@@ -672,6 +667,7 @@ fn minister_reply_reveals_without_reflow() {
 
 mod minister_reply;
 mod cabinet_motion;
+mod crafting_motion;
 mod cabinet_broadcast;
 
 #[test]
@@ -717,8 +713,7 @@ fn minister_avatar_follows_stream_history_and_current_appointment() {
             });
             for _ in 0..15 { rt.frame(0.016); }
             let avatars = rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("minister-reply:"))).count();
-            let visible = !matches!(stage, 4 | 6) && (stage >= 2 || size.0 == 320.0);
-            assert_eq!(avatars, usize::from(visible), "stage {stage}, {size:?}");
+            assert_eq!(avatars, usize::from(!matches!(stage, 4 | 6)), "stage {stage}, {size:?}");
             if avatars == 1 {
                 let body = rt.presented("minister-body:r").unwrap().0;
                 let icon = rt.presented("minister-reply:r").unwrap().0;

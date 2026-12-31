@@ -5705,8 +5705,9 @@ impl SessionStore {
         }
     }
 
-    /// Select the turn before testing its origin. Passive inbox notes don't start
-    /// turns, and a Neo wake can target an ordinary chat with no task owner.
+    /// Select the last initiating prompt, not the last user-role record. Shell
+    /// results, child completions and passive inbox notes continue the same turn.
+    /// A Neo wake can target an ordinary chat with no task owner.
     pub(crate) async fn latest_neo_completion(&self, session_id: &str) -> anyhow::Result<bool> {
         let row = self.db.fetch_optional(
             "WITH prompts AS (
@@ -5716,17 +5717,26 @@ impl SessionStore {
                     THEN json_extract(json_extract(message_json, '$.parts[0].text'), '$.wake') END AS wake
                 FROM messages WHERE session_id = ?1
                 AND json_extract(message_json, '$.info.role') = 'user'
+                AND instr(coalesce(json_extract(message_json, '$.info.system'), ''), ?3) = 0
+                AND instr(coalesce(json_extract(message_json, '$.info.system'), ''), ?4) = 0
              ), latest AS (
                 SELECT * FROM prompts WHERE wake IS NOT 0
                 ORDER BY position DESC LIMIT 1
              )
              SELECT 1 AS matched FROM latest m JOIN sessions s ON s.id = m.session_id
-             WHERE (m.wake = 1 AND json_extract(m.message_json, '$.info.author') = 'Neo')
+             WHERE (m.wake = 1 AND (json_extract(m.message_json, '$.info.author') = 'Neo'
+                OR (m.id GLOB 'msg_peer_gov_*' AND json_extract(m.message_json, '$.info.author') = 'Governor')))
              OR (json_extract(s.info_json, '$.neoSessionId') IS NOT NULL
-                AND json_extract(s.info_json, '$.subtaskNotifyOnIdle') IS NULL
-                AND json_extract(s.info_json, '$.subtaskCompletions[#-1].status') = 'completed'
-                AND json_extract(s.info_json, '$.subtaskCompletions[#-1].generation') = m.id)",
-            vec![text(session_id), text(crate::session_messaging::SYSTEM)],
+                AND (json_extract(m.message_json, '$.info.author') = ?5
+                  OR json_extract(s.info_json, '$.subtaskNotifyOnIdle.generation') = m.id
+                  OR json_extract(s.info_json, '$.subtaskCompletions[#-1].generation') = m.id))",
+            // Idle can be projected before the completion receipt is written.
+            // The server stamps this reserved author on the exact delegated
+            // generation. Older tasks have only the matching generation ID.
+            vec![text(session_id), text(crate::session_messaging::SYSTEM),
+                 text(crate::background_job::BACKGROUND_TASK_COMPLETION_SYSTEM_MARKER),
+                 text(crate::session_actions::SUBTASK_COMPLETION_SYSTEM_MARKER),
+                 text(neoism_agent_core::UserMessage::NEO_TASK_AUTHOR)],
         ).await?;
         Ok(row.is_some())
     }

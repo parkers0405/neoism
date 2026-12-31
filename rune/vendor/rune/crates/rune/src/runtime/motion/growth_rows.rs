@@ -84,6 +84,13 @@ impl<S: 'static> Runtime<S> {
             self.row_h[ri] -= lag;
             for i in ri+1..n_nodes {
                 let n = &self.nodes[i];
+                // A trailing status row measures at the final height too. Carry
+                // its subtree with this very same frame's reveal (not a second
+                // spring), including while the scroll range first opens up.
+                if n.parent == Some(ci) {
+                    if n.vis.growth_bottom { self.row_dy[i] -= lag; }
+                    break;
+                }
                 if n.parent.is_none_or(|p| p < ri) { break; }
                 if n.vis.growth_bottom { self.row_dy[i] -= lag; }
                 if n.vis.growth_fill { self.row_h[i] = (n.local.h - lag).max(0.0); }

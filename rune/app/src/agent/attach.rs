@@ -835,9 +835,11 @@ fn preview_for_platform(app: &App, [top, right, bottom, left]: [f32; 4], phone: 
     let safe_w = (w - left - right).max(0.0);
     let safe_h = (h - top - bottom).max(0.0);
     let image = app.attach.images.borrow().get(&preview.key).cloned().flatten();
-    let (pad_x, pad_top, pad_bottom) = if phone { (12., 56., 56.) } else { (32., 64., 32.) };
-    let view = [(safe_w - 2.0 * pad_x).max(1.0), (safe_h - pad_top - pad_bottom).max(1.0)];
-    let center = [left + pad_x + view[0] * 0.5, top + pad_top + view[1] * 0.5];
+    let (view, center) = if phone {
+        ([(safe_w - 24.0).max(1.0), (safe_h - 112.0).max(1.0)], [left + safe_w * 0.5, top + safe_h * 0.5])
+    } else {
+        (crate::ui::modal::available(app, 32.0), [w * 0.5, h * 0.5])
+    };
     let mut photo_size = None;
     let body = match image {
         Some(image) if image.size().is_some() => {

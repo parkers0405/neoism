@@ -22,6 +22,7 @@ pub(crate) struct Pairing {
     instance_name: rune::TextEdit,
     probe: Option<crate::device_pair::Reply<Device>>,
     pub(crate) devices: bool,
+    device_keyboard: bool,
     device_focus: usize,
     device_follow: crate::ui::follow::Follow,
     pub(crate) forgetting: Option<String>,
@@ -448,6 +449,8 @@ impl Pairing {
         self.saved = (1..=10).map(|i| parse_instance(&format!("https://computer{i}.invalid"), "test", &format!("Studio {i}")).unwrap()).collect();
     }
 
+    pub(crate) fn device_keyboard_active(&self) -> bool { self.devices && self.device_keyboard }
+
     pub(crate) fn device_clip(&self) -> &'static str {
         if self.device_focus == self.pair_index() { PAIR_ROW } else { DEVICE_LIST }
     }
@@ -475,8 +478,10 @@ fn pair_another(app: &mut App) {
     app.mobile_pairing.adding = true;
 }
 
-pub(super) fn device_key(app: &mut App, event: &rune::KeyEvent) -> bool {
+// Preserved text fields receive keys before window dispatch, including Escape.
+pub(crate) fn device_key(app: &mut App, event: &rune::KeyEvent) -> bool {
     use rune::Key;
+    if app.modal.is_some() || app.picker.is_some() { return false; }
     let state = &mut app.mobile_pairing;
     if !state.devices || event.mods.alt || event.mods.logo || event.mods.cmd { return false; }
     let last = state.pair_index();
@@ -498,18 +503,19 @@ pub(super) fn device_key(app: &mut App, event: &rune::KeyEvent) -> bool {
         }
         _ => return !event.mods.ctrl,
     };
+    state.device_keyboard = true;
     state.device_follow.request();
     true
 }
 
-pub(crate) fn open_systems(app: &mut App) {
+pub(crate) fn open_systems(app: &mut App, keyboard: bool) {
     app.close_project_menu();
-    app.conv_query.focused = false;
     app.mobile_pairing.devices = !app.mobile_pairing.devices;
     if !app.mobile_pairing.devices { return; }
-    app.focus = crate::app::Focus::Sidebar;
-    app.conv_header = Some(crate::agent::ConvHeader::Computer);
+    // The current device seeds navigation even when the pointer opened the list.
+    // Only keyboard navigation borrows the cursor; leave the underlying zone alone.
     let state = &mut app.mobile_pairing;
+    state.device_keyboard = keyboard;
     state.device_focus = app.server.link.current.as_ref().and_then(|current| {
         state.saved.iter().position(|d| d.endpoint == current.endpoint)
     }).map_or(0, |i| i + usize::from(state.local_name.is_some()));
@@ -530,5 +536,5 @@ pub(super) fn preview_instance(app: &mut App) {
 
 pub(super) fn preview_system(app: &mut App) {
     app.mobile_pairing.saved.push(Device { name: "Studio / neoism".into(), endpoint: "wss://example.com/session".into(), token: String::new(), profile: None, workspace_root: None, neo_look: None });
-    open_systems(app);
+    open_systems(app, false);
 }

@@ -1,7 +1,7 @@
 use super::*;
 use std::{fs, io::{self, Write}, path::PathBuf, sync::mpsc};
 
-pub(super) type Job = mpsc::Receiver<Result<Option<String>, String>>;
+pub(super) type Job = (Step, mpsc::Receiver<Result<Option<String>, String>>);
 
 fn personal_path(home: &Path, path: &Path) -> bool {
     let Some(dir) = path.parent() else { return false };
@@ -23,7 +23,8 @@ impl App {
         let Some(form) = (if background { parked } else {
             self.composer.picker.as_mut().and_then(|p| p.skill_form.as_mut())
         }) else { return false };
-        let Some(job) = &form.local_io else { return false };
+        let Some((step, job)) = &form.local_io else { return false };
+        let deleting = matches!(step, Step::Delete);
         let result = match job.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(_) => Err("Could not access personal skill.".into()),
@@ -38,6 +39,7 @@ impl App {
             Ok(Some(source)) => form.error = form.load(&form.path.clone(), &source).err(),
             Ok(None) if background => self.reload_parked_skills(),
             Ok(None) => self.load_skills_page(),
+            Err(error) if deleting => form.delete_error = Some(error),
             Err(error) => form.error = Some(error),
         }
         true
@@ -45,25 +47,59 @@ impl App {
 }
 
 impl Form {
-    pub(super) fn start_personal_io(&mut self, wake: Option<rune::Waker>, save: bool) {
+    pub(super) fn start_personal_io(&mut self, wake: Option<rune::Waker>, step: Step) {
         let path = PathBuf::from(&self.path);
+        let deleting = matches!(step, Step::Delete);
+        let save = matches!(step, Step::Write);
         let Some(home) = dirs::home_dir().filter(|home| personal_path(home, &path)) else {
-            self.error = Some("Outside personal skills folders.".into());
+            let error = Some("Outside personal skills folders.".into());
+            if deleting { self.delete_error = error; } else { self.error = error; }
             return;
         };
         let original = self.original.clone();
-        let output = std::mem::take(&mut self.output);
-        let files: Vec<_> = self.files.items.iter().filter_map(|f| Some((f.path.clone(), f.bytes.clone()?))).collect();
+        let output = if save { std::mem::take(&mut self.output) } else { Vec::new() };
+        let files: Vec<_> = self.files.items.iter().filter(|_| save).filter_map(|f| Some((f.path.clone(), f.bytes.clone()?))).collect();
         let (tx, rx) = mpsc::channel();
-        self.local_io = Some(rx);
-        self.error = None;
+        self.local_io = Some((step, rx));
+        if !deleting { self.error = None; }
         std::thread::spawn(move || {
-            let result = if save {
+            let result = if deleting {
+                delete_personal(&home, &path, original.as_deref().unwrap()).map(|_| None)
+            } else if save {
                 save_personal(&home, &path, original.as_deref().unwrap(), &output, files).map(|_| None)
             } else { read_personal(&home, &path).map(Some) };
             if tx.send(result.map_err(|e| e.to_string())).is_ok() && let Some(wake) = wake { wake(); }
         });
     }
+}
+
+fn delete_personal(home: &Path, path: &Path, original: &str) -> io::Result<()> {
+    if !personal_path(home, path) || read_personal(home, path)? != original {
+        return Err(io::Error::other("The skill changed on disk. Reopen it before deleting."));
+    }
+    fs::remove_file(path)
+}
+
+#[test]
+fn delete_personal_keeps_bundle_and_rejects_changed_or_linked_files() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path().join(".config/neoism/skills/review");
+    fs::create_dir_all(dir.join("references"))?;
+    let notes = dir.join("references/notes.md");
+    let path = dir.join("SKILL.md");
+    fs::write(&notes, "keep")?;
+    fs::write(&path, "current")?;
+    assert!(delete_personal(home.path(), &notes, "keep").is_err());
+    assert!(delete_personal(home.path(), &path, "old").is_err());
+    delete_personal(home.path(), &path, "current")?;
+    assert!(!path.exists());
+    #[cfg(unix)] {
+        std::os::unix::fs::symlink(&notes, &path)?;
+        assert!(delete_personal(home.path(), &path, "keep").is_err());
+        assert!(path.is_symlink());
+    }
+    assert_eq!(fs::read_to_string(notes)?, "keep");
+    Ok(())
 }
 
 fn read_personal(home: &Path, path: &Path) -> io::Result<String> {

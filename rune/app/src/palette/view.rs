@@ -1,5 +1,5 @@
 //! Picker geometry is the original's, in points at `scale = font size / 14`: 480 wide (820 for
-//! themes, 300 list), 80 below the content top, 30 input, 32 rows, at most 8 visible.
+//! themes, 300 list), 30 input, 32 rows, at most 8 visible.
 
 use super::{Mode, Picker, Target, theme_display_name};
 use crate::app::App;
@@ -11,7 +11,6 @@ use rune::{Color, El, Key, KeyEvent, Tx, col, el, row, text};
 const WIDTH: f32 = 480.0;
 const THEME_WIDTH: f32 = 820.0;
 const THEME_LIST_WIDTH: f32 = 300.0;
-const MARGIN_TOP: f32 = 80.0;
 const INPUT_H: f32 = 30.0;
 const ROW_H: f32 = 32.0;
 /// System settings rows hold a title and two description lines.
@@ -55,8 +54,6 @@ impl App {
 
 /// The palette's scrolloff (`command_palette::SCROLL_OFF_ROWS`).
 pub(super) const SCROLL_OFF_ROWS: usize = 2;
-/// The pane tab rows sit above the content the picker is placed in.
-const CHROME_TOP: f32 = 60.0;
 
 pub fn view(app: &App) -> El {
     let Some(picker) = &app.picker else { return el() };
@@ -66,7 +63,8 @@ pub fn view(app: &App) -> El {
     // Themes and Backgrounds share the wide frame with a preview card on the right.
     let themes = matches!(picker.mode, Mode::Themes | Mode::Backgrounds);
     // Never wider than the window less 16 pt (`active_rect`).
-    let width = (if themes { THEME_WIDTH } else { WIDTH } * s).min((app.window[0] - 16.0).max(1.0));
+    let [max_w, max_h] = crate::ui::modal::available(app, 8.0);
+    let width = (if themes { THEME_WIDTH } else { WIDTH } * s).min(max_w);
 
     let input = rune::text_input(&picker.query, app.ty.chat_sized(14.0))
         // Keys through this field (list arrows, wheel-free navigation) commit animated: without
@@ -136,7 +134,7 @@ pub fn view(app: &App) -> El {
     let body = if picker.mode == Mode::Commands {
         col().key("command-expansion").h(if picker.expanded() { rows.len().clamp(1, super::compact::rows(app, MAX_ROWS)) as f32 * ROW_H * s + 4.0 * s } else { 0.0 })
             .clip_rounded(0.0).motion(super::compact::motion()).child(body)
-    } else { body };
+    } else { crate::ui::modal::scroll_body(body) };
     let dialog = col().key("picker").w(width).fill(rgb(p.bg)).motion(rune::Spring::NONE)
         .preserve_focus_on_press(true)
         .transition(rune::Transition::none())
@@ -152,10 +150,15 @@ pub fn view(app: &App) -> El {
         && app.modal.is_none() && app.menu.is_none() && app.context.is_none()
         && app.prompt.is_none() && app.attach.preview.is_none();
     let dialog = if front { dialog.modal(true, |a: &mut App| a.picker = None).on_key(keys) } else { dialog.disabled(true) };
-    let dialog = if picker.mode == Mode::Commands { super::compact::surface(dialog, app, picker.expanded()) } else { dialog };
-    col().key("picker-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).items_center()
+    let (layer, dialog) = if picker.mode == Mode::Commands {
+        // The command field stays anchored as its result list expands.
+        (col().key("picker-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).items_center().pt(super::compact::top(app)),
+         super::compact::surface(dialog, app, picker.expanded()))
+    } else {
+        (crate::ui::modal::layer("picker-scrim"), dialog.max_h(max_h))
+    };
+    layer
         .transition(rune::Transition::none())
-        .pt(if picker.mode == Mode::Commands { super::compact::top(app) } else { CHROME_TOP + MARGIN_TOP * s })
         .on_press(|a: &mut App| a.picker = None)
         .child(dialog)
 }

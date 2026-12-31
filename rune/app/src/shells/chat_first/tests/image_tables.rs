@@ -109,9 +109,8 @@ fn minister_growth_stays_on_painted_edge() {
         for _ in 0..24 {
             frame(&mut rt);
             let body=rt.presented("minister-body:result").unwrap().0;
-            let face=rt.presented("minister-reply:result").unwrap().0;
-            assert!((body[1]+body[3]-face[1]-face[3]).abs()<1.5,"{body:?} {face:?}");
-            edges.push(face[1].round() as i32);
+            assert!(rt.find("minister-reply:result").is_none());
+            edges.push((body[1]+body[3]).round() as i32);
         }
         edges.dedup();
         assert!(edges.len()>3,"{edges:?}");
@@ -150,8 +149,11 @@ fn capture_image_tables() {
             for _ in 0..3 { frame(&mut rt); }
             if phone && i<99 {continue;}
             let body = rt.presented("minister-body:result").unwrap().0;
-            let face = rt.presented("minister-reply:result").unwrap().0;
-            assert!((body[1]+body[3]-face[1]-face[3]).abs()<1.5,"frame {i}: {body:?} {face:?}");
+            let face = rt.presented("minister-reply:result").map(|p| p.0);
+            assert_eq!(face.is_some(), phone || !(10..74).contains(&i));
+            if let Some(face) = face {
+                assert!((body[1]+body[3]-face[1]-face[3]).abs()<1.5,"frame {i}: {body:?} {face:?}");
+            }
             renderer.prepare(&gpu.device,&gpu.queue,&mut rt.text.atlas,&rt.instances,(w,h));
             renderer.upload_images(&gpu.device,&gpu.queue,&mut rt.images);
             let mut enc=gpu.device.create_command_encoder(&Default::default());

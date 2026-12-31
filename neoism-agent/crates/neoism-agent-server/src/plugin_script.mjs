@@ -2,15 +2,25 @@
 import { createInterface } from 'node:readline';
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { stripTypeScriptTypes } from 'node:module';
+import * as modules from 'node:module';
 
 const [file, digest] = process.argv.slice(1);
 const bytes = await readFile(file);
 if (createHash('sha256').update(bytes).digest('hex') !== digest) throw Error('Plugin changed since approval');
-const code = file.endsWith('.ts') ? stripTypeScriptTypes(bytes.toString()) : bytes.toString();
+const code = file.endsWith('.ts') ? modules.stripTypeScriptTypes(bytes.toString()) : bytes.toString();
 console.log = console.error;
 const source = 'data:text/javascript;base64,' + Buffer.from(code).toString('base64');
-const factory = (await import(source)).default;
+// Only the identity helper is provided. Never resolve dependencies from an unrelated workspace.
+const helper = 'data:text/javascript,export%20const%20definePlugin%3Dp%3D%3Ep';
+const hooks = modules.registerHooks?.({
+  resolve(specifier, context, next) {
+    if (context.parentURL === source && specifier === '@neoism/plugin/script') {
+      return { shortCircuit: true, url: helper };
+    }
+    return next(specifier, context);
+  },
+});
+const factory = await import(source).then(module => module.default).finally(() => hooks?.deregister());
 let plugin, context;
 const tools = new Map(), calls = new Map();
 const send = frame => process.stdout.write(JSON.stringify(frame) + '\n');
@@ -19,7 +29,7 @@ async function dispatch({ id, method, params: p = {} }) {
   switch (method) {
     case 'initialize': {
       if (plugin || p.protocol !== 'neoism-plugin/2') throw Error('Invalid plugin handshake');
-      context = { ...p.owner, directory: p.directory, config: p.config };
+      context = { pluginId: p.pluginId, instanceId: p.instanceId, directory: p.directory, config: p.config };
       plugin = typeof factory === 'function' ? await factory(context) : factory;
       await plugin.initialize?.(context);
       for (const tool of plugin.tools ?? []) {
@@ -37,7 +47,8 @@ async function dispatch({ id, method, params: p = {} }) {
       calls.set(id, controller);
       try {
         const result = await tool.execute(p.input, { ...context, sessionId: p.sessionId, signal: controller.signal });
-        return typeof result === 'string' ? { output: result } : result;
+        if (typeof result === 'string') return { output: result };
+        return { ...result, output: typeof result.output === 'string' ? result.output : JSON.stringify(result.output) };
       } finally { calls.delete(id); }
     }
     case 'hook.invoke': {

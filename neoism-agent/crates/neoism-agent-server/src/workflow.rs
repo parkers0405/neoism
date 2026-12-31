@@ -88,6 +88,14 @@ impl WorkflowConversation {
         Self { mode: WorkflowConversationMode::Existing, session_id: Some(session_id), notify_on: Vec::new() }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn edit_target(previous: Option<Self>, target: Option<String>) -> Option<Self> {
+        // The editor only sees the prompt destination, not notification-only
+        // sessions. Don't discard hidden settings or redirect notices to a new chat.
+        let visible = previous.as_ref().filter(|c| c.is_existing()).and_then(|c| c.session_id.as_ref());
+        if visible == target.as_ref() { previous } else { target.map(Self::existing) }
+    }
+
     fn is_existing(&self) -> bool {
         self.mode == WorkflowConversationMode::Existing
     }
@@ -356,6 +364,8 @@ pub(crate) struct WorkflowSource {
     pub(crate) source_hash: String,
     #[serde(skip)]
     pub(crate) local_origin: Option<String>,
+    #[serde(skip)]
+    pub(crate) local_editable: bool,
 }
 
 pub(crate) const RUNE_SCHEDULED_PROMPT: &str = "rune-scheduled";
@@ -1999,6 +2009,7 @@ fn parse_source_text(path: &FsPath, raw: &str) -> anyhow::Result<WorkflowSource>
         source_path: path.display().to_string(),
         source_hash: format!("{:x}", Sha256::digest(raw.as_bytes())),
         local_origin: None,
+        local_editable: false,
     })
 }
 
@@ -2018,9 +2029,10 @@ pub(crate) async fn local_workspace_catalog(state: &AppState, root: PathBuf) -> 
         reconcile_rune_prompts(state, Some((&root, &catalog))).await?;
         let persisted = state.inner.store.list_workflows().await?;
         let workflows = catalog.workflows.into_values().filter(|source| source.definition.action.is_none()).map(|source| {
-            let projection = persisted.iter().find(|item| item.workspace_root == root.to_string_lossy()
-                && item.workflow_id == source.definition.id && item.definition.action.is_none()
-                && item.source_path == source.source_path);
+            let binding = persisted.iter().find(|item| item.workspace_root == root.to_string_lossy()
+                && item.workflow_id == source.definition.id);
+            let projection = binding.filter(|item| item.definition.action.is_none() && item.source_path == source.source_path);
+            let can_edit = source.local_editable && (binding.is_none() || projection.is_some_and(|item| item.source_hash == source.source_hash));
             // A notification destination is not a prompt destination.
             let mut definition = json!(source.definition);
             if let Some(target) = source.definition.conversation.as_ref().filter(|c| c.is_existing()) {
@@ -2031,7 +2043,8 @@ pub(crate) async fn local_workspace_catalog(state: &AppState, root: PathBuf) -> 
             json!({ "active": projection.map(|item| item.active).unwrap_or(source.definition.active),
                 "activationID": projection.map(|item| item.activation_id.as_str()), "writable": false,
                 "definition": definition, "sourcePath": source.source_path, "sourceHash": source.source_hash,
-                "sourceOrigin": source.local_origin, "canActivate": rune_schedule_eligible(&source.definition) })
+                "sourceOrigin": source.local_origin, "canActivate": rune_schedule_eligible(&source.definition),
+                "canEdit": can_edit })
         }).collect::<Vec<_>>();
         Ok(json!({ "workflows": workflows, "diagnostics": catalog.diagnostics }))
     }
@@ -2195,15 +2208,7 @@ pub(crate) async fn update_local_prompt(
         || saved.definition.id != source.definition.id || !path.starts_with(&root) {
         return Err(ApiError::bad_request("Invalid paused workflow edit"));
     }
-    if let Some(prior) = existing.as_mut().filter(|prior| prior.active) {
-        prior.updated = now_millis();
-        if !state.inner.store.set_workflow_active(&prior.activation_id, false, prior.updated).await? {
-            return Err(ApiError::conflict("Workflow binding changed"));
-        }
-        prior.active = false;
-        publish_workflow(state, prior);
-        state.inner.workflow_notify.notify_one();
-    }
+    pause_before_mutation(state, &mut existing).await?;
     let config = state.services().config.clone();
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let directory = path.parent().context("Missing workflow directory")?;
@@ -2221,6 +2226,71 @@ pub(crate) async fn update_local_prompt(
         state.inner.store.save_paused_prompt(&prior, &previous_hash).await?;
         publish_workflow(state, &prior);
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn pause_before_mutation(state: &AppState, existing: &mut Option<WorkflowProjection>) -> Result<(), ApiError> {
+    if let Some(prior) = existing.as_mut().filter(|prior| prior.active) {
+        prior.updated = now_millis();
+        if !state.inner.store.set_workflow_active(&prior.activation_id, false, prior.updated).await? {
+            return Err(ApiError::conflict("Workflow binding changed"));
+        }
+        prior.active = false;
+        publish_workflow(state, prior);
+        state.inner.workflow_notify.notify_one();
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn local_file_editable(parent: &fs::File, file: &fs::Metadata) -> bool {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    let Ok(dir) = parent.metadata() else { return false };
+    // SAFETY: process IDs require no arguments; '.' is relative to a live directory fd.
+    let (uid, gid, accessible) = unsafe {
+        (libc::geteuid(), libc::getegid(), libc::faccessat(parent.as_raw_fd(), c".".as_ptr(), libc::W_OK | libc::X_OK, 0) == 0)
+    };
+    let inherited_gid = if cfg!(target_os = "macos") || dir.mode() & 0o2000 != 0 { dir.gid() } else { gid };
+    accessible && dir.mode() & 0o222 != 0 && file.is_file() && file.nlink() == 1 && file.dev() == dir.dev()
+        && file.uid() == uid && file.gid() == inherited_gid && file.mode() & 0o7200 == 0o200
+}
+
+#[cfg(unix)]
+pub(crate) async fn delete_local_prompt(
+    state: &AppState, root: PathBuf, source: WorkflowSource, mut existing: Option<WorkflowProjection>,
+) -> Result<(), ApiError> {
+    use std::{ffi::CString, os::{fd::AsRawFd, unix::fs::MetadataExt}};
+    let path = FsPath::new(&source.source_path);
+    let conflict = || ApiError::conflict("Workflow changed or cannot be removed safely");
+    let directory = path.parent().ok_or_else(conflict)?;
+    let config = directory.parent().ok_or_else(conflict)?;
+    let name = CString::new(path.file_name().and_then(|s| s.to_str()).ok_or_else(conflict)?).map_err(|_| conflict())?;
+    let parent = open_shell_path(directory, true).map_err(|_| conflict())?;
+    let verify = || -> anyhow::Result<()> {
+        let workspace = open_shell_path(&root, true)?.metadata()?;
+        let config = open_shell_path(config, true)?.metadata()?;
+        let pinned = parent.metadata()?;
+        let current = open_shell_path(directory, true)?.metadata()?;
+        let file = open_shell_path(path, false)?.metadata()?;
+        if !local_file_editable(&parent, &file) || file.dev() != workspace.dev()
+            || (current.dev(), current.ino()) != (pinned.dev(), pinned.ino())
+            || source.local_origin.as_deref() != Some(&local_origin(&workspace, &config, &pinned, &file)) {
+            bail!("Unsafe workflow target");
+        }
+        Ok(())
+    };
+    verify().map_err(|_| conflict())?;
+    // Keep the paused binding (including its epoch) and all run history. Fail closed
+    // if the source changes after fencing the scheduler; never resume a replacement.
+    pause_before_mutation(state, &mut existing).await?;
+    let current = local_prompt_source(state, root.clone(), &source.definition.id).await?;
+    if current.source_path != source.source_path || current.source_hash != source.source_hash
+        || current.local_origin != source.local_origin { return Err(conflict()); }
+    verify().map_err(|_| conflict())?;
+    // SAFETY: a single live basename relative to the pinned directory, never recursive.
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 { return Err(conflict()); }
+    parent.sync_all().map_err(|_| ApiError::internal("Workflow directory sync failed"))?;
     Ok(())
 }
 
@@ -2244,9 +2314,9 @@ fn publish_local_file(
         let original_stamp = if replace.is_some() {
             let original = open_shell_path(&directory.join(name), false)?.metadata()?;
             let staged = file.metadata()?;
-            if !original.is_file() || original.nlink() != 1 || original.dev() != device
-                || original.uid() != staged.uid() || original.gid() != staged.gid()
-                || original.mode() & 0o7000 != 0 || original.mode() & 0o200 == 0 { bail!("unsafe workflow permissions"); }
+            if !local_file_editable(&parent, &original) || original.uid() != staged.uid() || original.gid() != staged.gid() {
+                bail!("unsafe workflow permissions");
+            }
             file.set_permissions(fs::Permissions::from_mode(original.mode() & 0o777))?;
             Some(local_file_stamp(&original))
         } else { None };
@@ -2369,6 +2439,7 @@ fn local_workflow_sources(root: &FsPath, excluded: &[PathBuf], draft: Option<&(S
                         if !current_parent.is_ok_and(|current| (current.dev(), current.ino()) == (parent.dev(), parent.ino())) { continue; }
                         let config_dir = open_shell_path(&root.join(config), true)?.metadata()?;
                         source.local_origin = Some(local_origin(&workspace, &config_dir, &parent, &final_md));
+                        source.local_editable = path.to_str().is_some() && local_file_editable(&dir, &final_md);
                         let id = source.definition.id.clone();
                         if draft.is_some_and(|(pending, _)| pending == &id) { bail!("duplicate workflow ID"); }
                         if duplicates.contains(&id) || catalog.workflows.insert(id.clone(), source).is_some() {
@@ -4239,6 +4310,32 @@ mod tests {
         assert_eq!(source.definition.id, "daily-review");
         assert_eq!(source.definition.prompt, "Review the workspace.");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_workflow_delete_unbound_and_preserve_notification_settings() {
+        use axum::{body::Body, http::StatusCode};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("workspace");
+        let directory = root.join(".neoism/workflows");
+        fs::create_dir_all(&directory).unwrap();
+        let state = AppState::open_database(base.join("state.db")).await.unwrap();
+        let file = directory.join("note.md");
+        let session = Id::ascending(IdKind::Session);
+        fs::write(&file, format!("---\nid: note\nname: Note\nconversation:\n  mode: new\n  sessionId: {session}\n  notifyOn: [failed]\nschedule:\n  frequency: daily\n---\nOriginal\n")).unwrap();
+        let post = |body: Value| crate::local_prompt_workflow::handle(&state, root.clone(), Body::from(body.to_string()));
+        let command = |source: &WorkflowSource, op: &str| json!({"operation":op,"id":"note","source":source.source_path,
+            "revision":format!("sha256:{}",source.source_hash),"origin":source.local_origin});
+        let source = local_prompt_source(&state, root.clone(), "note").await.unwrap();
+        let mut edit = command(&source, "update");
+        edit["definition"] = json!({"id":"note","name":"Note","prompt":"Changed","conversation":null,"schedule":{"frequency":"daily"}});
+        assert_eq!(post(edit).await.status(), StatusCode::OK);
+        let saved = local_prompt_source(&state, root.clone(), "note").await.unwrap();
+        assert_eq!(json!(saved.definition.conversation), json!(source.definition.conversation));
+        assert_eq!(post(command(&saved, "delete")).await.status(), StatusCode::OK);
+        assert!(!file.exists());
     }
 
     #[cfg(unix)]

@@ -160,6 +160,12 @@ impl<S: 'static> Runtime<S> {
                 self.push_icon(icon_inst(&q, pos, drawn, turn, premul(color, o, srgb), clip, fade));
             }
         } else if let (Some(spec), Some(layout)) = (&n.text, &n.text_layout) {
+            if let Some(inp) = n.input.as_ref().filter(|i| i.geometry.is_some()) {
+                if let Some(c) = input_caret {
+                    self.instances.push(rect_inst(c, premul(inp.caret, o, srgb), 0.0, clip, fade));
+                }
+                return;
+            }
             let link_fx = link_fx.unwrap();
             let color = text_tint(text_color.unwrap());
             // A matched flight places its own text in its scaled content box. Its glyphs keep

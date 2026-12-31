@@ -572,6 +572,15 @@ impl El {
         }
         self
     }
+    /// A custom renderer paints the text and selection. Supply its local caret box and
+    /// pointer-to-source-byte mapping so native selection, scrolling and IME follow it.
+    pub fn input_geometry(mut self, caret: Option<[f32; 4]>, hit: impl Fn(f32, f32) -> usize + 'static) -> Self {
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.geometry = Some(super::InputGeometry { caret, hit: Rc::new(hit) });
+        }
+        self
+    }
+
     /// Project an on_edit-bound plain input without changing its source or undo history.
     /// `source` maps every display byte boundary (including EOF) to a model byte.
     pub fn input_projection(mut self, content: String, spans: Vec<Span>, source: Vec<usize>) -> Self {

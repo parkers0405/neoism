@@ -17,7 +17,7 @@ pub(super) fn supports_schedule(schedule: &Schedule) -> bool {
 #[derive(Clone)]
 pub(super) struct Draft {
     options: Options,
-    original: Option<Command>,
+    pub(super) original: Option<Command>,
     timestamp: Option<TextEdit>,
     name: TextEdit,
     prompt: TextEdit,
@@ -77,18 +77,21 @@ impl Draft {
             timestamp: s.at.as_deref().map(TextEdit::new), timezone: TextEdit::new(&s.timezone),
             interval: TextEdit::new(&s.interval.to_string()), minute: TextEdit::new(&s.minute.unwrap_or(0).to_string()),
             day: TextEdit::new(&s.month_day.unwrap_or(1).to_string()), ..Self::new() };
-        if let Some(time) = &s.time { draft.time = TextEdit::new(time); }
+        draft.time = TextEdit::new(s.time.as_deref().unwrap_or("00:00"));
         if let Some(date) = &s.date {
             draft.date = TextEdit::new(date);
             if let [year,month,day] = date.split('-').collect::<Vec<_>>().as_slice()
-                && let Ok(date) = time::Date::from_calendar_date(year.parse().ok()?, month.parse::<u8>().ok()?.try_into().ok()?, day.parse().ok()?) {
+                && let (Ok(year), Ok(month), Ok(day)) = (year.parse(), month.parse::<u8>(), day.parse())
+                && let Ok(month) = month.try_into()
+                && let Ok(date) = time::Date::from_calendar_date(year, month, day) {
                 draft.options.month = date;
             }
         }
         draft.options.session = d.conversation.as_ref().filter(|v| v["mode"] != "new").and_then(|v| v["sessionId"].as_str()).map(str::to_owned);
         draft.options.existing = draft.options.session.is_some();
         draft.options.original_session = draft.options.session.clone();
-        draft.options.locked = d.model.is_some() || d.agent.is_some() || d.directory.is_some();
+        draft.options.locked = draft.original.as_ref().is_some_and(|c| c.project.is_some())
+            || d.model.is_some() || d.agent.is_some() || d.directory.is_some();
         if let Some(cron) = &s.cron { draft.cron = TextEdit::new(cron); }
         if frequency == "weekly" {
             draft.weekdays = [false;7];
@@ -149,8 +152,8 @@ impl Draft {
         }
         if !matches!(self.frequency, "hourly" | "cron") {
             let time = self.time.text.trim();
-            if time.len() != 5 || !time.split_once(':').is_some_and(|(h,m)| h.len()==2 && m.len()==2
-                && h.parse::<u8>().is_ok_and(|v| v<24) && m.parse::<u8>().is_ok_and(|v| v<60)) { return Err("Use a 24-hour time like 09:30."); }
+            // The Agent also accepts seconds and 12-hour times. Keep its parser authoritative.
+            if time.is_empty() { return Err("Enter a time like 09:30."); }
             schedule["time"] = json!(time);
         }
         match self.frequency {
@@ -171,6 +174,13 @@ impl Draft {
 }
 
 impl Panel {
+    pub(crate) fn markdown_cursor(&self) -> Option<markdown_field::Cursor<'_>> {
+        let d = self.draft.as_ref()?;
+        if self.mutation_pending || self.confirmation.is_some() || d.action != "Prompt"
+            || d.options.menu.is_some() || d.options.previous.is_some() { return None; }
+        d.prompt_vi.cursor(&d.prompt, "automation-fields")
+    }
+
     pub(crate) fn reset_markdown_vi(&mut self) {
         if let Some(draft) = self.draft.as_mut() {
             draft.prompt_vi = Default::default();
@@ -195,8 +205,30 @@ impl Panel {
 }
 
 impl App {
+    pub(super) fn ask_delete_automation(&mut self) {
+        use crate::ui::modal::{Action, Button, Modal};
+        let Some(panel) = &mut self.workflows else { return };
+        if panel.pending.is_some() || self.server.remote() || self.pending_cd.is_some()
+            || panel.workspace != self.workspace_id || panel.root != self.cwd { return; }
+        let Some(original) = panel.draft.as_ref().and_then(|d| d.original.as_ref()) else { return };
+        if panel.command(Operation::Update).as_ref() != Some(original) {
+            panel.error = Some("Automation changed. Reopen it before deleting.".into());
+            return;
+        }
+        let name = panel.matching()[panel.selected].definition.name.clone();
+        let path = std::path::Path::new(original.project.as_deref().unwrap_or(&panel.root)).join(&original.source);
+        panel.confirmation = panel.command(Operation::Delete);
+        self.modal = Some(Modal { title: "Delete automation?".into(),
+            body: format!("Permanently delete “{name}”?\n{}\n\nThis stops future scheduled runs. Run history is kept. This cannot be undone.", path.display()),
+            selected: 0, buttons: vec![
+                Button { label: "Cancel".into(), key: "Esc".into(), action: Action::Close },
+                Button { label: "Delete".into(), key: String::new(), action: Action::Workflow(Operation::Delete) },
+            ] });
+    }
+
     pub(super) fn cancel_automation(&mut self) {
         if let Some(panel) = &mut self.workflows && !panel.mutation_pending {
+            panel.confirmation = None;
             panel.draft = None;
             if std::mem::take(&mut panel.edit_from_list) { panel.inspecting = false; }
             panel.error = None;
@@ -264,8 +296,10 @@ pub(super) fn view(app: &App, panel: &Panel, draft: &Draft, width: f32) -> El {
         fields = fields.child(row().w_full().gap(12.0*s).child(name).child(controls::action(app,draft).w(118.0*s)));
     } else {
         fields = fields.child(name.w_full().grow(0.0));
-        if !editing { fields = fields.child(controls::action(app,draft)); }
     }
+    fields = fields.child(col().w_full().min_w(0.0).gap(5.0*s)
+        .child(label("Schedule")).child(schedule::summary(app,previous)));
+    if narrow && !editing { fields = fields.child(controls::action(app,draft)); }
     fields = fields.child(body.w_full().grow(0.0));
     if draft.action == "Prompt" && draft.frequency != "event" && !draft.options.locked {
         fields = fields.child(controls::conversation(app,draft));
@@ -279,15 +313,24 @@ pub(super) fn view(app: &App, panel: &Panel, draft: &Draft, width: f32) -> El {
     let sections = fields.w_full();
     let fields = draft.scroll.fields("automation-fields").py(10.0*s).child(sections);
     let saving = panel.mutation_pending;
+    let enabled = panel.pending.is_none() && app.pending_cd.is_none() && !app.server.remote();
+    let mut actions = row().center_y().gap(8.0*s);
+    if editing {
+        actions = actions.child(el().key("automation-delete").role("button").label("Delete")
+            .h(28.0*s).px(9.0*s).center().radius(6.0*s).fill(rgb(p.red).alpha(0.12)).hover(rgb(p.red).alpha(0.2))
+            .child(text("Delete").font(app.ty.sans(12.0,600.0)).color(rgb(p.red)))
+            .cursor(rune::Cursor::Pointer).on_press(App::ask_delete_automation).disabled(!enabled));
+    }
+    let actions = actions.child(button(app,"Save",enabled,App::save_automation))
+        .child(button(app,"Back",!saving,App::cancel_automation));
+    let title = text(if editing { "Edit Automation" } else { "New Automation" }).font(app.ty.sans(18.0,600.0)).color(rgb(p.fg));
+    let header = if narrow { col().gap(8.0*s).child(title).child(actions) }
+        else { row().center_y().w_full().justify_between().child(title).child(actions) };
+    let root = draft.original.as_ref().and_then(|c| c.project.as_deref()).unwrap_or(&panel.root);
     let mut page = col().key("automation-create").min_h(0.0).fill(rgb(p.bg)).padding(if narrow {10.0*s} else {20.0*s}).gap(6.0*s)
-        .child(text(if editing { "Edit Automation" } else { "New Automation" }).font(app.ty.sans(18.0,600.0)).color(rgb(p.fg)))
-        .child(label(&format!("Workspace: {}",panel.root)).truncate()).child(fields.disabled(saving));
-    page = page.child(schedule::summary(app,previous).disabled(saving));
+        .child(header).child(label(&format!("Workspace: {root}")).truncate()).child(fields.disabled(saving));
     if let Some(error) = &panel.error { page = page.child(label(error).color(rgb(p.red)).w_full().wrap()); }
-    page.child(row().w_full().gap(8.0*s).center_y().pt(10.0*s).border_sides([1.0,0.0,0.0,0.0],rgb(p.border))
-        .child(label(if narrow {""} else if editing {"Saving pauses this automation."} else {"Activate separately after review."}).grow(1.0).shrink().truncate())
-        .child(button(app,"Cancel",!saving,App::cancel_automation))
-        .child(button(app,if saving {"Saving…"} else if editing {"Save and pause"} else {"Save paused"},panel.pending.is_none() && app.pending_cd.is_none(),App::save_automation)))
+    page.child(label(if saving {"Working…"} else if editing {"Saving pauses this automation."} else {"Activate separately after review."}).wrap().w_full())
 }
 
 #[test]
@@ -349,6 +392,29 @@ fn conversation_selection_is_scoped_to_prompt_and_reset_explicitly() {
 }
 
 #[test]
+fn catalog_schedule_round_trips_and_read_only_wins() {
+    let mut app = App::new_surface(String::new());
+    scene(&mut app);
+    for (schedule, field, expected) in [
+        (json!({"frequency":"once","date":"2031-10-05","timezone":"UTC"}),"time",json!("00:00")),
+        (json!({"frequency":"once","at":"2031-10-05T05:00:12+01:00","timezone":"UTC"}),"at",json!("2031-10-05T05:00:12+01:00")),
+        (json!({"frequency":"weekly","weekdays":["Sunday"],"time":"5:12:42 PM","timezone":"local"}),"time",json!("5:12:42 PM")),
+        (json!({"frequency":"monthly","monthDay":27,"timezone":"UTC"}),"monthDay",json!(27)),
+        (json!({"frequency":"hourly","minute":55,"timezone":"UTC"}),"minute",json!(55)),
+    ] {
+        let row = &mut app.workflows.as_mut().unwrap().catalog.as_mut().unwrap().workflows[0];
+        row.definition.schedule = serde_json::from_value(schedule).unwrap();
+        app.open_automation_row(0);
+        let draft = edit(&mut app);
+        assert_eq!(draft.definition().unwrap()["schedule"][field], expected);
+        app.cancel_automation();
+    }
+    app.workflows.as_mut().unwrap().catalog.as_mut().unwrap().workflows[0].can_edit = Some(false);
+    app.open_automation_row(0);
+    assert!(!app.workflows.as_ref().unwrap().editing_draft());
+}
+
+#[test]
 fn schedule_switch_does_not_leak_previous_options() {
     let mut draft = Draft::new();
     draft.name = TextEdit::new("Weekly digest");
@@ -386,7 +452,7 @@ async fn save_posts_only_a_paused_workspace_draft() {
     for editing in [false, true] {
     if editing {
         let source: Definition = serde_json::from_value(draft.definition().unwrap()).unwrap();
-        draft = Draft::existing(&source, Command { operation: Operation::Update, id: source.id.clone(),
+        draft = Draft::existing(&source, Command { operation: Operation::Update, project: None, id: source.id.clone(),
             revision: "sha256:original".into(), source: "/studio/.neoism/workflows/daily-digest.md".into(), origin: Some("original-file".into()) }).unwrap();
         draft.name = TextEdit::new("Renamed digest");
     }

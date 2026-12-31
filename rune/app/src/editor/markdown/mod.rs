@@ -29,6 +29,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Default)]
 pub struct Cache {
+    embedded: bool,
     parsed: RefCell<Option<Parsed>>,
     layout: RefCell<Option<Rc<Layout>>>,
     vertical_goal: Cell<Option<VerticalGoal>>,
@@ -77,14 +78,15 @@ fn parsed(buffer: &Buffer) -> Rc<Vec<Line>> {
         return parsed.lines.clone();
     }
     let mut lines = parse::project(&buffer.doc.lines, usize::MAX..=usize::MAX);
-    let page = page::Page::new(&buffer.doc.lines).map(Rc::new);
+    // Form drafts have no file-relative page, image or diagram resources.
+    let page = if buffer.markdown_cache.embedded { None } else { page::Page::new(&buffer.doc.lines).map(Rc::new) };
     if let Some(page) = &page {
         for line in page.range.clone() { lines[line] = page.project(&buffer.doc.lines[line], line); }
     }
     let lines = Rc::new(lines);
     let tables = edit::tables(&buffer.doc.lines);
     let blocks = Rc::new(drag::blocks(&buffer.doc.lines, &lines, &tables));
-    let mermaid = mermaid::fences(&buffer.doc.lines, &lines);
+    let mermaid = if buffer.markdown_cache.embedded { Vec::new() } else { mermaid::fences(&buffer.doc.lines, &lines) };
     *slot = Some(Parsed { revision: buffer.doc.revision, lines: lines.clone(), tables, blocks, page, mermaid });
     lines
 }
@@ -200,44 +202,119 @@ fn ink(app: &App, line: &Line) -> Vec<Span> {
     }).collect()
 }
 
-/// Adapt the file editor's line projections to one native, source-backed form input.
-pub(crate) fn live_input(app: &App, edit: &rune::TextEdit, mut input: El, inserting: bool, block: Option<usize>) -> El {
-    let active = if edit.focused && inserting {
-        edit.text.bytes().take(edit.focus).filter(|&b| b == b'\n').count()
-    } else { usize::MAX };
-    let lines: Vec<_> = edit.text.split('\n').map(str::to_owned).collect();
+#[derive(Clone, Default)]
+pub(crate) struct Field {
+    caret: Rc<Cell<Option<[f32; 4]>>>,
+    width: Rc<Cell<f32>>,
+    buffer: Rc<RefCell<Option<Buffer>>>,
+}
+
+impl Field {
+    pub(crate) fn target(&self, app: &App) -> Option<[f32; 4]> {
+        let [x,y,_,_] = *app.rects.get("management-markdown")?;
+        let [cx,cy,w,h] = self.caret.get()?;
+        Some([x+cx,y+cy,w,h])
+    }
+
+    pub(crate) fn glyph(&self, app: &App) -> Option<(String, TextStyle)> {
+        let slot = self.buffer.borrow();
+        let b = slot.as_ref()?;
+        if b.doc.mode == Mode::Insert { return None; }
+        Some((cursor_glyph(app, b)?, cursor_font(app, b)))
+    }
+
+    pub(crate) fn vertical(&self, edit: &rune::TextEdit, key: Key) -> Option<Pos> {
+        let slot = self.buffer.borrow();
+        let b = slot.as_ref()?;
+        if !vertical_key(b, key) { b.markdown_cache.clear_vertical_goal(); return None; }
+        if !b.doc.lines.iter().map(String::as_str).eq(edit.text.split('\n')) { return None; }
+        let layout = b.markdown_cache.layout.borrow();
+        let goal = vertical_goal(b, layout.as_ref()?, key);
+        b.markdown_cache.vertical_goal.set(goal);
+        goal.map(|g| g.pos)
+    }
+}
+
+pub(crate) fn live_input(app: &App, edit: &rune::TextEdit, input: El, block: Option<usize>, field: &Field) -> El {
+    let s = app.ty.scale();
+    let width = field.width.clone();
+    let active = app.render_tab.get().is_none();
+    let input = input.on_layout_tx(move |a: &mut App, rect, tx| {
+        if active { a.rects.insert("management-markdown".into(), rect); }
+        if width.replace(rect[2]) == rect[2] { tx.live_only(); } else { tx.instant(); }
+    });
+    let animated = !cfg!(target_os = "ios") && !edit.is_composing();
+    let input = if animated { input.caret(rune::Color::TRANSPARENT, crate::ui::cursor::selection(app)) } else { input };
+    if edit.is_composing() || (edit.text.is_empty() && !animated) {
+        field.caret.set(None);
+        field.buffer.borrow_mut().take();
+        return input.padding(10.0*s).min_h(98.0*s);
+    }
+    let mut slot = field.buffer.borrow_mut();
+    let b = slot.get_or_insert_with(|| {
+        let mut buffer = field_buffer(&edit.text);
+        buffer.markdown_cache.embedded = true;
+        buffer
+    });
+    if !b.doc.lines.iter().map(String::as_str).eq(edit.text.split('\n')) {
+        b.doc.lines = edit.text.split('\n').map(str::to_owned).collect();
+        b.doc.revision += 1;
+    }
+    let byte = block.unwrap_or(edit.focus);
+    let line = edit.line_of_byte(byte);
+    b.doc.mode = if edit.focused && block.is_none() { Mode::Insert } else { Mode::Normal };
+    b.doc.set_cursor(Pos { line, col: byte - edit.line_range(line).start });
+    if block.is_some() { normalize(b); }
+    // Replace file gutters (32 horizontal, 24 top) with the field's 10pt inset.
+    let w = if field.width.get() > 0.0 { field.width.get() } else { app.window[0] };
+    let inset = 10.0 * s;
+    let (dx, dy) = (inset - 32.0*s, inset - 24.0*s);
+    b.view_rect = Some([dx, dy, w - 2.0*dx, app.window[1]]);
+    let laid = layout(app, b);
+    follow_horizontal(app,b);
+    let height = laid.rows.last().map_or(0.0, |e| e.y + e.row.height + dy + inset).max(98.0*s);
+    let mut rows = el().w_full().h(height).clip_rounded(0.0);
+    for card in &laid.cards {
+        rows = rows.child(card.view(app, b, laid.width, 0.0).absolute(laid.left + dx, card.top + dy));
+    }
+    // Native accessibility and editing still need the display-to-model map, not a
+    // second painted paragraph. All visual coordinates belong to the mounted rows.
+    let active = (b.doc.mode == Mode::Insert).then_some(line);
     let mut content = String::with_capacity(edit.text.len());
     let mut source = Vec::with_capacity(edit.text.len() + 1);
-    let mut spans = Vec::new();
+    let mut starts = Vec::new();
     let mut offset = 0;
-    for (raw, line) in lines.iter().zip(parse::project(&lines, active..=active)) {
+    for (i, (raw, line)) in b.doc.lines.iter().zip(parsed(b).iter()).enumerate() {
+        starts.push(offset);
         if offset != 0 { content.push('\n'); }
-        let start = content.len();
-        content.push_str(&line.text);
-        if matches!(line.kind, Kind::Heading(_)) && !line.text.is_empty() {
-            let style = font(app, &line.kind);
-            let mut heading = Span::new(start, content.len()).size(style.size);
-            heading.weight = Some(style.weight);
-            spans.push(heading);
+        if active == Some(i) && laid.table(i).is_none() {
+            content.push_str(raw);
+            source.extend(offset..=offset + raw.len());
+        } else {
+            content.push_str(&line.text);
+            source.extend(line.source.iter().map(|byte| offset + byte));
         }
-        for mut span in ink(app, &line) {
-            span.start += start as u32;
-            span.end += start as u32;
-            spans.push(span);
-        }
-        // Replace only the native beam, not the selection, IME or caret geometry.
-        // Without a projected glyph (e.g. a blank line) keep the native beam.
-        if let Some(cursor) = block.filter(|b| (offset..=offset + raw.len()).contains(b))
-            && let Some((byte, glyph)) = line.text.grapheme_indices(true)
-                .min_by_key(|(i, _)| line.source[*i].abs_diff(cursor - offset)) {
-            input = input.caret(rune::Color::TRANSPARENT, crate::ui::cursor::selection(app));
-            spans.push(Span::new(start + byte, start + byte + glyph.len())
-                .bg(rgb(app.pal.fg), 0.0).color(rgb(app.pal.surface)));
-        }
-        source.extend(line.source.into_iter().map(|byte| offset + byte));
         offset += raw.len() + 1;
     }
-    input.input_projection(content, spans, source)
+    let (a,z) = edit.range();
+    for (i,entry) in laid.rows.iter().enumerate() {
+        let start = starts[entry.line];
+        let end = start + b.doc.lines[entry.line].len();
+        let selected = (edit.focused && a < z && z > start && a < end)
+            .then(|| (a.saturating_sub(start), z.min(end)-start));
+        rows = rows.child(row_view(app, b, i, selected).absolute(laid.left + dx, entry.y + dy));
+    }
+    let caret = cursor_rect(app, b);
+    field.caret.set(caret);
+    if edit.text.is_empty() { return input.padding(inset).min_h(98.0*s); }
+    rows = rows.child(input.input_projection(content, vec![], source).absolute(0.0, 0.0).h(height)
+        .input_geometry(caret, move |x,y| hit_layout(&laid, x - dx, y - dy)
+            .map_or(0, |(line,col)| starts[line] + col)));
+    if !animated && block.is_some() && let Some([x,y,w,h]) = caret && let Some(glyph) = cursor_glyph(app, b) {
+        rows = rows.child(rune::text(glyph).font(cursor_font(app, b)).color(rgb(app.pal.surface))
+            .absolute(x, y).w(w).h(h).clip_rounded(0.0));
+    }
+    rows
 }
 
 fn raw_line(raw: &str, kind: Kind) -> Line {
@@ -417,7 +494,7 @@ fn layout(app: &App, buffer: &Buffer) -> Rc<Layout> {
         }
         // Keep prose/source mapping intact. Images occupy their own virtual rows
         // under the source line, rather than replacing text or swallowing syntax.
-        if reveal != Some(index) && !matches!(preview.kind, Kind::Code { .. } | Kind::Fence | Kind::Frontmatter)
+        if !buffer.markdown_cache.embedded && reveal != Some(index) && !matches!(preview.kind, Kind::Code { .. } | Kind::Fence | Kind::Frontmatter)
             && !tables.get(table_index).is_some_and(|t| t.range.contains(&index)) {
             for row in image::rows(app, buffer, raw, width) {
                 let mut anchor = pieces(app, &raw_line("", Kind::Prose), width, 0.0).remove(0);
@@ -546,7 +623,10 @@ pub fn cursor_glyph(app: &App, buffer: &Buffer) -> Option<String> {
 }
 
 pub fn hit(app: &App, buffer: &Buffer, x: f32, y: f32) -> Option<(usize, usize)> {
-    let layout = layout(app, buffer);
+    hit_layout(&layout(app, buffer), x, y)
+}
+
+fn hit_layout(layout: &Layout, x: f32, y: f32) -> Option<(usize, usize)> {
     let i = layout.rows.partition_point(|r| r.y <= y).saturating_sub(1);
     let entry = layout.rows.get(i)?;
     if let Some(diagram) = layout.diagrams.iter().find(|d| d.row == i) {
@@ -561,7 +641,7 @@ pub fn hit(app: &App, buffer: &Buffer, x: f32, y: f32) -> Option<(usize, usize)>
     Some((entry.line, piece.map_or(0, |p| p.hit(x - p.x))))
 }
 
-fn row_view(app: &App, buffer: &Buffer, i: usize) -> El {
+fn row_view(app: &App, buffer: &Buffer, i: usize, selected: Option<(usize,usize)>) -> El {
     let layout = layout(app, buffer);
     let Some(entry) = layout.rows.get(i) else { return el() };
     if let Some(diagram) = layout.diagrams.iter().find(|d| d.row == i) {
@@ -587,11 +667,10 @@ fn row_view(app: &App, buffer: &Buffer, i: usize) -> El {
                 } else { visual }
             });
     }
-    let selected = super::view::selection_on_line(&buffer.doc, entry.line);
     let table_layout = layout.table(entry.line);
     let peers = presence::marks(app, buffer, entry.line);
     let flash = buffer.external_edit.as_ref().filter(|f| (f.first..=f.last).contains(&entry.line));
-    let spelling = spelling::words(app, buffer, entry.line);
+    let spelling = if buffer.markdown_cache.embedded { Vec::new() } else { spelling::words(app, buffer, entry.line) };
     let version = (entry.row.hash, entry.line, selected, buffer.search_highlight.clone(), buffer.doc.cursor_line == entry.line, buffer.doc.mode == Mode::Insert,
         table_layout.map(|t| Rc::as_ptr(&t.scroll) as usize), peers.clone(), layout.card(entry.line).map(|c| c.range.start),
         flash.map(|f| (f.first, f.last, f.revision)));
@@ -694,7 +773,8 @@ pub fn view(app: &App, buffer: &Buffer) -> El {
                 for i in first..layout.rows.len() {
                     let entry = &layout.rows[i];
                     if entry.y >= top + tile_h { break; }
-                    content = content.child(drag::row(a, b, &layout, i, row_view(a, b, i)).key(format!("md-line:{i}"))
+                    let selected = super::view::selection_on_line(&b.doc, entry.line);
+                    content = content.child(drag::row(a, b, &layout, i, row_view(a, b, i, selected)).key(format!("md-line:{i}"))
                         .absolute(0.0, entry.y - top));
                 }
                 content
@@ -773,14 +853,14 @@ pub(super) fn table_arrow(app: &mut App, event: &rune::KeyEvent) -> bool {
     true
 }
 
-pub fn before_key(app: &mut App, key: Key, shift: bool) -> bool {
-    let Some(buffer) = app.active_buffer() else { return false };
-    if !enabled(buffer) || buffer.prompt.is_some() { return false; }
-    let vertical = matches!(key, Key::Up | Key::Down)
-        || (buffer.doc.mode != Mode::Insert && matches!(key, Key::Char('j' | 'k') | Key::Ctrl('u' | 'd' | 'b' | 'f')));
-    if vertical && buffer.doc.vim.pending.showcmd().is_empty() {
-        let layout = layout(app, buffer);
-        if let Some((entry, piece)) = cursor_entry(&layout, buffer) {
+fn vertical_key(buffer: &Buffer, key: Key) -> bool {
+    matches!(key, Key::Up | Key::Down)
+        || (buffer.doc.mode != Mode::Insert && matches!(key, Key::Char('j' | 'k') | Key::Ctrl('u' | 'd' | 'b' | 'f')))
+}
+
+fn vertical_goal(buffer: &Buffer, layout: &Layout, key: Key) -> Option<VerticalGoal> {
+    if buffer.doc.vim.pending.showcmd().is_empty() {
+        if let Some((entry, piece)) = cursor_entry(layout, buffer) {
             let i = layout.rows.partition_point(|e| e.y < entry.y);
             let down = matches!(key, Key::Down | Key::Char('j') | Key::Ctrl('d' | 'f'));
             let table = layout.table(entry.line);
@@ -819,22 +899,32 @@ pub fn before_key(app: &mut App, key: Key, shift: bool) -> bool {
                 let local = target_x - layout.left;
                 target_entry.row.pieces.iter().rev().find(|p| p.x <= local).or_else(|| target_entry.row.pieces.first())
             };
-            let Some(target_piece) = target_piece else { return false };
+            let target_piece = target_piece?;
             let mut col = target_piece.hit(target_x - layout.left - target_piece.x);
             if buffer.doc.mode != Mode::Insert {
                 col = target_piece.text.grapheme_indices(true).map(|(i, _)| target_piece.source[i])
                     .min_by_key(|byte| byte.abs_diff(col)).unwrap_or(target_piece.source[0]);
             }
             let target_cell = target_table.and_then(|t| target_piece.cell.map(|cell| (t.range.start, cell)));
-            let b = app.active_buffer_mut().unwrap();
-            b.doc.key(key, &mut b.prompt, None);
-            b.doc.set_cursor(Pos { line: target_entry.line, col });
-            if target_table.is_none() { normalize(b); }
-            b.markdown_cache.vertical_goal.set(Some(VerticalGoal { pos: b.doc.cursor(), revision: b.doc.revision,
-                x: target_x, row: target, table_cell: target_cell }));
-            app.editor_follow = true;
-            return true;
+            return Some(VerticalGoal { pos: Pos { line: target_entry.line, col }, revision: buffer.doc.revision,
+                x: target_x, row: target, table_cell: target_cell });
         }
+    }
+    None
+}
+
+pub fn before_key(app: &mut App, key: Key, shift: bool) -> bool {
+    let Some(buffer) = app.active_buffer() else { return false };
+    if !enabled(buffer) || buffer.prompt.is_some() { return false; }
+    if vertical_key(buffer, key) && let Some(mut goal) = vertical_goal(buffer, &layout(app, buffer), key) {
+        let b = app.active_buffer_mut().unwrap();
+        b.doc.key(key, &mut b.prompt, None);
+        b.doc.set_cursor(goal.pos);
+        if goal.table_cell.is_none() { normalize(b); }
+        goal.pos = b.doc.cursor();
+        b.markdown_cache.vertical_goal.set(Some(goal));
+        app.editor_follow = true;
+        return true;
     }
     buffer.markdown_cache.vertical_goal.set(None);
     if key == Key::Enter && buffer.doc.mode == Mode::Normal && buffer.doc.vim.pending.showcmd().is_empty()

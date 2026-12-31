@@ -204,6 +204,7 @@ pub struct App {
     pub wallpaper: crate::ui::wallpaper::Wallpaper,
     /// The window size in points, from the root layout.
     pub window: [f32; 2],
+    pub dialog_insets: [f32; 2],
     pub background_previews: std::cell::RefCell<crate::palette::backgrounds::Cache>,
     /// Pixels decoded off-thread, waiting for the image cache.
     pub decoded_previews: std::sync::Arc<std::sync::Mutex<Vec<crate::palette::backgrounds::Decoded>>>,
@@ -532,6 +533,7 @@ impl App {
             keybindings: crate::config::read()["keybinds"]["keys"].clone(),
             wallpaper: crate::ui::wallpaper::Wallpaper::from_config(&crate::config::read()),
             window: [1252.0, 674.0],
+            dialog_insets: [0.0; 2],
             background_previews: Default::default(),
             decoded_previews: Default::default(),
             tree: Default::default(),

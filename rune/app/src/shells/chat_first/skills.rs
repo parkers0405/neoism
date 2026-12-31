@@ -124,5 +124,32 @@ pub(super) fn edit_scene(app: &mut App) {
     scene(app);
     app.new_skill();
     let form = app.composer.picker.as_mut().unwrap().skill_form.as_mut().unwrap();
-    form.load(".neoism/skills/code-review/SKILL.md", "---\nname: code-review\ndescription: Review changes for bugs, regressions, and missing tests.\n---\nInspect `git diff` and prioritize findings by **severity**.\n\n- Include file paths and line numbers.\n- Flag missing tests.\n\n<!-- neoism:attachments -->\n## Attachments\n- [references/review-guide.md](references/review-guide.md) (1216 bytes)\n<!-- /neoism:attachments -->\n").unwrap();
+    form.load(".neoism/skills/code-review/SKILL.md", "---
+name: code-review
+description: Review changes for bugs, regressions, and missing tests.
+---
+Inspect `git diff` and prioritize findings by **severity**.
+
+- Include file paths and line numbers.
+- Explain the impact and suggest a small fix.
+
+## Verify the change
+
+- Run the affected test suite.
+- Flag missing tests for new behavior.
+
+## Summarize
+
+Lead with blockers and note any **untested paths**.
+
+<!-- neoism:attachments -->
+## Attachments
+- [references/review-guide.md](references/review-guide.md) (1216 bytes)
+<!-- /neoism:attachments -->
+").unwrap();
+}
+
+pub(super) fn delete_scene(app: &mut App) {
+    edit_scene(app);
+    app.ask_delete_skill();
 }

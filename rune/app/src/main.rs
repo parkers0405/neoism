@@ -292,10 +292,7 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     app.poll_config_reload(tx);
     let list_sliding = app.step_list_residual(clock);
     // In a file the cursor is part of the text: it rides the scroll rather than chasing it.
-    let riding = app.cursor_riding();
-    app.cursor.carry(riding.as_ref().map(|(key, offset)| (key.as_str(), *offset)));
-    let target = app.cursor_target();
-    let cursor_wake = app.cursor.tick(target, std::time::Instant::now());
+    let (target, cursor_wake) = ui::window_cursor::tick(app, std::time::Instant::now());
     if let Some(delay) = cursor_wake { wake!("cursor", delay); }
     if std::env::var_os("NEOISM_RUNE_TRACE_CURSOR").is_some() {
         let q = app.cursor.trail.quad();

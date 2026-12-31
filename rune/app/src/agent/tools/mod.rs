@@ -178,7 +178,7 @@ pub fn animating(messages: &[HistoryMessage], live_from: usize) -> bool {
     })
 }
 
-fn is_running(status: &str) -> bool { matches!(status, "pending" | "running" | "streaming") }
+pub(super) fn is_running(status: &str) -> bool { matches!(status, "pending" | "running" | "working" | "streaming") }
 
 impl App {
     /// Whether the open conversation shows a running tool (its spinner needs frames).

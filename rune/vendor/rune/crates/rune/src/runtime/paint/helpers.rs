@@ -200,6 +200,11 @@ pub(super) fn input_caret(n: &Node, r: [f32; 4], scale: f32, s: f32, gliding: bo
     let (spec, layout, input) = (n.text.as_ref()?, n.text_layout.as_ref()?, n.input.as_ref()?);
     let e = &input.edit;
     let ins = n.inset.map(|v| v * scale * s);
+    if let Some(g) = &input.geometry {
+        let [x,y,w,h] = g.caret?.map(|v| v * scale * s);
+        let rect = [r[0]+ins[0]+x, r[1]+ins[1]+y, w, h];
+        return Some((rect, rect.map(|v| v / s)));
+    }
     let (x0, x1) = (r[0] + ins[0], r[2] - ins[2]);
     // The text scales with its box, so the caret does too.
     let mut x = text_x(spec, x0, x1, (layout.full_width() * scale).ceil(), crate::el::Flow::of_layout(layout));

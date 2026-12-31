@@ -196,7 +196,7 @@ fn step(app: &App, number: &str, label: &str, done: bool, enabled: bool, action:
 
 pub(super) fn view(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_right, safe_bottom, safe_left]: [f32; 4]) -> El {
     let (p, s) = (app.pal, app.ty.scale());
-    let modal = app.composer.card_modal;
+    let modal = app.settings.is_some() || app.composer.card_modal;
     let subagents = picker.kind == Kind::SubagentModels;
     let [cx, cy, cw, _] = composer;
     let top = super::view::picker_top(app, safe_top);

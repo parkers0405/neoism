@@ -190,7 +190,10 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
     if !cfg!(target_os = "ios") { crate::ui::window_cursor::track_caret(app, cx); }
     let shell = col().key("app-shell").w_full().h_full().fill(rgb(p.bg))
         .pt(top).pr(right).pb(bottom).pl(left)
-        .on_layout(|a: &mut App, [_, _, w, h]: [f32; 4]| a.window = [w, h]);
+        .on_layout(move |a: &mut App, [_, _, w, h]: [f32; 4]| {
+            a.window = [w, h];
+            if desktop_chrome { a.dialog_insets = [left.max(right), (top + titlebar_height).max(bottom)]; }
+        });
     let shell = if !app.neo_lights.reduced && (app.is_neo() || app.cabinet_available() || app.minister_draft.is_some()) {
         shell.on_pointer_move_local(|a: &mut App, p, tx| {
             a.neo_pointer(p.window_x, p.window_y);
@@ -224,7 +227,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
                 .child(text(crate::ui::status::fps_label(app.fps.unwrap_or(0))).font(app.ty.small()).color(rgb(app.pal.cyan)).live_text(&app.fps_live))
         })
         .child_if(desktop_chrome && app.tab_drag.is_some(), || crate::ui::tab_drag::overlay(app))
-        .child_if(desktop_chrome && app.picker.is_none() && !app.mobile_pairing.devices && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::window_cursor::cursor_quad(app))
+        .child_if(desktop_chrome && app.picker.is_none() && !app.mobile_pairing.device_keyboard_active() && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::window_cursor::cursor_quad(app))
         .child_if(tool && !pairing, || crate::editor::lsp_view::overlay(app))
         .child_if(tool && !pairing, || crate::home::block_menu_overlay(app))
         .child_if(tool && !pairing && app.diag_popup.is_some(), || crate::editor::diag_popup::view(app))
@@ -235,7 +238,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(app.project_menu.is_some(), || crate::agent::project_menu(app))
         .child_if(app.project_add.is_some(), || crate::agent::project_add(app))
         .child_if(app.picker.is_some(), || crate::palette::view(app))
-        .child_if(desktop_chrome && (app.picker.is_some() || app.mobile_pairing.devices) && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::window_cursor::cursor_quad(app))
+        .child_if(desktop_chrome && (app.picker.is_some() || app.mobile_pairing.device_keyboard_active()) && app.cursor.placed() && !app.cursor.native_glass, || crate::ui::window_cursor::cursor_quad(app))
         .children(app.minister_tip.as_ref().and_then(|(chat, id)| {
             let (_, _, profile) = minister.filter(|(active, ..)| *active == chat && !studio && (!history || docked))?;
             let scale = app.ty.scale();
@@ -250,10 +253,14 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(app.form.is_some(), || crate::servers::form::view(app))
         .child_if(app.settings.is_some(), || {
             let inset = if compact { 8.0 } else { 12.0 };
-            let width = (app.window[0] - left - right - inset * 2.0).max(1.0);
-            let height = (app.window[1] - top - bottom - titlebar_height - inset * 2.0).max(1.0);
-            el().key("settings-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pt(top + titlebar_height).pb(bottom).pl(left).pr(right).center().fill(rune::Color::BLACK.alpha(0.5))
+            let (layer, [width, height]) = if cfg!(target_os = "ios") {
+                (crate::ui::modal::layer("settings-layer").pt(top + titlebar_height).pb(bottom).pl(left).pr(right),
+                 [(app.window[0] - left - right - inset * 2.0).max(1.0),
+                  (app.window[1] - top - bottom - titlebar_height - inset * 2.0).max(1.0)])
+            } else {
+                (crate::ui::modal::layer("settings-layer"), crate::ui::modal::available(app, inset))
+            };
+            layer.fill(rune::Color::BLACK.alpha(0.5))
                 .on_press(|a: &mut App| a.settings = None)
                 .on_wheel(|_: &mut App, _, _: &mut rune::Tx| true)
                 .child(col().key("settings-modal").w(width).h(height).radius(16.0).clip_rounded(16.0)

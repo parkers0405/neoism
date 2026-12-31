@@ -63,9 +63,11 @@ fn multipart_minister_reply() {
             }
             let id = if stage == 0 { "intro" } else { "result" };
             let body = rt.presented(&format!("minister-body:{id}")).unwrap().0;
-            let face = rt.presented(&format!("minister-reply:{id}")).unwrap().0;
+            let face = rt.presented(&format!("minister-reply:{id}")).map(|p| p.0);
+            let visible = w != 1280 || stage >= 2;
+            assert_eq!(face.is_some(), visible);
             let elements = rt.elements();
-            assert_eq!(elements.iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("minister-reply:"))).count(), 1);
+            assert_eq!(elements.iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("minister-reply:"))).count(), usize::from(visible));
             let width = rt.state.sessions["build"].width;
             let lane = crate::ui::neo::REPLY_LANE * rt.state.ty.scale();
             let near = |a: f32, b: f32| assert!((a-b).abs() < 1.0, "{w} stage {stage}: {a} vs {b}");
@@ -87,7 +89,7 @@ fn multipart_minister_reply() {
                     near(button[3], 44.0);
                 }
             }
-            near(body[0], face[0] + lane);
+            if let Some(face) = face { near(body[0], face[0] + lane); }
             near(body[2], width - lane);
             let paragraph = |start: &str| {
                 let rect = elements.iter().find(|e| e.text.as_deref().is_some_and(|t| t.starts_with(start))).unwrap().rect;
@@ -103,8 +105,9 @@ fn multipart_minister_reply() {
                 paragraph("The phone tests")
             };
             if stage < 2 {
-                near(face[1] + face[3], last[1] + last[3]);
+                if let Some(face) = face { near(face[1] + face[3], last[1] + last[3]); }
             } else {
+                let face = face.unwrap();
                 let build = elements.iter().find(|e| e.text.as_deref() == Some("Build")).unwrap().rect;
                 let model = elements.iter().find(|e| e.text.as_deref().is_some_and(|t| t.contains("Extended Context"))).unwrap().rect;
                 let (actions, opacity) = rt.presented("reply-actions:result").unwrap();

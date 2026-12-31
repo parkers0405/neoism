@@ -78,6 +78,7 @@ fn walk_sidebar() {
 fn mouse_open_keyboard_accept() {
     let mut rt = desktop();
     click_selector(&mut rt);
+    capture(&mut rt, "sidebar-pointer.png");
     rt.key(Key::Down.into());
     settle(&mut rt);
     focused(&rt, "mobile-pair-another");
@@ -86,14 +87,83 @@ fn mouse_open_keyboard_accept() {
     assert!(rt.state.mobile_pairing.adding, "Down Enter should open Pair");
 }
 
-fn click_selector(rt: &mut Rt) {
-    let [x,y,w,h] = rect(rt, "mobile-systems");
+fn click(rt: &mut Rt, key: &str) {
+    let [x,y,w,h] = rect(rt, key);
     let (x,y) = (x+w/2.0,y+h/2.0);
     rt.pointer_move(x,y);
     rt.pointer_down(x,y);
     rt.pointer_up(x,y);
     settle(rt);
+}
+
+fn click_selector(rt: &mut Rt) {
+    click(rt, "mobile-systems");
     assert!(rt.state.mobile_pairing.devices);
+}
+
+#[test]
+fn pointer_picker_preserves_keyboard_target() {
+    let mut rt = desktop();
+    rt.update(|a, _| a.chat_chrome.workspace_tabs = false);
+    rt.key(Key::Text("draft".into()).into());
+    rt.key(Key::Left.into());
+    settle(&mut rt);
+    let before = (rt.state.cursor_target(), rt.state.cursor_clip());
+    for key in ["mobile-systems", "device-local", "mobile-devices-scrim"] {
+        click_selector(&mut rt);
+        if key == "mobile-systems" { capture(&mut rt, "sidebar-draft.png"); }
+        assert_eq!(rt.state.focus, crate::app::Focus::Content);
+        assert_eq!(rt.state.conv_header, None);
+        assert_eq!((rt.state.cursor_target(), rt.state.cursor_clip()), before);
+        click(&mut rt, key);
+        assert!(!rt.state.mobile_pairing.devices);
+        assert_eq!(rt.state.focus, crate::app::Focus::Content);
+        assert_eq!(rt.state.conv_header, None);
+        assert_eq!((rt.state.cursor_target(), rt.state.cursor_clip()), before);
+    }
+    rt.key(Key::Text("!".into()).into());
+    settle(&mut rt);
+    assert_eq!(rt.state.active_tab().draft.text, "draf!t");
+}
+
+#[test]
+fn mouse_open_escape_cancels_picker_not_running_chat() {
+    let mut rt = desktop();
+    rt.update(|a, _| a.sessions.get_mut("mobile-preview").unwrap().streaming = true);
+    click_selector(&mut rt);
+    rt.key(Key::Escape.into());
+    settle(&mut rt);
+    assert!(!rt.state.mobile_pairing.devices);
+    assert!(rt.state.esc_at.is_none());
+    assert!(rt.state.active_tab().draft.focused);
+}
+
+#[test]
+fn pointer_dismissal_preserves_search_then_allows_composer_click() {
+    let mut rt = desktop();
+    click(&mut rt, "conversation-search");
+    rt.key(Key::Text("a".into()).into());
+    settle(&mut rt);
+    click_selector(&mut rt);
+    assert!(rt.state.conv_query.focused);
+    assert_eq!(rt.state.cursor_target(), None);
+    rt.key(Key::Down.into());
+    settle(&mut rt);
+    focused(&rt, "mobile-pair-another");
+    click(&mut rt, "mobile-devices-scrim");
+    rt.key(Key::Text("j".into()).into());
+    settle(&mut rt);
+    assert_eq!(rt.state.conv_query.text, "aj");
+    let composer = format!("composer:{}", rt.state.active_tab().id);
+    click(&mut rt, &composer);
+    assert_eq!(rt.state.focus, crate::app::Focus::Content);
+    assert!(rt.state.active_tab().draft.focused);
+    click(&mut rt, "project-directory");
+    assert!(rt.state.project_menu.is_some());
+    click(&mut rt, "project-menu-scrim");
+    assert!(rt.state.project_menu.is_none());
+    assert_eq!(rt.state.focus, crate::app::Focus::Content);
+    assert_eq!(rt.state.conv_header, None);
 }
 
 #[test]
@@ -116,7 +186,8 @@ fn mouse_open_browse_scroll_cancel_and_choose() {
     capture(&mut rt, "sidebar-picker.png");
     rt.key(Key::Escape.into());
     settle(&mut rt);
-    focused(&rt, "mobile-systems");
+    assert_eq!(rt.state.focus, crate::app::Focus::Content);
+    assert_eq!(rt.state.conv_header, None);
     assert_eq!(rt.state.active_tab().id, tab);
     assert_eq!(rt.state.active_tab().draft.text, "unsent");
     assert!(!rt.state.mobile_pairing.devices && rt.state.server.link.current.is_none());

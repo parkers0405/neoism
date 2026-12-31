@@ -77,6 +77,8 @@ pub enum FilesClientMessage {
     ReadShellHistory {
         max_entries: Option<u32>,
     },
+    /// Remove only an unchanged workspace skill document, never its bundle.
+    DeleteSkill { path: String, original: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

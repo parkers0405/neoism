@@ -115,7 +115,8 @@ pub(super) fn picker_top(app: &App, safe_top: f32) -> f32 {
 
 pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
     let settings = app.settings.is_some();
-    let anchor = app.rects.get(&format!("composer-card:{}", app.active_tab().id)).copied().or_else(|| settings.then_some([0.0; 4]));
+    let anchor = app.rects.get(&format!("composer-card:{}", app.active_tab().id)).copied()
+        .or_else(|| (settings || app.composer.card_modal).then_some([0.0; 4]));
     let (Some(picker), Some(composer)) = (app.composer.picker.as_ref(), anchor) else {
         return chat_picker_layer();
     };
@@ -127,6 +128,10 @@ pub fn picker_card(app: &App, safe_area: [f32; 4]) -> El {
     let directory = picker.kind == Kind::Connect && picker.activity.is_none() && app.composer.connect.is_some();
     let palette = directory;
     let modal = settings || (can_modal && app.composer.card_modal);
+    let safe_area = if modal && !cfg!(target_os = "ios") {
+        let [x, y] = app.dialog_insets;
+        [y, x, y, x]
+    } else { safe_area };
     let anchored = composer;
     let show_rail = app.composer.connect_from_model && matches!(picker.kind, Kind::Connect | Kind::ConnectAccount |
         Kind::ConnectAccountActions | Kind::ConnectAuth | Kind::ConnectSecret | Kind::ConnectLabel | Kind::ConnectConfirm);
@@ -552,7 +557,7 @@ fn model_card(app: &App, picker: &Picker, composer: [f32; 4], [safe_top, safe_ri
         } else {
             (top, anchored_bottom, false)
         }
-    } else { (top, anchored_bottom, false) };
+    } else { (top, app.window[1] - safe_bottom - 24.0, false) };
     let list_space = bottom - top - SEARCH_H * s - footer_h - tabs_h;
     let fit = ((list_space - 8.0 * s) / (MODEL_H * s)).floor().max(2.0) as usize;
     let visible = fit.min(if modal { 11 } else { 7 });

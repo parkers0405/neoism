@@ -1,4 +1,4 @@
-//! The universal modal (`shared/src/widgets/modal.rs`): a 560 pt card 92 pt below the top, 13 pt
+//! The universal modal (`shared/src/widgets/modal.rs`): a centered 560 pt card, 13 pt
 //! corners, 18 pt padding, a 15 pt title with a close mark, 12 pt dim body lines on 19 pt, then
 //! 32 pt action rows with their key hints. About uses it; confirmations and forms can too.
 
@@ -7,7 +7,6 @@ use crate::app::App;
 use rune::{Color, El, Key, KeyEvent, Tx, col, el, row, text};
 
 const WIDTH: f32 = 560.0;
-const MARGIN_TOP: f32 = 92.0;
 const RADIUS: f32 = 13.0;
 const PAD: f32 = 18.0;
 const TITLE: f32 = 15.0;
@@ -15,6 +14,21 @@ const BODY: f32 = 12.0;
 const LINE_H: f32 = 19.0;
 const ACTION: f32 = 13.0;
 const ACTION_H: f32 = 32.0;
+
+/// Mount directly on the shell. Reserve chrome on opposite edges equally so
+/// it limits the size of large cards without moving their center.
+pub(crate) fn layer(key: &'static str) -> El {
+    col().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
+}
+
+pub(crate) fn available(app: &App, margin: f32) -> [f32; 2] {
+    std::array::from_fn(|i| (app.window[i] - 2.0 * (app.dialog_insets[i] + margin)).max(1.0))
+}
+
+pub(crate) fn scroll_body(body: El) -> El {
+    body.shrink().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false })
+}
+
 const FAST_INVITE_PROMPT: &str = "Invite a collaborator with this link and your password:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,7 +241,8 @@ pub fn view(app: &App) -> El {
             .child(text(button.key.clone()).font(app.ty.sized(BODY)).color(rgb(p.muted)))
             .on_press_tx(move |a: &mut App, tx: &mut Tx| a.activate_modal_action(action, tx)));
     }
-    let card = col().key("modal").w((WIDTH * s).min(app.window[0] - 16.0)).padding(PAD * s).radius(RADIUS * s)
+    let [w, h] = available(app, 8.0);
+    let card = col().key("modal").w((WIDTH * s).min(w)).max_h(h).padding(PAD * s).radius(RADIUS * s)
         .fill(rgb(p.bg)).border(1.0, rgb(p.border))
         .on_press(|_: &mut App| {})
         .child(row().w_full().center_y().justify_between()
@@ -235,11 +250,10 @@ pub fn view(app: &App) -> El {
             .child(el().w(24.0 * s).h(24.0 * s).center()
                 .child(text("\u{00d7}").font(app.ty.sized(18.0)).color(rgb(p.muted)))
                 .on_press(|a: &mut App| a.dismiss_modal())))
-        .child(body)
-        .child(actions);
-    col().key("modal-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).items_center()
+        .child(scroll_body(body.key("modal-body")))
+        .child(actions.key("modal-actions"));
+    layer("modal-scrim")
         .fill(if qr_card { Color::BLACK.alpha(0.5) } else { Color::TRANSPARENT })
-        .pt(if qr_card { (MARGIN_TOP * s).min(app.window[1] * 0.08) } else { MARGIN_TOP * s })
         .on_press(|a: &mut App| a.dismiss_modal())
         .child(card)
 }

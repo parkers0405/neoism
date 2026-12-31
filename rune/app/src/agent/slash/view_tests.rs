@@ -14,7 +14,11 @@ fn mobile_model_picker_keeps_reasoning_above_the_keyboard() {
     app.composer.picker = Some(picker(Kind::Model));
     for expanded in [false, true] {
         app.composer.card_modal = expanded;
-        let mut rt = Runtime::new(app, |a, _| super::picker_card(a, [62.0, 0.0, 320.0, 0.0]), (440.0, 956.0), Env::default());
+        // Desktop picker_card replaces phone safe areas with symmetric dialog insets.
+        let mut rt = Runtime::new(app, |a, _| {
+            let composer = a.rects[&format!("composer-card:{}", a.active_tab().id)];
+            model_card(a, a.composer.picker.as_ref().unwrap(), composer, [62.0, 0.0, 320.0, 0.0])
+        }, (440.0, 956.0), Env::default());
         rt.frame(DT);
         let elements = rt.elements();
         let footer = elements.iter().find(|e| e.key.as_deref() == Some("model-reasoning-bar")).unwrap();

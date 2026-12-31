@@ -108,6 +108,14 @@ fn profile_floats_over_selectable_transcript() {
             let start = rt.presented("msg:u0").unwrap().0;
             wheel(&mut rt, cy, cy - first[1] - 12.);
             for _ in 0..4 { rt.frame(0.016); }
+            if !cfg!(target_os = "macos") || !tabs {
+                // Stop synthetic wheel momentum at the same 12pt text inset as the native gesture.
+                assert!(rt.presented("msg:u0").unwrap().0[1] < start[1]);
+                let prompt = rt.elements().iter().find(|e| e.text.as_deref() == Some(PROMPT)).unwrap().rect;
+                let offset = rt.state.sessions["map"].scroll.get().0 + prompt[1] + 12. - cy;
+                rt.update(|_, tx| tx.scroll_to_instant("conversation:map", 0., offset));
+                for _ in 0..4 { rt.frame(0.016); }
+            }
             let moved = rt.presented("msg:u0").unwrap().0;
             assert!(moved[1] < start[1]);
             assert!(moved[1] < cy && moved[1]+moved[3] > cy, "{role}: {first:?} -> {moved:?}, {rect:?}");

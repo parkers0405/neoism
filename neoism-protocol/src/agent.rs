@@ -734,14 +734,11 @@ pub enum CabinetRejection {
 impl CabinetRejection {
     pub fn guidance(self) -> &'static str {
         match self {
-            Self::Scope => "This chat is scoped to a workspace or tenant. Choose an unscoped local chat.",
-            Self::Owner => "The host could not verify local ownership. Check which host owns this chat.",
-            Self::Child => "This is a task chat. Open its parent chat instead.",
+            Self::Scope => "This host cannot manage that workspace. Check your workspace access.",
+            Self::Owner => "The host could not verify ownership. Check your account and chat access.",
             Self::Neo => "Neo cannot hold a Cabinet office. Choose a project chat.",
-            Self::External => "External agents cannot hold office. Choose a native chat.",
-            Self::Archived => "Restore this archived chat before appointing it.",
-            Self::Agent => "This chat uses a non-Build agent. Check its agent settings.",
-            Self::Unresolved => "The host could not resolve this chat's agent. Check the project's agent configuration.",
+            Self::Child | Self::External | Self::Archived | Self::Agent | Self::Unresolved =>
+                "This host restricts Cabinet titles. Check the host version and refresh Cabinet.",
             Self::Directory => "The host could not match this chat and directory. Refresh the project list.",
             Self::Profile => "Check the profile name, description length and portrait.",
             Self::Conflict => "The host declined this change. Refresh Cabinet and review the current appointment.",

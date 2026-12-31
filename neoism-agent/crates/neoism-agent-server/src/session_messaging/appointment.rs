@@ -3,7 +3,7 @@ use crate::state::cabinet::Change;
 use neoism_agent_service_api::{Minister, NeoLook};
 use rand::seq::IteratorRandom;
 
-const INVALID: &str = "Requires the selected independent local Build in its exact directory";
+const INVALID: &str = "Select a chat you manage in its exact directory";
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -14,6 +14,8 @@ enum Request {
         directory: String,
         role: Option<String>,
         description: Option<String>,
+        #[serde(default)]
+        remove: bool,
         #[serde(default)]
         office: Office,
     },
@@ -60,27 +62,34 @@ pub(super) async fn execute(
     }
     direct_turn(state, source, assistant, Some(direct)).await?;
     let selected;
+    let removing = matches!(request, Request::Appoint { remove: true, .. });
     let is_governor = matches!(request, Request::Appoint { office: Office::Governor, .. });
     let scope = direct.generation.as_ref().map(|_| source.directory.as_str());
     if is_governor && scope.is_some() { return Err("Only personal Neo can appoint Governors".into()); }
+    if removing && scope.is_some() { return Err("Only personal Neo can remove titles".into()); }
     let change = match request {
         Request::Appoint { target, target_title, directory, role, description, .. } => {
             if scope.is_some_and(|path| path != directory) { return Err(INVALID.into()); }
             let target = match (target, target_title) {
                 (Some(id), None) => id,
-                (None, Some(title)) if scope.is_some() && !title.trim().is_empty() => state.appointment_target(source, &title).await.map_err(|_| INVALID)?.ok_or(INVALID)?,
+                (None, Some(title)) if !title.trim().is_empty() => state.appointment_target(source, &directory, &title).await.map_err(|_| INVALID)?.ok_or(INVALID)?,
                 _ => return Err(INVALID.into()),
             };
             if target == source.id.as_str() { return Err(INVALID.into()); }
             ensure_tool_permission(permissions, "session_message", &target).map_err(|e| e.to_string())?;
             let chat = state.inner.store.get_session(&target).await.map_err(|e| e.to_string())?.ok_or(INVALID)?;
-            if chat.id.as_str() != target || directory.is_empty() || chat.directory != directory || !can_share(source, &chat) || !enabled(state, &chat).await? {
+            if chat.id.as_str() != target || directory.is_empty() || chat.directory != directory
+                || cabinet::managed(state, &chat).await.is_err() {
                 return Err(INVALID.into());
             }
-            cabinet::check(state, &chat).await.map_err(|reason| reason.guidance().to_owned())?;
+            if scope.is_some() && (!can_share(source, &chat) || !enabled(state, &chat).await?
+                || cabinet::check(state, &chat).await.is_err()) { return Err(INVALID.into()); }
             let catalog = state.cabinet(Some(source), scope).await.map_err(|e| e.to_string())?;
             let profiles = if is_governor { catalog.governors } else { catalog.items };
             let existing = profiles.into_iter().find(|e| e.session_id == target).map(|e| e.minister);
+            if removing && (existing.is_none() || role.is_some() || description.is_some()) {
+                return Err("Removal requires the existing office without profile changes".into());
+            }
             let minister = Minister {
                 name: role.map(|name| name.trim().to_owned())
                     .or_else(|| existing.as_ref().map(|m| m.name.clone()))
@@ -94,8 +103,9 @@ pub(super) async fn execute(
                 return Err("Expected a role of 1–48 characters and description up to 240 characters".into());
             }
             selected = chat.id;
-            if is_governor { Change::Governor { session_id: target, directory, governor: Some(minister) } }
-            else { Change::Assignment { session_id: target, directory, minister: Some(minister) } }
+            let profile = (!removing).then_some(minister);
+            if is_governor { Change::Governor { session_id: target, directory, governor: profile } }
+            else { Change::Assignment { session_id: target, directory, minister: profile } }
         }
     };
 
@@ -106,6 +116,10 @@ pub(super) async fn execute(
     state.inner.cabinet_changes.send_replace(());
     let catalog = state.cabinet(Some(source), scope).await.map_err(|e| e.to_string())?;
     let profiles = if is_governor { catalog.governors } else { catalog.items };
+    if removing {
+        if profiles.iter().any(|e| selected.as_str() == e.session_id) { return Err("Title still present".into()); }
+        return result("Cabinet title removed", json!({"session_id":selected,"removed":true}));
+    }
     let entry = profiles.into_iter().find(|e| selected.as_str() == e.session_id)
         .ok_or("Appointment unavailable after save")?;
     result("Cabinet appointment", json!(entry))

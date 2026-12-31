@@ -98,8 +98,11 @@ impl Families {
     /// The children the conversations sidebar lists under `root`: the ones at work, and the
     /// ones seen to finish a moment ago (`CatalogFamily` rows in the original).
     pub fn sidebar_children(&self, root: &str) -> Vec<&Member> {
-        self.roster(root).iter().filter(|m| self.live.contains(&m.id)
-            && (m.working() || self.ended.get(&m.id).is_some_and(|at| at.elapsed() < m.linger()))).collect()
+        self.roster(root).iter().filter(|m| self.sidebar_visible(m)).collect()
+    }
+
+    pub(super) fn sidebar_visible(&self, m: &Member) -> bool {
+        self.live.contains(&m.id) && (m.working() || self.ended.get(&m.id).is_some_and(|at| at.elapsed() < m.linger()))
     }
 
     /// Whether `session` is a sub-agent seen at work in this run and not yet seen to stop. A

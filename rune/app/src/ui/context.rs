@@ -164,6 +164,11 @@ impl App {
 
     /// Right-click on a conversation row.
     fn chat_target(&self, session: &str) -> Option<Target> {
+        if self.families.is_child(session) {
+            let (title, directory) = self.cabinet_target(session)?;
+            return Some(Target::Chat { session: session.into(), title: title.into(), pinned: false,
+                directory: Some(directory.into()), link: self.catalog.cabinet_link });
+        }
         let thread = self.threads.iter().find(|t| t.session_id == session)?;
         Some(Target::Chat { session: session.to_owned(), title: thread.title.clone(), pinned: thread.pinned,
             directory: thread.directory.clone(), link: self.catalog.cabinet_link })
@@ -177,7 +182,8 @@ impl App {
 
     pub fn open_chat_context(&mut self, session: &str, at: [f32; 2]) {
         let Some(target) = self.chat_target(session) else { return };
-        let mut items = vec![Command::Pin, Command::RenameChat];
+        let child = self.families.is_child(session);
+        let mut items = if child { vec![] } else { vec![Command::Pin, Command::RenameChat] };
         if self.cabinet_available() && self.can_manage_cabinet() {
             if let Some((role, _)) = self.appointment(session) {
                 items.extend([Command::EditProfile(role), Command::RemoveProfile(role)]);
@@ -187,7 +193,8 @@ impl App {
                 }
             }
         }
-        items.push(Command::DeleteChat);
+        if !child { items.push(Command::DeleteChat); }
+        if items.is_empty() { return; }
         self.context = Some(Menu { at, target, items, selected: 0 });
     }
 
@@ -239,7 +246,7 @@ impl App {
                 title: "Rename Chat".into(), body: format!("Rename \u{201c}{title}\u{201d}."), meta: "Changes the conversation title everywhere.".into(),
                 accept: "Rename", input: field(title), minister: None, target, command }),
             (Target::Chat { session, directory, link, .. }, Command::Appoint(role) | Command::EditProfile(role)) => {
-                if *link == self.catalog.cabinet_link && self.threads.iter().any(|t| t.session_id == *session && t.directory == *directory) {
+                if *link == self.catalog.cabinet_link && self.cabinet_target(session).map(|t| t.1) == directory.as_deref() {
                     self.open_minister_studio(session, role, command == Command::Appoint(role));
                 }
                 None
@@ -294,7 +301,7 @@ impl App {
                 }
             }
             (Target::Chat { session, directory, link, .. }, Command::RemoveProfile(role)) => {
-                if *link == self.catalog.cabinet_link && self.threads.iter().any(|t| t.session_id == *session && t.directory == *directory)
+                if *link == self.catalog.cabinet_link && self.cabinet_target(session).map(|t| t.1) == directory.as_deref()
                     && self.appointment(session) == prompt.minister.as_ref().map(|m| (role, m)) {
                     self.set_appointment(session, role, None);
                 }

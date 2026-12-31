@@ -2022,6 +2022,7 @@ impl AppState {
                     ),
                     session_list_index_statement(info)?,
                     cabinet::invalidate_moved(info),
+                    cabinet::retire_work(info),
                     conversation_search::dirty_session(info.id.as_str()),
                 ],
                 &event,
@@ -4793,6 +4794,7 @@ impl SessionStore {
                 ),
                 session_list_index_statement(info)?,
                 cabinet::invalidate_moved(info),
+                cabinet::retire_work(info),
                 conversation_search::dirty_session(info.id.as_str()),
             ])
             .await?;

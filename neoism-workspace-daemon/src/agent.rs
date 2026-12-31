@@ -1021,7 +1021,7 @@ mod readiness_tests {
                 };
                 dispatcher::dispatch(&desktop, serde_json::from_slice(&serde_json::to_vec(&msg).unwrap()).unwrap());
                 let saved = tokio::time::timeout(Duration::from_secs(10), snapshot(&mut rx)).await.unwrap();
-                assert_eq!(saved.items.len(), 2);
+                assert_eq!(saved.items.len(), 3);
                 assert!(saved.items.iter().any(|entry| json!(entry) == change));
             } else {
                 handlers::handle_create_thread(inner.clone(), Some("NPCs".into()), Some(root.to_string_lossy().into_owned()),
@@ -1041,16 +1041,15 @@ mod readiness_tests {
                 assert_eq!(saved.items[0].session_id, session_id);
                 assert_eq!(saved.items[0].directory, directory);
                 assert_eq!(saved.items[0].minister, profile);
-                expected = Some(saved.items);
                 handlers::handle_create_thread(inner.clone(), None, Some(directory), Some("plan".into()),
                     None, None, None, None, false).await;
                 let Some(AgentServerMessage::ThreadCreated { session_id, directory: Some(directory), .. }) = rx.recv().await
                     else { panic!("expected Plan chat") };
                 assert!(matches!(rx.recv().await, Some(AgentServerMessage::ProviderState { .. })));
                 handle_cabinet(inner.clone(), Some(json!({"session_id":session_id,"directory":directory,"minister":profile}))).await;
-                assert!(matches!(rx.recv().await, Some(AgentServerMessage::CabinetRejected {
-                    reason: neoism_protocol::agent::CabinetRejection::Agent, ..
-                })));
+                let saved = tokio::time::timeout(Duration::from_secs(10), snapshot(&mut rx)).await.unwrap();
+                assert_eq!(saved.items.len(), 2);
+                expected = Some(saved.items);
             }
             let (tx, mut peer_rx) = reply_queue::channel();
             let peer = AgentSession::with_endpoint(Some("paired".into()), String::new(), tx, format!("http://{address}"));

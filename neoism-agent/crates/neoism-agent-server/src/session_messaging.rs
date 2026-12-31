@@ -427,8 +427,17 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
             };
             // A search miss or another page must not reclassify a Minister.
             let mut catalog = state.cabinet(Some(&source), None).await.map_err(|e| e.to_string())?;
-            ministers.extend(catalog.items.iter().map(|item| item.session_id.clone()));
-            governors.extend(catalog.governors.iter().map(|item| item.session_id.clone()));
+            // Label visibility is broader than the set of possible work recipients.
+            for chat in &others {
+                if !independent_recipient(&source, chat) { continue; }
+                if catalog.governors.iter().any(|g| g.session_id == chat.id.as_str())
+                    && cabinet::governor(state, chat).await.ok().flatten().is_some() {
+                    governors.insert(chat.id.to_string());
+                } else if catalog.items.iter().any(|m| m.session_id == chat.id.as_str())
+                    && cabinet::check(state, chat).await.is_ok() {
+                    ministers.insert(chat.id.to_string());
+                }
+            }
             if let Some(path) = directory {
                 catalog.items.retain(|item| item.directory == path);
                 catalog.governors.retain(|item| item.directory == path);

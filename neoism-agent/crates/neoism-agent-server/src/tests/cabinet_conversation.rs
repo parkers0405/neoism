@@ -56,6 +56,12 @@ async fn signed_conversation() {
     let db = dir.path().join("agent.db");
     let state = AppState::open_database_with_services(&db, services.clone()).await.unwrap();
     let neo = crate::neo::session(&state, None).await.unwrap();
+    let task = crate::neo::delegate(&state, &neo, &json!({
+        "directory":dir.path(), "description":"Build hillside gnome homes"
+    })).await.unwrap();
+    assert_eq!(task.extra["neoSessionId"], json!(neo.id));
+    assert_eq!(task.extra[crate::caller::DIRECTORY_PREFIXES_EXTRA_KEY], json!([task.directory]));
+    let original_access = crate::session_messaging::independent_recipient(&neo, &task);
     let sid = neo.id.as_str();
     let mut selected = store_test_session(&neoism_agent_core::new_session_id(), now_millis());
     selected.directory = dir.path().join("Neoism").to_string_lossy().into_owned();
@@ -103,10 +109,65 @@ async fn signed_conversation() {
     dispatch(&state, &neo, &edit, &rename, &rules).await.unwrap();
     drop(state);
 
-    let state = AppState::open_database_with_services(&db, services).await.unwrap();
+    let state = AppState::open_database_with_services(&db, services.clone()).await.unwrap();
     let mut expected = saved.clone();
     expected.minister.name = "Publisher".into();
     assert_eq!(state.cabinet(None, None).await.unwrap().items, vec![expected]);
+    drop(state);
+    for office in ["minister", "governor"] {
+    let state = AppState::open_database_with_services(&db, services.clone()).await.unwrap();
+    let before = state.inner.store.get_session(task.id.as_str()).await.unwrap().unwrap();
+    run(&state, sid, "title").await;
+    let step = prompt_step(&state, &neo, &token, &format!("Appoint Build hillside gnome homes as {office} of Housing")).await;
+    let mut allowed = rules.clone();
+    allowed[1].pattern = task.id.to_string();
+    let mut appoint = json!({"action":"appoint","office":office,"directory":task.directory,"role":"Housing"});
+    if office == "minister" { appoint["target"] = json!(task.id); }
+    else { appoint["target_title"] = json!(task.title); }
+    dispatch(&state, &neo, &step, &appoint, &allowed).await.unwrap();
+    drop(state);
+    let state = AppState::open_database_with_services(&db, services.clone()).await.unwrap();
+    let titles = state.cabinet(Some(&neo), None).await.unwrap();
+    let entries = if office == "minister" { titles.items } else { titles.governors };
+    let entry = entries.iter().find(|e| e.session_id == task.id.as_str()).unwrap();
+    assert_eq!(entry.minister.name, "Housing");
+    let mut edit = json!({"directory":task.directory,"session_id":task.id});
+    edit[office] = json!(entry.minister);
+    edit[office]["name"] = json!("Homes");
+    let auth = issue(&DaemonCredentialClaims::cabinet((now_millis()/1000) as i64, 60).unwrap(), key.as_bytes()).unwrap();
+    let post = async |state: &AppState, body: Value| {
+        let mut req = request(Method::POST, "/cabinet", Some(body));
+        req.headers_mut().insert("authorization", format!("Bearer {auth}").parse().unwrap());
+        app(state.clone()).oneshot(req).await.unwrap().status()
+    };
+    let mut clear = edit.clone();
+    clear[office] = Value::Null;
+    assert!(post(&state, clear.clone()).await.is_success());
+    assert!(post(&state, edit.clone()).await.is_success());
+    edit[office]["name"] = json!("Gnome Homes");
+    assert!(post(&state, edit.clone()).await.is_success());
+    let mut updated = state.inner.store.get_session(task.id.as_str()).await.unwrap().unwrap();
+    assert_eq!(json!(updated), json!(before));
+    updated.time.updated += 1;
+    state.inner.store.update_session(&updated).await.unwrap();
+    drop(state);
+    let state = AppState::open_database_with_services(&db, services.clone()).await.unwrap();
+    let titles = state.cabinet(None, None).await.unwrap();
+    let entries = if office == "minister" { titles.items } else { titles.governors };
+    assert!(entries.iter().any(|e| e.session_id == task.id.as_str() && json!(e.minister) == edit[office]));
+    let stored = state.inner.store.get_session(task.id.as_str()).await.unwrap().unwrap();
+    assert_eq!(json!(stored), json!(updated));
+    assert!(crate::state::cabinet::governor(&state, &stored).await.unwrap().is_none());
+    assert_eq!(crate::session_messaging::independent_recipient(&neo, &stored), original_access);
+    assert!(!crate::session_messaging::independent_recipient(&other, &stored));
+    assert!(crate::state::cabinet::profile_context(&state, &stored).await.is_none());
+    run(&state, sid, "remove-title").await;
+    let remove = prompt_step(&state, &neo, &token, &format!("Remove the {office} title from Build hillside gnome homes")).await;
+    dispatch(&state, &neo, &remove, &json!({"action":"appoint","office":office,"target":task.id,
+        "directory":task.directory,"remove":true}), &allowed).await.unwrap();
+    assert_eq!(state.cabinet(None,None).await.unwrap().items.len(), 1);
+    }
+    let state = AppState::open_database_with_services(&db, services).await.unwrap();
     governor_conversation(&state, &neo, &other, &selected, &token).await;
 }
 

@@ -99,6 +99,7 @@ impl App {
         let needle = self.conv_query.text.trim().to_lowercase();
         let matches = |t: &&ThreadSummary| needle.is_empty() || t.title.to_lowercase().contains(&needle)
             || self.cabinet_profile(&t.session_id).is_some_and(|c| c.name.to_lowercase().contains(&needle))
+            || self.families.roster(&t.session_id).iter().any(|m| self.cabinet_profile(&m.id).is_some_and(|c| c.name.to_lowercase().contains(&needle)))
             || t.directory.as_deref().is_some_and(|d| project_name(d).to_lowercase().contains(&needle));
         let available = self.cabinet_available();
         let governors: std::collections::HashSet<_> = self.catalog.cabinet.governors.iter()
@@ -112,7 +113,8 @@ impl App {
         // A conversation's sub-agents follow it, in the family's order.
         let with_children = |rows: &mut Vec<ConvRow<'a>>, thread: &'a ThreadSummary, nested: bool| {
             rows.push(ConvRow::Thread { thread, nested });
-            let children = self.families.sidebar_children(&thread.session_id);
+            let children: Vec<_> = self.families.roster(&thread.session_id).iter()
+                .filter(|m| self.families.sidebar_visible(m) || self.cabinet_profile(&m.id).is_some()).collect();
             // A level's line runs on while a later row sits at that level before the family
             // climbs back above it.
             let runs_on = |from: usize, level: usize| children[from + 1..].iter().take_while(|m| m.depth >= level).any(|m| m.depth == level);
@@ -507,7 +509,9 @@ pub fn conversations(app: &App) -> El {
             Some(image) => el().key(format!("child-mark:{}", m.id)).w(13.0 * s).h(13.0 * s).pixels(image.pixels()),
             None => crate::ui::neoism_mark(app, 13.0 * s, &format!("child-mark:{}", m.id)),
         });
-        let (title_key, title_w) = (format!("child:{}", m.id), crate::ui::marquee::natural(&m.title, title_font) * 0.86);
+        let title = app.cabinet_profile(&m.id).map_or(&m.title, |p| &p.name);
+        let context_id = m.id.clone();
+        let (title_key, title_w) = (format!("child:{}", m.id), crate::ui::marquee::natural(title, title_font) * 0.86);
         let status = match dot {
             None => loader(app, p.fg),
             Some(color) => el().w(10.0 * s).h(10.0 * s).center().child(el().w(6.0 * s).h(6.0 * s).radius(3.0 * s).fill(rgb(color))),
@@ -522,9 +526,10 @@ pub fn conversations(app: &App) -> El {
                 .child(text(label).font(meta).color(rgb(p.muted)))
                 .child(status))
             .child(row().w_full().center_y().gap(8.0 * s)
-                .child(app.title(&title_key, m.title.clone(), title_font, rgb(if viewed { p.accent } else { p.fg }), None).grow(1.0))
+                .child(app.title(&title_key, title.clone(), title_font, rgb(if viewed { p.accent } else { p.fg }), None).grow(1.0))
                 .child(mark))
             .on_hover_change(move |a: &mut App, inside: bool, _: &mut rune::Tx| a.title_hover(&title_key, title_w, inside))
+            .on_secondary_press(move |a: &mut App, at: rune::PointerPress, _: &mut rune::Tx| a.open_chat_context(&context_id, [at.x, at.y]))
             .on_press(move |a: &mut App| a.open_child(&root, &id))
     };
     // "Load more": a quiet line under a project's chats.

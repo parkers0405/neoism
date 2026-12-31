@@ -409,11 +409,11 @@ fn minister_context_appointment_persists_while_editing_another_chat() {
     assert!(rt.find("minister-avatar:build").is_none());
     rt.update(|a,_| { a.apply_agent(AgentServerMessage::CabinetRejected {
         session_id: "build".into(), directory: "/projects/studio".into(),
-        reason: neoism_protocol::agent::CabinetRejection::Archived,
+        reason: neoism_protocol::agent::CabinetRejection::Owner,
     }); });
     settle(&mut rt);
     cabinet_renderer()(&mut rt, "minister-rejected.png");
-    assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("Restore this archived chat"))));
+    assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("verify ownership"))));
     assert_eq!(rt.state.minister_studio().unwrap().value(), writes(&rt.state)[0].minister);
     press(&mut rt, "minister-retry");
     assert_eq!(writes(&rt.state).len(), 2);

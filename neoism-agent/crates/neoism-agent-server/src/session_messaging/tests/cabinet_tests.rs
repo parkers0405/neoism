@@ -30,7 +30,7 @@ async fn cabinet_rejects_build_on_another_host_even_at_same_path() {
     });
     let aid = direct_step(&local, &neo).await;
     let appoint = json!({"action":"appoint","target":foreign.id,"directory":foreign.directory,"role":"Editor"});
-    assert!(execute_native(&local, sid, &aid, &appoint, &rules).await.err().unwrap().contains("independent local Build"));
+    assert!(execute_native(&local, sid, &aid, &appoint, &rules).await.err().unwrap().contains("chat you manage"));
     let aid = direct_step(&local, &neo).await;
     let send = json!({"action":"send","target":foreign.id,"delegate":true,"wake":true,"message":"Review examples"});
     assert_eq!(execute_native(&local, sid, &aid, &send, &rules).await.err().unwrap(), "Recipient unavailable");
@@ -75,7 +75,7 @@ async fn cabinet_appointment_requires_exact_direct_selection() {
         permission: "session_message".into(), pattern: chat.id.to_string(), action: PermissionAction::Deny,
     });
     assert!(execute_native(&state, sid, &aid, &input, &restricted).await.is_err());
-    for key in [crate::caller::TENANT_EXTRA_KEY, crate::caller::CREATED_BY_EXTRA_KEY, "neoSessionId", "externalAgent"] {
+    for key in [crate::caller::TENANT_EXTRA_KEY, crate::caller::CREATED_BY_EXTRA_KEY, "neoSessionId"] {
         let mut invalid = chat.clone();
         invalid.extra.insert(key.into(), json!("foreign"));
         state.inner.store.update_session(&invalid).await.unwrap();
@@ -232,7 +232,9 @@ async fn cabinet_governors_are_independent_and_never_discover_across_boundaries(
     assert_eq!(child.directory,one.directory);
     assert_eq!(child.parent_id.as_ref(),Some(&one.id));
     assert_eq!(child.agent.as_deref(),Some("build"));
-    request(&state,governor(&child,"Denied",40),false).await;
+    request(&state,governor(&child,"Title only",40),true).await;
+    assert!(crate::state::cabinet::governor(&state, &child).await.unwrap().is_none());
+    request(&state,json!({"session_id":child.id,"directory":child.directory,"governor":null}),true).await;
     let turn = crate::session_context::tests::minister_turn(&one,true);
     let prompt = crate::session_prompt::test_assistant_request(&state,&one,&turn).await;
     assert!(prompt.messages.iter().any(|m| m.content.contains("directory Governor") && m.content.contains("Strongly recommend one") && !m.content.contains("USER.md")));
@@ -499,13 +501,13 @@ async fn persistent_profiles_exact_routing_and_order() {
         .unwrap();
     assert_eq!(
         discover(&state, &neo, list.clone()).await,
-        by_id(vec![assignment(&c), edited.clone()])
+        by_id(snapshot["items"].as_array().unwrap().clone())
     );
     request(&state, json!({"enabled":false}), true).await;
     state.shutdown().await.unwrap();
     drop(state);
     let state = AppState::open_database(path).await.unwrap();
-    assert_eq!(discover(&state, &neo, list).await, by_id(vec![assignment(&c), edited]));
+    assert_eq!(discover(&state, &neo, list).await, by_id(snapshot["items"].as_array().unwrap().clone()));
     assert_eq!(request(&state, Value::Null, true).await, snapshot);
     assert_eq!(
         request(&state, json!({"enabled":true}), true).await,
@@ -629,7 +631,43 @@ async fn cabinet_signed_creator_and_exact_windows_directory() {
     }
     chat.agent = Some("plan".into());
     state.inner.store.update_session(&chat).await.unwrap();
-    request(&state, change, false).await;
+    request(&state, change, true).await;
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn managed_titles_are_not_work_or_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("titles.db");
+    let state = AppState::open_database(&path).await.unwrap();
+    let mut chat = build(&state, dir.path().to_str().unwrap(), 10).await;
+    chat.time.archived = Some(11);
+    chat.agent = Some("external".into());
+    chat.extra.insert("externalAgent".into(), json!("external"));
+    state.inner.store.update_session(&chat).await.unwrap();
+    let title = governor(&chat, "Housing", 40);
+    request(&state, title.clone(), true).await;
+    let mut foreign = build(&state, &chat.directory, 20).await;
+    foreign.extra.insert(crate::caller::CREATED_BY_EXTRA_KEY.into(), json!("other-user"));
+    state.inner.store.update_session(&foreign).await.unwrap();
+    request(&state, assignment(&foreign), false).await;
+    request(&state, governor(&foreign, "Foreign", 40), false).await;
+    let child = session(&state, &chat.directory, Some(&foreign)).await;
+    request(&state, assignment(&child), false).await;
+    state.shutdown().await.unwrap();
+    drop(state);
+    let state = AppState::open_database(&path).await.unwrap();
+    let catalog = state.cabinet(None, None).await.unwrap();
+    assert_eq!(catalog.governors.len(), 1);
+    assert_eq!(catalog.governors[0].session_id, chat.id.as_str());
+    assert!(catalog.items.is_empty());
+    chat.agent = Some("build".into());
+    chat.time.archived = None;
+    chat.extra.remove("externalAgent");
+    state.inner.store.update_session(&chat).await.unwrap();
+    request(&state, title, true).await;
+    assert!(crate::state::cabinet::governor(&state, &chat).await.unwrap().is_none());
+    assert!(crate::state::cabinet::profile_context(&state, &chat).await.is_none());
     state.shutdown().await.unwrap();
 }
 
@@ -645,13 +683,15 @@ async fn reject_ineligible_stale_and_malformed_assignments() {
     let mut child = session(&state, here, Some(&a)).await;
     child.agent = Some("build".into());
     state.inner.store.update_session(&child).await.unwrap();
-    request(&state, assignment(&child), false).await;
+    request(&state, assignment(&child), true).await;
+    request(&state, json!({"session_id":child.id,"directory":here,"minister":null}),true).await;
     let mut external = build(&state, here, 20).await;
     external
         .extra
         .insert("externalAgent".into(), json!("other"));
     state.inner.store.update_session(&external).await.unwrap();
-    request(&state, assignment(&external), false).await;
+    request(&state, assignment(&external), true).await;
+    request(&state, json!({"session_id":external.id,"directory":here,"minister":null}),true).await;
     request(
         &state,
         assignment(&crate::neo::session(&state, None).await.unwrap()),

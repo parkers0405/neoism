@@ -1,6 +1,41 @@
 use super::{caller, local_host, neo, ApiError, AppState, SessionInfo, LOCAL_AGENT_SUBJECT, SYSTEM_WORKFLOW_SUBJECT};
 use neoism_agent_service_api::CabinetRejection as Reason;
 
+// Title management follows the local owner's visibility, not execution scope.
+// Only use sessions hydrated by the store: it strips untrusted host-access flags.
+pub(crate) async fn managed(state: &AppState, chat: &SessionInfo) -> Result<(), Reason> {
+    if !local_host(state) { return Err(Reason::Scope); }
+    let mut current = chat.clone();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if !seen.insert(current.id.clone()) { return Err(Reason::Owner); }
+        if current.is_neo() || current.extra.contains_key("neoOwnerKey") || current.agent.as_deref() == Some("neo") {
+            return Err(Reason::Neo);
+        }
+        let tenant = caller::session_tenant(&current);
+        if current.extra.get(caller::TENANT_EXTRA_KEY).is_some_and(|v| v != tenant)
+            || current.workspace_id != chat.workspace_id || tenant != caller::session_tenant(chat)
+            || !(tenant == "local" && current.workspace_id.is_none()
+                || current.extra.get(caller::HOST_LOCAL_ACCESS_KEY).is_some_and(|v| v == true)) {
+            return Err(Reason::Scope);
+        }
+        if current.extra.get(caller::CREATED_BY_EXTRA_KEY).is_some_and(|v|
+            v != neo::OWNER && v != SYSTEM_WORKFLOW_SUBJECT && v != LOCAL_AGENT_SUBJECT) {
+            return Err(Reason::Owner);
+        }
+        if let Some(id) = current.extra.get("neoSessionId") {
+            let key = serde_json::json!(["local", neo::OWNER]).to_string();
+            let root = state.inner.store.neo_session(&key).await.map_err(|_| Reason::Owner)?.ok_or(Reason::Owner)?;
+            if id != root.id.as_str() || !neo::personal(state, &root).await.unwrap_or(false) {
+                return Err(Reason::Owner);
+            }
+        }
+        let Some(parent) = current.parent_id else { return Ok(()); };
+        current = state.inner.store.get_session(parent.as_str()).await.map_err(|_| Reason::Owner)?.ok_or(Reason::Owner)?;
+        if current.id != parent { return Err(Reason::Owner); }
+    }
+}
+
 // Stored provenance is not write authority. Both unscoped local daemon
 // credentials create chats on this host. Neither may POST /cabinet.
 pub(super) fn candidate(chat: &SessionInfo) -> Result<(), Reason> {

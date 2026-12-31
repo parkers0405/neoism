@@ -102,7 +102,7 @@ impl App {
         let id = draft.session.as_str();
         (self.cabinet_available() && self.can_manage_cabinet()
             && self.active_tab().id == draft.owner_tab && self.catalog.cabinet_link == draft.link
-            && self.threads.iter().find(|t| t.session_id == id).is_some_and(|t| t.directory.as_ref() == Some(&draft.directory))
+            && self.cabinet_target(id).is_some_and(|(_, dir)| dir == draft.directory)
             && ((!draft.appointing() && self.appointment(id).is_some_and(|a| a.0 == draft.role)) || self.can_appoint(id, draft.role) && draft.appointing()
                 || self.catalog.minister_saves.contains_key(id))).then_some(draft)
     }
@@ -111,13 +111,13 @@ impl App {
         if !self.can_manage_cabinet() || !self.cabinet_available() { return; }
         let current = self.appointment(session).filter(|a| a.0 == role).map(|a| a.1.clone());
         if appoint != current.is_none() || (appoint && !self.can_appoint(session, role)) { return; }
-        let Some(thread) = self.threads.iter().find(|t| t.session_id == session) else { return };
-        let Some(directory) = thread.directory.clone() else { return };
+        let Some((title, directory)) = self.cabinet_target(session) else { return };
+        let (title, directory) = (title.to_owned(), directory.to_owned());
         if self.catalog.minister_saves.get(session).is_some_and(|p|
             p.role != role || p.link != self.catalog.cabinet_link || p.directory != directory || p.baseline != current) {
             self.catalog.minister_saves.remove(session);
         }
-        let draft = Draft::new(self, role, session.into(), directory, &thread.title, current);
+        let draft = Draft::new(self, role, session.into(), directory, &title, current);
         if crate::shells::chat_first::drawer_covers_chat(self)
             && (cfg!(target_os = "ios") || matches!(self.active_tab().kind, crate::tabs::TabKind::Agent { .. })) {
             crate::shells::chat_first::close_history(self);
@@ -233,13 +233,13 @@ impl App {
             entry.minister = confirmed.clone();
         }
         for (id, mut pending) in std::mem::take(&mut self.catalog.minister_saves) {
-            let Some(thread) = self.threads.iter().find(|t| t.session_id == id) else { continue };
+            let Some((title, directory)) = self.cabinet_target(&id) else { continue };
             if pending.link != self.catalog.cabinet_link || !self.can_manage_cabinet() || !self.cabinet_available()
-                || thread.directory.as_ref() != Some(&pending.directory) { continue; }
+                || directory != pending.directory { continue; }
             let current = self.appointment(&id).filter(|a| a.0 == pending.role).map(|a| a.1);
             if current.is_some_and(|m| m == &pending.sent || (pending.sent.responsibility.is_empty()
                 && m.name == pending.sent.name && m.avatar == pending.sent.avatar
-                && m.responsibility == thread.title.trim().chars().filter(|c| !c.is_control()).take(240).collect::<String>())) {
+                && m.responsibility == title.trim().chars().filter(|c| !c.is_control()).take(240).collect::<String>())) {
                 let confirmed = current.cloned();
                 // Advance only the comparison baseline. Replacing the TextEdits
                 // here would lose selection, focus and any newer keystrokes.
@@ -272,7 +272,7 @@ impl App {
 pub(super) fn removal(app: &App, target: Target, role: CabinetRole) -> Option<Prompt> {
     let Target::Chat { session, title, link, directory, .. } = &target else { return None };
     if !app.can_manage_cabinet() || *link != app.catalog.cabinet_link
-        || !app.threads.iter().any(|t| t.session_id == *session && t.directory == *directory) { return None; }
+        || app.cabinet_target(session).map(|t| t.1) != directory.as_deref() { return None; }
     let current = app.appointment(session).filter(|a| a.0 == role)?.1.clone();
     let body = format!("Remove {} from the Cabinet? The chat and its history will stay in place.", current.name);
     let command = Command::RemoveProfile(role);
@@ -363,6 +363,32 @@ mod tests {
     }
 
     #[test]
+    fn child_cabinet_context_targets_child_not_parent() {
+        use neoism_protocol::agent::{AgentServerMessage as M, AgentClientMessage as C};
+        for index in 0..2 {
+        let mut app = fixture();
+        app.apply_agent(M::CatalogFamily { session_id: "build".into(), snapshot: serde_json::json!({
+            "rootSessionId":"build", "familyRevision":1, "branches":[{"sessionId":"worker",
+            "parentSessionId":"build", "status":"running", "title":"Hillside", "agent":"explore"}]
+        }) });
+        app.open_chat_context("worker", [0.0; 2]);
+        assert_eq!(app.context.as_ref().unwrap().items.len(), 2);
+        app.run_context(index);
+        app.agent_sent.borrow_mut().clear();
+        app.save_minister_studio();
+        let sent = app.agent_sent.borrow();
+        assert_eq!(sent.len(), 1);
+        let (id, path) = match serde_json::from_str::<C>(&sent[0]).unwrap() {
+            C::SetMinister {session_id, directory, minister:Some(_)} if index == 0 => (session_id,directory),
+            C::SetGovernor {session_id, directory, governor:Some(_)} if index == 1 => (session_id,directory),
+            _ => panic!("wrong Cabinet command"),
+        };
+        assert_eq!(id, "worker");
+        assert_eq!(Some(&path), app.threads[1].directory.as_ref());
+        }
+    }
+
+    #[test]
     fn cabinet_menu_labels_and_captured_drafts() {
         let mut app = fixture();
         let threads = app.threads.clone();
@@ -411,7 +437,7 @@ mod tests {
                 _ => app.threads[1].agent = Some("plan".into()),
             }
             app.save_minister_studio();
-            assert!(app.agent_sent.borrow().is_empty(), "{change}");
+            assert_eq!(app.agent_sent.borrow().len(), usize::from(matches!(change, "external" | "agent")), "{change}");
         }
         let mut app = fixture();
         labels(&mut app);

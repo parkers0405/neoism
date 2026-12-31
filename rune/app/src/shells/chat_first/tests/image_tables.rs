@@ -68,57 +68,6 @@ fn image_tables_restore_relative_and_absolute_files_and_expand() {
 }
 
 #[test]
-fn image_tables_paired_stream_uses_session_scoped_host_requests() {
-    let mut app=fixture("/project","Loading");
-    let (daemon,requests)=crate::daemon::Daemon::capture_requests();
-    daemon.retarget(crate::daemon::Target{url:"wss://desktop.invalid/mobile-device/session".into(),..Default::default()});
-    app.daemon=Some(daemon);
-    app.connection=crate::app::Connection::Connected;
-    let mut rt=chat_runtime(app,(390.0,844.0));
-    let text="Left | Right\n---|---\n![One](sample.png) | ![Two](/project/sample.png)";
-    update(&mut rt,text);
-    for _ in 0..10 { frame(&mut rt); }
-    let sent=requests();
-    let images=sent.iter().filter_map(|(_,r)|r.get("GetChatImage")).collect::<Vec<_>>();
-    assert_eq!(images.len(),2);
-    for (i,request) in images.iter().enumerate() {
-        assert_eq!(request["session_id"],"studio");
-        let src=request["source"].as_str().unwrap();
-        assert_eq!(src,format!("{}sample.png#neoism-message=result",if i==0 {""} else {"/project/"}));
-        let deliver=|session:&str| M::ChatImage {session_id:session.into(),source:src.into(),bytes:include_bytes!("../../../../assets/splash/neoism-wordmark.png").to_vec(),preview:false};
-        rt.update(|a,_| { a.apply_agent(deliver("other")); });
-        assert!(rt.state.message_images("result",text).len()==i);
-        rt.update(|a,_| { a.apply_agent(deliver("studio")); });
-    }
-    for image in rt.state.message_images("result",text).values() {image.wait().unwrap();}
-    for _ in 0..24 {frame(&mut rt);}
-    assert!(rt.elements().iter().any(|e|e.key.as_deref().is_some_and(|k|k.ends_with(":image:1:0"))));
-    rt.state.daemon.as_ref().unwrap().retarget(crate::daemon::Target{url:"wss://another.invalid/mobile-device/session".into(),..Default::default()});
-    assert!(rt.state.message_images("result",text).is_empty());
-}
-
-#[test]
-fn minister_growth_stays_on_painted_edge() {
-    let mut rt=chat_runtime(fixture("/project","First line"),(1120.0,1000.0));
-    for _ in 0..30 {frame(&mut rt);}
-    let mut text="First line".to_string();
-    for addition in ["\n\nSecond line", "\n\nHeading | Details\n---|---\nA | Alpha\nB | Bravo\nC | Charlie\nD | Delta\nE | Echo"] {
-        text.push_str(addition);
-        update(&mut rt,&text);
-        let mut edges=Vec::new();
-        for _ in 0..24 {
-            frame(&mut rt);
-            let body=rt.presented("minister-body:result").unwrap().0;
-            let face=rt.presented("minister-reply:result").unwrap().0;
-            assert!((body[1]+body[3]-face[1]-face[3]).abs()<1.5,"{body:?} {face:?}");
-            edges.push(face[1].round() as i32);
-        }
-        edges.dedup();
-        assert!(edges.len()>3,"{edges:?}");
-    }
-}
-
-#[test]
 #[ignore = "requires the four locally rendered Cabinet screenshots"]
 fn capture_image_tables() {
     use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};

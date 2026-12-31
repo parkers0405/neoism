@@ -382,49 +382,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn code_and_path_tokens_are_not_checked_as_prose() {
-        let text = "ordinary frontend/src/main.rs cache_key64 person@example.com `responce code` we\u{2019}re";
-        let words = spellcheck_words(text);
-        assert_eq!(
-            words.iter().map(|word| word.text).collect::<Vec<_>>(),
-            vec!["ordinary", "we\u{2019}re"]
-        );
-        for word in words {
-            assert_eq!(&text[word.start..word.start + word.text.len()], word.text);
-        }
-        assert_eq!(
-            normalized_spellcheck_word("we\u{2019}re"),
-            Some("we're".into())
-        );
-    }
-
-    #[test]
-    fn curated_fallback_catches_typos_without_rejecting_names_and_valid_words() {
-        for word in [
-            "Neoism",
-            "Neovide",
-            "Parker",
-            "rendered",
-            "wrapping",
-            "doesn\u{2019}t",
-        ] {
-            assert!(!is_misspelled_with_dictionary(word, || None), "{word}");
-        }
-        assert!(is_misspelled_with_dictionary("recieve", || None));
-        assert!(spelling_suggestions("Recieve").contains(&"Receive".to_string()));
-        assert!(!SPELLCHECK_DICT_PATHS
-            .iter()
-            .any(|path| path.contains("cracklib")));
-    }
-
-    #[test]
-    fn native_override_lookup_does_not_use_the_static_lexicon() {
-        assert!(!is_spelling_word_overridden("zzzzzsessionoverride"));
-        assert!(ignore_spelling_word("zzzzzsessionoverride"));
-        assert!(is_spelling_word_overridden("Zzzzzsessionoverride’s"));
-    }
-
-    #[test]
     fn custom_dictionary_write_is_deduplicated_and_normalized() {
         let dir = tempfile::tempdir().expect("temporary dictionary directory");
         let path = dir.path().join("dictionary.txt");

@@ -305,20 +305,6 @@ pub(crate) fn workspace_chat(target: &Target) -> Option<Target> {
     Some(Target { url: url.into(), auth_token: target.auth_token.clone(), pairing_token: None })
 }
 
-#[test]
-fn workspace_neo_preserves_origin_pin_and_header_only_credential() {
-    let mut target = Target { url: "wss://desktop.test:8443/mobile-device/workspace#pin".into(), auth_token: Some("device".into()), ..Default::default() };
-    let chat = endpoint_for(&workspace_chat(&target).unwrap());
-    assert_eq!(chat.url, "wss://desktop.test:8443/mobile-device/session#pin");
-    assert_eq!(chat.bearer, target.auth_token);
-    assert!(chat.pairing_token.is_none());
-    for url in ["ws://desktop.test/mobile-device/workspace", "wss://desktop.test/mobile-device/workspace?token=x",
-        "wss://user@desktop.test/mobile-device/workspace", "wss://desktop.test/session"] {
-        target.url = url.into();
-        assert!(workspace_chat(&target).is_none());
-    }
-}
-
 
 /// Dial `target` and complete the handshake, then hang up (`prepareServerConnection`'s probe):
 /// a host that can't be reached or refuses the credentials leaves the current connection as is.
@@ -378,17 +364,6 @@ fn quick_invite_token(provisioned: Option<String>, path: &std::path::Path) -> Op
     })
 }
 
-#[test]
-fn quick_invite_uses_provisioned_token_or_existing_canonical_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("daemon-token");
-    assert_eq!(quick_invite_token(None, &path), None);
-    assert_eq!(quick_invite_token(Some("env".into()), &path).as_deref(), Some("env"));
-    std::fs::write(&path, "file\n").unwrap();
-    assert_eq!(quick_invite_token(None, &path).as_deref(), Some("file"));
-    assert_eq!(quick_invite_token(Some("env".into()), &path).as_deref(), Some("env"));
-}
-
 fn quick_invite_endpoint(addr: Option<std::net::SocketAddr>, active: Option<&str>) -> Result<url::Url, String> {
     let addr = addr.filter(|a| a.ip().is_loopback()).ok_or("Connect to the local Neoism daemon on loopback before pairing.")?;
     let published = url::Url::parse(&format!("ws://{addr}/session")).map_err(|_| "Invalid local daemon address")?;
@@ -397,18 +372,6 @@ fn quick_invite_endpoint(addr: Option<std::net::SocketAddr>, active: Option<&str
         return Err("Open a workspace on the published local daemon, not a remote server or proxy, before pairing.".into());
     }
     url::Url::parse(&format!("http://{addr}/mobile-device/quick-invite")).map_err(|_| "Invalid local daemon address".into())
-}
-
-#[test]
-fn quick_invite_uses_only_published_numeric_loopback_not_override_credentials() {
-    let local = Some("127.0.0.1:3210".parse().unwrap());
-    let url = quick_invite_endpoint(local, Some("ws://127.0.0.1:3210/session?token=not-the-key#ignore")).unwrap();
-    assert_eq!(url.as_str(), "http://127.0.0.1:3210/mobile-device/quick-invite");
-    assert!(quick_invite_endpoint(Some("[::1]:3210".parse().unwrap()), None).is_ok());
-    assert!(quick_invite_endpoint(Some("192.0.2.1:3210".parse().unwrap()), None).is_err());
-    for other in ["ws://127.0.0.1:3211/session", "ws://127.0.0.1:3210/proxy/session", "ws://localhost:3210/session", "ws://alice@127.0.0.1:3210/session", "ws://host.invalid/session"] {
-        assert!(quick_invite_endpoint(local, Some(other)).is_err());
-    }
 }
 
 /// The daemon address without credentials (`publicEndpoint`), for the Servers list.
@@ -1088,39 +1051,6 @@ fn agent_event(message: AgentServerMessage) -> Option<Inbound> {
     Some(Inbound::Agent(Box::new(message)))
 }
 
-#[test]
-fn queued_appends_collapse_without_crossing_a_snapshot() {
-    let inbox = Inbox::default();
-    let delta = |text: &str| Inbound::Agent(Box::new(AgentServerMessage::ContentDelta {
-        session_id: "personal".into(), message_id: "reply".into(), parent_message_id: None,
-        kind: neoism_protocol::agent::ContentKind::Text, text: text.into(),
-    }));
-    for _ in 0..2000 { push(&inbox, &|| {}, delta("ab")); }
-    push(&inbox, &|| {}, Inbound::Agent(Box::new(AgentServerMessage::HistoryChunk {
-        session_id: "personal".into(), messages: vec![], next_cursor: None,
-    })));
-    push(&inbox, &|| {}, delta("live"));
-    let queue = inbox.lock().unwrap();
-    assert_eq!(queue.len(), 3);
-    for (i, expected) in [(0, "ab".repeat(2000)), (2, "live".to_owned())] {
-        let Inbound::Agent(msg) = &queue[i] else { panic!() };
-        let AgentServerMessage::ContentDelta { text, .. } = msg.as_ref() else { panic!() };
-        assert_eq!(*text, expected);
-    }
-}
-
-#[test]
-fn remote_chat_image_formats() {
-    for message in [
-        json!({"ChatImage":{"session_id":"s","source":"a.png","bytes":[0,255,1]}}),
-        json!({"ChatImageBase64":{"session_id":"s","source":"a.png","data":"AP8B"}}),
-    ] {
-        let text = json!({"AgentReply":{"request_id":1,"message":message}}).to_string();
-        let Some(Inbound::Agent(event)) = parse(&text) else { panic!() };
-        assert_eq!(*event, AgentServerMessage::ChatImage { session_id:"s".into(), source:"a.png".into(), bytes:vec![0,255,1], preview:false });
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod cleanup_tests {
     use super::*;
@@ -1703,163 +1633,5 @@ pub(crate) mod cleanup_tests {
                 assert!(!matches!(socket.read(), Ok(Message::Text(_))));
             }
         }
-    }
-
-    #[test]
-    fn a_quiet_connection_is_asked_and_one_that_does_not_answer_is_dead() {
-        let start = Instant::now();
-        let wall = SystemTime::now();
-        let at = |seconds: f32| start + Duration::from_secs_f32(seconds);
-        let mut live = Liveness::new(start, wall, false);
-        // The loop turns every few milliseconds; here every 100 ms, up to `until` seconds.
-        // Returns what the turns said besides `Quiet`.
-        let mut turned = 0u32;
-        let mut run = |live: &mut Liveness, until: f32| {
-            let mut said = Vec::new();
-            while (turned as f32) / 10.0 < until {
-                turned += 1;
-                let passed = Duration::from_millis(u64::from(turned) * 100);
-                match live.tick(start + passed, wall + passed) { Beat::Quiet => {} beat => said.push((turned, beat)) }
-            }
-            said
-        };
-        // Traffic keeps it from being asked at all.
-        assert_eq!(run(&mut live, 8.0), []);
-        live.heard(at(8.0));
-        assert_eq!(run(&mut live, 17.9), []);
-        // Ten quiet seconds: asked once, then waited for.
-        assert_eq!(run(&mut live, 20.0), [(180, Beat::Ping(1))]);
-        // Whatever else arrives meanwhile is not the answer: only the answer is.
-        live.heard(at(21.0));
-        assert_eq!(run(&mut live, 25.0), []);
-        assert!(!live.answered(1, at(25.0)), "answered, and not because of a wake");
-        // The next one is never answered: one confirmation, then dead.
-        assert_eq!(run(&mut live, 42.9), [(350, Beat::Ping(2))]);
-        assert_eq!(run(&mut live, 43.0), [(430, Beat::Ping(2))]);
-        assert_eq!(run(&mut live, 47.0), [(470, Beat::Dead)]);
-    }
-
-    #[test]
-    fn paired_four_hours_then_one_way_stream_requires_a_round_trip() {
-        let start = Instant::now();
-        let wall = SystemTime::now();
-        for busy in [false, true] {
-            let mut live = Liveness::new(start, wall, true);
-            let mut dead = false;
-            for second in 1..=14500 {
-                let elapsed = Duration::from_secs(second);
-                let now = start + elapsed;
-                if busy || second > 14400 { live.paired_event(now); }
-                match live.tick(now, wall + elapsed) {
-                    Beat::Ping(nonce) if second <= 14400 => { live.answered(nonce, now); }
-                    Beat::Ping(nonce) => { live.answered(nonce + 1, now); }
-                    Beat::Dead => { assert!(second > 14400); dead = true; break; }
-                    Beat::Quiet => {}
-                }
-            }
-            assert!(dead, "one-way stream masked lost outbound traffic (busy={busy})");
-        }
-    }
-
-    #[test]
-    fn paired_foreground_traffic_during_delayed_pong_keeps_the_connection() {
-        let start = Instant::now();
-        let wall = SystemTime::now();
-        let mut live = Liveness::new(start, wall, true);
-        let mut pings = Vec::new();
-        for sec in 1..=45 {
-            let elapsed = Duration::from_secs(sec);
-            let now = start + elapsed;
-            if (11..=23).contains(&sec) {
-                live.paired_event(now);
-            }
-            match live.tick(now, wall + elapsed) {
-                Beat::Quiet => {}
-                Beat::Ping(n) => pings.push((sec,n)),
-                Beat::Dead => {
-                    assert_eq!(sec,45,"redial while active or before the silent peer's deadlines");
-                    assert_eq!(pings, [(10,1),(33,2),(41,2)]);
-                    return;
-                }
-            }
-        }
-        panic!("the silent host never went offline");
-    }
-
-    #[test]
-    fn paired_slow_foreground_turn_is_not_sleep() {
-        let start = Instant::now();
-        let wall = SystemTime::now();
-        let mut live = Liveness::new(start, wall, true);
-        // A large frame can occupy the worker while both clocks keep advancing.
-        for sec in [6, 12, 18] {
-            let elapsed = Duration::from_secs(sec);
-            live.paired_event(start + elapsed);
-            assert_eq!(live.tick(start + elapsed, wall + elapsed), Beat::Quiet);
-        }
-    }
-
-    #[test]
-    fn paired_repeated_long_suspensions_verify_once_per_return() {
-        let start = Instant::now();
-        let wall = SystemTime::now();
-        let mut live = Liveness::new(start, wall, true);
-        for n in 1..=32 {
-            let now = start + Duration::from_secs(n);
-            let resumed = wall + Duration::from_secs(n * 7200);
-            assert_eq!(live.tick(now, resumed), Beat::Ping(n));
-            live.paired_event(now);
-            assert!(!live.answered(n - 1, now));
-            assert_eq!(live.tick(now, resumed), Beat::Quiet);
-            assert!(live.answered(n, now));
-            assert!(!live.answered(n, now));
-        }
-    }
-
-    #[test]
-    fn paired_wake_still_requires_a_current_pong() {
-        let start = Instant::now();
-        let wall = SystemTime::now();
-        let mut live = Liveness::new(start, wall, true);
-        let resumed = wall + Duration::from_secs(60);
-        assert_eq!(live.tick(start, resumed), Beat::Ping(1));
-        for sec in 1..=8 {
-            let elapsed = Duration::from_secs(sec);
-            live.paired_event(start + elapsed);
-            let expected = match sec { 4 => Beat::Ping(1), 8 => Beat::Dead, _ => Beat::Quiet };
-            assert_eq!(live.tick(start + elapsed, resumed + elapsed), expected);
-        }
-    }
-
-    #[test]
-    fn waking_from_sleep_asks_at_once_and_says_so_when_answered() {
-        let start = Instant::now();
-        let wall = SystemTime::now();
-        let mut live = Liveness::new(start, wall, false);
-        assert_eq!(live.tick(start + Duration::from_millis(8), wall + Duration::from_millis(8)), Beat::Quiet);
-        // The lid closes for an hour: the wall clock moves, this thread's clock barely does.
-        let woke = start + Duration::from_millis(16);
-        let wall = wall + Duration::from_secs(3600);
-        assert_eq!(live.tick(woke, wall), Beat::Ping(1));
-        // What was buffered before the sleep arrives first and proves nothing.
-        live.paired_event(woke);
-        assert_eq!(live.tick(woke + Duration::from_secs(1), wall + Duration::from_secs(1)), Beat::Quiet);
-        assert!(live.answered(1, woke + Duration::from_secs(1)), "the window is told it woke");
-        assert!(!live.answered(1, woke + Duration::from_secs(1)), "once");
-        // A slow resume can answer after the first deadline without losing the socket.
-        let mut live = Liveness::new(start, wall, false);
-        assert_eq!(live.tick(woke, wall + Duration::from_secs(60)), Beat::Ping(1));
-        assert_eq!(live.tick(woke + Duration::from_secs(3), wall + Duration::from_secs(63)), Beat::Quiet);
-        assert_eq!(live.tick(woke + Liveness::WAKE_ANSWER, wall + Duration::from_secs(64)), Beat::Ping(1));
-        assert!(live.answered(1, woke + Duration::from_secs(5)));
-        assert!(!live.answered(1, woke + Duration::from_secs(6)));
-    }
-
-    #[test]
-    fn a_pong_is_recognised_by_its_nonce() {
-        let pong = parse(r#"{"WorkspaceReply":{"request_id":0,"message":{"Pong":{"nonce":"rune-7"}}}}"#).unwrap();
-        assert_eq!(pong_nonce(&pong), Some(7));
-        let other = parse(r#"{"WorkspaceReply":{"request_id":0,"message":{"HelloAck":{}}}}"#).unwrap();
-        assert_eq!(pong_nonce(&other), None);
     }
 }

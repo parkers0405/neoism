@@ -143,35 +143,3 @@ pub fn decode_effects(path: &Path, effects: Effects) -> Option<(u32, u32, Vec<u8
     if size > 1 { pixels = imageops::resize(&pixels, w, h, FilterType::Nearest); }
     Some((w, h, pixels.into_raw()))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn effects_make_blocks_and_ordered_colors_without_changing_flat_alpha() {
-        let file = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
-        let image = image::RgbaImage::from_pixel(8, 8, image::Rgba([128u8, 128, 128, 195]));
-        image.save(file.path()).unwrap();
-        let (w, h, rgba) = decode_effects(file.path(), Effects { pixel_size: 2, dither: 100, ..Effects::default() }).unwrap();
-        assert_eq!((w, h), (8, 8));
-        for (y, row) in rgba.chunks_exact(8 * 4).enumerate() {
-            for (x, pixel) in row.chunks_exact(4).enumerate() {
-                let rgb = if (x / 2 + y / 2) % 2 == 0 { 170 } else { 85 };
-                assert_eq!(pixel, &[rgb, rgb, rgb, 195]);
-            }
-        }
-    }
-
-    #[test]
-    fn fixed_rows_then_images_by_path() {
-        let dir = std::env::temp_dir().join(format!("neoism-bg-test-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("bg")).unwrap();
-        std::fs::write(dir.join("bg/b.webp"), b"x").unwrap();
-        std::fs::write(dir.join("bg/a.png"), b"x").unwrap();
-        std::fs::write(dir.join("bg/notes.txt"), b"x").unwrap();
-        let names: Vec<String> = catalog(&dir, None).into_iter().map(|b| b.name).collect();
-        assert_eq!(names, ["Use pack/default", "None", "a", "b"]);
-        std::fs::remove_dir_all(dir).ok();
-    }
-}

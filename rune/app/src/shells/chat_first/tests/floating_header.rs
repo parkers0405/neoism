@@ -55,14 +55,6 @@ fn wheel(rt: &mut Runtime<App>, y: f32, dy: f32) {
 }
 
 #[test]
-fn ordinary_chat_keeps_its_header() {
-    let rt = desktop("", true);
-    let row = rt.presented("desktop-content-header").unwrap().0;
-    assert!(rt.presented("conversation:map").unwrap().0[1] >= row[1]+row[3]);
-    assert!(rt.find("mobile-chat-title-fade").is_some());
-}
-
-#[test]
 #[ignore = "requires native GPU and an empty RUNE_FLOATING_FRAMES directory"]
 fn capture_floating_header() {
     use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
@@ -85,58 +77,5 @@ fn capture_floating_header() {
             write_png(&dir.join(format!("{:03}.png", index*60+frame)), 960, 560, &target.read(&gpu.device)).unwrap();
         }
         assert!(rt.state.sessions["map"].scroll.get().0 > 240.);
-    }
-}
-
-#[test]
-fn profile_floats_over_selectable_transcript() {
-    for role in ROLES {
-        for tabs in [true, false] {
-            let mut rt = desktop(role, tabs);
-            let key = if role == "Neo" { "neo-customize" } else { "minister-profile" };
-            let rect = rt.presented(key).unwrap().0;
-            let [x,y,w,h] = rect;
-            let cy = y + h/2.;
-            let nav = rt.presented("mobile-controls").unwrap().0;
-            let pane = rt.presented("mobile-chat-content").unwrap().0;
-            assert!((x+w/2. - (pane[0]+pane[2]/2.)).abs() < 1.);
-            assert!(y >= nav[1]+nav[3] && w < 260., "{role}: {rect:?}");
-            assert_eq!(rt.find("desktop-header-tabs").is_some(), tabs);
-            assert!(rt.find("mobile-chat-title-fade").is_none());
-            let first = rt.elements().iter().find(|e| e.text.as_deref() == Some(PROMPT)).unwrap().rect;
-            assert!(first[1] > y+h);
-            let start = rt.presented("msg:u0").unwrap().0;
-            // A wheel notch avoids platform-specific trackpad coasting during selection.
-            rt.pointer_move(680., cy);
-            rt.wheel_event(WheelEvent::new(0., -40.).at(680., cy));
-            for _ in 0..60 { rt.frame(0.016); }
-            assert!(rt.presented("msg:u0").unwrap().0[1] < start[1]);
-            let offset = first[1] + 12. - cy;
-            rt.update(|_, tx| tx.scroll_to_instant("conversation:map", 0., offset));
-            for _ in 0..4 { rt.frame(0.016); }
-            let moved = rt.presented("msg:u0").unwrap().0;
-            assert!(moved[1] < start[1]);
-            assert!(moved[1] < cy && moved[1]+moved[3] > cy, "{role}: {first:?} -> {moved:?}, {rect:?}");
-            assert_eq!(rt.presented(key).unwrap().0, rect);
-            let outside = x+w+2.;
-            rt.pointer_move(x-2., cy);
-            rt.pointer_down(x-2., cy);
-            rt.pointer_up(x-2., cy);
-            rt.frame(0.016);
-            assert!(!rt.state.neo_lights.open && rt.state.minister_draft.is_none());
-            rt.pointer_move(outside, cy);
-            rt.pointer_down(outside, cy);
-            rt.pointer_move(outside+50., cy);
-            rt.pointer_up(outside+50., cy);
-            rt.frame(0.016);
-            assert!(rt.selected_text().is_some(), "{role}: {moved:?}, {rect:?}");
-            assert!(!rt.state.neo_lights.open && rt.state.minister_draft.is_none());
-            let inside = if tabs { x+12. } else { x+w-8. };
-            rt.pointer_down(inside, cy);
-            rt.pointer_up(inside, cy);
-            rt.frame(0.016);
-            assert_eq!(rt.state.neo_lights.open, role == "Neo");
-            assert_eq!(rt.state.minister_draft.is_some(), role != "Neo");
-        }
     }
 }

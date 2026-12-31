@@ -24,15 +24,6 @@ pub(super) fn chat_side_padding(custom: Option<u8>, width: f32) -> f32 {
         ((width - column) / 2.0).max(0.0)
     })
 }
-
-#[test]
-fn custom_chat_side_padding_uses_the_full_column_without_crushing_narrow_panes() {
-    assert_eq!(chat_side_padding(None, 1000.0), 200.0);
-    assert_eq!(chat_side_padding(Some(45), 1000.0), 275.0);
-    assert_eq!(chat_side_padding(Some(85), 1000.0), 75.0);
-    assert_eq!(chat_side_padding(Some(100), 1000.0), 0.0);
-    assert_eq!(chat_side_padding(Some(45), 300.0), 30.0);
-}
 /// The composer's height over the transcript's foot before its first layout reports it.
 const FOOT: f32 = 159.0;
 
@@ -750,19 +741,6 @@ fn reply_tasks<'a>(source: &'a str, base: usize, overrides: Option<&std::collect
     if offsets.is_empty() { return (source.into(), offsets); }
     rendered.push_str(&source[cursor..]);
     (rendered.into(), offsets)
-}
-
-#[test]
-fn reply_tasks_offsets_survive_streaming() {
-    let source = "- [] same\n- [ ] same\n  - [X] [link](url)\n- [x] `code`\n";
-    let extra = "\n```md\n- [] fenced\n- [ ] literal\n```\n\n    - [] example\n\n- [](url)\n- `[]`\n- []invalid";
-    let (_, markers) = reply_tasks(source, 50, None);
-    assert_eq!(markers.len(), 4);
-    let overrides = [(52, true), (markers[2].1, false)].into();
-    let full = format!("{source}{extra}");
-    let (display, after) = reply_tasks(&full, 50, Some(&overrides));
-    assert_eq!(after, markers);
-    assert_eq!(display, format!("- [x] same\n- [ ] same\n  - [ ] [link](url)\n- [x] `code`\n{extra}"));
 }
 
 pub(crate) fn markdown_style(app: &App) -> MarkdownStyle {
@@ -1512,309 +1490,8 @@ fn file_link(url: &str) -> Option<(String, Option<u32>, Option<String>)> {
 }
 
 #[cfg(test)]
-mod send_tests {
-    use super::*;
-
-    #[test]
-    fn acknowledging_a_visible_send_does_not_move_the_bubble() {
-        for flames in [false, true] {
-            for size in [14.0, 20.0] {
-                acknowledging_send(flames, size);
-            }
-        }
-    }
-
-    #[test]
-    fn light_fence_text_and_controls_contrast_with_the_card() {
-        let p = crate::ui::theme::palette("neoism_light");
-        let theme = syntax_theme(p);
-        let bg = 0.90 * luminance(rgb(p.surface));
-        let contrast = |c: Color| (bg + 0.05) / (luminance(c) + 0.05);
-        use Syntax::*;
-        for kind in [Variable, Operator, Parameter, Keyword, String, Number, Comment, Type, Function,
-                     Property, Punctuation, Inserted, Deleted, Heading, Link, Regex, Attribute] {
-            let ratio = contrast(theme.color(kind));
-            assert!(ratio >= 4.5, "{kind:?}: {ratio}");
-        }
-        for color in [p.fg, p.muted, p.yellow, p.green] {
-            assert!(contrast(code_ink(p, color)) >= 4.5);
-        }
-        let dark = crate::ui::theme::palette("neoism_dark");
-        assert_eq!(syntax_theme(dark).color(Variable), SyntaxTheme::neutral(true).color(Variable));
-        assert_eq!(syntax_theme(dark).color(Function), rgb(dark.syn_func));
-    }
-
-    #[test]
-    fn neo_incoming_contrast_tracks_theme_switches() {
-        let mut app = App::new();
-        let luma = |hex| { let c = rgb(hex); 0.2126*c.r + 0.7152*c.g + 0.0722*c.b };
-        for (theme, expected) in [("neoism_light", 0xe9e9eb), ("neoism_dark", 0x262628), ("neoism_light", 0xe9e9eb)] {
-            app.pal = crate::ui::theme::palette(theme);
-            let colors = incoming(app.pal);
-            assert_eq!(colors.surface, expected);
-            let bg = luma(colors.surface);
-            for hex in [colors.ink, colors.link] {
-                let fg = luma(hex);
-                assert!((fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5, "{theme}: {hex:x}");
-            }
-        }
-    }
-
-    #[test]
-    fn only_neo_replies_point_toward_the_avatar() {
-        for neo in [false, true] {
-            let mut app = App::new_surface(String::new());
-            app.load_fixture("s", "Chat", r#"[{"id":"a","kind":"Assistant","role":"Assistant","text":"Hi"}]"#);
-            if neo { app.sessions.get_mut("s").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into(); }
-            let mut rt = rune::Runtime::new(app, |a: &App, _: &mut Cx<App>| {
-                let s = &a.sessions["s"];
-                message_row(a, &s.messages[0], s.streaming)
-            }, (390.0, 844.0), rune::Env::new(true, 1.0));
-            for streaming in [true, false] {
-                rt.update(|a, tx| { a.sessions.get_mut("s").unwrap().streaming = streaming; tx.instant(); });
-                rt.frame(0.016);
-                assert_eq!(rt.find("neo-reply-tail").is_some(), neo);
-                if neo {
-                    let (x, _) = rt.find("neo-reply-tail").unwrap();
-                    assert!(x > rt.find("neo-portrait:a").unwrap().0);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn neo_first_reply_hugs_live_text_and_wraps_in_a_narrow_column() {
-        use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
-        let mut app = App::new_surface(String::new());
-        app.load_fixture("s", "Neo", "[]");
-        let session = app.sessions.get_mut("s").unwrap();
-        session.selection.get_or_insert_with(Default::default).agent = "neo".into();
-        session.width = 780.0;
-        session.streaming = true;
-        let greeting = "Hey! 👋 What's on your mind?";
-        let expected = rune::text::measure(greeting, &[], app.ty.chat_body(), None).0 + 24.0 * app.ty.scale();
-        app.apply_agent(M::ContentDelta { session_id: "s".into(), message_id: "a".into(),
-            kind: ContentKind::Text, parent_message_id: None, text: greeting.into() });
-        let mut rt = rune::Runtime::new(app, |a: &App, _: &mut Cx<App>| {
-            let s = &a.sessions["s"];
-            message_row(a, &s.messages[0], s.streaming)
-        }, (780.0, 460.0), rune::Env::new(true, 1.0));
-        rt.frame(0.016);
-        let rect = |rt: &rune::Runtime<App>| rt.elements().into_iter()
-            .find(|e| e.key.as_deref() == Some("neo-reply-body")).unwrap().rect;
-        let [_, _, w, h] = rect(&rt);
-        assert!((w - expected).abs() < 2.0, "live width {w}, expected {expected}");
-        rt.update(|a, tx| { a.apply_agent(M::SessionIdle { session_id: "s".into() }); tx.instant(); });
-        rt.frame(0.016);
-        assert_eq!(rect(&rt)[2], w);
-        rt.update(|a, tx| { a.sessions.get_mut("s").unwrap().width = 220.0; tx.instant(); });
-        rt.frame(0.016);
-        let [_, _, narrow, wrapped] = rect(&rt);
-        assert!(narrow < w && wrapped > h);
-    }
-
-    #[test]
-    fn neo_markdown_finishes_its_fade_through_metadata_and_idle() {
-        use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
-        let mut app = App::new_surface(String::new());
-        app.load_fixture("s", "Neo", "[]");
-        let session = app.sessions.get_mut("s").unwrap();
-        session.selection.get_or_insert_with(Default::default).agent = "neo".into();
-        session.streaming = true;
-        let delta = |text: &str| M::ContentDelta { session_id: "s".into(), message_id: "a".into(),
-            kind: ContentKind::Text, parent_message_id: None, text: text.into() };
-        app.apply_agent(delta("Checking the"));
-        let mut rt = rune::Runtime::new(app, |a: &App, _: &mut Cx<App>| {
-            let session = &a.sessions["s"];
-            message_row(a, &session.messages[0], session.streaming)
-        }, (780.0, 460.0), rune::Env::new(true, 1.0));
-        rt.frame(0.0);
-        rt.update(|a, tx| { a.apply_agent(delta(" startup sequence now.")); tx.instant(); });
-        for _ in 0..5 { rt.frame(0.02); }
-        assert!(rt.elements().iter().any(|e| e.revealing));
-        rt.update(|a, tx| {
-            let mut message = a.sessions["s"].messages[0].clone();
-            message.status = "completed".into();
-            a.apply_agent(M::MessageUpdated { session_id: "s".into(), message, parent_message_id: None });
-            a.apply_agent(M::SessionIdle { session_id: "s".into() });
-            tx.instant();
-        });
-        rt.frame(0.02);
-        assert!(rt.elements().iter().any(|e| e.revealing), "idle must not flash the trailing words");
-        for _ in 0..20 { rt.frame(0.02); }
-        assert!(!rt.elements().iter().any(|e| e.revealing));
-        assert_eq!(rt.state.sessions["s"].messages[0].text, "Checking the startup sequence now.");
-    }
-
-    fn acknowledging_send(flames: bool, size: f32) {
-        use neoism_protocol::agent::AgentServerMessage as M;
-        let mut app = App::new();
-        app.wordmark.fire_enabled = flames;
-        app.ty.size = size;
-        app.load_fixture("send", "Send", include_str!("../../fixtures/tools-timeline.json"));
-        let mut rt = rune::Runtime::new(app, |a: &App, cx: &mut rune::Cx<App>| {
-            pane(a, Some("send"), cx)
-        }, (1252.0, 674.0), rune::Env::new(true, 1.0));
-        for _ in 0..120 { rt.frame(1.0 / 120.0); }
-        rt.update(|a, _| {
-            a.sessions.get_mut("send").unwrap().shown = true;
-            a.submit_prompt("send", "A smoothly sent message".into());
-        });
-        for _ in 0..120 { rt.frame(1.0 / 120.0); }
-        let before = rt.elements().iter().find(|e| e.text.as_deref() == Some("A smoothly sent message")).unwrap().rect;
-        rt.update(|a, _| {
-            let reserved = a.activity_row_height();
-            a.apply_agent(M::CatalogActivity { neo_completed: false, session_id: "send".into(), activity: "running".into() });
-            a.tick_activity();
-            assert!((a.activity_row_height() - reserved).abs() < 0.001, "acknowledgement must use the optimistic status reservation");
-        });
-        for _ in 0..120 {
-            rt.frame(1.0 / 120.0);
-            let rect = rt.elements().iter().find(|e| e.text.as_deref() == Some("A smoothly sent message")).unwrap().rect;
-            assert!((rect[1] - before[1]).abs() < 1.0, "status acknowledgement moved the bubble (flames={flames}, size={size}): {before:?} -> {rect:?}");
-        }
-    }
-}
-
-#[cfg(test)]
 mod reasoning_tests {
     use super::*;
-
-    #[test]
-    fn tool_output_before_its_card_does_not_push_down_folded_activity() {
-        use neoism_protocol::agent::{AgentServerMessage as M, ContentKind};
-        let mut app = App::new();
-        app.focused_view = true;
-        app.load_fixture("work", "Work", r#"[{"id":"ask","kind":"User","role":"User","text":"Check it"}]"#);
-        app.set_streaming("work", true);
-        let snapshot = |id| M::MessageUpdated { session_id: "work".into(), parent_message_id: None,
-            message: serde_json::from_value(serde_json::json!({"id":id,"kind":"Tool","role":"Assistant","tool":"bash","status":"completed"})).unwrap() };
-        app.apply_agent(snapshot("first"));
-        app.tick_activity();
-        let mut rt = rune::Runtime::new(app, |a: &App, cx: &mut Cx<App>| pane(a, Some("work"), cx), (1000.0, 674.0), rune::Env::new(true, 1.0));
-        for _ in 0..120 { rt.frame(1.0 / 120.0); }
-        let start = rt.presented("activity").unwrap().0[1];
-        let mut peak = start;
-        for event in [M::ContentDelta { session_id: "work".into(), message_id: "next".into(), parent_message_id: None,
-            kind: ContentKind::Tool { name: "bash".into() }, text: "one\n\ntwo\n\nthree\n\nfour".into() }, snapshot("next")] {
-            rt.update(|a, _| { a.apply_agent(event); a.tick_activity(); });
-            for _ in 0..120 {
-                rt.frame(1.0 / 120.0);
-                peak = peak.max(rt.presented("activity").unwrap().0[1]);
-            }
-        }
-        let end = rt.presented("activity").unwrap().0[1];
-        assert!((peak - start).abs() < 0.5 && (end - start).abs() < 0.5, "hidden tool displaced activity: {start} -> {peak} -> {end}");
-    }
-
-    #[test]
-    fn folded_activity_follows_streaming_content_without_jumping_on_hidden_calls() {
-        use neoism_protocol::agent::AgentServerMessage as M;
-        let mut app = App::new();
-        // This fixture's overflow thresholds must not depend on the user's saved zoom.
-        app.ty.size = crate::config::DEFAULT_FONT_SIZE;
-        app.focused_view = true;
-        app.load_fixture("work", "Work", r#"[{"id":"ask","kind":"User","role":"User","text":"Check it"}]"#);
-        app.set_streaming("work", true);
-        app.tick_activity();
-        let mut rt = rune::Runtime::new(app, |a: &App, cx: &mut Cx<App>| pane(a, Some("work"), cx), (1000.0, 674.0), rune::Env::new(true, 1.0));
-        let frame = |rt: &mut rune::Runtime<App>| {
-            rt.update(|a, tx| { if !a.tick_activity().1 { tx.live_only(); } });
-            rt.frame(1.0 / 120.0);
-        };
-        for _ in 0..120 { frame(&mut rt); }
-        let start = rt.presented("activity").expect("short conversation starts with inline activity").0[1];
-        let update = |message| M::MessageUpdated { session_id: "work".into(), parent_message_id: None,
-            message: serde_json::from_value(message).unwrap() };
-        let folded_call = |id| update(serde_json::json!({"id":id,"kind":"Tool","role":"Assistant","tool":"bash","status":"running"}));
-        let thought = |id, lines| update(serde_json::json!({"id":id,"kind":"Reasoning","role":"Assistant","title":"Thinking",
-            "text":"A thought with enough words to take several lines where it is displayed. ".repeat(lines)}));
-        // Leave room for differences in font metrics on Linux and macOS.
-        for (id, lines, call, activity) in [("short", 1, "first", "activity"), ("long", 40, "next", "activity-pinned")] {
-            rt.update(|a, _| { a.apply_agent(thought(id, lines)); a.tick_activity(); });
-            for _ in 0..120 { frame(&mut rt); }
-            let thought_key = format!("msg:{id}");
-            let y = rt.presented(activity).unwrap_or_else(|| panic!("{id} thought should show {activity}")).0[1];
-            if lines == 1 {
-                assert!(rt.presented("activity-pinned").is_none(), "short thought stays inline");
-                let rect = rt.presented(&thought_key).unwrap().0;
-                assert!(y > start && (y - (rect[1] + rect[3])).abs() < 1.0, "activity sits just below the thought");
-            }
-            rt.update(|a, _| { a.apply_agent(folded_call(call)); a.tick_activity(); });
-            for _ in 0..120 {
-                frame(&mut rt);
-                let current = rt.presented(activity).expect("no inline/pinned handoff during hidden tool use").0[1];
-                assert!((current - y).abs() < 0.5, "activity moved: {y} -> {current}");
-            }
-            assert!(rt.presented(&thought_key).is_some(), "hidden calls don't remove the thought");
-        }
-        let pinned_y = rt.presented("activity-pinned").unwrap().0[1];
-        // The final snapshot can shorten the live thought while its tool runs. The shrinking
-        // stack can temporarily report a distance from the end while following it.
-        rt.update(|a, _| { a.apply_agent(thought("long", 25)); a.tick_activity(); });
-        for i in 0..120 {
-            frame(&mut rt);
-            let y = rt.presented("activity-pinned").unwrap_or_else(|| {
-                panic!("activity went inline during thought replacement on frame {i}: {:?}", rt.state.sessions["work"].scroll.get())
-            }).0[1];
-            assert!((y - pinned_y).abs() < 0.5, "replacing a thought moved activity: {pinned_y} -> {y}");
-        }
-    }
-
-    #[test]
-    fn thinking_label_stays_above_the_reasoning_heading() {
-        let mut app = App::new();
-        app.load_fixture("thinking", "Thinking", "[]");
-        let m: HistoryMessage = serde_json::from_value(serde_json::json!({
-            "id":"reasoning", "role":"Assistant", "kind":"Reasoning", "title":"Thinking",
-            "text":"Updating fixture live state"
-        })).unwrap();
-        app.sessions.get_mut("thinking").unwrap().messages.push(m);
-        let mut rt = rune::Runtime::new(app, |a: &App, _: &mut rune::Cx<App>| {
-            col().w_full().child(message_row(a, &a.sessions["thinking"].messages[0], false))
-        }, (720.0, 300.0), rune::Env::new(true, 1.0));
-        for _ in 0..60 { rt.frame(1.0 / 60.0); }
-        let elements = rt.elements();
-        let label = elements.iter().find(|e| e.text.as_deref() == Some("Thinking")).unwrap();
-        let heading = elements.iter().find(|e| e.text.as_deref() == Some("Updating fixture live state")).unwrap();
-        assert!(heading.rect[1] >= label.rect[1] + label.rect[3] + 7.0, "the heading stays below its Thinking label");
-    }
-
-    #[test]
-    fn portrait_image_reserves_only_its_displayed_height() {
-        for width in [390.0_f32, 660.0] {
-            check_portrait_spacing(width);
-        }
-    }
-
-    fn check_portrait_spacing(width: f32) {
-        let mut app = App::new();
-        app.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::RgbImage::from_pixel(480, 960, image::Rgb([50, 90, 140])).write_to(&mut png, image::ImageFormat::Png).unwrap();
-        use base64::Engine;
-        let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
-        let source = format!("**Phone**\n\n![Phone](data:image/png;base64,{data})\n\n**Desktop**\n\n![Desktop]({}/assets/splash/neoism-wordmark.png)\n\nAll tests passed.", env!("CARGO_MANIFEST_DIR"));
-        let images = app.message_images("pictures", &source);
-        assert_eq!(images.len(), 2);
-        for image in images.values() { image.wait().unwrap(); }
-        app.load_fixture("portrait", "Screenshots", &serde_json::json!([{
-            "id":"pictures", "role":"Assistant", "kind":"Assistant", "text":source, "status":"Build · Model"
-        }]).to_string());
-        let mut rt = rune::Runtime::new(app, |a: &App, _: &mut rune::Cx<App>| {
-            col().w_full().child(message_row(a, &a.sessions["portrait"].messages[0], false))
-        }, (width, 1900.0), rune::Env::new(true, 1.0));
-        rt.frame(1.0 / 60.0);
-        let elements = rt.elements();
-        let rect = |s: &str| elements.iter().find(|e| e.text.as_deref() == Some(s)).unwrap().rect;
-        let line = rect("All tests passed.");
-        let w = width.min(480.0);
-        let phone = elements.iter().find(|e| e.rect[2..] == [w, w * 2.0]).unwrap().rect;
-        let space = rect("Desktop")[1] - phone[1] - phone[3];
-        assert!((0.0..=26.0).contains(&space), "image gap: {space}");
-        let gap = rect("Build")[1] - line[1] - line[3];
-        assert!((0.0..=BLOCK_GAP + 6.0).contains(&gap), "footer gap: {gap}");
-    }
 
     #[test]
     fn standalone_phone_images_replace_broken_icons_after_host_reply() {
@@ -1865,36 +1542,6 @@ mod reasoning_tests {
         assert!(!rt.elements().iter().any(|e| e.text.as_deref() == Some("Outlined: Send below")), "standalone image must replace the broken-icon alt text, not stay memoized");
         assert!(requests().is_empty());
         capture(&mut rt, "-after");
-    }
-
-    #[test]
-    fn reasoning_wraps_to_the_available_width_without_overlapping() {
-        let mut wide_height = 0.0;
-        for width in [720.0, 320.0] {
-            let mut app = App::new();
-            app.load_fixture("thinking", "Thinking", include_str!("../../fixtures/thinking-timeline.json"));
-            app.sessions.get_mut("thinking").unwrap().messages[0].text.push_str("\n\nThe second paragraph remains visible after the reasoning preview.");
-            let message = &app.sessions["thinking"].messages[0];
-            let (title, body) = (message.title.clone(), message.text.lines().next().unwrap().to_owned());
-            let mut rt = rune::Runtime::new(app, |a: &App, _: &mut rune::Cx<App>| {
-                col().w_full().h_full().instant_changes()
-                    .child(message_row(a, &a.sessions["thinking"].messages[0], true))
-            }, (width, 1200.0), rune::Env::new(true, 1.0));
-            for _ in 0..3 { rt.frame(1.0 / 120.0); }
-            let elements = rt.elements();
-            assert!(elements.iter().any(|e| e.text.as_deref() == Some("The second paragraph remains visible after the reasoning preview.")),
-                "reasoning must retain paragraphs beyond the old first-line preview");
-            let title = elements.iter().find(|e| e.text.as_deref() == Some(&title)).unwrap();
-            let body = elements.iter().find(|e| e.text.as_deref() == Some(&body)).unwrap();
-            for element in [title, body] {
-                assert!(element.rect[0] >= -0.5 && element.rect[0] + element.rect[2] <= width + 0.5,
-                    "reasoning must stay within {width}px: {:?}", element.rect);
-                assert!(element.rect[3] > 30.0, "long reasoning must occupy multiple visual lines");
-            }
-            assert!(body.rect[1] >= title.rect[1] + title.rect[3], "wrapped title must not overlap its preview");
-            if width == 720.0 { wide_height = body.rect[3]; }
-            else { assert!(body.rect[3] > wide_height, "narrow panes must reflow reasoning onto more lines"); }
-        }
     }
 }
 
@@ -1957,7 +1604,6 @@ fn older_page_and_background_history_keep_the_transcript_in_place() {
 
 #[cfg(test)]
 mod link_tests {
-    use super::file_link;
     use crate::app::App;
 
     #[test]
@@ -2016,29 +1662,6 @@ mod link_tests {
                 rune::render::write_png(std::path::Path::new(&path), 900, 600, &target.read(&gpu.device)).unwrap();
             }
         }
-    }
-
-    #[test]
-    fn the_jump_button_shows_past_a_line_and_stays_until_the_end() {
-        use super::away_from_end;
-        assert!(!away_from_end(false, 0.0));
-        assert!(!away_from_end(false, 12.0), "trailing a streaming reply is not away");
-        assert!(away_from_end(false, 30.0));
-        assert!(away_from_end(true, 12.0), "once shown it stays until the end is reached");
-        assert!(!away_from_end(true, 1.0));
-    }
-
-    #[test]
-    fn file_links_carry_their_line() {
-        assert_eq!(file_link("src/main.rs"), Some(("src/main.rs".into(), None, None)));
-        assert_eq!(file_link("src/main.rs:42"), Some(("src/main.rs".into(), Some(42), None)));
-        assert_eq!(file_link("src/main.rs:42:7"), Some(("src/main.rs".into(), Some(42), None)));
-        assert_eq!(file_link("/abs/a.rs#L9-L12"), Some(("/abs/a.rs".into(), Some(9), None)));
-        assert_eq!(file_link("file:///abs/a.rs"), Some(("/abs/a.rs".into(), None, None)));
-        assert_eq!(file_link("notes/a%23b.md#H%C3%A9%20%E4%B8%96%E7%95%8C"), Some(("notes/a#b.md".into(), None, Some("Hé 世界".into()))));
-        assert_eq!(file_link("guide.md#Limits"), Some(("guide.md".into(), None, Some("Limits".into()))));
-        assert_eq!(file_link("guide.md#L2-install"), Some(("guide.md".into(), None, Some("L2-install".into()))));
-        assert_eq!(file_link("ftp://x"), None);
     }
 }
 

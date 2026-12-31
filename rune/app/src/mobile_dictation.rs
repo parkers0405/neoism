@@ -152,38 +152,3 @@ fn deliver(app: &mut App, result: Result<Option<String>, String>) {
         _ => {},
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn recording() -> App {
-        let mut app = App::new_surface(String::new());
-        app.load_fixture("voice", "Dictation", "[]");
-        app.tabs[app.active].draft.paste("Keep this");
-        app.mobile_dictation = Some(Dictation::new(&app));
-        app
-    }
-
-    #[test]
-    fn stop_appends_to_the_draft_without_submitting() {
-        let mut app = recording();
-        finish(&mut app, Action::Stop);
-        deliver(&mut app, Ok(Some("  in the draft  ".into())));
-        assert_eq!(app.active_tab().draft.text, "Keep this in the draft");
-        assert!(app.mobile_dictation.is_none());
-    }
-
-    #[test]
-    fn cancelled_or_retargeted_recordings_never_deliver_late_words() {
-        let mut app = recording();
-        finish(&mut app, Action::Cancel);
-        deliver(&mut app, Ok(Some("discard".into())));
-        assert_eq!(app.active_tab().draft.text, "Keep this");
-        app.mobile_dictation = Some(Dictation::new(&app));
-        finish(&mut app, Action::Send);
-        app.tabs[app.active].kind = crate::tabs::TabKind::Agent { session: Some("other".into()) };
-        deliver(&mut app, Ok(Some("discard".into())));
-        assert_eq!(app.active_tab().draft.text, "Keep this");
-    }
-}

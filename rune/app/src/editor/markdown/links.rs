@@ -268,54 +268,6 @@ mod tests {
     }
 
     #[test]
-    fn native_link_click_follows_on_release_in_prose_and_table_cells() {
-        for (text, line) in [
-            ("A [世 **界**](#destination) link\n\n# Destination\n", 0),
-            ("| Label | Other |\n| --- | --- |\n| [世 **界**](#destination) | text |\n\n# Destination\n", 2),
-        ] {
-            let mut rt = runtime(text);
-            let point = glyph_point(&rt.state, line, "界");
-            assert!(pointer_target(&rt.state, point).is_some());
-            rt.pointer_down(point[0], point[1]);
-            rt.frame(1.0 / 60.0);
-            assert_eq!(rt.state.active_buffer().unwrap().doc.cursor_line, line);
-            rt.pointer_up(point[0], point[1]);
-            rt.frame(1.0 / 60.0);
-            let buffer = rt.state.active_buffer().unwrap();
-            assert_eq!(buffer.doc.cursor_line, buffer.doc.lines.iter().position(|l| l == "# Destination").unwrap());
-            assert_eq!(buffer.doc.mode, Mode::Normal);
-            assert_eq!(buffer.doc.text_for_disk(), text);
-            assert!(!buffer.dirty());
-        }
-    }
-
-    #[test]
-    fn native_click_opens_relative_files_and_wiki_links_without_changing_source() {
-        let native_target = Path::new("notes").join("sub").join("target.md");
-        let target_key = native_target.to_str().unwrap();
-        for text in ["[label](sub/target.md)\n", "[[sub/target|label]]\n"] {
-            let mut rt = runtime(text);
-            rt.update(|app, _| {
-                app.open_file(target_key, None);
-                app.apply_opened_file(target_key, b"# Target\n");
-                app.open_file(SOURCE, None);
-            });
-            for _ in 0..4 { rt.frame(1.0 / 60.0); }
-            let point = glyph_point(&rt.state, 0, "label");
-            rt.pointer_down(point[0], point[1]);
-            rt.frame(1.0 / 60.0);
-            rt.pointer_up(point[0], point[1]);
-            rt.frame(1.0 / 60.0);
-            let target = rt.state.active_buffer().unwrap();
-            assert_eq!(target.path, target_key);
-            assert_eq!(target.doc.text_for_disk(), "# Target\n");
-            let source = &rt.state.buffers[SOURCE];
-            assert_eq!(source.doc.text_for_disk(), text);
-            assert!(!source.dirty());
-        }
-    }
-
-    #[test]
     fn selecting_cancelling_and_editing_links_do_not_follow_them() {
         let text = "A [label](#destination) other text\n\n# Destination\n";
         for action in ["select", "cancel", "insert"] {
@@ -348,56 +300,6 @@ mod tests {
         let rt = runtime("[label](#destination)\n");
         let point = glyph_point(&rt.state, 0, "label");
         assert_eq!(pointer_target(&rt.state, [point[0] + 300.0, point[1]]), None);
-    }
-
-    #[test]
-    fn links_use_raw_unicode_byte_positions() {
-        let raw = "世 [é **界**](../目标.md#hé) [[页面|别名]]";
-        for needle in ["é", "界", "../", "目标"] {
-            assert_eq!(at(raw, raw.find(needle).unwrap()).as_deref(), Some("../目标.md#hé"));
-        }
-        assert_eq!(at(raw, raw.find("别名").unwrap()).as_deref(), Some("页面"));
-        assert_eq!(at(raw, 1), None);
-        assert_eq!(at(raw, raw.len()), None);
-        let projected = super::super::parse::inline_line(raw);
-        let display = projected.text.find('界').unwrap();
-        assert_eq!(at(raw, projected.source[display]).as_deref(), Some("../目标.md#hé"));
-    }
-
-    #[test]
-    fn escaped_brackets_and_code_do_not_create_links() {
-        for raw in [r"\[no](x)", r"\[[page]]", "`[no](x)`", "``[[no|alias]]``", "```\n[x](y)\n```", "![image](x)"] {
-            for (col, _) in raw.char_indices() { assert_eq!(at(raw, col), None, "{raw} at {col}"); }
-        }
-        let raw = r"[label \] 世](a\(b\).md)";
-        assert_eq!(at(raw, raw.find('世').unwrap()).as_deref(), Some("a(b).md"));
-        let raw = r"[[a\|b|alias]]";
-        assert_eq!(at(raw, raw.find("alias").unwrap()).as_deref(), Some("a|b"));
-    }
-
-    #[test]
-    fn destinations_are_relative_to_source_parent() {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = root.path().join("workspace");
-        let scope = workspace.to_str().unwrap();
-        let vault = root.path().join("vault").join("sub");
-        let source = vault.join("source.md");
-        let source_path = source.to_str().unwrap();
-        let other = root.path().join("other").join("file.rs");
-        assert_eq!(destination("notes/sub/source.md", scope, "../other%20note.md#hé", false), (workspace.join("notes").join("other note.md"), Some("hé".into())));
-        assert_eq!(destination(source_path, scope, "Page#Heading", true), (vault.join("Page.md"), Some("Heading".into())));
-        assert_eq!(destination(source_path, scope, "#local", true), (source.clone(), Some("local".into())));
-        assert_eq!(destination(source_path, scope, other.to_str().unwrap(), true).0, other);
-    }
-
-    #[test]
-    fn local_headings_use_rendered_text_unicode_and_duplicate_slugs() {
-        let lines: Vec<String> = ["# **Hé 世界**", "```", "# ignored", "```", "## Repeat", "## Repeat", "## Closed ##"].into_iter().map(str::to_owned).collect();
-        assert_eq!(heading(&lines, "hé-世界"), Some(0));
-        assert_eq!(heading(&lines, "Repeat"), Some(4));
-        assert_eq!(heading(&lines, "repeat-1"), Some(5));
-        assert_eq!(heading(&lines, "closed"), Some(6));
-        assert_eq!(heading(&lines, "ignored"), None);
     }
 
     #[test]

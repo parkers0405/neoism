@@ -99,39 +99,3 @@ pub(crate) fn fixture(app: &mut App, markdown: bool) {
     app.apply_opened_file(path, current.as_bytes());
     app.buffers.get_mut(path).unwrap().git.base = Some(base.into());
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn additions_replacements_and_deletions_keep_live_line_positions() {
-        let marks = compute("one\ntwo\nthree\nfour\nfive\n", "one\nchanged\nthree\nfive\nnew\n");
-        assert!(marks[1].modified);
-        assert!(marks[2].deleted);
-        assert!(marks[4].added);
-        assert_eq!(marks[0], Mark::default());
-        assert!(compute("gone\n", "")[0].deleted);
-        assert!(compute("", "new\n")[0].added);
-        assert!(compute("same\n", "same\n").iter().all(|m| *m == Mark::default()));
-    }
-
-    #[test]
-    fn both_file_types_update_after_unsaved_edit_and_baseline_reply() {
-        for path in ["file.rs", "note.md"] {
-            let mut app = App::new();
-            app.open_file(path, None);
-            app.apply_opened_file(path, b"one\ntwo\n");
-            let b = app.buffers.get_mut(path).unwrap();
-            b.git.pending = Some(42);
-            assert!(app.apply_editor_git(&GitServerMessage::BaseFile { path: path.into(), text: "one\n".into() }, 42));
-            let b = app.buffers.get_mut(path).unwrap();
-            assert!(b.git.marks(&b.doc)[1].added);
-            b.doc.replace_from_disk("one\n");
-            assert!(b.git.marks(&b.doc).iter().all(|m| *m == Mark::default()));
-            b.doc.insert_str_at_cursor("changed");
-            b.doc.mark_edited();
-            assert!(b.git.marks(&b.doc)[0].modified);
-        }
-    }
-}

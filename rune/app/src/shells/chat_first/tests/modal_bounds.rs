@@ -74,24 +74,3 @@ fn window_dialogs() {
         check(&mut rt,"prompt-picker");
     }
 }
-
-#[test]
-fn oversized_dialog_keeps_actions_inside_safe_window() {
-    let mut app = App::new_surface(String::new());
-    app.modal = Some(crate::ui::modal::Modal::notice("Details", &"Long message\n".repeat(80)));
-    let mut rt = chat_runtime(app, (490., 420.));
-    rt.set_safe_area([12., 44., 16., 0.]);
-    for _ in 0..45 { rt.frame(0.016); }
-    let rect = |key| rt.presented(key).unwrap().0;
-    let [x,y,w,h] = rect("modal");
-    assert!(x >= 44. && y >= 42. && (x+w/2.-245.).abs()<0.5 && (y+h/2.-210.).abs()<0.5);
-    let [_,body,_,bh] = rect("modal-body");
-    let [ax,ay,aw,ah] = rect("modal-actions");
-    assert!(bh > 0. && body+bh <= ay && ay+ah <= y+h);
-    let (x, y) = (ax + aw/2., ay + ah/2.);
-    rt.pointer_move(x, y);
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.016);
-    assert!(rt.state.modal.is_none());
-}

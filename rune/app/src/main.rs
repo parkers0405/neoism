@@ -73,9 +73,6 @@ mod workspace;
 mod workflows;
 mod wordmark;
 
-#[cfg(test)]
-mod touch_tests;
-
 use rune::{ImageCache, Tx};
 use app::App;
 

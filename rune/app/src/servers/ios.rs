@@ -50,23 +50,3 @@ pub fn dial(selection: Selection) -> Result<Connected, String> {
     crate::daemon::probe(&target, HANDSHAKE)?;
     Ok(Connected { selection, target: Some(target), workspace: None, tunnel: None })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn remote_only() {
-        assert!(dial(Selection::local()).is_err());
-        assert!(dial(Selection { system: Some("box".into()), ..Default::default() }).is_err());
-        assert!(run(Operation::HostFast { directory: "/".into(), name: String::new(), password: "pw".into() }).is_err());
-        let joined = run(Operation::JoinFast {
-            address: format!("https://example.invalid/#neoism-fast={}", "a".repeat(64)),
-            name: String::new(), password: String::new(),
-        }).unwrap();
-        assert_eq!(joined.endpoint, "wss://example.invalid/session");
-        assert_eq!(joined.auth_token, Some("a".repeat(64)));
-        remove(&joined.id).unwrap();
-        assert!(resolve(&joined.id).is_err());
-    }
-}

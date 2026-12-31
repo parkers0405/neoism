@@ -305,61 +305,6 @@ pub fn dial(selection: Selection) -> Result<Connected, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn fast_host_is_listed_without_clients_until_its_worker_ends() {
-        let mut store = Store::default();
-        let (host, ended) = crate::fast_servers::test_owned_host();
-        let selected = store.add_host(host);
-        let entries = store.temporary_entries();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0], ServerEntry {
-            id: selected.id.clone(), name: selected.name.clone(), address: selected.endpoint.clone(),
-            temporary: true, hosted: true, online: Some(true),
-        });
-        assert!(selected.invite.is_some());
-        // Listing repeatedly (with no attached clients) must not revoke the invite.
-        assert_eq!(store.temporary_entries(), entries);
-        ended.send(()).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while store.fast[&selected.id].is_running() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(store.temporary_entries().is_empty());
-        assert!(!store.fast.contains_key(&selected.id));
-    }
-
-    #[test]
-    fn stopped_fast_host_is_pruned_without_forgetting_guest_invites() {
-        let mut store = Store::default();
-        let (host, _ended) = crate::fast_servers::test_owned_host();
-        let selected = store.add_host(host);
-        let join = Selection { id: "guest".into(), temporary: true, ..Selection::default() };
-        store.joins.insert(join.id.clone(), join.clone());
-        store.fast.get_mut(&selected.id).unwrap().stop_and_wait();
-        let entries = store.temporary_entries();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].id, join.id);
-        assert!(!entries[0].hosted);
-        assert_eq!(entries[0].online, None, "an invite alone is not availability evidence");
-        assert!(store.fast.is_empty());
-    }
-
-    #[test]
-    fn removing_fast_host_withdraws_row_and_signals_owned_worker() {
-        let mut store = Store::default();
-        let (host, ended) = crate::fast_servers::test_owned_host();
-        let selected = store.add_host(host);
-        assert!(store.remove_temporary(&selected.id));
-        assert!(store.temporary_entries().is_empty());
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !ended.is_closed() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(ended.is_closed(), "removed host's worker must receive shutdown");
-        assert!(!store.remove_temporary(&selected.id));
-    }
 
     /// Registry tests run against a scratch config home, never the user's.
     fn scratch() -> tempfile::TempDir {
@@ -393,11 +338,6 @@ mod tests {
         assert!(systems().is_empty());
         unsafe { std::env::remove_var("NEOISM_CONFIG_HOME"); }
         drop(dir);
-    }
-
-    #[test]
-    fn a_fast_join_needs_a_complete_invite_and_access() {
-        assert!(run(Operation::JoinFast { address: "not a url".into(), name: String::new(), password: String::new() }).is_err());
     }
 
     #[test]

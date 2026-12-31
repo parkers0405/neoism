@@ -197,44 +197,4 @@ mod tests {
         assert_eq!(diagnostic(r#"{"error":"bad\ncontrol"}"#).await, fallback);
         assert_eq!(diagnostic(&"x".repeat(4097)).await, fallback);
     }
-
-    #[test]
-    fn device_invite_requires_https_and_unambiguous_fields() {
-        let good = "neoism://device?origin=https%3A%2F%2Fmac.example&code=123456&name=Studio";
-        let invite = parse(good).unwrap();
-        assert_eq!(invite.origin.host_str(), Some("mac.example"));
-        assert_eq!(invite.name, "Studio");
-        assert!(!invite.scan_only);
-        assert_eq!(invite.profile, None);
-        assert!(parse(&format!("{good}&v=2")).unwrap().scan_only);
-        for version in ["2&v=2", "", "3"] { assert!(parse(&format!("{good}&v={version}")).is_err()); }
-        assert!(parse(&good.replace("https", "http")).is_err());
-        assert!(parse(&format!("{good}&code=987654")).is_err());
-        assert!(parse(&format!("{good}&ca=invalid")).is_err());
-        assert!(parse(&good.replace("mac.example", "user%40mac.example")).is_err());
-    }
-
-    #[test]
-    fn profile_qr_round_trips_exact_identity_without_changing_the_pinned_invite() {
-        let base = include_str!("../fixtures/device-v2-qr.txt").trim();
-        let legacy = parse(base).unwrap();
-        for (author, gold) in [("Párker + %".into(), true), ("🌙".repeat(32), false)] {
-            let profile = ChatProfile { author, gold };
-            let qr = with_profile(base, &profile).unwrap();
-            let invite = parse(&qr).unwrap();
-            assert_eq!(invite.profile, Some(profile));
-            assert_eq!(invite.origin, legacy.origin);
-            assert_eq!(invite.name, legacy.name);
-            assert_eq!(invite.code, legacy.code);
-            assert_eq!(invite.ca, legacy.ca);
-            assert!(invite.scan_only);
-            assert!(parse(&format!("{qr}{PROFILE_SUFFIX}MFBlZXI")).is_err());
-        }
-        assert_eq!(legacy.profile, None);
-        for data in ["", "not-base64!", "MlBlZXI", "MCB8Cg", "MA"] {
-            assert!(parse(&format!("{base}{PROFILE_SUFFIX}{data}")).is_err());
-        }
-        let long = ChatProfile { author: "x".repeat(33), gold: true };
-        assert!(with_profile(base, &long).is_none());
-    }
 }

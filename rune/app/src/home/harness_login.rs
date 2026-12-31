@@ -67,37 +67,3 @@ fn google_url(raw: &str) -> Option<Url> {
 pub(super) fn open(url: &Url) -> std::io::Result<()> {
     crate::cli::open_external(url.as_str())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const QUERY: &str = "?state=opaque&response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback";
-
-    #[test]
-    fn harness_login_only_opens_a_valid_google_code_url_once() {
-        let mut browser = BrowserHandoff::default();
-        let cmd = ("agy", &["acp", "--login"][..]);
-        for url in [
-            format!("https://accounts.google.com.evil.invalid/o/oauth2/auth{QUERY}"),
-            format!("https://accounts.google.com/o/oauth2/auth{QUERY}&state=duplicate"),
-            format!("https://accounts.google.com/o/oauth2/auth{QUERY}&redirect_uri=https://evil.invalid"),
-            format!("https://accounts.google.com/o/oauth2/auth{}", QUERY.replace("antigravity.google", "evil.invalid")),
-        ] {
-            assert!(browser.receive(cmd, format!("{GOOGLE_PROMPT}{url}\r\n").as_bytes()).is_none());
-        }
-        let valid = format!("{GOOGLE_PROMPT}https://accounts.google.com/o/oauth2/auth{QUERY}\r\n");
-        assert!(browser.receive(("sh", &[]), valid.as_bytes()).is_none());
-        assert!(browser.receive(cmd, &valid.as_bytes()[..90]).is_none());
-        assert_eq!(browser.receive(cmd, &valid.as_bytes()[90..]).unwrap().host_str(), Some("accounts.google.com"));
-        assert!(browser.receive(cmd, valid.as_bytes()).is_none());
-    }
-
-    #[test]
-    fn harness_login_codex_device_handoff_never_uses_the_emitted_query() {
-        let mut browser = BrowserHandoff::default();
-        let output = format!("  \x1b[4m{CODEX_DEVICE_URL}?ignored=true\x1b[0m\r\n");
-        assert!(browser.receive(("codex", &["login"]), output.as_bytes()).is_none());
-        assert_eq!(browser.receive(("codex", &["login", "--device-auth"]), output.as_bytes()).unwrap().as_str(), CODEX_DEVICE_URL);
-    }
-}

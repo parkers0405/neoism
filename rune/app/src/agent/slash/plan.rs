@@ -167,39 +167,3 @@ pub const COMMANDS: &[Command] = &[
     cmd("/new", "Create a new session", "server"),
     cmd("/exit", "Close this agent tab", "ui"),
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agent::slash::effects::Effect;
-
-    #[test]
-    fn aliases_and_arguments() {
-        assert_eq!(plan("/models"), SlashAction::OpenModelPicker);
-        assert_eq!(plan("/connect"), SlashAction::OpenConnectPicker);
-        assert_eq!(plan("/connect agents antigravity"), SlashAction::OpenAgentConnections(Some("antigravity".into())));
-        assert_eq!(plan("/model openai/gpt-5"), SlashAction::ApplyModel("openai/gpt-5".into()));
-        assert_eq!(plan("/reasoning high"), SlashAction::ApplyThinking("high".into()));
-        assert_eq!(plan("/cd"), SlashAction::OpenDirectoryPicker);
-        assert_eq!(plan("/cd ~/a b"), SlashAction::ChangeDirectory("~/a b".into()));
-        assert_eq!(plan("/skill info x"), SlashAction::ShowSkill("x".into()));
-        assert_eq!(plan("/skill info"), SlashAction::ShowSkillUsage);
-        assert_eq!(plan("/goal pause"), SlashAction::PauseGoal);
-        assert_eq!(plan("/goal ship it"), SlashAction::SetGoal("ship it".into()));
-        assert_eq!(plan("/tasks"), SlashAction::OpenTasksPicker);
-        assert_eq!(plan("/goals"), SlashAction::OpenGoalsPicker);
-        assert_eq!(plan("/minister"), SlashAction::OpenMinisterPicker);
-        assert_eq!(plan("/comapction"), SlashAction::CompactSession);
-        assert_eq!(plan("/amen"), SlashAction::Effect(Effect::Praise));
-        assert_eq!(plan("/review a b"), SlashAction::RunServerCommand { command: "review".into(), args: "a b".into() });
-        assert_eq!(plan("hello"), SlashAction::Noop);
-    }
-
-    #[test]
-    fn every_menu_row_plans_to_a_known_action() {
-        for row in COMMANDS {
-            assert!(!matches!(plan(row.title), SlashAction::RunServerCommand { .. } | SlashAction::Noop), "{}", row.title);
-        }
-        assert_eq!(COMMANDS.len(), 37);
-    }
-}

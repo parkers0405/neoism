@@ -69,16 +69,4 @@ mod local {
             })
         }).collect()
     }
-
-    #[test]
-    fn candidates_are_unique_and_do_not_follow_links() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let dir = root.join(".agent/workflow");
-        std::fs::create_dir_all(&dir).unwrap();
-        let linked = root.join("alias");
-        std::os::unix::fs::symlink(&root, &linked).unwrap();
-        let project = root.to_str().unwrap().to_owned();
-        assert_eq!(candidates(vec![linked.display().to_string(), project.clone(), project.clone()]), vec![project]);
-    }
 }

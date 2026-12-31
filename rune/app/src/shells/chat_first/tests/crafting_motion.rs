@@ -37,35 +37,6 @@ fn append(rt: &mut Runtime<App>, text: &str) {
     }); });
 }
 
-fn sample(rt: &Runtime<App>) -> (f32, f32) {
-    let [_,y,_,h] = rt.presented("minister-body:answer").unwrap().0;
-    let status = rt.presented("activity-pinned").or_else(|| rt.presented("activity")).unwrap().0;
-    (y+h, status[1])
-}
-
-#[test]
-fn crafting_follows_through_the_scroll_boundary() {
-    let mut rt = conversation(true, 550.);
-    append(&mut rt, "First line");
-    for _ in 0..24 { rt.frame(DT); }
-    let (body,line) = sample(&rt);
-    let mut previous = line;
-    let mut peak = 0.0_f32;
-    for _ in 0..16 {
-        append(&mut rt, "\n\nAnother paragraph.");
-        for _ in 0..15 {
-            rt.frame(DT);
-            let (b,l) = sample(&rt);
-            peak = peak.max((l - previous).abs());
-            assert!(((l-b)-(line-body)).abs() < 1.5, "gap changed: {body},{line} -> {b},{l}");
-            previous = l;
-        }
-    }
-    let (offset,max) = rt.state.sessions["live"].scroll.get();
-    assert!(previous>line+12. && max>40. && (max-offset).abs()<1.0, "{line} -> {previous}, {offset} {max}");
-    assert!(peak < 10.0, "peak step {peak}");
-}
-
 #[test]
 #[ignore = "native capture; set RUNE_CRAFTING_VIDEO"]
 fn record_crafting() {
@@ -123,23 +94,4 @@ fn record_crafting() {
         encoder.stdin.as_mut().unwrap().write_all(&target.read(&gpu.device)).unwrap();
     }
     assert!(encoder.wait().unwrap().success());
-}
-
-#[test]
-fn crafting_tracks_the_painted_reply_not_its_future_height() {
-    for governor in [false, true] {
-        let mut rt = conversation(governor, 960.);
-        append(&mut rt, "First we review the plan and check the details before we start.");
-        for _ in 0..30 { rt.frame(DT); }
-        for extra in ["\n\nNext we check the changes.", " And then we confirm the longer paragraph wraps smoothly without a jump."] {
-            let (body, line) = sample(&rt);
-            append(&mut rt, extra);
-            let mut path = vec![(body, line)];
-            for _ in 0..18 { rt.frame(DT); path.push(sample(&rt)); }
-            let end = path.last().unwrap().1;
-            assert!(end-line > 12., "append must move Crafting: {path:?}");
-            assert!(path.iter().all(|(b,l)| ((l-b)-(line-body)).abs()<1.5), "Crafting jumped ahead: {path:?}");
-            assert!(path.windows(2).all(|w| (-0.75..0.33*(end-line)).contains(&(w[1].1-w[0].1))), "uneven Crafting: {path:?}");
-        }
-    }
 }

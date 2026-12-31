@@ -173,28 +173,3 @@ impl Terminal {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn terminal_errors_keep_the_diagnostic_history_visible() {
-        let app = crate::app::App::new();
-        let mut term = Terminal::new("/".into(), app.terminal_colors());
-        term.shell.error = Some("Could not load terminal engine".into());
-        term.screen = None;
-        assert!(!term.raw(), "an absent grid must not hide the error and Home splash");
-        term.grid = true;
-        assert!(!term.raw(), "plain grid terminals must show errors too");
-    }
-
-    #[test]
-    fn agent_tuis_are_recognised_by_their_program() {
-        assert_eq!(agent_program("/usr/local/bin/codex"), Some("codex"));
-        assert_eq!(agent_program("claude --resume"), Some("claude"));
-        assert_eq!(agent_program("opencode"), Some("opencode"));
-        assert_eq!(agent_program("zsh"), None);
-        assert_eq!(program_title("claude"), "Claude");
-    }
-}

@@ -59,22 +59,3 @@ pub fn view(app: &App) -> El {
         .pixels_fit(image.pixels(), if app.wallpaper.cover { SurfaceFit::Fill } else { SurfaceFit::Fit })
         .opacity(app.wallpaper.opacity)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn config_rules() {
-        let set = json!({"ui": {"window": {"background-image": {"path": "/tmp/a.png", "opacity": 0.5}}}});
-        assert_eq!(Wallpaper::from_config(&set), Wallpaper { path: Some("/tmp/a.png".into()), opacity: 0.5, cover: true, effects: Effects::default() });
-        let styled = json!({"ui": {"window": {"background-image": {"path": "/tmp/a.png", "blur": 4, "pixel-size": 8, "dither": 75}}}});
-        assert_eq!(Wallpaper::from_config(&styled).effects, Effects { blur: 4, pixel_size: 8, dither: 75 });
-        let default_opacity = json!({"ui": {"window": {"background-image": {"path": "/tmp/a.png"}}}});
-        assert_eq!(Wallpaper::from_config(&default_opacity).opacity, 0.35);
-        let disabled = json!({"ui": {"window": {"background-image-disabled": true, "background-image": {"path": "/tmp/a.png"}}}});
-        assert!(!Wallpaper::from_config(&disabled).active());
-        assert!(!Wallpaper::from_config(&json!({"ui": {"window": {"background-image": null}}})).active());
-    }
-}

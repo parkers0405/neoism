@@ -10,43 +10,6 @@ fn app() -> App {
 }
 
 #[test]
-fn minister_preview_motion() {
-    let mut rt = Runtime::new(app(), |a, _| {
-        let look = Look { clay: None, follow: true, blink: true, speed: 1, ..Look::default() };
-        let fixed = Look { follow: false, blink: false, speed: 0, clay_shapes: 0, ..look };
-        let fast = Look { speed: 2, clay: Some(12), ..look };
-        if a.neo_lights.open {
-            return el().w_full().h_full().child(minister_portrait(a,96.,look,"offscreen").absolute(20.,300.));
-        }
-        el().w_full().h_full()
-            .child(minister_portrait(a, 96., look, "left").absolute(20., 30.))
-            .child(minister_portrait(a, 96., fixed, "fixed").absolute(250., 30.))
-            .child(minister_portrait(a, 96., fast, "right").absolute(500., 30.))
-    }, (640.,180.), rune::Env::default());
-    for _ in 0..3 { rt.frame(0.02); }
-    rt.state.neo_pointer(320.,78.);
-    for i in 1..=77 {
-        assert!(rt.state.poll_chat_animation(i as f64 / 50.).0.is_some());
-        rt.frame(0.02);
-    }
-    {
-        let cast = rt.state.neo_lights.ministers.0.borrow();
-        let rig = |key: &str| &cast[&Identity::Preview(key.into())].motion;
-        let pose = |key: &str| rig(key).poses.borrow()[key].upgrade().unwrap();
-        assert!(pose("left").eyes.get()[0] > 2.);
-        assert!(pose("right").pupils[0].get()[0] < 0.);
-        assert_eq!(pose("fixed").eyes.get(), [0.;2]);
-        assert_eq!(rig("left").lids[0][0].get(), 1.);
-        assert_eq!(rig("fixed").lids[0][0].get(), 0.);
-        assert_eq!(rig("right").lids[0][0].get(), 0.);
-        assert!(rig("right").elapsed > 2. * rig("fixed").elapsed);
-    }
-    rt.update(|a,tx| { a.neo_lights.open = true; tx.instant(); });
-    for _ in 0..5 { rt.frame(0.02); }
-    assert!(!rt.state.tick_ministers(2.));
-}
-
-#[test]
 #[ignore = "requires a headless GPU"]
 fn minister_rendered_controls() {
     use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};

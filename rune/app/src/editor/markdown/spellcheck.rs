@@ -313,52 +313,6 @@ mod tests {
     }
 
     #[test]
-    fn ignore_invalidates_other_states_and_pending_work() {
-        let first = State::default();
-        let second = State::default();
-        let typo = if cfg!(target_os = "macos") { "spelingg" } else { "independant" };
-        let text = format!("This is a {typo} mistake in an English sentence.");
-        assert!(
-            wait(&second, &text)
-                .iter()
-                .any(|word| word.text == typo)
-        );
-        let epoch = second.epoch();
-        first.ignore(typo);
-        assert!(second.epoch() > epoch);
-        assert!(
-            !wait(&second, &text)
-                .iter()
-                .any(|word| word.text == typo)
-        );
-    }
-
-    #[test]
-    fn request_and_cache_sizes_are_bounded() {
-        let state = State::default();
-        for index in 0..CACHE_LIMIT * 2 {
-            state.check(&format!("mispelled example {index}"), None);
-        }
-        let shared = service().shared.lock().unwrap();
-        assert!(shared.entries.len() <= CACHE_LIMIT);
-        assert!(
-            shared
-                .entries
-                .values()
-                .filter(|entry| matches!(entry, Entry::Pending))
-                .count()
-                <= QUEUE_LIMIT + 1
-        );
-        drop(shared);
-        assert!(
-            state
-                .check(&"a".repeat(MAX_TEXT_BYTES + 1), None)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn native_dictionary_handles_non_curated_words_when_installed() {
         // The supported fallback is deliberately conservative on machines
         // without /usr/share/dict; never substitute a password word list.

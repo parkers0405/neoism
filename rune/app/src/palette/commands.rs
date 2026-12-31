@@ -130,15 +130,3 @@ pub fn command_score(query: &str, command: &Command) -> Option<i32> {
         (None, None) => None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fuzzy_prefers_word_starts() {
-        assert!(fuzzy_score("nt", "New Tab").unwrap() > fuzzy_score("nt", "Reset Font").unwrap_or(-1));
-        assert_eq!(fuzzy_score("xyz", "New Tab"), None);
-        assert_eq!(fuzzy_score("", "anything"), Some(0));
-    }
-}

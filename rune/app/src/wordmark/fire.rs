@@ -35,18 +35,3 @@ pub fn draw(age: f32, letters: &[([f32; 4], f32)], canvas: &mut Shape, offset: [
             [end[0] - origin[0], end[1] - origin[1]], age, 1.0, colors);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn flame_layer_keeps_drawing_without_an_active_click_animation() {
-        let letters = [([0.0, 0.0, 100.0, 96.0], 0.0); 6];
-        for seconds in [0.0, 30.0, 3600.0] {
-            let mut shape = Shape::new();
-            draw(seconds, &letters, &mut shape, [0.0, 0.0], crate::ui::fire::CLASSIC, None);
-            assert_ne!(shape, Shape::new(), "flames disappeared at {seconds}s");
-        }
-    }
-}

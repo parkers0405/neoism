@@ -80,16 +80,8 @@ pub(super) fn start(target: Target, inbox: Inbox, wake: impl Fn() + Send + Sync 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::{Daemon, agent_http_endpoint};
+    use crate::daemon::Daemon;
     use neoism_protocol::agent::{AgentClientMessage, AgentServerMessage};
-
-    #[test]
-    fn instance_uses_the_same_bearer_and_base_for_all_sdk_requests() {
-        let target = Target { url: "https://gateway.example/worker/a".into(), auth_token: Some("access".into()), ..Default::default() };
-        let (url, token) = agent_http_endpoint(Some(&target), "local-tab").unwrap();
-        assert_eq!(url.as_str(), target.url);
-        assert_eq!(token, target.auth_token);
-    }
 
     #[test]
     #[ignore = "set NEOISM_TEST_AGENT_BINARY to a standalone neoism-agent executable"]

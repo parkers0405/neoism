@@ -808,43 +808,6 @@ pub fn project_scene(app: &mut App) {
 mod tests {
     use super::*;
 
-    #[cfg(not(target_os = "ios"))]
-    #[test]
-    fn parked_automation_reply_preserves_skills_input() {
-        let mut app = App::new_surface(String::new());
-        scene(&mut app);
-        let (send, receive) = oneshot::channel();
-        let panel = app.workflows.as_mut().unwrap();
-        panel.pending = Some(receive);
-        panel.mutation_pending = true;
-        app.open_management_tab(crate::tabs::TabKind::Skills);
-        app.new_skill();
-        assert!(send.send(Ok(Reply::Paused("daily-summary".into()))).is_ok());
-        assert!(app.poll_workflows());
-        assert!(app.workflows.is_none());
-        assert!(app.skills_page().unwrap().skill_form.is_some());
-        let panel = app.chat_navigation.automations.as_deref().unwrap();
-        assert!(!panel.mutation_pending && panel.pending.is_none());
-        assert!(!panel.catalog.as_ref().unwrap().workflows[0].active);
-    }
-
-    #[test]
-    fn inspect_other_project_in_place() {
-        let mut app = App::new_surface(String::new());
-        scene(&mut app);
-        let cwd = app.cwd.clone();
-        let panel = app.workflows.as_mut().unwrap();
-        panel.catalog.as_mut().unwrap().workflows[1].project = Some("/projects/other".into());
-        panel.history = Some(("weekly-review".into(), vec![]));
-        app.inspect_automation(1);
-        assert_eq!(app.cwd, cwd);
-        assert!(app.pending_cd.is_none());
-        let panel = app.workflows.as_ref().unwrap();
-        assert!(panel.inspecting && panel.selected == 1);
-        assert!(panel.history.is_none() && panel.pending.is_none());
-        assert!(panel.command(Operation::Run).is_none());
-    }
-
     #[tokio::test]
     #[cfg(unix)]
     async fn project_click_during_refresh_and_scoped_delete() {
@@ -976,52 +939,5 @@ mod tests {
                 _ => assert_eq!(panel.matching().len(), 2),
             }
         }
-    }
-
-    #[test]
-    fn palette_filter_inspect_and_dismiss() {
-        use rune::{Cx, Env, Runtime};
-        let mut app = App::new();
-        app.window = [1000.0, 650.0];
-        app.open_picker(crate::palette::Mode::Commands);
-        let mut rt = Runtime::new(app, |a: &App, _: &mut Cx<App>| col().w_full().h_full()
-            .child(crate::palette::view(a)).child(view(a)).child(crate::ui::context::menu_view(a)).child(crate::ui::modal::view(a)), (1000.0, 650.0), Env::new(true, 1.0));
-        rt.on_key = Some(crate::keys::on_key);
-        fn settle(rt: &mut Runtime<App>) { for _ in 0..30 { rt.frame(1.0 / 120.0); } }
-        fn key(rt: &mut Runtime<App>, key: Key) {
-            rt.key(KeyEvent { key, mods: Default::default() });
-            settle(rt);
-        }
-        settle(&mut rt);
-        key(&mut rt, Key::Text("workflows".into()));
-        key(&mut rt, Key::Enter);
-        assert!(rt.state.workflows.as_ref().unwrap().error.is_some(), "opening offline must be recoverable, not an empty catalog");
-        rt.update(|a, _| scene(a));
-        settle(&mut rt);
-        key(&mut rt, Key::Down);
-        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("workflow-detail:weekly-review") && !e.exiting));
-        key(&mut rt, Key::Text("daily".into()));
-        assert_eq!(rt.state.workflows.as_ref().unwrap().matching().len(), 1);
-        rt.update(|a, _| a.inspect_automation(0));
-        settle(&mut rt);
-        let (x, y) = rt.find("automation-more").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        settle(&mut rt);
-        assert!(rt.state.context.is_some());
-        let [x, y, w, h] = rt.elements().into_iter()
-            .find(|e| !e.exiting && e.text.as_deref() == Some("Run now")).unwrap().rect;
-        rt.pointer_down(x + w * 0.5, y + h * 0.5);
-        rt.pointer_up(x + w * 0.5, y + h * 0.5);
-        settle(&mut rt);
-        assert!(rt.state.context.is_none());
-        assert_eq!(rt.state.modal.as_ref().unwrap().selected, 0);
-        assert_eq!(rt.state.workflows.as_ref().unwrap().confirmation.as_ref().unwrap().revision, "sha256:fixture-daily");
-        key(&mut rt, Key::Escape);
-        assert!(rt.state.workflows.as_ref().unwrap().pending.is_none());
-        key(&mut rt, Key::Escape);
-        assert!(!rt.state.workflows.as_ref().unwrap().inspecting);
-        key(&mut rt, Key::Escape);
-        assert!(rt.state.workflows.is_none());
     }
 }

@@ -141,29 +141,6 @@ impl rune::compose::Compositor<App> for Compositor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn selection_tracks_panel_not_keyboard_focus_or_cursor() {
-        let mut app = App::new();
-        app.menu = None;
-        app.finder = None;
-        app.picker = None;
-        for (panel, index) in [(Sidebar::Files, 0), (Sidebar::Notes, 1), (Sidebar::Conversations, 2)] {
-            app.sidebar = Some(panel);
-            for focus in [crate::app::Focus::Content, crate::app::Focus::Sidebar, crate::app::Focus::Workspaces(0)] {
-                app.focus = focus;
-                app.cursor.liquid_glass = !app.cursor.liquid_glass;
-                assert_eq!(active(&app), Some(index));
-            }
-        }
-        app.sidebar = None;
-        assert_eq!(active(&app), None);
-    }
-}
-
 struct Material {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,

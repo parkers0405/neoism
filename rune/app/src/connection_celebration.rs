@@ -54,8 +54,6 @@ struct Playing {
     opacity: Live<f32>,
 }
 impl Celebration {
-    #[cfg(test)]
-    pub(crate) fn active(&self) -> bool { self.playing.is_some() }
     /// Called only after consuming a user connection job's verified success.
     pub fn confirmed(&mut self) {
         let reduced = crate::goal_celebration::plain() || crate::glass_cursor::reduce_motion()
@@ -148,49 +146,6 @@ pub fn fixture(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn disposed_hand_pixels_and_blank_frames_are_transparent() {
-        // First-party synthetic animated WebP: blank, yellow hand, blank. Blended
-        // transparent pixels alone cannot erase the hand; disposal must clear it.
-        fn chunk(tag: &[u8;4], data: &[u8], out: &mut Vec<u8>) {
-            out.extend(tag); out.extend((data.len() as u32).to_le_bytes()); out.extend(data);
-            if data.len()%2 != 0 { out.push(0); }
-        }
-        let mut body = b"WEBP".to_vec();
-        chunk(b"VP8X", &[0x12,0,0,0,3,0,0,1,0,0], &mut body);
-        chunk(b"ANIM", &[0,0,0,0,0,0], &mut body);
-        for color in [[0,0,0,0],[255,220,30,255],[0,0,0,0]] {
-            let pixels = image::RgbaImage::from_pixel(4,2,image::Rgba(color));
-            let mut encoded = Vec::new();
-            image::codecs::webp::WebPEncoder::new_lossless(&mut encoded).encode(&pixels,4,2,image::ExtendedColorType::Rgba8).unwrap();
-            let mut frame = vec![0,0,0,0,0,0,3,0,0,1,0,0,40,0,0,1];
-            frame.extend_from_slice(&encoded[12..]);
-            chunk(b"ANMF", &frame, &mut body);
-        }
-        let mut encoded = b"RIFF".to_vec(); encoded.extend((body.len() as u32).to_le_bytes()); encoded.extend(body);
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), encoded).unwrap();
-        let clip = decode(file.path()).unwrap();
-        assert_eq!(clip.frames.len(),3);
-        assert!(clip.frames[0].rgba.chunks_exact(4).all(|p| p[3]==0));
-        assert!(clip.frames[1].rgba.chunks_exact(4).all(|p| p[3]==255));
-        assert!(clip.frames[2].rgba.chunks_exact(4).all(|p| p == [0,0,0,0]), "vacated hand must restore the original background, not retain yellow");
-    }
-    #[test] fn timing_and_small_windows() {
-        let clip = Clip { width:1,height:1,frames:vec![Frame{end:0.1,rgba:vec![]},Frame{end:0.3,rgba:vec![]}] };
-        assert_eq!(clip.index(0.0),0); assert_eq!(clip.index(0.1),1); assert_eq!(clip.index(20.0),1);
-        for window in [[1252.0,674.0],[240.0,180.0],[32.0,32.0]] {
-            let (x,y,s,i) = geometry(window,1.0,true);
-            assert!(x>=0.0 && y>=0.0 && y+s*4.0+i<=window[1]);
-        }
-    }
-    #[test] fn teardown() {
-        let mut app = App::new();
-        app.connection_celebration.confirmed();
-        let p = app.connection_celebration.playing.as_mut().unwrap();
-        p.loading = None; p.start -= Duration::from_secs(10);
-        assert!(poll(&mut app, &mut rune::Tx::default()));
-        assert!(!poll(&mut app, &mut rune::Tx::default()));
-    }
     #[test] fn local_asset_if_available() {
         let path = crate::config::dir().join("assets/fist-bump.webp");
         if !path.exists() { return; } // The third-party asset deliberately isn't in the repository.

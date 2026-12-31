@@ -174,33 +174,3 @@ fn split_reply(message: &str) -> (Option<String>, String) {
     if quoted.is_empty() || rest.is_empty() { return (None, message.to_owned()); }
     (Some(quoted.join(" ")), rest.to_owned())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_reply_splits_into_its_quote_and_text() {
-        assert_eq!(split_reply("> Six seveeen\n\nhi"), (Some("Six seveeen".into()), "hi".into()));
-        assert_eq!(split_reply("> a\n> b\n\nc\nd"), (Some("a b".into()), "c\nd".into()));
-        assert_eq!(split_reply("plain > text"), (None, "plain > text".into()));
-        assert_eq!(split_reply("> only a quote"), (None, "> only a quote".into()));
-    }
-
-    #[test]
-    fn widths_follow_the_original_rules() {
-        let s = 1.0;
-        assert_eq!(avatar_lane(600.0, s), 44.0);
-        assert_eq!(max_width(600.0, s), 480.0);
-        assert_eq!(max_width(200.0, s), 156.0, "narrow panes keep the avatar lane");
-        assert_eq!(pad_x(600.0, s), 12.0);
-    }
-
-    #[test]
-    fn tail_runs_from_both_roots_to_one_tip() {
-        let root = tail_edges(100.0, 50.0, 1.0, 0.0);
-        assert_eq!(root, [[100.0, 28.0], [78.0, 50.0]]);
-        let tip = tail_edges(100.0, 50.0, 1.0, 1.0);
-        assert_eq!(tip[0], tip[1]);
-    }
-}

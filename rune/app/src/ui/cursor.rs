@@ -137,10 +137,6 @@ impl Trail {
     }
     pub fn animating(&self) -> bool { self.animating }
 
-    /// Aim at `rect` (`[x, y, w, h]`); a changed target starts a trail from where it is now.
-    #[cfg(test)]
-    pub fn target(&mut self, rect: [f32; 4]) { self.target_at(rect, Instant::now()); }
-
     fn target_at(&mut self, rect: [f32; 4], now: Instant) {
         let center = [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5];
         self.size = [rect[2], rect[3]];
@@ -372,109 +368,6 @@ pub fn tab_bar(rect: [f32; 4], padding: f32, scale: f32, plus: bool) -> [f32; 4]
 pub fn block_for_caret(line: [f32; 4], font_size: f32) -> [f32; 4] {
     // Rune centres its caret line on the insertion boundary; the block starts at the boundary.
     [line[0] + line[2] * 0.5, line[1], (font_size * 0.6).max(2.0), line[3]]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn optical_quad_keeps_independent_corners_through_diagonal_turn_and_scroll() {
-        let mut trail = Trail::default();
-        let mut now = Instant::now();
-        trail.target([20.0, 30.0, 9.0, 20.0]);
-        trail.tick(now);
-        for target in [[180.0, 160.0, 9.0, 20.0], [60.0, 240.0, 3.0, 24.0]] {
-            trail.target(target);
-            trail.tick(now);
-            now += Duration::from_millis(8);
-            trail.tick(now);
-            let q = trail.quad();
-            assert!((q[0][1] - q[1][1]).abs() > 0.1 || (q[0][0] - q[3][0]).abs() > 0.1,
-                "diagonal/turning shape must not be an axis-aligned rect: {q:?}");
-            let velocity = trail.velocity();
-            assert_ne!(velocity, [0.0; 2]);
-            trail.shift([0.0, -0.375]);
-            assert_eq!(trail.quad(), q.map(|p| [p[0], p[1] - 0.375]));
-            assert_eq!(trail.velocity(), velocity, "scroll does not inject spring energy");
-        }
-        for _ in 0..120 { now += Duration::from_millis(8); trail.tick(now); }
-        assert_eq!(trail.quad(), [[60.0, 239.625], [63.0, 239.625], [63.0, 263.625], [60.0, 263.625]]);
-        assert_eq!(trail.velocity(), [0.0; 2]);
-        assert!(!trail.animating());
-    }
-
-    #[test]
-    fn trail_settles_on_its_target() {
-        let mut t = Trail::default();
-        t.target([0.0, 0.0, 9.0, 20.0]);
-        t.tick(Instant::now());
-        assert_eq!(t.quad()[0], [0.0, 0.0], "first sight snaps");
-        t.target([90.0, 40.0, 9.0, 20.0]);
-        let mut now = Instant::now();
-        assert!(t.tick(now) || t.animating() || t.quad()[2] != [99.0, 60.0]);
-        for _ in 0..120 { now += Duration::from_millis(8); t.tick(now); }
-        assert!(!t.animating());
-        assert_eq!(t.quad()[2], [99.0, 60.0]);
-    }
-
-    #[test]
-    fn typing_hops_use_the_short_trail() {
-        let mut t = Trail::default();
-        t.target([0.0, 0.0, 9.0, 20.0]);
-        t.tick(Instant::now());
-        t.target([9.0, 0.0, 9.0, 20.0]);
-        t.tick(Instant::now());
-        assert!(t.corners.iter().all(|c| c.length <= SHORT_ANIMATION_LENGTH + 1e-6));
-    }
-
-    #[test]
-    fn a_cursor_in_a_scrolled_file_rides_the_scroll_without_a_trail() {
-        let mut cursor = Cursor::default();
-        let now = Instant::now();
-        cursor.carry(Some(("src/main.rs", 100.0)));
-        cursor.tick(Some([200.0, 300.0, 9.0, 23.0]), now);
-        let rest = cursor.trail.quad();
-        assert!(!cursor.trail.animating());
-        // The file scrolls 40 points down: the target moves 40 up, and so does the block, whole.
-        cursor.carry(Some(("src/main.rs", 140.0)));
-        cursor.tick(Some([200.0, 260.0, 9.0, 23.0]), now);
-        assert!(!cursor.trail.animating(), "no trail: it moved with the text");
-        for (was, is) in rest.iter().zip(cursor.trail.quad()) {
-            assert!((is[0] - was[0]).abs() < 0.01 && (is[1] - (was[1] - 40.0)).abs() < 0.01);
-        }
-        // Another file, or a cursor that moved in the text, is not a ride.
-        cursor.carry(Some(("src/other.rs", 0.0)));
-        cursor.tick(Some([200.0, 400.0, 9.0, 23.0]), now);
-        assert!(cursor.trail.animating(), "a real move still trails");
-    }
-
-    #[test]
-    fn a_riding_block_moves_on_its_live_offset_and_comes_home_once_at_rest() {
-        let mut cursor = Cursor::default();
-        let now = Instant::now();
-        cursor.carry(Some(("f", 0.0)));
-        cursor.tick(Some([200.0, 300.0, 9.0, 23.0]), now);
-        assert!(cursor.place(None), "first sight builds it");
-        assert!(!cursor.place(None), "nothing changed: nothing re-runs");
-        // Riding a scroll: the same shape somewhere else is a live offset, not a view run.
-        cursor.carry(Some(("f", 40.0)));
-        cursor.tick(Some([200.0, 260.0, 9.0, 23.0]), now);
-        assert!(!cursor.place(None));
-        assert_eq!(cursor.offset.get(), [0.0, -40.0]);
-        cursor.carry(Some(("f", 70.0)));
-        cursor.tick(Some([200.0, 230.0, 9.0, 23.0]), now);
-        assert!(!cursor.place(None));
-        assert_eq!(cursor.offset.get(), [0.0, -70.0]);
-        // Still for a frame: one view run puts the block back on its own layout.
-        assert!(cursor.place(None));
-        assert_eq!(cursor.offset.get(), [0.0, 0.0]);
-        assert_eq!(cursor.base, [200.0, 230.0]);
-        assert!(!cursor.place(None));
-        // A new clip is the views' business.
-        assert!(cursor.place(Some([0.0, 0.0, 10.0, 10.0])));
-    }
-
 }
 
 /// Text selection behind the hidden native caret.

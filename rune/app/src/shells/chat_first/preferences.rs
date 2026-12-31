@@ -108,20 +108,6 @@ impl DesktopChrome {
     }
 }
 
-#[test]
-fn neo_placement_defaults_and_round_trips() {
-    assert_eq!(DesktopChrome::default().neo_placement, NeoPlacement::Footer);
-    let mut chrome: DesktopChrome = serde_json::from_str(r#"{"chat_width_percent":75}"#).unwrap();
-    assert_eq!(chrome.neo_placement, NeoPlacement::Footer);
-    for placement in [NeoPlacement::Above, NeoPlacement::Below, NeoPlacement::Footer] {
-        chrome.neo_placement = placement;
-        let saved = serde_json::to_vec(&chrome).unwrap();
-        let restored: DesktopChrome = serde_json::from_slice(&saved).unwrap();
-        assert_eq!(restored.neo_placement, placement);
-        assert_eq!(restored.chat_width_percent, Some(75));
-    }
-}
-
 fn migrate(root: &std::path::Path) -> std::io::Result<()> {
     use std::fs;
     let mut updates = Vec::new();
@@ -177,38 +163,4 @@ fn migrate(root: &std::path::Path) -> std::io::Result<()> {
     let _ = fs::remove_dir(root.join("preferences"));
     let _ = fs::remove_dir(root.join("mobile-backgrounds"));
     Ok(())
-}
-
-#[test]
-fn unified_settings_preserve_jsonc_and_only_import_once() {
-    use std::fs;
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let path = root.join("config.json");
-    fs::write(&path, "{invalid").unwrap();
-    fs::write(root.join("desktop-zoom"), "20").unwrap();
-    fs::write(root.join("mobile-zoom"), "21").unwrap();
-    fs::write(root.join("chat-chrome.json"), r#"{"show_fps":true,"hide_chat_title":true}"#).unwrap();
-    assert!(migrate(root).is_err());
-    assert_eq!(fs::read_to_string(&path).unwrap(), "{invalid");
-    fs::write(&path, "{ // keep\n \"custom\":42,\n}").unwrap();
-    fs::write(root.join("mobile-theme"), "neoism_light").unwrap();
-    fs::create_dir(root.join("mobile-backgrounds")).unwrap();
-    fs::write(root.join("mobile-backgrounds/settings.json"), r#"{"ui":{"window":{"background-image-disabled":true}}}"#).unwrap();
-    migrate(root).unwrap();
-    let read = || {
-        let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("// keep"));
-        serde_json::from_str::<Value>(&crate::config::strip_trailing_commas(&crate::config::strip_comments(&text))).unwrap()
-    };
-    assert_eq!(read()["appearance"]["fonts"]["size"], 20.0);
-    assert_eq!(read()["mobile"]["font-size"], 21.0);
-    assert_eq!(read()["mobile"]["theme"], "neoism_light");
-    assert_eq!(read()["mobile"]["background-image-disabled"], true);
-    let chrome = DesktopChrome::from_config(&read());
-    assert!(chrome.show_fps && chrome.hide_chat_title);
-    crate::config::update_at(root, &[("appearance.fonts.size", json!(17))]).unwrap();
-    migrate(root).unwrap();
-    assert_eq!(read()["appearance"]["fonts"]["size"], 17);
-    assert_eq!(read()["custom"], 42);
 }

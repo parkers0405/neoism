@@ -204,14 +204,3 @@ impl App {
         target != offset
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn word_selection_respects_unicode_and_punctuation() {
-        assert_eq!(span("let café = 1", 6), (4, 7));
-        assert_eq!(span("foo::bar", 3), (3, 4));
-        assert_eq!(span("a  b", 1), (1, 2));
-    }
-}

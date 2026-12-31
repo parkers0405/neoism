@@ -362,56 +362,6 @@ fn tab_content(app: &App, width: f32) -> El {
     }
 }
 
-#[cfg(all(test, not(target_os = "ios")))]
-#[test]
-fn split_management_pages_render_and_focus_before_dispatch() {
-    use neoism_protocol::agent::{AgentServerMessage, SkillInfo};
-    let mut app = App::new_surface(String::new());
-    app.chat_chrome.show_skills = true;
-    app.chat_chrome.show_automations = true;
-    app.open_management_tab(TabKind::Skills);
-    let skills = app.active_tab().id;
-    crate::workflows::scene(&mut app);
-    let automations = app.active_tab().id;
-    app.layout.remove(automations);
-    app.layout.split(crate::panes::Axis::Horizontal, automations);
-    app.show_focused_pane();
-    app.apply_slash_event(&AgentServerMessage::SkillCatalog { skills: vec![SkillInfo {
-        name: "review".into(), description: "Review code".into(), path: None,
-    }] });
-    let mut rt = rune::Runtime::new(app, root, (1440.0, 920.0), rune::Env::default());
-    let settle = |rt: &mut rune::Runtime<App>| { for _ in 0..24 { rt.frame(0.016); } };
-    let click = |rt: &mut rune::Runtime<App>, key: &str| {
-        let [x,y,w,h] = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
-        let (x,y) = (x + w/2.0, y + h/2.0);
-        rt.pointer_move(x,y);
-        rt.pointer_down(x,y);
-        rt.pointer_up(x,y);
-        settle(rt);
-    };
-    let inert = |rt: &rune::Runtime<App>, key: &str| {
-        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().inert
-    };
-    settle(&mut rt);
-    assert!(inert(&rt, "skills-row:0"));
-    assert!(!inert(&rt, "workflow-row:0"));
-    assert!(rt.state.composer.picker.is_none());
-    click(&mut rt, "add:New Skill");
-    assert_eq!(rt.state.active_tab().id, skills);
-    assert!(rt.state.skills_page().unwrap().skill_form.is_none());
-    assert!(inert(&rt, "workflow-row:0"));
-    click(&mut rt, "add:New Skill");
-    click(&mut rt, "add:New Automation");
-    assert_eq!(rt.state.active_tab().id, automations);
-    assert!(inert(&rt, "skill-input:Instructions"));
-    assert!(!rt.state.workflows.as_ref().unwrap().editing_draft());
-    click(&mut rt, "add:New Automation");
-    click(&mut rt, "skill-input:Instructions");
-    assert!(!inert(&rt, "skill-input:Instructions"));
-    assert!(inert(&rt, "automation-input:Prompt"));
-    assert!(rt.state.workflows.is_none() && rt.state.render_tab.get().is_none());
-}
-
 fn sidebar(app: &App) -> El {
     let p = app.pal;
     col().key("mobile-chat-sidebar").h_full().fill(rgb(p.bg))

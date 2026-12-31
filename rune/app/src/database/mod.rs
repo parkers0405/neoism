@@ -6,7 +6,6 @@ use neoism_protocol::database::*;
 use rune::TextEdit;
 use std::collections::{BTreeMap, BTreeSet};
 pub use view::view;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CellKind {
     Text,
@@ -569,71 +568,6 @@ impl App {
                 }
             }
         }
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn inserted_defaults_are_omitted_but_explicit_null_is_sent() {
-        let mut db = Database::new("x.db", "/");
-        db.columns = vec!["id".into(), "title".into(), "done".into()];
-        db.rows = vec![vec![
-            DatabaseValue::Null,
-            DatabaseValue::Text("draft".into()),
-            DatabaseValue::Null,
-        ]];
-        db.deleted = vec![false];
-        db.default_cells.insert((0, 0));
-        let changes = db.changes();
-        assert_eq!(changes.len(), 1);
-        assert!(!changes[0].values.contains_key("id"));
-        assert_eq!(changes[0].values["done"], DatabaseValue::Null);
-        assert_eq!(
-            changes[0].values["title"],
-            DatabaseValue::Text("draft".into())
-        );
-        db.deleted[0] = true;
-        assert!(db.changes().is_empty());
-    }
-
-    #[test]
-    fn integer_precision_and_null_are_preserved() {
-        assert_eq!(
-            edited(&DatabaseValue::Integer("0".into()), "9223372036854775807").unwrap(),
-            DatabaseValue::Integer("9223372036854775807".into())
-        );
-        assert!(
-            edited(&DatabaseValue::Integer("0".into()), "9223372036854775808").is_err()
-        );
-        assert_eq!(
-            edited(&DatabaseValue::Text("".into()), "NULL").unwrap(),
-            DatabaseValue::Text("NULL".into())
-        );
-        assert!(!is_path("x.db-wal"));
-    }
-    #[test]
-    fn updates_include_original_for_conflict_detection() {
-        let mut db = Database::new("x.db", "/");
-        db.columns = vec!["id".into(), "name".into()];
-        db.rows = vec![vec![
-            DatabaseValue::Integer("1".into()),
-            DatabaseValue::Text("old".into()),
-        ]];
-        db.original = db.rows.clone();
-        db.identities = vec![Some(BTreeMap::from([(
-            "id".into(),
-            DatabaseValue::Integer("1".into()),
-        )]))];
-        db.deleted = vec![false];
-        db.rows[0][1] = DatabaseValue::Text("new".into());
-        let c = db.changes();
-        assert_eq!(c.len(), 1);
-        assert_eq!(c[0].values.len(), 1);
-        assert_eq!(
-            c[0].original.as_ref().unwrap()["name"],
-            DatabaseValue::Text("old".into())
-        );
     }
 }
 

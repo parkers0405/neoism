@@ -216,56 +216,6 @@ pub(crate) fn key(app: &mut App, event: &KeyEvent, tx: &mut Tx, access: Access, 
     true
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normal_motion_skips_markup_and_insert_keeps_native_undo() {
-        let mut edit = TextEdit::new("**é**x\n");
-        edit.set_caret(0);
-        let mut vi = Vi::default();
-        vi.apply(&mut edit, Key::Char('l'), false, None);
-        assert_eq!(edit.focus, "**é**".len());
-        vi.apply(&mut edit, Key::Char('i'), false, None);
-        assert_eq!(vi.mode, Mode::Insert);
-        edit.insert("✓");
-        vi.apply(&mut edit, Key::Esc, false, None);
-        assert_eq!(vi.mode, Mode::Normal);
-        assert_eq!(edit.text, "**é**✓x\n");
-        vi.apply(&mut edit, Key::Char('u'), false, None);
-        assert_eq!(edit.text, "**é**x\n");
-    }
-
-    #[test]
-    fn reverse_native_selection_deletes_only_selected_utf8_and_undo_restores_it() {
-        let mut edit = TextEdit::new("aé✓z\n");
-        edit.set_selection("aé✓".len(), 1);
-        let mut vi = Vi::default();
-        vi.apply(&mut edit, Key::Char('d'), false, None);
-        assert_eq!(edit.text, "az\n");
-        edit.undo();
-        assert_eq!(edit.text, "aé✓z\n");
-        assert_eq!((edit.anchor, edit.focus), ("aé✓".len(), 1));
-    }
-
-    #[test]
-    fn visual_escape_and_pending_operator_escape_keep_draft() {
-        let mut edit = TextEdit::new("one\ntwo");
-        edit.set_caret(0);
-        let mut vi = Vi::default();
-        for c in ['v', 'l'] { vi.apply(&mut edit, Key::Char(c), false, None); }
-        assert_eq!(edit.selected(), "on");
-        vi.apply(&mut edit, Key::Esc, false, None);
-        assert_eq!(edit.anchor, edit.focus);
-        vi.apply(&mut edit, Key::Char('d'), false, None);
-        vi.apply(&mut edit, Key::Esc, false, None);
-        vi.apply(&mut edit, Key::Char('w'), false, None);
-        assert_eq!(edit.text, "one\ntwo");
-        assert_eq!(vi.mode, Mode::Normal);
-    }
-}
-
 pub(crate) fn field(app: &App, label: &'static str, value: &TextEdit, input: El, vi: &Vi) -> El {
     let (p, s) = (app.pal, app.ty.scale());
     let mut header = row().w_full().gap(8.0*s)

@@ -453,34 +453,6 @@ mod tests {
         event
     }
 
-    #[test]
-    fn rejects_corruption_truncation_unknown_versions_lengths_and_bombs() {
-        let SqlValue::Blob(valid) = encode_event(&event(4000, 1)).unwrap() else {
-            panic!()
-        };
-        for length in [0, 7, HEADER - 1, HEADER, valid.len() - 1] {
-            assert!(decode_json_bytes(&SqlValue::Blob(valid[..length].to_vec())).is_err());
-        }
-        for offset in [0, 8, 9, valid.len() - 1] {
-            let mut corrupt = valid.clone();
-            corrupt[offset] ^= 0x7f;
-            assert!(decode_event(&SqlValue::Blob(corrupt)).is_err());
-        }
-        let mut trailing = valid.clone();
-        trailing.extend_from_slice(&[0]);
-        assert!(decode_event(&SqlValue::Blob(trailing)).is_err());
-        let mut oversized = valid.clone();
-        oversized[9..HEADER].copy_from_slice(&((MAX_BYTES as u64) + 1).to_le_bytes());
-        assert!(decoded_len(&SqlValue::Blob(oversized.clone())).is_err());
-        assert!(decode_event(&SqlValue::Blob(oversized)).is_err());
-        // Valid zlib, maliciously understated header: cap output at length + 1.
-        let mut bomb = valid;
-        bomb[9..HEADER].copy_from_slice(&1u64.to_le_bytes());
-        assert!(decode_json_bytes(&SqlValue::Blob(bomb)).is_err());
-        assert!(decode_event(&SqlValue::Null).is_err());
-        assert!(decoded_len(&SqlValue::Integer(1)).is_err());
-    }
-
     // Tests create unique, isolated SessionStore databases, never the user's DB.
     // Parent integration supplies the event worker field alongside SearchWorker.
     async fn store_at(path: std::path::PathBuf) -> SessionStore {

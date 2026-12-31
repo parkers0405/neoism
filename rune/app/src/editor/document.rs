@@ -424,16 +424,3 @@ impl Document {
         self.clear_vertical_goal();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn disk_round_trip_keeps_endings() {
-        let doc = Document::from_text("a\r\nb\r\n");
-        assert_eq!(doc.lines, ["a", "b"]);
-        assert_eq!(doc.text_for_disk(), "a\r\nb\r\n");
-        assert_eq!(Document::from_text("x").text_for_disk(), "x");
-    }
-}

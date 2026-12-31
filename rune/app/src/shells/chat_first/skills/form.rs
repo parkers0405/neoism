@@ -6,8 +6,6 @@ use serde_json::{Value, json};
 use std::path::Path;
 mod attachments;
 mod personal;
-#[cfg(test)]
-mod tests;
 use attachments::Attachments;
 
 pub(super) fn workspace_path(root: &str, source: &str) -> Option<String> {

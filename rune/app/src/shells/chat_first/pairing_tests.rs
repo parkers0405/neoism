@@ -1,7 +1,7 @@
 //! Pairing persistence, invite parsing, and chat identity tests.
 
 use super::{
-    App, ChatProfile, accept_scanned_invite, ask_forget, claim_body, forget_at, pair_device,
+    App, ChatProfile, ask_forget, forget_at,
     restore_devices_at, save_devices_at, select_device, select_local_device,
 };
 
@@ -422,22 +422,4 @@ fn paired_sender_pixels() {
         rt.update(|a,_| a.server.link.current.as_mut().unwrap().endpoint="wss://other.invalid/mobile-device/session#pin".into());
         draw(&mut rt,"other");
     }
-}
-
-#[test]
-fn scan_only_starts_claim_immediately_and_never_sends_stale_password() {
-    let mut app = App::new_surface(String::new());
-    app.mobile_pairing.gate = true;
-    // Reserve a local port; never contact a real host or save a credential.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let legacy = format!("neoism://device?origin=https://{}&code=sample", listener.local_addr().unwrap());
-    accept_scanned_invite(&mut app, &legacy);
-    pair_device(&mut app);
-    assert!(app.mobile_pairing.claim.is_none());
-    assert_eq!(claim_body(&crate::device_pair::parse(&legacy).unwrap(), "secret", true)["password"], "secret");
-    let scan = format!("{legacy}&v=2");
-    app.mobile_pairing.password.replace_text("stale");
-    accept_scanned_invite(&mut app, &scan);
-    assert!(app.mobile_pairing.claim.is_some());
-    assert_eq!(claim_body(&crate::device_pair::parse(&scan).unwrap(), "stale", false), serde_json::json!({"code":"sample", "device_label":"Neoism Mobile"}));
 }

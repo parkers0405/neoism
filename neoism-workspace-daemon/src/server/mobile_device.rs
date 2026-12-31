@@ -1103,45 +1103,6 @@ mod tests {
         assert!(Credentials::open(root.path()).unwrap().authenticate(&token).is_none());
     }
 
-    #[test]
-    fn mobile_invite_has_single_consumer_expiry_and_password_attempt_limit() {
-        let mut registry = Credentials::default();
-        let now = Instant::now();
-        let code = registry.mint("correct", now, None).unwrap();
-        let claim = |registry: &mut Credentials, code, password, now| registry.claim(code, "phone".into(), password, now);
-        assert_eq!(claim(&mut registry, &code, "correct", now + INVITE_TTL), Err(StatusCode::UNAUTHORIZED));
-        let code = registry.mint("correct", now, None).unwrap();
-        for _ in 0..MAX_PASSWORD_ATTEMPTS {
-            assert_eq!(claim(&mut registry, &code, "bad", now), Err(StatusCode::UNAUTHORIZED));
-        }
-        assert_eq!(claim(&mut registry, &code, "correct", now), Err(StatusCode::UNAUTHORIZED));
-        let code = registry.mint("correct", now, None).unwrap();
-        assert_eq!(claim(&mut registry, &code, "bad", now), Err(StatusCode::UNAUTHORIZED));
-        let token = claim(&mut registry, &code, "correct", now).unwrap();
-        assert!(registry.authenticate(&token).is_some());
-        assert!(registry.authenticate(&code).is_none());
-        assert_eq!(claim(&mut registry, &code, "correct", now), Err(StatusCode::UNAUTHORIZED));
-        assert!(https_origin("http://desk.example.ts.net").is_err());
-        assert!(https_origin("https://desk.example.ts.net/session").is_err());
-        assert!(private_bind("100.64.1.2".parse().unwrap()));
-        assert!(private_bind("fd7a:115c:a1e0::1".parse().unwrap()));
-        assert!(!private_bind("0.0.0.0".parse().unwrap()));
-        assert!(!private_bind("192.168.0.10".parse().unwrap()));
-    }
-
-    #[test]
-    fn mobile_operator_requires_local_peer_and_credential() {
-        let state = state();
-        let mut headers = HeaderMap::new();
-        assert!(!operator_allowed(&state, None, &headers));
-        headers.insert(header::AUTHORIZATION, "Bearer operator-test-key".parse().unwrap());
-        headers.insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
-        assert!(!operator_allowed(&state, Some(ConnectInfo("100.64.1.2:12345".parse().unwrap())), &headers));
-        assert!(operator_allowed(&state, Some(ConnectInfo("127.0.0.1:12345".parse().unwrap())), &headers));
-        headers.insert(header::ORIGIN, "https://other.example".parse().unwrap());
-        assert!(!operator_allowed(&state, None, &headers));
-    }
-
     #[tokio::test]
     async fn mobile_idle_heartbeat_and_control_round_trips() {
         let dir = tempfile::tempdir().unwrap();

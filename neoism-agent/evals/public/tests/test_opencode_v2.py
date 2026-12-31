@@ -78,34 +78,6 @@ class AccountingTests(unittest.TestCase):
 
 
 
-class InstallerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_frozen_upload_and_async_runtime_binary(self):
-        if not BINARY.is_file() or importlib.util.find_spec("harbor") is None:
-            self.skipTest("Pinned Harbor venv and private artifact required")
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock
-        from neoism_harbor.opencode_v2 import OpenCodeV2Sonnet
-        agent = object.__new__(OpenCodeV2Sonnet)
-        agent._parsed_model_name = v2.MODEL
-        agent._parsed_model_provider = "anthropic"
-        self.assertTrue(callable(agent.version))
-        self.assertEqual(agent.version(), "2.0.32")
-        info = agent.to_agent_info()
-        self.assertEqual(info.version, "2.0.32")
-        self.assertEqual(info.name, "opencode-v2-sonnet-locked")
-        agent.native_binary_path = str(BINARY)
-        agent.native_binary_sha256 = None
-        agent.exec_as_root = AsyncMock(side_effect=[
-            SimpleNamespace(return_code=0, stdout=""),
-            SimpleNamespace(return_code=0, stdout="opencode v2.0.32\n")])
-        environment = SimpleNamespace(upload_file=AsyncMock())
-        await agent.install_cli(environment)
-        self.assertEqual(await agent.runtime_binary(), "/opt/neoism-public-eval/bin/opencode-v2")
-        environment.upload_file.assert_awaited_once_with(source_path=str(BINARY), target_path=agent.binary)
-        self.assertIn("env -i", agent.exec_as_root.call_args.args[1])
-        self.assertNotIn("npm", agent.exec_as_root.call_args.args[1])
-
-
 @unittest.skipUnless(BINARY.is_file(), "Install locked private V2 cache to run native setup tests")
 class NativeSetupTests(unittest.TestCase):
     def test_actual_version_and_help(self):

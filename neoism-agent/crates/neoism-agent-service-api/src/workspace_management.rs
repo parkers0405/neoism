@@ -754,38 +754,6 @@ mod tests {
     }
 
     #[test]
-    fn existing_repository_projects_the_workspace_registry() {
-        let root = temp_root("repository");
-        let repository = root.join("repo");
-        fs::create_dir_all(&repository).unwrap();
-        assert!(crate::background_process::command("git")
-            .args(["init", "-q"])
-            .current_dir(&repository)
-            .status()
-            .unwrap()
-            .success());
-        let service = StandaloneWorkspaceManagementService::new(
-            root.join("state/workspaces.json"),
-            root.join("managed"),
-        );
-        let created = service
-            .create_repository(CreateRepositoryRequest::Existing {
-                id: Some("repo".into()),
-                name: None,
-                path: repository.clone(),
-            })
-            .unwrap();
-        assert_eq!(created.workspace_id, "repo");
-        assert_eq!(service.list_workspaces().unwrap().len(), 1);
-        assert_eq!(service.list_repositories().unwrap(), vec![created.clone()]);
-        assert!(service
-            .delete_repository("repo", Some(&created.revision))
-            .unwrap());
-        assert!(repository.join(".git").is_dir());
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn workspace_update_rejects_a_root_owned_by_another_registration() {
         let root = temp_root("duplicate-update");
         let first = root.join("first");

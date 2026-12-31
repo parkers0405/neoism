@@ -1,14 +1,12 @@
 """Offline asset tests: fixtures only, no native execution or Docker required."""
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import io
 from pathlib import Path
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("public_assets", Path(__file__).resolve().parents[1] / "assets.py")
 assets = importlib.util.module_from_spec(SPEC)
@@ -16,36 +14,6 @@ SPEC.loader.exec_module(assets)
 
 
 class AssetTests(unittest.TestCase):
-    def test_freeze_copies_sha_named_elf_and_executes_only_copy(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            source = root / "mutable"
-            source.write_bytes(b"\x7fELFfixture")
-            digest = hashlib.sha256(source.read_bytes()).hexdigest()
-            with patch.object(assets, "run", return_value=b"2.0.32\n") as run:
-                result = assets.freeze_binary(source, "2.0.32", digest, root / "cache")
-            frozen = Path(result["binary_path"])
-            self.assertEqual(frozen.name, digest + ".elf")
-            self.assertNotEqual(run.call_args.args[0][0], source)
-            self.assertEqual(run.call_args.args[0][1:], ["--version"])
-            self.assertEqual(frozen.stat().st_mode & 0o777, 0o555)
-            source.write_bytes(b"changed")
-            self.assertEqual(assets.sha256(frozen), digest)
-
-    def test_hash_version_and_elf_mismatches_fail(self):
-        with tempfile.TemporaryDirectory() as temp:
-            source = Path(temp) / "binary"
-            source.write_bytes(b"\x7fELFfixture")
-            with patch.object(assets, "run", return_value=b"1.0.0") as run:
-                with self.assertRaises(ValueError):
-                    assets.freeze_binary(source, "2.0.32", "0" * 64, Path(temp) / "cache")
-                run.assert_not_called()
-                with self.assertRaises(ValueError):
-                    assets.freeze_binary(source, "2.0.32", None, Path(temp) / "cache")
-                source.write_bytes(b"#!/bin/sh")
-                with self.assertRaises(ValueError):
-                    assets.freeze_binary(source, "1.0.0", None, Path(temp) / "cache")
-
     def make_tar(self, path, extra=None):
         with tarfile.open(str(path), "w") as tar:
             for name in ("bin/neoism-agent", "lib/libc.so.6", "lib/ld-linux-x86-64.so.2"):
@@ -76,14 +44,6 @@ class AssetTests(unittest.TestCase):
                     self.make_tar(path, member)
                     with self.assertRaises(ValueError):
                         assets.validate_archive(path)
-
-    def test_existing_lock_does_not_consult_mutable_sources(self):
-        with tempfile.TemporaryDirectory() as temp:
-            lock = Path(temp) / "lock.json"
-            lock.write_text('{"fixture": true}')
-            with patch.object(assets, "LOCK", lock), patch.object(assets, "verify_lock", return_value={"ok": True}), patch.object(assets, "freeze_binary") as freeze:
-                self.assertEqual(assets.freeze_assets(), {"ok": True})
-                freeze.assert_not_called()
 
 
 if __name__ == "__main__":

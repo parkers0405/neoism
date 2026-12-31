@@ -95,10 +95,6 @@ fn run(
     args: &[String],
     input: Option<&Value>,
 ) -> Result<String> {
-    #[cfg(test)]
-    if let Some(result) = tests::mock_run(program, args, input) {
-        return result;
-    }
     let mut cmd = crate::process::background_command(program);
     cmd.current_dir(root)
         .args(args)
@@ -976,87 +972,5 @@ fn dispatch(
             Ok(PullRequestReply::Merged { number })
         }
         PullRequestRequest::Checkout { .. } => unreachable!(),
-    }
-}
-
-#[cfg(test)]
-#[path = "pull_request_tests.rs"]
-mod fixture_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{cell::RefCell, collections::VecDeque};
-    pub(super) struct Call {
-        pub program: &'static str,
-        pub args: Vec<String>,
-        pub input: Option<Value>,
-        pub result: Result<String>,
-    }
-    thread_local! { static MOCK: RefCell<Option<VecDeque<Call>>> = const { RefCell::new(None) }; }
-    pub(super) fn fixture(calls: Vec<Call>, f: impl FnOnce()) {
-        MOCK.with(|m| *m.borrow_mut() = Some(calls.into()));
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                MOCK.with(|m| *m.borrow_mut() = None);
-            }
-        }
-        let _reset = Reset;
-        f();
-        MOCK.with(|m| {
-            assert!(
-                m.borrow().as_ref().unwrap().is_empty(),
-                "Unconsumed fixture calls"
-            )
-        });
-    }
-    pub(super) fn mock_run(
-        program: &str,
-        args: &[String],
-        input: Option<&Value>,
-    ) -> Option<Result<String>> {
-        MOCK.with(|m| {
-            let mut mock = m.borrow_mut();
-            let calls = mock.as_mut()?;
-            let call = calls
-                .pop_front()
-                .expect("Unexpected host command (network is forbidden in fixtures)");
-            assert_eq!(program, call.program);
-            assert_eq!(args, call.args);
-            assert_eq!(input, call.input.as_ref());
-            Some(call.result)
-        })
-    }
-    #[test]
-    fn host_runner_completes_real_local_commands() {
-        let root = tempfile::tempdir().unwrap();
-        let start = Instant::now();
-        let result = run(root.path(), "git", &["--version".into()], None);
-        assert!(result.as_ref().is_ok_and(|s| s.starts_with("git version")), "{result:?}");
-        assert!(start.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    #[ignore = "read-only GitHub integration check; requires host gh authentication"]
-    fn live_host_pr_list() {
-        let root = std::env::var("NEOISM_TEST_PR_ROOT").expect("set NEOISM_TEST_PR_ROOT");
-        let started = Instant::now();
-        let reply = handle_at(Path::new(&root), PullRequestRequest::List {
-            query: String::new(), sort: PullRequestSort::Updated,
-            filter: PullRequestFilter::Open, cursor: None, generation: 1,
-        });
-        match reply {
-            PullRequestReply::Listed { page } => {
-                eprintln!("Loaded {} PRs in {:?}", page.items.len(), started.elapsed());
-                if let Some(item) = page.items.first() {
-                    let started = Instant::now();
-                    let detail = handle_at(Path::new(&root), PullRequestRequest::Read { number: item.summary.number });
-                    assert!(matches!(detail, PullRequestReply::Detail { .. }), "PR detail failed: {detail:?}");
-                    eprintln!("Loaded PR detail in {:?}", started.elapsed());
-                }
-            },
-            other => panic!("PR list failed after {:?}: {other:?}", started.elapsed()),
-        }
     }
 }

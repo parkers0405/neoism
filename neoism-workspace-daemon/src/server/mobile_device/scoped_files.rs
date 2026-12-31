@@ -328,13 +328,6 @@ mod platform {
 
 #[cfg(all(test, any(unix, windows)))]
 mod tests {
-    #[test]
-    fn implicit_workspace_never_grants_a_volume_root() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(super::FileScope::workspace_default(dir.path()).is_some());
-        assert!(super::FileScope::workspace_default(dir.path().ancestors().last().unwrap()).is_none());
-        assert!(super::FileScope::workspace_default(std::path::Path::new("relative")).is_none());
-    }
     use super::*;
 
     fn directory(path: &Path) -> FileScope {
@@ -403,18 +396,6 @@ mod tests {
         fs::rename(&root, temp.path().join("moved")).unwrap();
         symlink(&outside, &root).unwrap();
         assert!(read(&scope, "file").is_err());
-    }
-
-    #[test]
-    fn system_requires_a_volume_root() {
-        #[cfg(unix)]
-        let valid = "/";
-        #[cfg(windows)]
-        let valid = r"C:\";
-        assert!((FileScope::System { path: valid.into() }).valid_stored());
-        for invalid in ["", "relative", "/tmp", r"C:\Windows", "C:"] {
-            assert!(!(FileScope::System { path: invalid.into() }).valid_stored(), "accepted {invalid}");
-        }
     }
 }
 

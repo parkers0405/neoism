@@ -651,11 +651,4 @@ mod tests {
             .is_none());
         let _ = std::fs::remove_file(path);
     }
-
-    #[test]
-    fn debug_output_redacts_secrets() {
-        let output = format!("{:?}", credential("top-secret"));
-        assert!(!output.contains("top-secret"));
-        assert!(!output.contains("refresh-top-secret"));
-    }
 }

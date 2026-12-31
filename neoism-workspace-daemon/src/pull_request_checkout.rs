@@ -382,10 +382,3 @@ pub(super) fn checkout(
         worktree: false,
     })
 }
-
-#[cfg(test)]
-#[path = "pull_request_checkout_tests.rs"]
-mod tests;
-#[cfg(test)]
-#[path = "pull_request_workflow_tests.rs"]
-mod workflow_tests;

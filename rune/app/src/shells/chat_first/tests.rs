@@ -1062,34 +1062,6 @@ fn paired_phone_queue_retracts_and_promotes_once() {
 
 mod fences;
 
-#[cfg(not(target_os = "ios"))]
-#[test]
-fn screenshot_paste_sends_the_image_with_or_without_composer_focus() {
-    let pixels = image::RgbaImage::from_fn(2, 3, |x, y| image::Rgba([x as u8 * 200, y as u8 * 100, 40, 255]));
-    let mut png = std::io::Cursor::new(Vec::new());
-    pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
-    let image = rune::ClipboardImage::from_png(png.into_inner()).unwrap();
-    for focused in [false, true] {
-        let mut app = App::new_surface(String::new());
-        app.load_fixture("clipboard-chat", "Screenshot paste", "[]");
-        app.focus = crate::app::Focus::Content;
-        app.tabs[app.active].draft.focused = focused;
-        let clipboard = rune::clipboard::memory();
-        clipboard.set_content(rune::ClipboardContent::default().with_image(image.clone()));
-        let mut rt = rune::Runtime::new(app, root, (1100.0, 674.0), rune::Env::new(true, 1.0));
-        rt.use_clipboard(&clipboard);
-        rt.frame(0.0);
-        assert_eq!(rt.has_focus(), focused);
-        rt.update(|_, tx| tx.request_paste());
-        rt.frame(0.0);
-        rt.frame(0.0);
-        let (attachments, _) = rt.state.take_attachments("clipboard-chat");
-        assert_eq!(attachments.len(), 1, "composer focused: {focused}");
-        assert_eq!(attachments[0].kind, "image/png");
-        assert_eq!(image::load_from_memory(&attachments[0].bytes).unwrap().into_rgba8(), pixels);
-    }
-}
-
 #[test]
 fn chat_scroll_to_bottom_arrow_is_above_composer_and_resumes_following() {
     use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};

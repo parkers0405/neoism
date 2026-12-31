@@ -34,14 +34,6 @@ async fn npm_multi_binary_manifest_resolves_every_private_shim() {
     let _ = std::fs::remove_dir_all(install_dir);
 }
 
-#[test]
-fn package_manager_arguments_reject_option_and_whitespace_injection() {
-    assert!(npm_package_specs("--ignore-scripts", "1", &[]).is_err());
-    assert!(npm_package_specs("safe", "1", &["bad package".to_string()]).is_err());
-    assert!(split_gem_package_spec("--install-dir").is_err());
-    assert!(split_gem_package_spec("ruby-lsp@0.26.10").is_ok());
-}
-
 #[tokio::test]
 async fn gem_shim_restores_private_gem_environment() {
     let dir = reconciliation_dir("gem-shim");

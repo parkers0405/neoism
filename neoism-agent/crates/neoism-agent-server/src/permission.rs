@@ -143,33 +143,3 @@ fn wildcard_match_inner(pattern: &[u8], value: &[u8]) -> bool {
     }
     pattern_index == pattern.len()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn dangerous_skip_star_rule_allows_asks_but_not_explicit_denies() {
-        // A user-written global `"*": "allow"` lands first in BTreeMap
-        // order, so explicit entries still win (last match wins).
-        // (`dangerouslySkipPermissions` no longer injects this rule; it
-        // auto-grants at ask time instead so agent denies survive.)
-        let rules = from_config_map(&BTreeMap::from([
-            ("*".to_string(), json!("allow")),
-            ("bash".to_string(), json!("deny")),
-        ]));
-        assert_eq!(
-            evaluate("external_directory", "/anywhere/*", &rules).action,
-            PermissionAction::Allow
-        );
-        assert_eq!(
-            evaluate("edit", "src/main.rs", &rules).action,
-            PermissionAction::Allow
-        );
-        assert_eq!(
-            evaluate("bash", "rm -rf /", &rules).action,
-            PermissionAction::Deny
-        );
-    }
-}

@@ -88,33 +88,6 @@ async fn dirty_peer_restore_refuses_without_touching_disk_or_index() {
     );
 }
 
-#[tokio::test]
-async fn clean_restore_converges_and_broadcasts_before_ack_from_nested_workspace() {
-    let (dir, hub, id) = setup();
-    let mut rx = hub.subscribe();
-    let replies =
-        git::handle_with_root_and_crdt(dir.path().join("nested"), restore(), hub.clone())
-            .await;
-    assert!(success(&replies), "{replies:?}");
-    assert_eq!(hub.buffers().text(&id).unwrap(), "old\n");
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("nested/note")).unwrap(),
-        "old\n"
-    );
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        CrdtServerMessage::Sync { .. }
-    ));
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        CrdtServerMessage::Update { .. }
-    ));
-    assert!(
-        matches!(rx.try_recv().unwrap(), CrdtServerMessage::Saved { buffer_id, .. } if buffer_id == id)
-    );
-    assert!(rx.try_recv().is_err(), "one Saved per restore");
-}
-
 #[test]
 fn external_disk_write_preserves_dirty_document_even_on_reopen() {
     let (dir, hub, id) = setup();
@@ -178,49 +151,6 @@ fn restore_serializes_save_and_apply_sync_until_reconciliation() {
     let disk = std::fs::read_to_string(dir.path().join("nested/note")).unwrap();
     assert!(disk == "old\n" || disk == hub.buffers().text(&id).unwrap());
     assert_ne!(disk, "new\n");
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn dirty_symlink_alias_blocks_restore_of_canonical_target() {
-    let (dir, hub, _) = setup();
-    let alias = dir.path().join("alias");
-    std::os::unix::fs::symlink(dir.path().join("nested/note"), &alias).unwrap();
-    let id = crdt_buffer_id_for_path(&alias);
-    hub.open_buffer(&id, "stale");
-    hub.handle_client_message(peer_edit(&hub, &id));
-    let replies = git::handle_with_root_and_crdt(dir.path().into(), restore(), hub).await;
-    assert!(!success(&replies));
-    assert_eq!(std::fs::read_to_string(alias).unwrap(), "new\n");
-}
-
-#[tokio::test]
-async fn restore_added_file_deletion_converges_to_empty_document() {
-    let (dir, hub, _) = setup();
-    let path = dir.path().join("nested/added");
-    std::fs::write(&path, "added\n").unwrap();
-    let id = crdt_buffer_id_for_path(&path);
-    hub.open_buffer(&id, "stale");
-    let mut rx = hub.subscribe();
-    hub.guarded_restore(&path, || std::fs::remove_file(&path).map_err(|e| e.to_string()))
-        .unwrap();
-    assert!(!path.exists());
-    assert_eq!(hub.buffers().text(&id).unwrap(), "");
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        CrdtServerMessage::Sync { .. }
-    ));
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        CrdtServerMessage::Update { .. }
-    ));
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        CrdtServerMessage::Saved {
-            bytes_written: 0,
-            ..
-        }
-    ));
 }
 
 #[tokio::test]

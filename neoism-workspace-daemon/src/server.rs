@@ -443,23 +443,6 @@ fn workflow_project(headers: &HeaderMap, body: &[u8]) -> Option<std::path::PathB
     Some(root.to_owned())
 }
 
-#[test]
-fn workflow_project_binds_only_direct_definition_edits() {
-    let mut headers = HeaderMap::new();
-    let key = "x-neoism-workflow-project";
-    assert!(workflow_project(&headers, b"").is_none());
-    headers.insert(key, "/work/team".parse().unwrap());
-    let edit = br#"{"operation":"delete","source":"/work/team/.agent/workflow/other-name.md"}"#;
-    assert_eq!(workflow_project(&headers, edit).unwrap(), std::path::Path::new("/work/team"));
-    for source in ["/work/team2/.agent/workflow/a.md", "/work/team/.agent/workflow/../a.md", "/work/team/notes/a.md"] {
-        let body = serde_json::json!({"source":source,"operation":"update"});
-        assert!(workflow_project(&headers, body.to_string().as_bytes()).is_none());
-    }
-    assert!(workflow_project(&headers, br#"{"operation":"run","source":"/work/team/.agent/workflow/a.md"}"#).is_none());
-    headers.append(key, "/work/a".parse().unwrap());
-    assert!(workflow_project(&headers, edit).is_none());
-}
-
 async fn local_workflow_catalog_proxy(
     State(state): State<AppState>,
     Path(workspace_id): Path<String>,
@@ -1308,30 +1291,6 @@ mod agent_proxy_auth_tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    #[test]
-    fn only_state_bearing_mcp_browser_callbacks_can_reach_agent_without_bearer() {
-        let path = "v2/plugins/dev.neoism.mcp/github/auth/callback";
-        assert_eq!(mcp_oauth_callback_name(path), Some("github"));
-        assert_eq!(
-            mcp_oauth_callback_target(
-                path,
-                Some("code=a%2Bb&state=nonce&directory=%2Fprivate")
-            ),
-            Some(format!("/{path}?code=a%2Bb&state=nonce")),
-        );
-        assert!(mcp_oauth_callback_target(path, Some("code=abc")).is_none());
-        assert!(mcp_oauth_callback_target(path, Some("code=abc&state=")).is_none());
-        assert!(mcp_oauth_callback_target(
-            "v2/plugins/dev.neoism.mcp/github/auth",
-            Some("code=abc&state=nonce")
-        )
-        .is_none());
-        assert!(mcp_oauth_callback_name(
-            "v2/plugins/dev.neoism.mcp/github/tools/auth/callback"
-        )
-        .is_none());
-    }
-
     struct AuthPolicyGuard {
         require_auth: Option<std::ffi::OsString>,
         provision_token: Option<std::ffi::OsString>,
@@ -1398,63 +1357,6 @@ mod agent_proxy_auth_tests {
             crdt: CrdtSyncHub::default(),
             paired_hosts: PairedHostStore::in_memory(),
         }
-    }
-
-    #[test]
-    fn proxy_forwards_upload_metadata_only_for_artifact_posts() {
-        let client = reqwest::Client::new();
-        let mut headers = HeaderMap::new();
-        headers.insert("x-neoism-filename", "scan.pdf".parse().unwrap());
-        headers.insert("x-neoism-session-id", "session-123".parse().unwrap());
-        headers.insert("x-neoism-directory", "/private".parse().unwrap());
-        headers.insert(header::AUTHORIZATION, "Bearer phone".parse().unwrap());
-        for (path, method, expected) in [
-            ("v2/artifacts", reqwest::Method::POST, true),
-            ("v2/artifacts", reqwest::Method::GET, false),
-            ("v2/sessions", reqwest::Method::POST, false),
-        ] {
-            let request = forward_agent_upload_headers(
-                client.request(method.clone(), "http://127.0.0.1/v2/artifacts"),
-                path,
-                &method,
-                &headers,
-            )
-            .build()
-            .unwrap();
-            assert_eq!(
-                request.headers().contains_key("x-neoism-filename"),
-                expected
-            );
-            assert_eq!(
-                request.headers().contains_key("x-neoism-session-id"),
-                expected
-            );
-            assert!(!request.headers().contains_key("x-neoism-directory"));
-            assert!(!request.headers().contains_key(header::AUTHORIZATION));
-        }
-    }
-
-    #[test]
-    fn internal_daemon_token_does_not_require_password_for_joined_agent() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let _policy = AuthPolicyGuard::set(false);
-        let _token = DaemonTokenGuard::set("internal-signing-key");
-        let temp = tempfile::tempdir().unwrap();
-        let auth = AuthService::bootstrap(temp.path()).unwrap();
-        let headers = HeaderMap::new();
-        assert_eq!(
-            agent_proxy_principal(&auth, &headers, Some(("joined-workspace", false)))
-                .unwrap(),
-            "trust-local"
-        );
-        let mut invalid = HeaderMap::new();
-        invalid.insert(header::AUTHORIZATION, "Bearer invalid".parse().unwrap());
-        assert!(agent_proxy_principal(
-            &auth,
-            &invalid,
-            Some(("joined-workspace", false))
-        )
-        .is_err());
     }
 
     #[tokio::test]

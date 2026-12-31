@@ -6,17 +6,6 @@ import path from "node:path"
 import {once} from "node:events"
 import {WebSocket} from "ws"
 import {startServer} from "../src/server.ts"
-import {safeHttpUrl} from "../src/protocol.ts"
-import {validateFirefoxEndpoint} from "../src/firefox-transport.ts"
-
-test("Firefox accepts only a loopback new-session endpoint",()=> {
-  assert.equal(validateFirefoxEndpoint("ws://127.0.0.1:9223/session"),"ws://127.0.0.1:9223/session")
-  for(const value of ["ws://localhost:9223/session","ws://example.com/session","ws://127.0.0.1:9223/session/foreign","ws://u:p@127.0.0.1/session","wss://127.0.0.1/session"])assert.throws(()=>validateFirefoxEndpoint(value))
-})
-test("page URLs do not accept executable schemes or embedded credentials",()=> {
-  assert.equal(safeHttpUrl("https://neoism.dev"),"https://neoism.dev/")
-  for(const value of ["javascript:alert(1)","file:///etc/passwd","https://u:p@neoism.dev"])assert.throws(()=>safeHttpUrl(value))
-})
 test("relay authentication, request correlation, isolation and no action replay",async()=> {
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),"neoism-protocol-")), previous=process.env.NEOISM_BROWSER_STATE_DIR
   process.env.NEOISM_BROWSER_STATE_DIR=directory

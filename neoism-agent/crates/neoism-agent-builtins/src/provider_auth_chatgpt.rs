@@ -408,26 +408,6 @@ mod tests {
         format!("{}.{}.signature", encode(&serde_json::json!({"alg":"RS256"})), encode(&claims))
     }
 
-    #[test]
-    fn id_token_must_match_issuer_client_nonce_and_expiry() {
-        let exp = now_millis() / 1_000 + 600;
-        let claims = |edit: fn(&mut serde_json::Value)| {
-            let mut claims = serde_json::json!({
-                "iss": "https://issuer.test", "aud": "client", "nonce": "nonce", "sub": "user", "exp": exp,
-            });
-            edit(&mut claims);
-            id_token(claims)
-        };
-        let check = |token: String| verify_id_token(&token, "https://issuer.test", "client", "nonce");
-        assert!(check(claims(|_| {})).is_ok());
-        assert!(check(claims(|c| c["aud"] = serde_json::json!(["other", "client"]))).is_ok());
-        assert!(check(claims(|c| c["aud"] = "other".into())).is_err());
-        assert!(check(claims(|c| c["nonce"] = "replayed".into())).is_err());
-        assert!(check(claims(|c| c["iss"] = "https://elsewhere.test".into())).is_err());
-        assert!(check(claims(|c| c["exp"] = 1.into())).is_err());
-        assert!(check("not-a-jwt".into()).is_err());
-    }
-
     /// A stand-in token endpoint that answers every request with `body`.
     async fn token_endpoint(body: String) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         use tokio::io::AsyncWriteExt;

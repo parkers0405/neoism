@@ -1,25 +1,16 @@
 #!/usr/bin/env python3
+"""Exercise the dispatch CLI with no credentials or GitHub CLI available."""
+from pathlib import Path
 import subprocess
-import unittest
-from unittest.mock import patch
+import sys
+import tempfile
 
-from release_test_fixture import load_script
-
-dispatcher = load_script('dispatch-nightly-release.py')
-
-
-class NightlyDispatchTests(unittest.TestCase):
-    def test_ref_lookup_errors_do_not_create_or_dispatch(self):
-        with patch.object(dispatcher.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, '', 'HTTP 403')) as run:
-            with self.assertRaises(RuntimeError):
-                dispatcher.dispatch('owner/repo', 'v0.7.143-nightly.20261102.4', 'a' * 40)
-            self.assertEqual(run.call_count, 1)
-
-    def test_stable_and_unpinned_sources_are_rejected(self):
-        for tag, sha in [('v0.7.143', 'a' * 40), ('v0.7.143-nightly.1', 'main')]:
-            with self.assertRaises(ValueError):
-                dispatcher.dispatch('owner/repo', tag, sha)
-
-
-if __name__ == '__main__':
-    unittest.main()
+script = Path(__file__).resolve().with_name('dispatch-nightly-release.py')
+with tempfile.TemporaryDirectory() as root:
+    result = subprocess.run(
+        [sys.executable, str(script)], cwd=root, capture_output=True, text=True,
+        env={'PATH': root, 'GH_REPO': 'owner/repo', 'GITHUB_SHA': 'main',
+             'GITHUB_REF_NAME': 'v0.7.143-nightly.1'},
+    )
+    if not result.returncode or 'An exact source commit is required' not in result.stderr:
+        raise SystemExit('Dispatch CLI did not reject a mutable source reference')

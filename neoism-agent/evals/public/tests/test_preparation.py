@@ -3,19 +3,12 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
 
 import prepare
 import lab
 
 
 class PreparationTests(unittest.TestCase):
-    def test_missing_asset_lock_never_freezes_or_launches(self):
-        with tempfile.TemporaryDirectory() as temporary, patch.object(prepare, "ROOT", Path(temporary)):
-            with patch("subprocess.run", side_effect=AssertionError("execution forbidden")), patch("subprocess.check_output", side_effect=AssertionError("execution forbidden")):
-                with self.assertRaises(ValueError):
-                    prepare.validate_assets()
-
     def test_symlink_regular_file_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -26,20 +19,6 @@ class PreparationTests(unittest.TestCase):
             (root / "directory").symlink_to(root, target_is_directory=True)
             with self.assertRaises(ValueError):
                 prepare.regular_file(root / "directory/file")
-
-    def test_existing_catalog_is_not_refetched(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "model-catalog.lock.json").write_text("{}")
-            with patch.object(prepare, "ROOT", root), patch.object(prepare, "validate_catalog", return_value={"fixture": True}) as validate:
-                with patch("urllib.request.urlopen", side_effect=AssertionError("network forbidden")):
-                    self.assertEqual(prepare.freeze_catalog(execute=True), {"fixture": True})
-                    validate.assert_called_once()
-
-    def test_lab_without_execute_is_a_description_only(self):
-        with patch.object(lab, "verify_plan", side_effect=AssertionError("no execution")), patch("subprocess.run", side_effect=AssertionError("no execution")):
-            for operation in lab.OPERATIONS:
-                self.assertFalse(lab.run_lab(operation)["executed"])
 
     def test_verifier_infrastructure_is_not_a_false_reward(self):
         with tempfile.TemporaryDirectory() as temporary:

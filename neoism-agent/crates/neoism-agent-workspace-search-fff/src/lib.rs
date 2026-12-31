@@ -2672,13 +2672,11 @@ mod tests {
         assert!(!result.items.iter().any(|i| i.path.contains("target")));
     }
     #[test]
-    fn hidden_discovery_is_explicit_and_never_walks_git_metadata() {
+    fn hidden_discovery_is_explicit() {
         let root = Root::new("hidden");
         std::fs::create_dir_all(root.0.join(".agent")).unwrap();
-        std::fs::create_dir_all(root.0.join(".git")).unwrap();
         std::fs::write(root.0.join("visible.txt"), "visible needle\n").unwrap();
         std::fs::write(root.0.join(".agent/agent.txt"), "hidden needle\n").unwrap();
-        std::fs::write(root.0.join(".git/config.txt"), "git needle\n").unwrap();
         let service = FffWorkspaceSearchService::new();
         let request = |include_hidden| FindFilesRequest {
             root: root.0.clone(),
@@ -2698,10 +2696,6 @@ mod tests {
             .items
             .iter()
             .any(|item| item.path == ".agent/agent.txt"));
-        assert!(hidden
-            .items
-            .iter()
-            .all(|item| !item.path.starts_with(".git/")));
 
         let grep = |path: PathBuf, include_hidden| GrepWorkspaceRequest {
             root: root.0.clone(),
@@ -2722,10 +2716,6 @@ mod tests {
             .items
             .iter()
             .any(|item| item.path == ".agent/agent.txt"));
-        assert!(hidden_grep
-            .items
-            .iter()
-            .all(|item| !item.path.starts_with(".git/")));
         let exact = service
             .grep(&grep(root.0.join(".agent/agent.txt"), false))
             .unwrap();

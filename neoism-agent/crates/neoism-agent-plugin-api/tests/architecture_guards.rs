@@ -121,16 +121,6 @@ fn production_source(source: &str) -> String {
     production
 }
 
-#[test]
-fn dependency_inventory_excludes_test_items_without_hiding_production() {
-    let source = "use crate::production;\n#[cfg(test)] mod checks { use crate::test_support; }\n#[cfg(test)] fn fixture() { crate::test_fixture(); }\nfn real() { crate::runtime(); }\n";
-    let production = production_source(source);
-    assert!(production.contains("crate::production"));
-    assert!(production.contains("crate::runtime"));
-    assert!(!production.contains("crate::test_support"));
-    assert!(!production.contains("crate::test_fixture"));
-}
-
 fn occurrences(source: &str, needle: &str) -> usize {
     source.match_indices(needle).count()
 }

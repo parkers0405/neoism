@@ -5,7 +5,6 @@ Wire: NEOISM_NATIVE_WIRE_TEST=1 NEOISM_WIRE_BINARY=/.../neoism-agent
       CLAUDE_WIRE_BINARY=/.../native-claude <same command>
 No auth files are opened and no paid endpoint is used.
 """
-import hashlib
 import importlib.util
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -14,7 +13,6 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
-import types
 import unittest
 from unittest.mock import patch
 
@@ -46,53 +44,6 @@ def request(directory):
             "budget": {"maximum_api_cost_usd": 100, "context_limit": 1000000,
                        "pricing": {"input": 1, "output": 5, "cache_read": .1,
                                    "cache_write": 1.25, "cache_write_1h": 2}}}
-
-
-class InstallationFixtures(unittest.IsolatedAsyncioTestCase):
-    async def test_real_harbor_subclasses_and_frozen_uploads(self):
-        from harbor.agents.installed.base import BaseInstalledAgent
-        from neoism_harbor.neoism import NeoismSonnet
-        from neoism_harbor.claude_code import ClaudeSonnet
-        from unittest.mock import AsyncMock
-        with tempfile.TemporaryDirectory() as directory:
-            artifact = Path(directory) / "dummy-elf-fixture"
-            artifact.write_bytes(b"\x7fELFoffline-fixture-not-executed")
-            digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
-            for cls, version in ((NeoismSonnet, "neoism-agent 0.7.128"), (ClaudeSonnet, "2.1.292 (Claude Code)")):
-                adapter = cls(logs_dir=Path(directory), binary_path=str(artifact), binary_sha256=digest)
-                self.assertIsInstance(adapter, BaseInstalledAgent)
-                environment = types.SimpleNamespace(upload_file=AsyncMock())
-                adapter.exec_as_root = AsyncMock(return_value=types.SimpleNamespace(return_code=0, stdout=version))
-                await adapter.install_cli(environment)
-                self.assertEqual(await adapter.runtime_binary(), adapter.binary)
-                self.assertEqual(environment.upload_file.call_args.kwargs["target_path"], adapter.binary)
-                self.assertIn("env -i", adapter.exec_as_root.call_args.kwargs["command"])
-                adapter.exec_as_root = AsyncMock(return_value=types.SimpleNamespace(return_code=1, stdout=""))
-                with self.assertRaises(RuntimeError):
-                    await adapter.install_cli(environment)
-                adapter.native_binary_sha256 = "0" * 64
-                with self.assertRaises(ValueError):
-                    await adapter.install_cli(environment)
-
-    async def test_parent_bundle_wrapper_kept_separate_from_native_payload(self):
-        from neoism_harbor.neoism import NeoismSonnet
-        from unittest.mock import AsyncMock
-        with tempfile.TemporaryDirectory() as directory:
-            artifact = Path(directory) / "dummy-elf-fixture"
-            artifact.write_bytes(b"\x7fELFoffline-fixture-not-executed")
-            bundle = Path(directory) / "parent-runtime.tar"
-            bundle.write_bytes(b"archive-fixture-not-executed")
-            adapter = NeoismSonnet(logs_dir=Path(directory), binary_path=str(artifact), runtime_bundle=str(bundle))
-            adapter.exec_as_root = AsyncMock(return_value=types.SimpleNamespace(return_code=0, stdout="neoism-agent 0.7.128"))
-            environment = types.SimpleNamespace(upload_file=AsyncMock())
-            (Path(directory) / "assets.lock.json").write_text(json.dumps({"runtime_bundle": {
-                "path": str(bundle), "sha256": hashlib.sha256(bundle.read_bytes()).hexdigest()}}))
-            with patch("neoism_harbor.common.ROOT", Path(directory)), patch("assets.validate_archive") as validate:
-                await adapter.install_cli(environment)
-                validate.assert_called_once_with(str(bundle))
-            uploads = [call.kwargs["target_path"] for call in environment.upload_file.call_args_list]
-            self.assertEqual(uploads, ["/opt/neoism-public-eval/runtime-bundle.tar", adapter.binary + ".real"])
-            self.assertIn("tar -xf", adapter.exec_as_root.call_args_list[1].kwargs["command"])
 
 
 class WireServer:

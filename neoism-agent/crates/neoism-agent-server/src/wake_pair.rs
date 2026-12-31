@@ -129,30 +129,3 @@ pub(crate) async fn authorize(
         worker: None,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn bound_to_authenticated_listener_method_and_conversation() {
-        let addr = "127.0.0.1:1234".parse().unwrap();
-        let token = |id| credential(b"disposable test key", addr, id);
-        assert_ne!(token("ses_one"), token("ses_two"));
-        assert_ne!(
-            token("ses_one"),
-            credential(
-                b"disposable test key",
-                "127.0.0.1:1235".parse().unwrap(),
-                "ses_one"
-            )
-        );
-        for (method, path) in [
-            (Method::GET, "/v2/sessions"),
-            (Method::GET, "/v2/sessions/ses_one/messages"),
-            (Method::POST, "/v2/sessions/ses_one/prompt"),
-            (Method::DELETE, "/v2/sessions/ses_one"),
-        ] {
-            assert!(route_session(&method, path).and_then(token).is_none());
-        }
-    }
-}

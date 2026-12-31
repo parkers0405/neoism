@@ -23,9 +23,7 @@ use neoism_workspace_daemon::auth::AuthService;
 use neoism_workspace_daemon::cloud_auth::ENV_CLOUD_PROVISION_TOKEN;
 use neoism_workspace_daemon::handshake::PairingTokenStore;
 use neoism_workspace_daemon::server::{self, AppState};
-use neoism_workspace_daemon::workspace::{
-    self as workspace_handler, ConnectionWorkspace, WorkspaceManager,
-};
+use neoism_workspace_daemon::workspace::WorkspaceManager;
 use neoism_workspace_daemon::workspace_snapshot::capture_uncommitted;
 use tempfile::TempDir;
 use tower::ServiceExt; // for Router::oneshot
@@ -118,10 +116,6 @@ fn read(dir: &Path, rel: &str) -> String {
 
 struct Harness {
     router: axum::Router,
-    /// A clone of the manager wired into the router. `WorkspaceManager` is
-    /// Arc-backed, so this shares the same registry the route mutates —
-    /// the 5E reuse test pre-registers a custom-path clone through it.
-    workspaces: WorkspaceManager,
     _data_dir: TempDir,
     _config_dir: TempDir,
     _registry_dir: TempDir,
@@ -146,7 +140,7 @@ fn build_harness() -> Harness {
         ),
         auth,
         sessions: neoism_workspace_daemon::sessions::SessionRegistry::shared(),
-        workspaces: workspaces.clone(),
+        workspaces,
         pairing_tokens,
         crdt: neoism_workspace_daemon::crdt::sync::CrdtSyncHub::default(),
         paired_hosts: neoism_workspace_daemon::hosts::PairedHostStore::in_memory(),
@@ -154,7 +148,6 @@ fn build_harness() -> Harness {
 
     Harness {
         router,
-        workspaces,
         _data_dir: data_dir,
         _config_dir: config_dir,
         _registry_dir: registry_dir,

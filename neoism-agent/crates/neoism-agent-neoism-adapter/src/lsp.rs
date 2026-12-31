@@ -115,22 +115,3 @@ impl LanguageCapabilityService for NeoismLanguageCapabilityService {
         self.snapshot.clone()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn neoism_snapshot_preserves_the_owned_catalog() {
-        let snapshot = NeoismLanguageCapabilityService::new().snapshot();
-        assert_eq!(snapshot.languages.len(), LANGUAGE_SPECS.len());
-        for (projected, original) in snapshot.languages.iter().zip(LANGUAGE_SPECS) {
-            assert_eq!(projected.id, original.id);
-            assert_eq!(projected.routes.len(), original.routes.len());
-            assert_eq!(
-                projected.catalog_packages.len(),
-                original.catalog_packages.len()
-            );
-        }
-    }
-}

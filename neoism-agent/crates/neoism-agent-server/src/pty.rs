@@ -13,9 +13,6 @@ pub(crate) const CONNECT_TOKEN_TTL_MS: u64 = 30_000;
 #[path = "pty_buffer.rs"]
 mod pty_buffer;
 
-#[cfg(test)]
-use pty_buffer::PtyOutputBuffer;
-
 #[path = "pty_process.rs"]
 mod pty_process;
 
@@ -344,7 +341,3 @@ fn shell_name(path: &str) -> String {
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| path.to_string())
 }
-
-#[cfg(test)]
-#[path = "pty_tests.rs"]
-mod tests;

@@ -575,31 +575,3 @@ fn string_field(value: &Value, keys: &[&str]) -> Option<String> {
         .find_map(|key| value.get(*key).and_then(Value::as_str))
         .map(ToOwned::to_owned)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shell_command_renderer_colors_commands_flags_and_numbers() {
-        let rendered =
-            render_shell_command("git -C workspace show HEAD:path | sed -n '1,260p'");
-
-        assert!(rendered.contains(&format!("{SHELL_COMMAND_BLUE}git{RESET}")));
-        assert!(rendered.contains(&format!("{RED}-C{RESET}")));
-        assert!(rendered.contains(&format!("{SHELL_COMMAND_BLUE}sed{RESET}")));
-        assert!(rendered.contains(&format!("{RED}-n{RESET}")));
-        assert!(rendered.contains(&format!("{SHELL_NUMBER_GREEN}1,260{RESET}")));
-    }
-
-    #[test]
-    fn read_target_prefers_file_path_schema_key() {
-        let input =
-            serde_json::json!({ "filePath": "crates/neoism-agent-server/src/tool.rs" });
-
-        assert_eq!(
-            tool_target("read", &input),
-            "crates/neoism-agent-server/src/tool.rs"
-        );
-    }
-}

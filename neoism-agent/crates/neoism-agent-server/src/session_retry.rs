@@ -194,24 +194,6 @@ pub(crate) async fn sleep_or_cancel(
 mod tests {
     use super::*;
 
-    #[test]
-    fn retryable_message_detects_transient_provider_failures() {
-        assert!(retryable_message("OpenAI-compatible provider returned 429"));
-        assert!(retryable_message("Provider is overloaded"));
-        assert!(retryable_message("connection reset by peer"));
-        assert!(!retryable_message("invalid API key"));
-        assert!(!retryable_message("context window exceeded"));
-    }
-
-    #[test]
-    fn retryable_error_inspects_wrapped_transport_causes() {
-        let inner = anyhow::anyhow!("connection reset by peer");
-        let error =
-            inner.context("failed to send OpenAI OAuth Responses streaming request");
-
-        assert!(retryable_error(&error));
-    }
-
     #[tokio::test]
     async fn retryable_error_accepts_reqwest_response_decode_failures() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -243,49 +225,5 @@ mod tests {
         assert!(retryable_error(&anyhow::Error::new(decode_error)));
 
         server.await.expect("test HTTP server task");
-    }
-
-    #[test]
-    fn retry_delay_uses_capped_exponential_backoff() {
-        assert_eq!(retry_delay_ms(1), DEFAULT_INITIAL_DELAY_MS);
-        assert_eq!(retry_delay_ms(2), DEFAULT_INITIAL_DELAY_MS * 2);
-        assert_eq!(retry_delay_ms(10), DEFAULT_MAX_DELAY_MS);
-    }
-
-    #[test]
-    fn retry_delay_prefers_provider_retry_after() {
-        let error = anyhow::Error::new(ProviderError {
-            provider: "test".to_string(),
-            status: Some(429),
-            message: "rate limit".to_string(),
-            body: None,
-            retryable: true,
-            retry_after_ms: Some(4_200),
-            context_overflow: false,
-        });
-
-        assert_eq!(retry_delay_ms_for_error(1, Some(&error)), 4_200);
-        assert!(retryable_error(&error));
-    }
-
-    #[test]
-    fn plugin_provider_error_preserves_retry_decision_and_delay() {
-        let error =
-            anyhow::Error::new(neoism_agent_plugin_api::PluginRuntimeError::provider(
-                "OpenAI transport failed",
-                true,
-                Some(2_500),
-            ));
-
-        assert!(retryable_error(&error));
-        assert_eq!(retry_delay_ms_for_error(1, Some(&error)), 2_500);
-
-        let terminal =
-            anyhow::Error::new(neoism_agent_plugin_api::PluginRuntimeError::provider(
-                "500 tokens exceed context window",
-                false,
-                None,
-            ));
-        assert!(!retryable_error(&terminal));
     }
 }

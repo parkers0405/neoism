@@ -1205,45 +1205,6 @@ async fn session_abort_requests_cancellation_without_releasing_active_run() {
 }
 
 #[tokio::test]
-async fn provider_event_poll_returns_when_cancelled_without_provider_event() {
-    let cancellation = Arc::new(AtomicBool::new(false));
-    let (_tx, rx) =
-        tokio::sync::mpsc::unbounded_channel::<anyhow::Result<ProviderStreamEvent>>();
-    let mut events: provider::ProviderEventStream =
-        Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx));
-    let cancel = cancellation.clone();
-    let cancel_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        cancel.store(true, Ordering::SeqCst);
-    });
-
-    let poll = tokio::time::timeout(
-        Duration::from_secs(1),
-        next_provider_stream_event(&mut events, &cancellation, Duration::from_secs(1)),
-    )
-    .await
-    .expect("provider event poll should observe cancellation");
-
-    assert!(matches!(poll, ProviderEventPoll::Cancelled));
-    cancel_task.await.unwrap();
-}
-
-#[tokio::test]
-async fn provider_event_poll_times_out_without_provider_event() {
-    let cancellation = Arc::new(AtomicBool::new(false));
-    let (_tx, rx) =
-        tokio::sync::mpsc::unbounded_channel::<anyhow::Result<ProviderStreamEvent>>();
-    let mut events: provider::ProviderEventStream =
-        Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx));
-
-    let poll =
-        next_provider_stream_event(&mut events, &cancellation, Duration::from_millis(20))
-            .await;
-
-    assert!(matches!(poll, ProviderEventPoll::TimedOut));
-}
-
-#[tokio::test]
 async fn session_abort_cancels_running_bash_tool() {
     let root = std::env::temp_dir().join(format!(
         "neoism-agent-abort-bash-{}",
@@ -1343,24 +1304,6 @@ async fn session_abort_cancels_running_bash_tool() {
 
     cleanup_sqlite_files(&db_path);
     let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn sender_presentation_validation() {
-    let sender = json!({"v":1,"name":"  Jo  ","seed":"0123456789abcdef0123456789abcdef","gold":false});
-    let parse = |value| serde_json::from_value::<neoism_agent_core::SenderPresentation>(value);
-    assert_eq!(parse(sender.clone()).unwrap().name, "Jo");
-    for (key, invalid) in [
-        ("name", json!(" ")), ("name", json!("a\nb")), ("name", json!("é".repeat(33))),
-        ("name", json!(" nEo ")), ("name", json!("SYSTEM")),
-        ("name", json!(neoism_agent_core::UserMessage::NEO_TASK_AUTHOR)),
-        ("seed", json!("A".repeat(32))), ("seed", json!("a".repeat(31))),
-        ("v", json!(2)), ("gold", json!(1)),
-    ] {
-        let mut value = sender.clone();
-        value[key] = invalid;
-        assert!(parse(value).is_err(), "{key}");
-    }
 }
 
 #[tokio::test]

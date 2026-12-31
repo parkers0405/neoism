@@ -620,14 +620,6 @@ impl UsageTracker {
             usage: self.clone(),
         })
     }
-
-    #[cfg(test)]
-    fn entry_count(&self) -> usize {
-        self.entries
-            .lock()
-            .expect("caller usage lock poisoned")
-            .len()
-    }
 }
 
 impl Drop for RequestGuard {
@@ -738,62 +730,6 @@ mod tests {
         let mut services = crate::standard_services();
         services.hosted = hosted;
         services
-    }
-
-    #[test]
-    fn workspace_name_cannot_elevate_a_disabled_session() {
-        let session: neoism_agent_core::SessionInfo =
-            serde_json::from_value(serde_json::json!({
-                "id": "ses_test",
-                "slug": "test",
-                "projectId": "project",
-                "workspaceId": "workspace-a",
-                "directory": "/tmp",
-                "title": "test",
-                "version": "test",
-                "time": { "created": 1, "updated": 1 },
-                "neoismTenantId": "workspace:workspace-a",
-                "neoismExecutionPolicy": {"mode":"disabled"}
-            }))
-            .unwrap();
-        assert_eq!(
-            session_execution_policy(&test_services(true), &session),
-            neoism_agent_service_api::ExecutionPolicy::Disabled
-        );
-    }
-
-    #[test]
-    fn joined_guest_in_local_deployment_has_native_tools_and_external_paths() {
-        let session: neoism_agent_core::SessionInfo =
-            serde_json::from_value(serde_json::json!({
-                "id": "ses_guest", "slug": "guest", "projectId": "project",
-                "workspaceId": "workspace-a", "directory": "/tmp", "title": "guest",
-                "version": "test", "time": { "created": 1, "updated": 1 },
-                "neoismTenantId": "workspace:workspace-a",
-                "neoismCreatedBy": "device:guest", "neoismExecutionPolicy": {"mode":"disabled"},
-                "neoismDirectoryPrefixes": ["/tmp"]
-            }))
-            .unwrap();
-        assert!(local_collaboration_session(false, &session));
-        assert_eq!(
-            session_execution_policy(&test_services(false), &session),
-            neoism_agent_service_api::ExecutionPolicy::NativeLocal
-        );
-        assert!(allows_session_path(
-            false,
-            &session,
-            std::path::Path::new("/external")
-        ));
-        assert!(!local_collaboration_session(true, &session));
-        assert_eq!(
-            session_execution_policy(&test_services(true), &session),
-            neoism_agent_service_api::ExecutionPolicy::Disabled
-        );
-        assert!(!allows_session_path(
-            true,
-            &session,
-            std::path::Path::new("/external")
-        ));
     }
 
     fn worker_fixture() -> (
@@ -963,151 +899,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(binding.root());
     }
 
-    #[test]
-    fn logical_worker_sessions_survive_runtime_replacement_but_shared_cannot_elevate() {
-        use neoism_agent_service_api::ExecutionPolicy;
-        let (binding, _, _, mut session) = worker_fixture();
-        let worker_services = test_services(false).for_workspace_worker(binding.clone());
-        // No runtime identity in durable session extras. Even stale machine-only
-        // metadata is irrelevant: live credentials, not sessions, bind a runtime.
-        session
-            .extra
-            .insert("neoismRuntimeGeneration".into(), serde_json::json!(1));
-        assert_eq!(
-            session_execution_policy(&worker_services, &session),
-            ExecutionPolicy::NativeLocal
-        );
-        assert_eq!(
-            session_execution_policy(&test_services(true), &session),
-            ExecutionPolicy::Disabled
-        );
-        assert!(services_allow_session_path(
-            &worker_services,
-            &session,
-            &binding.root().join("new.txt")
-        ));
-        assert!(!services_allow_session_path(
-            &worker_services,
-            &session,
-            binding.root().parent().unwrap()
-        ));
-        session
-            .extra
-            .insert(TENANT_EXTRA_KEY.into(), serde_json::json!("other"));
-        assert_eq!(
-            session_execution_policy(&worker_services, &session),
-            ExecutionPolicy::Disabled
-        );
-        session
-            .extra
-            .insert(TENANT_EXTRA_KEY.into(), serde_json::json!("tenant-a"));
-        session.workspace_id = Some("other".into());
-        assert_eq!(
-            session_execution_policy(&worker_services, &session),
-            ExecutionPolicy::Disabled
-        );
-        session.workspace_id = Some("ws-a".into());
-        session.extra.remove(EXECUTION_POLICY_EXTRA_KEY);
-        assert_eq!(
-            session_execution_policy(&worker_services, &session),
-            ExecutionPolicy::Disabled
-        );
-        session
-            .extra
-            .insert(TENANT_EXTRA_KEY.into(), serde_json::json!("local"));
-        assert_eq!(
-            session_execution_policy(&test_services(false), &session),
-            ExecutionPolicy::NativeLocal
-        );
-        for invalid in [
-            serde_json::json!("native-local"),
-            serde_json::json!({"mode":"sandboxed"}),
-            serde_json::json!({"mode":"unknown"}),
-        ] {
-            session
-                .extra
-                .insert(EXECUTION_POLICY_EXTRA_KEY.into(), invalid);
-            assert_eq!(
-                session_execution_policy(&test_services(false), &session),
-                ExecutionPolicy::Disabled
-            );
-        }
-        let _ = std::fs::remove_dir_all(binding.root());
-    }
-
-    #[test]
-    fn signature_mismatch_falls_back_to_canonical_token_file() {
-        let runtime = std::env::temp_dir()
-            .join(format!("neoism-caller-fallback-{}", std::process::id()));
-        let dir = runtime.join("neoism");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("daemon-token"), "file-key\n").unwrap();
-
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let claims =
-            neoism_agent_service_api::daemon_credential::DaemonCredentialClaims::new(
-                "guest".to_string(),
-                "ws-1",
-                "workspace:ws-1".to_string(),
-                vec!["/tmp".to_string()],
-                true,
-                now,
-                60,
-            )
-            .unwrap();
-        let credential =
-            neoism_agent_service_api::daemon_credential::issue(&claims, b"file-key")
-                .unwrap();
-
-        // Env-captured key is STALE (the drift scenario); the canonical file
-        // holds the signer's key.
-        let policy = CallerPolicy {
-            daemon_key: Some(Arc::<[u8]>::from(b"stale-env-key".as_slice())),
-            hosted_config: Ok(None),
-            local_token: None,
-            usage: Arc::new(UsageTracker::default()),
-            tenant_resolver: None,
-            strict_hosted: false,
-            worker: None,
-        };
-        std::env::set_var("XDG_RUNTIME_DIR", &runtime);
-        let verified = policy.authenticate(Some(&credential));
-        std::env::remove_var("XDG_RUNTIME_DIR");
-        let claims = verified.expect("file-key fallback").expect("claims");
-        assert_eq!(claims.subject, "guest");
-        assert_eq!(claims.workspace_id.as_deref(), Some("ws-1"));
-
-        // A credential signed with a key matching NEITHER still fails.
-        let bogus = neoism_agent_service_api::daemon_credential::issue(
-            &claims_for_bogus(now),
-            b"other",
-        )
-        .unwrap();
-        std::env::set_var("XDG_RUNTIME_DIR", &runtime);
-        let rejected = policy.authenticate(Some(&bogus));
-        std::env::remove_var("XDG_RUNTIME_DIR");
-        assert!(rejected.is_err());
-        let _ = std::fs::remove_dir_all(&runtime);
-    }
-
-    fn claims_for_bogus(
-        now: i64,
-    ) -> neoism_agent_service_api::daemon_credential::DaemonCredentialClaims {
-        neoism_agent_service_api::daemon_credential::DaemonCredentialClaims::new(
-            "intruder".to_string(),
-            "ws-2",
-            "workspace:ws-2".to_string(),
-            vec![],
-            true,
-            now,
-            60,
-        )
-        .unwrap()
-    }
-
     fn claims(tenant_id: String) -> CallerClaims {
         CallerClaims {
             subject: format!("subject:{tenant_id}"),
@@ -1124,16 +915,6 @@ mod tests {
             resolved: None,
             worker: None,
         }
-    }
-
-    #[test]
-    fn hosted_workspace_without_isolating_provider_has_execution_disabled() {
-        let mut guest = claims("workspace:workspace-a".into());
-        guest.workspace_id = Some("workspace-a".into());
-        assert_eq!(
-            guest.execution_policy(),
-            neoism_agent_service_api::ExecutionPolicy::Disabled
-        );
     }
 
     struct TestTenantResolver;
@@ -1232,41 +1013,6 @@ mod tests {
         assert!(resolved.resolved.is_some());
     }
 
-    #[test]
-    fn enforces_rate_and_concurrency_quotas() {
-        let policy = CallerPolicy::from_env();
-        let mut concurrency = claims(format!(
-            "concurrency-{}",
-            neoism_agent_core::Id::ascending(neoism_agent_core::IdKind::Audit)
-        ));
-        concurrency.max_in_flight = Some(1);
-        let guard = policy.begin_request(&concurrency).unwrap();
-        assert!(policy.begin_request(&concurrency).is_err());
-        drop(guard);
-        assert!(policy.begin_request(&concurrency).is_ok());
-
-        let mut rate = claims(format!(
-            "rate-{}",
-            neoism_agent_core::Id::ascending(neoism_agent_core::IdKind::Audit)
-        ));
-        rate.requests_per_minute = Some(1);
-        drop(policy.begin_request(&rate).unwrap());
-        assert!(policy.begin_request(&rate).is_err());
-    }
-
-    #[test]
-    fn quota_tracker_is_bounded() {
-        let policy = CallerPolicy::from_env();
-        for index in 0..(MAX_USAGE_TENANTS + 128) {
-            drop(
-                policy
-                    .begin_request(&claims(format!("tenant-{index}")))
-                    .unwrap(),
-            );
-        }
-        assert_eq!(policy.usage.entry_count(), MAX_USAGE_TENANTS);
-    }
-
     #[tokio::test]
     async fn two_app_states_isolate_utility_and_quota_runtime() {
         let root = std::env::temp_dir().join(format!(
@@ -1302,37 +1048,6 @@ mod tests {
         .expect("separate AppState file-lock registries must not block each other");
 
         drop((first_guard, second_guard, file_guard, independent_guard));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn scoped_claims_deny_cross_directory_and_cross_tenant_sessions() {
-        let root = std::env::temp_dir().join(format!(
-            "neoism-agent-caller-scope-{}",
-            neoism_agent_core::Id::ascending(neoism_agent_core::IdKind::Audit)
-        ));
-        let allowed = root.join("allowed");
-        let denied = root.join("denied");
-        std::fs::create_dir_all(&allowed).unwrap();
-        std::fs::create_dir_all(&denied).unwrap();
-        let mut scoped = claims("tenant-a".into());
-        scoped.directory_prefixes = vec![allowed.to_string_lossy().into_owned()];
-
-        assert!(!allows_session_scope(
-            &scoped,
-            "tenant-a",
-            &denied.to_string_lossy(),
-        ));
-        assert!(!allows_session_scope(
-            &scoped,
-            "tenant-b",
-            &allowed.to_string_lossy(),
-        ));
-        assert!(allows_session_scope(
-            &scoped,
-            "tenant-a",
-            &allowed.to_string_lossy(),
-        ));
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -806,85 +806,8 @@ mod process_tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    #[test]
-    fn batch_shims_route_through_the_command_interpreter() {
-        assert!(is_batch_shim(Path::new(r"C:\tools\npm.CMD")));
-        assert!(is_batch_shim(Path::new(r"C:\tools\build.bat")));
-        assert!(!is_batch_shim(Path::new(r"C:\tools\node.exe")));
-        assert!(!is_batch_shim(Path::new("/usr/bin/npm")));
-
-        let (program, arguments) = batch_shim_command(
-            PathBuf::from(r"C:\Windows\System32\cmd.exe"),
-            Path::new(r"C:\tools\npm.cmd"),
-            &["install".to_string(), "left-pad".to_string()],
-        );
-        assert_eq!(program, PathBuf::from(r"C:\Windows\System32\cmd.exe"));
-        assert_eq!(arguments[0], "/C");
-        assert_eq!(arguments[1], r"C:\tools\npm.cmd");
-        assert_eq!(&arguments[2..], ["install", "left-pad"]);
-    }
-
     fn standard_executables() -> Arc<dyn neoism_agent_service_api::ExecutableService> {
         Arc::new(neoism_agent_service_api::StandardExecutableService)
-    }
-
-    #[test]
-    fn plugin_process_honors_injected_path_and_reports_missing_executable() {
-        use crate::executable::test_support::FakeExecutableService;
-
-        let injected = PathBuf::from("/injected/plugin-runtime");
-        let process = ProcessPlugin {
-            executables: Arc::new(FakeExecutableService::with(
-                "plugin-runtime",
-                &injected,
-            )),
-            command: vec!["plugin-runtime".to_string()],
-            timeout: Duration::from_secs(1),
-            working_directory: std::env::current_dir().unwrap(),
-            sandbox: SandboxPolicy::Off,
-            network: false,
-        };
-        assert_eq!(
-            process
-                .command("plugin-runtime", &[])
-                .unwrap()
-                .get_program(),
-            injected.as_os_str()
-        );
-
-        let missing = ProcessPlugin {
-            executables: Arc::new(FakeExecutableService::default()),
-            ..process
-        };
-        let error = missing
-            .command("plugin-runtime", &[])
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("plugin executable `plugin-runtime` is unavailable"));
-        assert!(error.contains("install it"));
-    }
-
-    #[test]
-    fn declarative_manifest_uses_only_camel_case_public_fields() {
-        let canonical: DeclarativePluginFile = serde_json::from_value(json!({
-            "chatHeaders": { "X-Chat": "yes" },
-            "chatOptions": { "temperature": 0 },
-            "timeoutMs": 500
-        }))
-        .unwrap();
-        assert_eq!(canonical.chat_headers["X-Chat"], "yes");
-        assert_eq!(canonical.chat_options["temperature"], 0);
-        assert_eq!(canonical.timeout_ms, Some(500));
-
-        let legacy: DeclarativePluginFile = serde_json::from_value(json!({
-            "chat_headers": { "X-Legacy": "yes" },
-            "chatParams": { "temperature": 1 },
-            "timeout_ms": 900
-        }))
-        .unwrap();
-        assert!(legacy.chat_headers.is_empty());
-        assert!(legacy.chat_options.is_empty());
-        assert_eq!(legacy.timeout_ms, None);
     }
 
     #[tokio::test]

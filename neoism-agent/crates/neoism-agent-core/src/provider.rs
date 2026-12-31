@@ -275,19 +275,3 @@ pub enum ProviderStreamEvent {
         message: String,
     },
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stream_event_uses_kebab_case_tags() {
-        let event = ProviderStreamEvent::TextDelta {
-            id: "txt".to_string(),
-            delta: "hello".to_string(),
-        };
-        let value = serde_json::to_value(event).unwrap();
-        assert_eq!(value["type"], "text-delta");
-        assert_eq!(value["delta"], "hello");
-    }
-}

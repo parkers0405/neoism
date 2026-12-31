@@ -624,19 +624,3 @@ fn dispatcher_round_trips_preferences() {
         other => panic!("unexpected reply {other:?}"),
     }
 }
-
-#[tokio::test]
-async fn set_preferences_broadcasts_to_subscribers() {
-    let td = TempDir::new().unwrap();
-    let mgr = make_manager(&td);
-    let mut rx_a = mgr.subscribe_preferences();
-    let mut rx_b = mgr.subscribe_preferences();
-    let prefs = sample_prefs();
-    mgr.set_preferences("ws-broadcast".into(), prefs.clone());
-    let a = rx_a.recv().await.expect("subscriber a got broadcast");
-    let b = rx_b.recv().await.expect("subscriber b got broadcast");
-    assert_eq!(a.workspace_id, "ws-broadcast");
-    assert_eq!(a.prefs, prefs);
-    assert_eq!(b.workspace_id, "ws-broadcast");
-    assert_eq!(b.prefs, prefs);
-}

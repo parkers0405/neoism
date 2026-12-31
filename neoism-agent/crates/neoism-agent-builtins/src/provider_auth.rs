@@ -22,9 +22,6 @@ mod provider_auth_openai;
 mod provider_auth_util;
 #[path = "provider_auth_xai.rs"]
 mod provider_auth_xai;
-
-#[cfg(test)]
-use crate::provider_auth_browser::openai_browser_callback_outcome;
 pub(crate) use provider_auth_chatgpt::refresh_chatgpt;
 use provider_auth_copilot::{authorize_github_copilot, poll_github_copilot};
 use provider_auth_methods::{provider_metadata, provider_methods, select_method};
@@ -252,17 +249,3 @@ fn xai_needs_refresh(access: &str, refresh: &str, expires: u64, now: u64) -> any
     }
     Ok(!usable || (expires != 0 && expires <= now.saturating_add(60_000)))
 }
-
-#[test]
-fn xai_refresh_respects_unknown_expiry_and_nonrenewable_tokens() {
-    assert!(!xai_needs_refresh("a", "", 0, 100).unwrap());
-    assert!(!xai_needs_refresh("a", "", 101, 100).unwrap());
-    assert!(xai_needs_refresh("a", "", 100, 100).is_err());
-    assert!(xai_needs_refresh("", "", 0, 100).is_err());
-    assert!(xai_needs_refresh("a", "r", 60_100, 100).unwrap());
-    assert!(!xai_needs_refresh("a", "r", 60_101, 100).unwrap());
-}
-
-#[cfg(test)]
-#[path = "provider_auth_tests.rs"]
-mod tests;

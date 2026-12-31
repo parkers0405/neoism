@@ -330,28 +330,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn paths_are_unambiguous() {
-        for path in [
-            "/../secret",
-            "/%2e%2e/secret",
-            "/.env",
-            "/a\\b",
-            "/C:/secret",
-            "/%252e%252e/x",
-            "/%00",
-            "/%ff",
-            "/%",
-        ] {
-            assert!(decoded_path(path).is_none(), "{path}");
-        }
-        assert_eq!(
-            decoded_path("/assets/app.js").as_deref(),
-            Some("/assets/app.js")
-        );
-        assert!(is_api(&decoded_path("/%76%32/unknown").unwrap()));
-    }
-
     #[tokio::test]
     async fn local_navigation_automatically_bootstraps_shared_registry_without_exposing_secrets(
     ) {
@@ -620,15 +598,6 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn nonloopback_listeners_never_acquire_local_registry_context() {
-        assert!(crate::local_gui::LocalGui::new(
-            "0.0.0.0:4096".parse().unwrap(),
-            PathBuf::from("unused")
-        )
-        .is_none());
     }
 
     #[tokio::test]

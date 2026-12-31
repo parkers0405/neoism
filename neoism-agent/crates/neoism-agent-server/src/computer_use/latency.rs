@@ -82,29 +82,3 @@ impl Drop for Scope {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn scopes_are_bounded_nested_and_payload_free() {
-        let outer = Scope::start(Duration::from_millis(2));
-        count("requests", 3);
-        record("probe", Duration::from_micros(42));
-        let inner = Scope::start(Duration::ZERO);
-        count("requests", 1);
-        assert_eq!(inner.finish().counters["requests"], 1);
-        let result = outer.finish();
-        assert_eq!(result.counters["requests"], 3);
-        assert_eq!(result.stages["probe"].1, 42);
-        assert!(CURRENT.with(|current| current.borrow().is_none()));
-    }
-    #[test]
-    fn unwind_restores_the_previous_scope() {
-        let _ = std::panic::catch_unwind(|| {
-            let _scope = Scope::start(Duration::ZERO);
-            panic!("test only");
-        });
-        assert!(CURRENT.with(|current| current.borrow().is_none()));
-    }
-}

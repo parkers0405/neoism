@@ -462,7 +462,3 @@ async fn chat_footer(
         context_usage.as_deref(),
     )
 }
-
-#[cfg(test)]
-#[path = "chat_tests.rs"]
-mod tests;

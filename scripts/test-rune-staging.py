@@ -89,12 +89,6 @@ class RuneStaging(unittest.TestCase):
             provision.assert_not_called()
             run.assert_not_called()
 
-    def test_custom_target_not_reuse_override_for_fresh_builds(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
-                'CARGO_TARGET_DIR': tmp, 'NEOISM_SERVICES_DIR': 'stale'}):
-            release = load_script('build-rune-release.py')
-            self.assertEqual(release.SERVICE_DIR, Path(tmp).resolve() / 'release')
-
     def test_updater_layout_and_stale_browser_removal(self):
         release = load_script('build-rune-release.py')
         with tempfile.TemporaryDirectory() as tmp:

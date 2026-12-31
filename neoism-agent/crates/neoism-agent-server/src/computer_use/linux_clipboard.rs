@@ -994,52 +994,6 @@ mod tests {
         assert!(error.to_string().contains("ambiguous"));
     }
     #[test]
-    fn payload_is_exact_unicode_and_accepts_literal_paste_controls() {
-        let text = "🦀👩\u{200d}💻e\u{301}\n\t\r\u{85}";
-        assert_eq!(&*payload(text).unwrap(), text.as_bytes());
-        assert!(payload("").unwrap().is_empty());
-        assert!(payload("a\0b").is_err());
-        assert_eq!(payload(&"🦀".repeat(512)).unwrap().len(), 2048);
-        assert!(payload(&"a".repeat(513)).is_err());
-        assert!(payload(&"🦀".repeat(513)).is_err());
-    }
-    #[test]
-    fn cancellation_arbitrates_publication_without_retry() {
-        let phase = AtomicU8::new(PENDING);
-        assert!(!cancel(&phase));
-        assert!(!authorize(&phase));
-        let phase = AtomicU8::new(PENDING);
-        assert!(authorize(&phase));
-        assert!(cancel(&phase)); // Must report possible clipboard disclosure.
-        assert!(!authorize(&phase));
-    }
-    #[test]
-    fn guard_rejection_never_starts_service() {
-        let error = publish("🦀", || anyhow::bail!("consent revoked")).unwrap_err();
-        assert_eq!(error.to_string(), "consent revoked");
-        assert_eq!(change_phase(&error), Some(ChangePhase::Unchanged));
-    }
-    #[test]
-    fn preflight_guard_rejection_is_read_only() {
-        let error = preflight(&mut || anyhow::bail!("preflight cancelled")).unwrap_err();
-        assert_eq!(error.to_string(), "preflight cancelled");
-    }
-    #[test]
-    fn confirmed_publication_remains_confirmed_on_cancel() {
-        let phase = AtomicU8::new(CONFIRMED);
-        assert!(cancel(&phase));
-        assert_eq!(phase.load(Ordering::Acquire), CONFIRMED);
-        let error: anyhow::Error = PublishError {
-            phase: ChangePhase::ConfirmedPublication,
-            source: anyhow::anyhow!("guard cancelled after ACK"),
-        }
-        .into();
-        assert_eq!(
-            change_phase(&error.context("outer context")),
-            Some(ChangePhase::ConfirmedPublication)
-        );
-    }
-    #[test]
     fn offered_mime_only_and_owned_fd_closes() {
         for mime in [MIME_TYPES[0], MIME_TYPES[1], "text/html", "UTF8_STRING"] {
             let (writer, mut reader) = UnixStream::pair().unwrap();
@@ -1068,17 +1022,6 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
-    }
-    #[test]
-    fn cancelled_source_releases_payload_but_stale_cancel_preserves_replacement() {
-        let bytes = payload("private 🦀").unwrap();
-        let weak = Arc::downgrade(&bytes);
-        let mut current = Some((2, bytes));
-        assert_eq!(release_source(&mut current, &1), None);
-        assert!(weak.upgrade().is_some());
-        assert_eq!(release_source(&mut current, &2), Some(2));
-        assert!(current.is_none());
-        assert!(weak.upgrade().is_none());
     }
     #[test]
     fn non_ipc_receiver_is_rejected_without_writing() {

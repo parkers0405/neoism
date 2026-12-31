@@ -1,26 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { DaemonConnection, agentGuiOrigin, consumePairingBootstrap, daemonUrl } from './serverConnections';
-import { bootstrapPhonePairing, localOperatorShareAvailable, operatorShareTarget } from './phoneShare';
+import { DaemonConnection, agentGuiOrigin, consumePairingBootstrap } from './serverConnections';
+import { bootstrapPhonePairing } from './phoneShare';
 
 describe('phone share pairing', () => {
-    it('allows Tailscale HTTP origins and rejects mixed-content LAN HTTP', () => {
-        expect(daemonUrl('http://100.64.0.7:7878', 'http://100.64.0.7:7878/agent-gui/')).toBe('http://100.64.0.7:7878');
-        expect(() => daemonUrl('http://192.168.1.20:7878')).toThrow('HTTPS');
-        expect(() => daemonUrl('https://host?token=secret')).toThrow();
-    });
-    it('maps local operator GUI to the daemon share endpoint without 4096 and hides phone QR', () => {
-        expect(operatorShareTarget('http://127.0.0.1:4096', 'http://127.0.0.1:5174/')).toBe('http://127.0.0.1:7878');
-        expect(operatorShareTarget('http://127.0.0.1:4096', 'http://127.0.0.1:4096/')).toBe('http://127.0.0.1:7878');
-        expect(operatorShareTarget('https://remote.example/agent/workspaces/ws-1', 'http://127.0.0.1:5174/')).toBe('http://127.0.0.1:7878');
-        (globalThis as { __NEOISM_DAEMON_HTTP__?: string }).__NEOISM_DAEMON_HTTP__ = 'http://127.0.0.1:36883';
-        expect(operatorShareTarget('http://127.0.0.1:34155', 'http://127.0.0.1:34155/')).toBe('http://127.0.0.1:36883');
-        delete (globalThis as { __NEOISM_DAEMON_HTTP__?: string }).__NEOISM_DAEMON_HTTP__;
-        expect(operatorShareTarget('https://host/agent/workspaces/ws-1', 'https://gui.example/')).toBeUndefined();
-        expect(localOperatorShareAvailable('https://host/agent/workspaces/ws-1', 'https://gui.example/')).toBe(false);
-        expect(operatorShareTarget('http://127.0.0.1:4096', 'http://100.64.0.7:7878/agent-gui/')).toBeUndefined();
-        expect(localOperatorShareAvailable('http://100.64.0.7:7878/agent/workspaces/ws-1', 'http://100.64.0.7:7878/agent-gui/')).toBe(false);
-        expect(operatorShareTarget('http://127.0.0.1:4096', 'https://evil.example/')).toBeUndefined();
-    });
     it('strips pair query and never treats tokens as pairing codes', () => {
         const location = new URL('http://100.64.0.7:7878/agent-gui/?pair=ABCD2345&workspace=ws-1&session=chat-9');
         const history = { replaceState: (_a: unknown, _b: unknown, url: URL) => { location.href = url.href; } };

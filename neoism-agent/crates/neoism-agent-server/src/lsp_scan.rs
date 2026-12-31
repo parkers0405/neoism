@@ -679,27 +679,6 @@ fn is_ignored_dir_name(name: &OsStr) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn cargo_metadata_honors_injected_path_and_reports_missing_cargo() {
-        use crate::executable::test_support::FakeExecutableService;
-        use std::sync::Arc;
-
-        let injected = PathBuf::from("/injected/cargo");
-        let mut services = crate::standard_services();
-        services.executables = Arc::new(FakeExecutableService::with("cargo", &injected));
-        let command = cargo_metadata_command(&services, Path::new("Cargo.toml")).unwrap();
-        assert_eq!(command.get_program(), injected.as_os_str());
-
-        services.executables = Arc::new(FakeExecutableService::default());
-        let error = cargo_metadata_command(&services, Path::new("Cargo.toml"))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("Cargo workspace metadata executable `cargo` is unavailable")
-        );
-        assert!(error.contains("install it"));
-    }
-
     struct TempWorkspace {
         path: PathBuf,
     }

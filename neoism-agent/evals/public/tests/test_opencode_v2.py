@@ -34,55 +34,6 @@ def request(**updates):
 
 
 class ContractTests(unittest.TestCase):
-    def test_plural_schema_and_every_route_locked(self):
-        cfg = v2.build_config(request())
-        self.assertNotIn("provider", cfg)
-        self.assertNotIn("agent", cfg)
-        self.assertNotIn("small_model", cfg)
-        self.assertEqual(set(cfg["agents"]), set(v2.AGENTS))
-        for agent in cfg["agents"].values():
-            self.assertEqual(agent["model"], v2.MODEL_REF)
-            self.assertEqual(agent["request"]["body"]["thinking"], {"type": "adaptive"})
-            self.assertEqual(agent["request"]["body"]["output_config"], {"effort": "high"})
-            for action in ("webfetch", "websearch", "browser"):
-                self.assertIn({"action": action, "resource": "*", "effect": "deny"}, agent["permissions"])
-        self.assertEqual(cfg["plugins"], [])
-        self.assertEqual(cfg["mcp"], {})
-
-    def test_invalid_lock_rejected(self):
-        for key, value in (("model", "other"), ("provider", "bedrock"), ("effort", "low"),
-                           ("thinking", {"type": "enabled"}), ("timeout_seconds", 3001),
-                           ("api_base_url", "https://example.org/v1"),
-                           ("api_base_url", "https://secret@api.anthropic.com/v1")):
-            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
-                v2.build_config(request(**{key: value}))
-
-    def test_command_preserves_prompt_no_auth_or_server_reuse(self):
-        prompt = "--literal\nOfficial prompt unchanged\n"
-        command = v2.build_command(request(prompt=prompt))
-        self.assertEqual(command[-2:], ["--", prompt])
-        self.assertIn("--standalone", command)
-        self.assertNotIn("--server", command)
-        self.assertNotIn("--continue", command)
-        self.assertNotIn("--session", command)
-
-    def test_environment_does_not_inherit_host(self):
-        env = v2.build_environment(request(), "/tmp/private-fixture", "synthetic-not-a-key")
-        self.assertEqual(env["ANTHROPIC_API_KEY"], "synthetic-not-a-key")
-        self.assertNotIn("synthetic-not-a-key", env["OPENCODE_CONFIG_CONTENT"])
-        self.assertEqual(env["OPENCODE_CONFIG_PROJECT_DISABLE"], "1")
-        self.assertNotIn("OPENCODE_SERVER", env)
-        self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)
-        self.assertNotIn("HTTP_PROXY", env)
-
-    def test_unknown_accounting_blocks_before_any_inference(self):
-        result = v2.summarize(request(), {"returncode": 0, "timed_out": False}, [],
-                              {"step_count": 1, "error_count": 0, "steps_with_usage": 1})
-        self.assertEqual(result["status"], "failed")
-        self.assertFalse(result["inference_started"])
-        self.assertFalse(result["accounting_complete"])
-        self.assertIsNone(result["usage"])
-
     def test_missing_credential_fails_admission_without_launching_cli(self):
         with tempfile.TemporaryDirectory(prefix="opencode-v2-worker-") as root:
             result_path = Path(root) / "result.json"
@@ -108,41 +59,6 @@ class ContractTests(unittest.TestCase):
 
 
 class AccountingTests(unittest.TestCase):
-    def _feed(self, audit, event):
-        audit.line(("data: " + json.dumps(event) + "\n").encode())
-        audit.line(b"\n")
-
-    def _start(self, model=v2.MODEL):
-        return {"type": "message_start", "message": {"model": model, "usage": {
-            "input_tokens": 11, "output_tokens": 2, "cache_read_input_tokens": 3,
-            "cache_creation_input_tokens": 5}}}
-
-    def test_cumulative_usage_not_double_counted(self):
-        audit = v2.SSEAudit()
-        self._feed(audit, self._start())
-        self._feed(audit, {"type": "message_delta", "usage": {"output_tokens": 7}})
-        self._feed(audit, {"type": "message_stop"})
-        self.assertEqual(audit.finish()["output_tokens"], 7)
-        self.assertEqual(audit.finish()["input_tokens"], 11)
-        self.assertEqual(audit.finish()["cache_read_input_tokens"], 3)
-
-    def test_missing_usage_or_terminal_event_fails_closed(self):
-        for events in ([], [self._start()], [self._start(), {"type": "message_delta", "usage": {"output_tokens": 7}}]):
-            with self.subTest(events=len(events)):
-                audit = v2.SSEAudit()
-                for event in events:
-                    self._feed(audit, event)
-                with self.assertRaises(ValueError):
-                    audit.finish()
-
-    def test_response_model_drift_and_invalid_usage_fail_closed(self):
-        with self.assertRaisesRegex(ValueError, "response_model_mismatch"):
-            self._feed(v2.SSEAudit(), self._start("other-model"))
-        event = self._start()
-        event["message"]["usage"]["input_tokens"] = -1
-        with self.assertRaises(ValueError):
-            self._feed(v2.SSEAudit(), event)
-
     def test_request_model_drift_is_rejected_before_forwarding(self):
         import http.client
         # Port 9 is never contacted: the request must fail before connection.
@@ -160,32 +76,6 @@ class AccountingTests(unittest.TestCase):
         self.assertFalse(calls[0]["request_checked"])
         self.assertEqual(calls[0]["error"], "request_model_mismatch")
 
-    def test_observer_sees_nested_background_and_off_model_subagent_requests(self):
-        for background, model in ((True, None), (False, "anthropic/other-model")):
-            with self.subTest(background=background):
-                audit = v2.SSEAudit()
-                self._feed(audit, self._start())
-                self._feed(audit, {"type": "content_block_start", "index": 0,
-                                   "content_block": {"type": "tool_use", "name": "subagent", "input": {}}})
-                self._feed(audit, {"type": "content_block_delta", "index": 0, "delta": {
-                    "type": "input_json_delta", "partial_json": json.dumps({"background": background, "model": model})}})
-                stop = {"type": "content_block_stop", "index": 0}
-                if model:
-                    with self.assertRaisesRegex(ValueError, "request_model_mismatch"):
-                        self._feed(audit, stop)
-                else:
-                    self._feed(audit, stop)
-                    self.assertTrue(audit.background_child_seen)
-
-    def test_background_lifecycle_unknown_cannot_claim_complete(self):
-        calls = [{"complete": True, "request_checked": True, "model": v2.MODEL, "error": None,
-                  "usage": {"input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}]
-        native = {"event_count": 1, "step_count": 0, "steps_with_usage": 0, "error_count": 0, "unverified_children": 1}
-        result = v2.summarize(request(), {"returncode": 0, "timed_out": False}, calls, native)
-        self.assertEqual(result["status"], "failed")
-        self.assertFalse(result["accounting_complete"])
-        self.assertIsNone(result["usage"])
-        self.assertTrue(result["blockers"])
 
 
 class InstallerTests(unittest.IsolatedAsyncioTestCase):

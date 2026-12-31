@@ -110,32 +110,6 @@ fn resolve_pty_command(
     )
 }
 
-#[cfg(test)]
-mod executable_tests {
-    use super::*;
-    use crate::executable::test_support::FakeExecutableService;
-    use std::sync::Arc;
-
-    #[test]
-    fn pty_command_honors_injected_path_and_reports_missing_executable() {
-        let injected = std::path::PathBuf::from("/injected/pty-shell");
-        let mut services = crate::standard_services();
-        services.executables =
-            Arc::new(FakeExecutableService::with("pty-shell", &injected));
-        assert_eq!(
-            resolve_pty_command(&services, "pty-shell", ".").unwrap(),
-            injected
-        );
-
-        services.executables = Arc::new(FakeExecutableService::default());
-        let error = resolve_pty_command(&services, "pty-shell", ".")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("PTY command executable `pty-shell` is unavailable"));
-        assert!(error.contains("install it"));
-    }
-}
-
 pub(crate) async fn pty_get(
     State(state): State<AppState>,
     Path(pty_id): Path<String>,

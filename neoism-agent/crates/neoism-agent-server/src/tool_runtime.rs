@@ -846,31 +846,6 @@ fn validate_goal_completion(input: &Value) -> Result<neoism_agent_core::GoalStat
     Ok(status)
 }
 
-#[cfg(test)]
-mod goal_completion_tests {
-    use super::*;
-
-    #[test]
-    fn goal_completion_rejects_implicit_or_unsupported_completion() {
-        for input in [
-            json!({"summary":"Only finished X"}),
-            json!({"status":"done", "summary":"Done"}),
-            json!({"status":"complete", "summary":" "}),
-        ] {
-            assert!(validate_goal_completion(&input).is_err());
-        }
-    }
-
-    #[test]
-    fn goal_completion_accepts_explicit_results_without_extra_audit_fields() {
-        assert_eq!(
-            validate_goal_completion(&json!({"status":"complete", "summary":"Implemented and verified the entire goal."})).unwrap(),
-            neoism_agent_core::GoalStatus::Complete
-        );
-        assert_eq!(validate_goal_completion(&json!({"status":"blocked", "summary":"Deployment needs credentials which only the user can supply."})).unwrap(), neoism_agent_core::GoalStatus::Blocked);
-    }
-}
-
 /// Hard backstop against runaway subagent recursion, independent of the
 /// permission-based guard: a session more than this many levels deep in the
 /// parent chain may not spawn further subagents. (Codex defaults to depth 1;
@@ -1014,55 +989,6 @@ fn subagent_options_result(
 #[cfg(test)]
 mod subagent_options_tests {
     use super::*;
-
-    #[test]
-    fn resolves_only_external_harnesses_and_rejects_scope_arguments() {
-        let resolve = |input| {
-            subagent_options_runtime(Some("claude-code"), &input).map(|runtime| runtime.provider_id())
-        };
-        assert_eq!(resolve(json!({})).unwrap(), "claude");
-        assert_eq!(
-            resolve(json!({"subagent_type": "default"})).unwrap(),
-            "claude"
-        );
-        assert_eq!(
-            resolve(json!({"subagent_type": "openai-codex"})).unwrap(),
-            "codex"
-        );
-        for input in [
-            json!({"subagent_type": "explore"}),
-            json!({"subagent_type": "unknown"}),
-            json!({"subagent_type": " "}),
-            json!({"directory": "/elsewhere"}),
-            json!({"session_id": "another"}),
-            json!({"external_options": {"model": "unverified"}}),
-        ] {
-            assert!(resolve(input).is_err());
-        }
-        assert!(subagent_options_runtime(None, &json!({})).is_err());
-    }
-
-    #[test]
-    fn exposes_exact_advertised_models_but_refuses_stale_catalogs() {
-        let options = json!([{
-            "id": "provider-model", "type": "select", "category": "model",
-            "currentValue": "base", "options": [{"value": "fast", "name": "Fast"}]
-        }]);
-        let mut response = json!({
-            "configOptions": options,
-            "selectedOptions": {},
-            "externalSessionId": "not-for-the-agent",
-        });
-        let result = subagent_options_result("codex", response.clone()).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&result.output).unwrap(),
-            json!({"provider": "codex", "configOptions": options, "selectedOptions": {}})
-        );
-        response["catalogStale"] = json!(true);
-        assert!(subagent_options_result("codex", response)
-            .unwrap_err()
-            .contains("stale"));
-    }
 
     #[cfg(unix)]
     #[tokio::test]

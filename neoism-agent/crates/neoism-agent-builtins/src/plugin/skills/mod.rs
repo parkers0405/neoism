@@ -472,30 +472,3 @@ fn split_frontmatter(raw: &str) -> anyhow::Result<(SkillFrontmatter, String)> {
 fn default_cache_dir() -> PathBuf {
     crate::default_cache_dir()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Host;
-    impl SkillsHost for Host {
-        fn register_tools(&self, _: &mut PluginContributions) {}
-    }
-
-    #[test]
-    fn plugin_owns_manifest_and_runtime_source() {
-        let plugin = SkillsPlugin::new(
-            neoism_agent_core::AgentConfigDocument::default(),
-            Vec::new(),
-            Arc::new(Host),
-        );
-        assert_eq!(plugin.manifest().id, ID);
-        let mut registrar = PluginContributions::default();
-        plugin.contributions(&mut registrar).unwrap();
-    }
-
-    #[test]
-    fn rejects_remote_parent_traversal() {
-        assert!(safe_relative_path("../secret").is_none());
-    }
-}

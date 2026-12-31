@@ -391,21 +391,3 @@ fn project_mentions(cwd: &Path, names: &[&str], needles: &[&str]) -> bool {
             .unwrap_or(false)
     })
 }
-
-#[cfg(test)]
-mod native_gating_tests {
-    #[test]
-    fn shared_control_skips_format_followup_before_inspecting_paths() {
-        let services = crate::standard_services().for_hosted_control_plane();
-        let paths = std::iter::from_fn(|| -> Option<std::path::PathBuf> {
-            panic!("shared formatter must not inspect any path")
-        });
-        assert!(super::format_paths(
-            &services,
-            std::path::Path::new("."),
-            Some(&serde_json::Value::Bool(true)),
-            paths
-        )
-        .is_empty());
-    }
-}

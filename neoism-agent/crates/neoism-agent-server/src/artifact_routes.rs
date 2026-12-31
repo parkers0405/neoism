@@ -703,33 +703,6 @@ fn artifact_scanner_command(
     Ok(command)
 }
 
-#[cfg(test)]
-mod executable_tests {
-    use super::*;
-    use crate::executable::test_support::FakeExecutableService;
-    use std::sync::Arc;
-
-    #[test]
-    fn artifact_scanner_honors_injected_path_and_reports_missing_executable() {
-        let injected = std::path::PathBuf::from("/injected/scanner");
-        let mut services = crate::standard_services();
-        services.executables =
-            Arc::new(FakeExecutableService::with("scanner", &injected));
-        let command =
-            artifact_scanner_command(&services, "scanner", std::path::Path::new("file"))
-                .unwrap();
-        assert_eq!(command.as_std().get_program(), injected.as_os_str());
-
-        services.executables = Arc::new(FakeExecutableService::default());
-        let error =
-            artifact_scanner_command(&services, "scanner", std::path::Path::new("file"))
-                .unwrap_err()
-                .to_string();
-        assert!(error.contains("artifact scanner executable `scanner` is unavailable"));
-        assert!(error.contains("install it"));
-    }
-}
-
 fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)

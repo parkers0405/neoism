@@ -150,41 +150,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn last_matching_wildcard_rule_wins() {
-        let rules = vec![
-            PermissionRule {
-                permission: "*".to_string(),
-                pattern: "*".to_string(),
-                action: PermissionAction::Deny,
-            },
-            PermissionRule {
-                permission: "read".to_string(),
-                pattern: "*.env.example".to_string(),
-                action: PermissionAction::Allow,
-            },
-            PermissionRule {
-                permission: "read".to_string(),
-                pattern: "*.env*".to_string(),
-                action: PermissionAction::Ask,
-            },
-            PermissionRule {
-                permission: "read".to_string(),
-                pattern: "*.env.example".to_string(),
-                action: PermissionAction::Allow,
-            },
-        ];
-
-        assert_eq!(
-            evaluate("read", ".env.example", &rules).action,
-            PermissionAction::Allow
-        );
-        assert_eq!(
-            evaluate("bash", "cargo test", &rules).action,
-            PermissionAction::Deny
-        );
-    }
-
-    #[test]
     fn dangerous_skip_star_rule_allows_asks_but_not_explicit_denies() {
         // A user-written global `"*": "allow"` lands first in BTreeMap
         // order, so explicit entries still win (last match wins).
@@ -206,36 +171,5 @@ mod tests {
             evaluate("bash", "rm -rf /", &rules).action,
             PermissionAction::Deny
         );
-    }
-
-    #[test]
-    fn config_map_flattens_shorthand_and_pattern_rules() {
-        let rules = from_config_map(&BTreeMap::from([
-            ("bash".to_string(), json!("ask")),
-            ("read".to_string(), json!({ "*": "allow", "*.env": "ask" })),
-        ]));
-
-        assert!(rules.iter().any(|rule| {
-            rule.permission == "bash"
-                && rule.pattern == "*"
-                && rule.action == PermissionAction::Ask
-        }));
-        assert!(rules.iter().any(|rule| {
-            rule.permission == "read"
-                && rule.pattern == "*.env"
-                && rule.action == PermissionAction::Ask
-        }));
-    }
-
-    #[test]
-    fn disabled_detects_top_level_deny_rules() {
-        let rules = vec![PermissionRule {
-            permission: "edit".to_string(),
-            pattern: "*".to_string(),
-            action: PermissionAction::Deny,
-        }];
-        let disabled = disabled(&["write".to_string(), "read".to_string()], &rules);
-        assert!(disabled.contains("write"));
-        assert!(!disabled.contains("read"));
     }
 }

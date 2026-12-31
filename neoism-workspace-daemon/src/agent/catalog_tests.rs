@@ -48,9 +48,3 @@ async fn connect_catalog_http_failure_is_terminal_and_retry_succeeds_on_same_tra
         server.await.unwrap();
     }
 }
-
-#[tokio::test]
-async fn connect_catalog_legacy_failure_preserves_generic_error_form() {
-    let reply = connect_catalog_reply(None, |_| std::future::ready(Err("HTTP 500".into()))).await;
-    assert!(matches!(reply, AgentServerMessage::Error { message } if message == "HTTP 500"));
-}

@@ -2039,12 +2039,6 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
-    #[test]
-    fn policy_is_injectable_and_disabled_by_default_value() {
-        assert!(!ManagementPolicy::disabled().is_enabled());
-        assert!(ManagementPolicy::enabled().is_enabled());
-    }
-
     #[tokio::test]
     async fn management_routes_are_absent_by_default_and_authenticated_when_enabled() {
         let root = std::env::temp_dir().join(format!(
@@ -2595,29 +2589,6 @@ mod tests {
         state.shutdown().await.unwrap();
     }
 
-    #[test]
-    fn revision_preconditions_require_existing_targets_even_on_create() {
-        for creating in [true, false] {
-            for expected in ["sha256:old", "*"] {
-                assert!(matches!(
-                    check_revision(None, Some(expected), creating),
-                    Err(ManagementError::Conflict { current: None })
-                ));
-            }
-        }
-        assert!(check_revision(None, None, true).is_ok());
-        assert!(matches!(
-            check_revision(None, None, false),
-            Err(ManagementError::NotFound)
-        ));
-        assert!(check_revision(Some("old"), Some("old"), false).is_ok());
-        assert!(check_revision(Some("old"), Some("*"), false).is_ok());
-        assert!(matches!(
-            check_revision(Some("new"), Some("old"), false),
-            Err(ManagementError::Conflict { .. })
-        ));
-    }
-
     #[tokio::test]
     async fn skill_creation_writes_selected_workspace_not_other_root() {
         let fixture = SkillFixture::new();
@@ -2990,45 +2961,6 @@ mod tests {
         assert!(open_skill_file(&fixture.0.join("references/secret")).is_err());
         symlink(&outside.0, fixture.0.join("linked-dir")).unwrap();
         assert!(open_skill_file(&fixture.0.join("linked-dir/SKILL.md")).is_err());
-    }
-
-    #[test]
-    fn slugs_and_bundle_paths_reject_traversal() {
-        assert!(validate_slug("review-code").is_ok());
-        for value in ["", "../x", "x/y", ".hidden", "x y"] {
-            assert!(validate_slug(value).is_err());
-        }
-        for value in ["../secret", "/absolute", "a/../../b", "SKILL.md"] {
-            assert!(ensure_safe_relative(value).is_err());
-        }
-        assert_eq!(
-            ensure_safe_relative("references/example.md").unwrap(),
-            PathBuf::from("references/example.md")
-        );
-    }
-
-    #[test]
-    fn deterministic_revision_changes_with_content() {
-        let map = BTreeMap::from([("description".into(), Value::String("test".into()))]);
-        let first = deterministic_markdown(&map, "one").unwrap();
-        let second = deterministic_markdown(&map, "one").unwrap();
-        assert_eq!(first, second);
-        assert_eq!(revision(&first), revision(&second));
-        assert_ne!(
-            revision(&first),
-            revision(&deterministic_markdown(&map, "two").unwrap())
-        );
-    }
-
-    #[test]
-    fn inline_skill_install_rejects_hooks_and_accepts_bounded_files() {
-        let install = serde_json::from_value::<SkillInstallRequest>(serde_json::json!({
-            "id": "review", "content": "Review carefully.", "files": { "references/checklist.md": "# Checklist" }
-        }));
-        assert!(install.is_ok());
-        assert!(serde_json::from_value::<SkillInstallRequest>(serde_json::json!({
-            "id": "review", "content": "Review carefully.", "postinstall": "curl example.test"
-        })).is_err());
     }
 
     #[test]

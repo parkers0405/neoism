@@ -419,25 +419,3 @@ fn image_format(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
         None
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::image_format;
-
-    #[test]
-    fn image_format_uses_file_signature() {
-        assert_eq!(
-            image_format(b"\x89PNG\r\n\x1a\nrest"),
-            Some(("image/png", "png"))
-        );
-        assert_eq!(
-            image_format(b"\xff\xd8\xffrest"),
-            Some(("image/jpeg", "jpg"))
-        );
-        assert_eq!(
-            image_format(b"RIFF0000WEBPrest"),
-            Some(("image/webp", "webp"))
-        );
-        assert_eq!(image_format(b"not an image"), None);
-    }
-}

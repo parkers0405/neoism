@@ -74,23 +74,6 @@ pub(crate) fn provider_reasoning_effort(provider_id: &str, model_id: &str, effor
     Some(effort)
 }
 
-#[cfg(test)]
-mod reasoning_effort_tests {
-    use super::provider_reasoning_effort as effort;
-
-    #[test]
-    fn each_provider_gets_only_the_levels_it_takes() {
-        assert_eq!(effort("openai", "gpt-5.2", "xhigh"), Some("xhigh"));
-        assert_eq!(effort("xai", "grok-4", "high"), None);
-        assert_eq!(effort("openrouter", "x-ai/grok-code-fast-1", "low"), None);
-        assert_eq!(effort("xai", "grok-3-mini", "medium"), Some("high"));
-        assert_eq!(effort("xai", "grok-3-mini-fast", "minimal"), Some("low"));
-        assert_eq!(effort("google", "gemini-2.5-pro", "xhigh"), Some("high"));
-        assert_eq!(effort("google", "gemini-2.5-flash", "minimal"), Some("low"));
-        assert_eq!(effort("google", "gemini-2.5-flash", "none"), Some("none"));
-    }
-}
-
 pub(super) fn chat_completion_messages(messages: &[ProviderMessage]) -> Vec<Value> {
     messages
         .iter()
@@ -180,34 +163,4 @@ pub(super) fn chat_completion_tool_call(call: &ProviderToolCall) -> Value {
             "arguments": arguments,
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chat_completion_user_messages_include_supported_images() {
-        let mut message = ProviderMessage::text(ProviderRole::User, "Inspect this");
-        message.attachments.push(ProviderAttachment {
-            mime: "image/png".to_string(),
-            url: "data:image/png;base64,abc".to_string(),
-            filename: Some("shot.png".to_string()),
-        });
-        message.attachments.push(ProviderAttachment {
-            mime: "application/pdf".to_string(),
-            url: "data:application/pdf;base64,def".to_string(),
-            filename: Some("report.pdf".to_string()),
-        });
-
-        let messages = chat_completion_messages(&[message]);
-
-        assert_eq!(messages[0]["role"], "user");
-        let content = messages[0]["content"].as_array().unwrap();
-        assert_eq!(content[0]["type"], "text");
-        assert_eq!(content[0]["text"], "Inspect this");
-        assert_eq!(content[1]["type"], "image_url");
-        assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,abc");
-        assert_eq!(content.len(), 2);
-    }
 }

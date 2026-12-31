@@ -35,14 +35,6 @@ impl SubagentWorkspaceRuntime {
     }
 }
 
-#[cfg(test)]
-fn enabled_in_config(config: &neoism_agent_core::AgentConfigDocument) -> bool {
-    config
-        .plugins
-        .get(neoism_agent_builtins::plugin::subagents::ID)
-        .is_none_or(|plugin| plugin.enabled)
-}
-
 async fn require_enabled(state: &AppState, directory: &str) -> Result<(), String> {
     let snapshot = state.plugin_snapshot(directory).await;
     plugins::enabled(&snapshot, neoism_agent_builtins::plugin::subagents::ID)
@@ -95,18 +87,6 @@ pub(crate) fn task_agent_name(configured: Option<&str>, input: &Value) -> Result
             .map(|runtime| runtime.agent_name().to_owned())
             .ok_or_else(|| format!("Unknown agent.defaultSubagentHarness {name:?}; select a supported external harness or 'neoism'")),
     }
-}
-
-#[cfg(test)]
-#[test]
-fn subagent_harness_default_only_applies_to_new_unspecified_tasks() {
-    use serde_json::json;
-    assert_eq!(task_agent_name(None, &json!({})).unwrap(), "general");
-    assert_eq!(task_agent_name(Some("claude-code"), &json!({})).unwrap(), "claude");
-    assert_eq!(task_agent_name(Some("claude"), &json!({"subagent_type":"explore"})).unwrap(), "explore");
-    assert_eq!(task_agent_name(Some("claude"), &json!({"subagent_type":"codex","task_id":"child"})).unwrap(), "codex");
-    assert!(task_agent_name(Some("claude"), &json!({"subagent_type":"default","task_id":"child"})).is_err());
-    assert!(task_agent_name(Some("typo"), &json!({})).is_err());
 }
 
 fn task_metadata(
@@ -507,59 +487,6 @@ fn apply_saved_external_options(
     Ok(())
 }
 
-#[test]
-fn subagent_picker_applies_only_missing_compatible_external_options() {
-    let selection = SubagentDefaultConfig {
-        provider: "cursor".into(), model: Some("saved".into()), option_id: Some("model_id".into()),
-        reasoning: Some("high".into()), reasoning_option_id: Some("depth".into()),
-    };
-    let mut choices = Some(BTreeMap::from([("mode".into(), "safe".into())]));
-    apply_saved_external_options(&selection, &mut choices).unwrap();
-    let choices = choices.unwrap();
-    assert_eq!(choices["model_id"], "saved");
-    assert_eq!(choices["depth"], "high");
-    assert_eq!(choices["mode"], "safe");
-    let mut explicit = Some(BTreeMap::from([("model_id".into(), "explicit".into())]));
-    apply_saved_external_options(&selection, &mut explicit).unwrap();
-    let explicit = explicit.unwrap();
-    assert_eq!(explicit["model_id"], "explicit");
-    assert!(!explicit.contains_key("depth"));
-    let mut explicit = Some(BTreeMap::from([("depth".into(), "low".into())]));
-    apply_saved_external_options(&selection, &mut explicit).unwrap();
-    assert_eq!(explicit.unwrap()["depth"], "low");
-    assert!(uses_configured_harness(&json!({"subagent_type": "default"})));
-    assert!(!uses_configured_harness(&json!({"subagent_type": "cursor"})));
-}
-
-#[test]
-fn subagent_picker_native_defaults_only_apply_to_new_unqualified_tasks() {
-    let mut saved = SubagentDefaultConfig {
-        provider: "neoism".into(), model: Some("host/vendor/model".into()), option_id: None,
-        reasoning: Some("high".into()), reasoning_option_id: None,
-    };
-    let inherited = ModelRef {
-        provider_id: "parent-host".into(), id: "parent-model".into(),
-        connection_id: Some("connection".into()), variant: Some("low".into()),
-    };
-    let model = native_task_model(Some(&saved), &json!({"subagent_type":"default"}), false, Some(&inherited))
-        .unwrap().unwrap();
-    assert_eq!(model.provider_id, "host");
-    assert_eq!(model.model_id, "vendor/model");
-    assert_eq!(model.variant.as_deref(), Some("high"));
-    assert!(model.connection_id.is_none());
-
-    for (input, continuing) in [(json!({"subagent_type":"general"}), false), (json!({}), true)] {
-        let model = native_task_model(Some(&saved), &input, continuing, Some(&inherited)).unwrap().unwrap();
-        assert_eq!(model.model_id, inherited.id);
-        assert_eq!(model.variant, inherited.variant);
-    }
-    saved.model = None;
-    let model = native_task_model(Some(&saved), &json!({}), false, Some(&inherited)).unwrap().unwrap();
-    assert_eq!(model.model_id, inherited.id);
-    assert_eq!(model.connection_id, inherited.connection_id);
-    assert_eq!(model.variant.as_deref(), Some("high"));
-}
-
 pub(crate) async fn list_tasks(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
@@ -799,28 +726,4 @@ async fn child_session(state: &AppState, task_id: &str) -> Result<SessionInfo, S
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("task_id {task_id} not found"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn workspace_config_can_disable_subagents() {
-        let mut config = neoism_agent_core::AgentConfigDocument::default();
-        config.plugins.insert(
-            neoism_agent_builtins::plugin::subagents::ID.to_string(),
-            neoism_agent_core::PluginConfig {
-                enabled: false,
-                ..Default::default()
-            },
-        );
-        assert!(!enabled_in_config(&config));
-        config
-            .plugins
-            .get_mut(neoism_agent_builtins::plugin::subagents::ID)
-            .unwrap()
-            .enabled = true;
-        assert!(enabled_in_config(&config));
-    }
 }

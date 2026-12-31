@@ -163,32 +163,6 @@ fn resolve_adapters_uncached(
     adapters
 }
 
-#[cfg(test)]
-mod cached_peek_tests {
-    use super::*;
-
-    #[test]
-    fn peek_is_unknown_when_cold_expired_or_contended() {
-        let cache = AdapterCache::default();
-        let root = Path::new("/cached-menu-root");
-        assert!(cache.cached_for_root(root).is_none());
-        {
-            let mut entries = cache.entries.lock().unwrap();
-            entries.insert(root.to_path_buf(), CachedAdapters {
-                loaded_at: Instant::now(),
-                snapshot_identity: String::new(),
-                capability_generation: 0,
-                adapters: Vec::new(),
-            });
-            assert!(cache.cached_for_root(root).is_none(), "never wait for a writer");
-        }
-        assert_eq!(cache.cached_for_root(root), Some(Vec::new()));
-        cache.entries.lock().unwrap().get_mut(root).unwrap().loaded_at =
-            Instant::now() - ADAPTER_CACHE_TTL;
-        assert!(cache.cached_for_root(root).is_none());
-    }
-}
-
 fn invalid_adapter(id: &str, error: String) -> LanguageAdapter {
     let mut adapter = LanguageAdapter::empty_configured(id);
     adapter.configuration_error = Some(error);

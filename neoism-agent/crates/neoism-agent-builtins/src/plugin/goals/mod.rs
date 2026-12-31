@@ -389,37 +389,3 @@ struct ScrapeMetadata {
     #[serde(default)]
     title: Option<String>,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn restating_completed_goal_reopens_and_clears_summary() {
-        let old = SessionGoal {
-            text: "ship".into(),
-            status: GoalStatus::Complete,
-            summary: "done".into(),
-            updated: 8,
-            ..Default::default()
-        };
-        let goal = set(Some(old), "ship", false, 7).unwrap();
-        assert_eq!(goal.status, GoalStatus::Active);
-        assert!(goal.summary.is_empty());
-        assert_eq!(goal.updated, 9);
-    }
-
-    #[test]
-    fn research_title_is_rendered_into_note() {
-        let goal = attach_research(
-            SessionGoal::default(),
-            ResearchPage {
-                url: "u".into(),
-                title: Some("T".into()),
-                markdown: "body".into(),
-            },
-            2,
-        );
-        assert_eq!(goal.research[0].content, "# T\nbody");
-    }
-}

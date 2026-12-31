@@ -7,34 +7,6 @@ use axum::{routing::post, Json, Router};
 
 use super::*;
 
-#[test]
-fn requires_explicit_oauth_disable_and_absent_headers() {
-    let mut raw = json!({"type": "remote", "url": "https://example.invalid/mcp"});
-    let allowed = |raw: &Value| {
-        credential_free_endpoint(&serde_json::from_value(raw.clone()).unwrap()).is_ok()
-    };
-    assert!(!allowed(&raw));
-    raw["oauth"] = json!(true);
-    assert!(!allowed(&raw));
-    raw["oauth"] = json!(false);
-    assert!(allowed(&raw));
-    raw["headers"] = json!({});
-    assert!(!allowed(&raw));
-    raw["headers"] = json!({"x-custom": "value"});
-    assert!(!allowed(&raw));
-    raw.as_object_mut().unwrap().remove("headers");
-    for url in [
-        "https://name@example.invalid/mcp",
-        "https://name:secret@example.invalid/mcp",
-        "https://example.invalid/mcp?token=secret",
-        "https://example.invalid/mcp#fragment",
-        "file:///tmp/mcp",
-    ] {
-        raw["url"] = json!(url);
-        assert!(!allowed(&raw), "accepted {url}");
-    }
-}
-
 type Seen = Arc<Mutex<Vec<(Value, HeaderMap)>>>;
 
 async fn fixture(

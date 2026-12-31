@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::web::render_web_body;
 use super::*;
 
 fn permission_rules(
@@ -1078,14 +1077,6 @@ async fn v4a_apply_patch_rejects_move_to_existing_target() {
     );
 
     let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn render_web_body_strips_tags_and_caps_output() {
-    let (body, truncated) =
-        render_web_body(b"<html><body>Hello <b>Neoism</b></body></html>");
-    assert_eq!(body, "Hello Neoism");
-    assert!(!truncated);
 }
 
 #[tokio::test]

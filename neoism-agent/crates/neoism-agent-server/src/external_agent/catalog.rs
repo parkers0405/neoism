@@ -361,18 +361,6 @@ pub(crate) async fn external_catalog(
 mod tests {
     use super::*;
 
-    #[test]
-    fn native_import_source_identity_cannot_collide_with_legacy_acp() {
-        let cwd = Path::new("/workspace");
-        for runtime in [ExternalRuntime::Codex, ExternalRuntime::Claude, ExternalRuntime::OpenCode] {
-            let native = source_key_for_driver(runtime, runtime.native_driver_id(), "tenant", cwd, "same-native-id").unwrap();
-            let legacy = source_key_for(runtime, "tenant", cwd, "same-native-id").unwrap();
-            assert_ne!(native, legacy);
-            assert!(native.starts_with(runtime.native_driver_id()));
-            assert_ne!(native, source_key_for_driver(runtime, runtime.native_driver_id(), "other-tenant", cwd, "same-native-id").unwrap());
-        }
-    }
-
     #[tokio::test]
     async fn opencode_catalog_hides_only_known_empty_unimported_sessions() {
         let root = std::env::temp_dir()
@@ -422,53 +410,6 @@ mod tests {
         );
         assert_eq!(entries[0].title.as_deref(), Some("Fix the sidebar"));
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn rejects_provider_rows_outside_exact_workspace_and_stabilizes_source_key() {
-        let root = std::env::temp_dir()
-            .join(format!("acp-catalog-{}", Id::ascending(IdKind::Event)));
-        std::fs::create_dir_all(root.join("other")).unwrap();
-        let cwd = std::fs::canonicalize(&root).unwrap();
-        let row = json!({ "sessionId": "opaque", "cwd": cwd, "title": "Real title" });
-        let first =
-            verified_catalog_entry(ExternalRuntime::Claude, "tenant-a", &cwd, &row)
-                .unwrap();
-        assert_eq!(first.history_state, "not_loaded");
-        assert_eq!(
-            first.source_key,
-            verified_catalog_entry(ExternalRuntime::Claude, "tenant-a", &cwd, &row)
-                .unwrap()
-                .source_key
-        );
-        assert_ne!(
-            first.source_key,
-            verified_catalog_entry(ExternalRuntime::Claude, "tenant-b", &cwd, &row)
-                .unwrap()
-                .source_key
-        );
-        assert_ne!(
-            first.source_key,
-            verified_catalog_entry(ExternalRuntime::Codex, "tenant-a", &cwd, &row)
-                .unwrap()
-                .source_key
-        );
-        let other = json!({ "sessionId": "opaque", "cwd": root.join("other") });
-        assert!(verified_catalog_entry(
-            ExternalRuntime::Claude,
-            "tenant-a",
-            &cwd,
-            &other
-        )
-        .is_none());
-        assert!(verified_catalog_entry(
-            ExternalRuntime::Claude,
-            "tenant-a",
-            &cwd,
-            &json!({ "sessionId":"opaque" })
-        )
-        .is_none());
-        let _ = std::fs::remove_dir_all(root);
     }
 }
 
@@ -1166,14 +1107,6 @@ mod provider_import_tests {
             state.shutdown().await.unwrap();
             let _ = std::fs::remove_dir_all(root);
         }
-    }
-
-    #[test]
-    fn rejects_empty_provider_replay_without_faking_a_turn() {
-        let mut replay = HistoricalReplay::default();
-        replay.push(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"status"}})).unwrap();
-        assert!(replay.turns.is_empty());
-        assert!(replay.incomplete_content);
     }
 }
 

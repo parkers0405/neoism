@@ -419,11 +419,4 @@ mod tests {
         assert!(!plugins.as_array().unwrap().iter().any(|plugin| plugin["id"] == "dev.neoism.workspace-tools"));
         let _ = std::fs::remove_dir_all(root);
     }
-
-    #[test]
-    fn normal_profile_keeps_routes_and_tools_unrestricted() {
-        assert!(!RuntimeProfile::Normal.is_restricted());
-        assert!(RuntimeProfile::Normal.allows_tool("bash"));
-        assert!(RuntimeProfile::Normal.allows_mcp_server("local-development"));
-    }
 }

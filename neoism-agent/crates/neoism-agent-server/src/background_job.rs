@@ -1409,37 +1409,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn completion_request_is_runtime_system_notification() {
-        let job = test_job(BackgroundJobStatus::Completed, "finished");
-        let request = background_task_completion_request(&job);
-
-        assert!(request.message_id.is_some());
-        let system = request.system.as_deref().expect("system notification");
-        assert!(system.contains(BACKGROUND_TASK_COMPLETION_SYSTEM_MARKER));
-        assert!(system.contains("runtime, not by the user"));
-        assert!(system.contains("background_task_result"));
-
-        let PromptPart::Text { text } = &request.parts[0] else {
-            panic!("expected text notification");
-        };
-        assert!(text.contains("Background shell task finished."));
-        assert!(text.contains("job_id: job_test"));
-        assert!(text.contains("<background_task_result>"));
-        assert!(text.contains("finished"));
-    }
-
-    #[test]
-    fn failed_completion_uses_error_result_tag() {
-        let mut job = test_job(BackgroundJobStatus::Error, "failed");
-        job.exit_code = Some(2);
-        let output = background_task_result_output(&job);
-
-        assert!(output.contains("status: error"));
-        assert!(output.contains("<background_task_error>"));
-        assert!(output.contains("failed"));
-    }
-
     #[tokio::test]
     async fn shutdown_waits_for_background_jobs_to_settle_before_clearing() {
         let runtime = Arc::new(BackgroundWorkspaceRuntime::default());

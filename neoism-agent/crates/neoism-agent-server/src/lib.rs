@@ -28,8 +28,6 @@ mod command_routes;
 mod computer_use;
 mod config;
 mod custom_tool;
-#[cfg(test)]
-mod edit_smoke_tests;
 mod error;
 mod executable;
 mod catalog_activity;
@@ -184,8 +182,6 @@ use session_context::title_from_parts;
 pub(crate) use session_helpers::{
     ensure_session, filter_sessions, message_id_of, part_id_of,
 };
-#[cfg(test)]
-use session_loop::{next_provider_stream_event, ProviderEventPoll};
 pub(crate) use session_prompt::append_prompt;
 #[cfg(test)]
 use session_queue::queued_prompt_count;

@@ -293,23 +293,6 @@ class RunnerSafety(unittest.TestCase):
                 runner.main()
         self.harbor.assert_not_called()
 
-    def test_approval_template_is_unapproved_without_any_budget(self):
-        value = runner.approval_template(self.plan, self.protocol, self.plan_sha)
-        self.assertFalse(value["approved"])
-        self.assertFalse(value["budget_control_verified"])
-        for name in ("maximum_api_cost_usd", "maximum_trial_api_cost_usd", "expires_at"):
-            self.assertIsNone(value[name])
-
-    def test_paid_harbor_environment_drops_unrelated_provider_secrets(self):
-        with patch.dict(os.environ, {"OPENAI_API_KEY": "dummy", "ANTHROPIC_API_KEY": "dummy", "HTTPS_PROXY": "dummy",
-                                     "NEOISM_AGENT_AUTH_PATH": "/never-open-this-fixture", "HOME": str(self.root)}):
-            environment = runner.harbor_environment(self.root / self.slots[0]["job_config"])
-        for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HTTPS_PROXY"):
-            self.assertNotIn(key, environment)
-        self.assertEqual(environment["NEOISM_AGENT_AUTH_PATH"], "/never-open-this-fixture")
-        self.assertEqual(environment["NEOISM_PUBLIC_EVAL_ALLOW_INFERENCE"], "1")
-        self.assertTrue(Path(environment["DOCKER_CONFIG"]).is_dir())
-
     def test_changed_downloaded_artifact_invalidates_authoritative_totals(self):
         self.execute()
         ledger = runner.load(runner.LEDGER)

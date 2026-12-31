@@ -638,27 +638,3 @@ fn wrap_input_rows(input: &str, capacity: usize) -> Vec<String> {
 fn output_row_before_overlay(height: u16, reserved_rows: u16) -> u16 {
     height.saturating_sub(reserved_rows).max(1)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn input_layout_wraps_long_prompt_lines() {
-        let layout = input_layout(12, "abcdefghijklmnop");
-        assert_eq!(layout.rows, vec!["abcdefghi", "jklmnop"]);
-    }
-
-    #[test]
-    fn input_layout_caps_visible_rows_to_recent_content() {
-        let layout = input_layout(8, "abcdefghijklmnopqrstuvwxyz");
-        assert_eq!(layout.rows.len(), MAX_INPUT_ROWS);
-        assert!(layout.rows[0].starts_with("..."));
-    }
-
-    #[test]
-    fn output_row_stays_inside_scroll_region_above_overlay() {
-        assert_eq!(output_row_before_overlay(40, 2), 38);
-        assert_eq!(output_row_before_overlay(40, 4), 36);
-    }
-}

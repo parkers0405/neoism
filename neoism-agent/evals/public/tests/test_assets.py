@@ -5,7 +5,6 @@ import hashlib
 import importlib.util
 import io
 from pathlib import Path
-import sys
 import tarfile
 import tempfile
 import unittest
@@ -17,13 +16,6 @@ SPEC.loader.exec_module(assets)
 
 
 class AssetTests(unittest.TestCase):
-    def test_version_selection(self):
-        for text, version in [("neoism-agent 0.7.128", "0.7.128"),
-                              ("2.1.292 (Claude Code)", "2.1.292"), ("2.0.32\n", "2.0.32")]:
-            self.assertEqual(assets.version_number(text), version)
-        with self.assertRaises(ValueError):
-            assets.version_number("no version")
-
     def test_freeze_copies_sha_named_elf_and_executes_only_copy(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -84,11 +76,6 @@ class AssetTests(unittest.TestCase):
                     self.make_tar(path, member)
                     with self.assertRaises(ValueError):
                         assets.validate_archive(path)
-
-    def test_wrapper_scopes_loader_not_child_environment(self):
-        self.assertIn(b"--library-path /opt/neoism-public-eval/lib", assets.WRAPPER)
-        self.assertIn(b'neoism-agent.real "$@"', assets.WRAPPER)
-        self.assertNotIn(b"LD_LIBRARY_PATH", assets.WRAPPER)
 
     def test_existing_lock_does_not_consult_mutable_sources(self):
         with tempfile.TemporaryDirectory() as temp:

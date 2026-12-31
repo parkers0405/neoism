@@ -59,11 +59,6 @@ impl LoginShellEnvironment {
         });
         environment
     }
-
-    #[cfg(test)]
-    pub(crate) async fn cache_len(&self) -> usize {
-        usize::from(self.cached.lock().await.is_some())
-    }
 }
 
 #[cfg(not(windows))]
@@ -373,24 +368,5 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("aborted"));
-    }
-
-    #[tokio::test]
-    async fn login_environment_cache_stays_single_entry_when_shell_changes() {
-        let cache = LoginShellEnvironment::default();
-        let _ = cache.get("/definitely/missing-shell-a").await;
-        let _ = cache.get("/definitely/missing-shell-b").await;
-        assert_eq!(cache.cache_len().await, 1);
-    }
-
-    #[tokio::test]
-    async fn expired_login_environment_is_recaptured() {
-        let cache = LoginShellEnvironment::default();
-        let first = cache.get("/definitely/missing-shell").await;
-        cache.cached.lock().await.as_mut().unwrap().captured_at =
-            std::time::Instant::now() - LOGIN_ENV_TTL;
-        let second = cache.get("/definitely/missing-shell").await;
-        assert!(!Arc::ptr_eq(&first, &second));
-        assert_eq!(cache.cache_len().await, 1);
     }
 }

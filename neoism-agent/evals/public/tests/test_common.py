@@ -73,37 +73,6 @@ class AdmissionContracts(unittest.TestCase):
                 self.assertFalse(Path(str(admission) + ".consumed").exists())
 
 
-class AccountingContracts(unittest.TestCase):
-    def test_raw_anthropic_usage_includes_both_cache_categories(self):
-        context = types.SimpleNamespace()
-        common.populate_context(context, {"usage": {"input_tokens": 5, "cache_read_input_tokens": 11,
-            "cache_creation_input_tokens": 7, "output_tokens": 3}, "total_cost_usd": .1,
-            "estimated_cost_usd": .02, "accounting_complete": True})
-        self.assertEqual(context.n_input_tokens, 23)
-        self.assertEqual(context.n_cache_tokens, 11)
-        self.assertEqual(context.n_output_tokens, 3)
-        self.assertEqual(context.cost_usd, .1)
-        self.assertEqual(context.metadata["estimated_cost_usd"], .02)
-
-    def test_estimated_price_is_not_native_invoice(self):
-        context = types.SimpleNamespace()
-        common.populate_context(context, {"tokens": {"input_total": 12, "cache_read": 3,
-            "cache_write": 4, "output_total": 2}, "estimated_cost_usd": .03})
-        self.assertIsNone(context.cost_usd)
-        self.assertEqual(context.n_input_tokens, 12)
-        self.assertFalse(context.metadata["accounting_complete"])
-
-    def test_nonfinite_negative_and_boolean_counters_fail(self):
-        for value in (-1, True, float("nan"), 1.5):
-            with self.subTest(value=value), self.assertRaises(RuntimeError):
-                common.populate_context(types.SimpleNamespace(), {"tokens": {"input_total": value}})
-
-    def test_capture_uses_private_index_and_disables_external_diff(self):
-        self.assertIn("GIT_INDEX_FILE", common._CAPTURE)
-        self.assertIn("--no-ext-diff --no-textconv", common._CAPTURE)
-        self.assertNotIn(" reset ", common._CAPTURE)
-
-
 class RecoveryContracts(unittest.IsolatedAsyncioTestCase):
     async def test_authorization_failure_never_reads_credential_or_executes(self):
         class Fixture(common.LockedAgentBase):

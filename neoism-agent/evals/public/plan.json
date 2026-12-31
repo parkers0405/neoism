@@ -47,14 +47,13 @@
     "prepare.py": "faf2e479bbd71b052c39d6f8b48d829d630ab1f965d894bfe5ccfe4257d6dafd",
     "readiness.py": "b46643ef2f243ff9164892d3daf02856c0975c9a9f7cb0c6afd376eb4abeee56",
     "run.py": "b45d8e4f9e74f8bc97f7ddd746be6e3a39ffdd13cdc27c75bd37d0939a06c813",
-    "tests/test_assets.py": "4a5dd7cdd50005306445d0022b7c04ff26ebac3fc5a61f0949835a50bc6d4150",
-    "tests/test_common.py": "71f96254bcf318b72eec85175e9066362aabf99268c694c1cc5524285ab64ced",
-    "tests/test_native_adapters.py": "d055403c6a71cff950502aeda982f45affdc037163893405d1498cce35c72c17",
-    "tests/test_opencode_v2.py": "9d2b321d490d8edd274d423aa764cbeb96003948381713f7918165c0e7a97eae",
-    "tests/test_preparation.py": "b35bf60574326da3aa9d0a510de300b822066b82e4195a97c3f9ecde98992f04",
+    "tests/test_assets.py": "3b3eb838d780c2cb29f930f143e1e0bfe71bbc6aef8eb70b714bfc199170a70d",
+    "tests/test_common.py": "01d2ea5289b27be374790eecb4fe65d3633f20afe11bce79cc5d17d999d168b8",
+    "tests/test_native_adapters.py": "0f6f14848d04b704017549af20a9d9a498d76398852f08f9611314a1efaeb5a5",
+    "tests/test_opencode_v2.py": "91c75aec9e02a5e28ae13a62cd98b7cc19e6e5e95c7f20be0a955787be3ea386",
+    "tests/test_preparation.py": "6aa6bf84482cbb643e3ecd9c90e23ecc20b92f6e3905999ae21b86843f0272b4",
     "tests/test_probe_contract.py": "414b15715074b38e19fdea8430dca578fcb8103af47d0d7ce4673351c4f45b7b",
-    "tests/test_public_runner.py": "18d6a4011d29ad36e8fb409b0118dcf53604d403100e21e8b756c8433b37ca96",
-    "tests/test_shared_gateway_budget_contract.py": "37b0f84ccd15b5b278668539a19e09624f50557c328cdb5297716abd8839c20d"
+    "tests/test_public_runner.py": "a2ad4a79a5e3ecbf64fb6e995a6952826a165bba30ee713d0004471a5f75d578"
   },
   "source_lock_hashes": {
     "opencode-v2/package-lock.json": "9d62d60584e747cf7b66ec18d18c25e6cd90ba2fcdb8f0d066edc8addb80a370",

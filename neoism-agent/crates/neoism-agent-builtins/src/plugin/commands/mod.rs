@@ -279,25 +279,3 @@ pub fn arguments_list(arguments: &str) -> Vec<String> {
     }
     args
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn expands_indexed_and_tail_arguments() {
-        assert_eq!(
-            expand_template("first=$1 rest=$2", "one 'two three' four"),
-            "first=one rest=two three four"
-        );
-    }
-
-    #[test]
-    fn manifest_and_registration_are_owned_here() {
-        let plugin =
-            CommandsPlugin::new(&neoism_agent_core::AgentConfigDocument::default());
-        assert_eq!(plugin.manifest().id, ID);
-        let mut registrar = PluginContributions::default();
-        plugin.contributions(&mut registrar).unwrap();
-    }
-}

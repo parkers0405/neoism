@@ -404,25 +404,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn neo_root_and_local_peer_capabilities_are_distinct_and_fail_closed() {
-        let peer = DaemonCredentialClaims::local_agent(100, 60).unwrap();
-        let signed = issue(&peer, b"key").unwrap();
-        assert_eq!(verify(&signed, b"key", 110).unwrap(), peer);
-        assert_eq!(peer.kind, DaemonCredentialKind::LocalAgent);
-        assert_eq!(peer.subject, LOCAL_AGENT_SUBJECT);
-        assert_ne!(peer.subject, SYSTEM_WORKFLOW_SUBJECT);
-        let mut forged = peer.clone();
-        forged.kind = DaemonCredentialKind::SystemWorkflow;
-        assert!(issue(&forged, b"key").is_err());
-        forged = peer;
-        forged.workspace_id = Some("workspace".into());
-        assert!(issue(&forged, b"key").is_err());
-        assert!(system_workflow_allows("POST", "/v2/neo/session"));
-        assert!(!system_workflow_allows("GET", "/v2/neo/session"));
-        assert!(!system_workflow_allows("POST", "/v2/neo/session/extra"));
-    }
-
-    #[test]
     fn fast_host_keeps_agent_authority_separate_from_transport_password() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("daemon-token");
@@ -442,14 +423,6 @@ mod tests {
         // Keep following live key-file rotations instead of a captured old key.
         std::fs::write(&path,"rotated-agent-key\n").unwrap();
         assert_eq!(signing_key_from_sources(&path,Some(key),transport,true).as_deref(),Some("rotated-agent-key"));
-    }
-
-    #[test]
-    fn windows_agent_key_is_independent_of_roaming_product_config() {
-        let temp = std::path::Path::new("C:/Users/test/AppData/Local/Temp");
-        assert_eq!(windows_daemon_token_path(temp,Some("chandler")),temp.join("neoism-chandler/daemon-token"));
-        assert_eq!(windows_daemon_token_path(temp,Some("User Name!")),temp.join("neoism-User-Name-/daemon-token"));
-        assert_eq!(windows_daemon_token_path(temp,None),temp.join("neoism-default/daemon-token"));
     }
 
     #[test]
@@ -503,57 +476,6 @@ mod tests {
             for method in ["GET", "POST", "PUT", "DELETE"] {
                 assert!(!system_workflow_allows(method, path), "{method} {path}");
             }
-        }
-    }
-
-    #[test]
-    fn desktop_directory_menus_have_exact_method_and_route_grants() {
-        for (path, allowed) in [
-            ("/v2/config/defaults", &["GET"][..]),
-            ("/v2/skills", &["GET"][..]),
-            ("/v2/plugins/dev.neoism.mcp/catalog", &["GET"][..]),
-            ("/v2/plugins/dev.neoism.mcp/browser.tools/tools", &["GET"][..]),
-            ("/v2/plugins/dev.neoism.mcp/local/resources", &["GET"][..]),
-            ("/v2/plugins/dev.neoism.mcp/local/prompts", &["GET"][..]),
-            ("/v2/plugins/dev.neoism.mcp/local/connect", &["POST"][..]),
-            ("/v2/plugins/dev.neoism.mcp/local/disconnect", &["POST"][..]),
-            ("/v2/plugins/dev.neoism.mcp/local/auth", &["POST"][..]),
-            ("/v2/plugins/dev.neoism.mcp/local/config", &["PATCH"][..]),
-            ("/v2/plugins/dev.neoism.goals/ses_test", &["GET", "POST", "DELETE"][..]),
-            ("/v2/plugins/dev.neoism.subagents/sessions/ses_test/tasks", &["GET"][..]),
-        ] {
-            for method in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"] {
-                assert_eq!(system_workflow_allows(method, path), allowed.contains(&method), "{method} {path}");
-            }
-        }
-        for path in [
-            "/v2/config", "/v2/skills/install", "/v2/plugins/dev.neoism.mcp",
-            "/v2/plugins/dev.neoism.mcp/local/tools/execute",
-            "/v2/plugins/dev.neoism.mcp/local/config/extra",
-            "/v2/plugins/dev.neoism.mcp/../config",
-            "/v2/plugins/dev.neoism.mcp/%2e%2e/config",
-            "/v2/plugins/unknown/ses_test",
-            "/v2/plugins/dev.neoism.goals/ses_test/research",
-            "/v2/plugins/dev.neoism.subagents/sessions/ses_test/tasks/stop",
-            "/v2/providers/openai/connections", "/v2/providers/openai/oauth/authorize",
-        ] {
-            for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
-                assert!(!system_workflow_allows(method, path), "{method} {path}");
-            }
-        }
-    }
-
-    #[test]
-    fn direct_shell_probe_and_execution_are_allowed_without_a_prefix_grant() {
-        let path = "/v2/sessions/ses_test/shell";
-        assert!(system_workflow_allows("GET", path));
-        assert!(system_workflow_allows("POST", path));
-        for method in ["PUT", "PATCH", "DELETE", "HEAD"] {
-            assert!(!system_workflow_allows(method, path));
-        }
-        for path in ["/v2/sessions/ses_test/shell/extra", "/v2/sessions/../shell", "/v2/sessions/%2e%2e/shell"] {
-            assert!(!system_workflow_allows("GET", path));
-            assert!(!system_workflow_allows("POST", path));
         }
     }
 

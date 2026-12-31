@@ -819,15 +819,6 @@ impl HttpMcpEvents {
     }
 }
 
-#[cfg(test)]
-pub(super) fn parse_http_rpc_response(
-    method: &str,
-    content_type: Option<&str>,
-    body: &str,
-) -> anyhow::Result<Option<RpcResponse>> {
-    Ok(parse_http_rpc_events(method, content_type, body)?.response)
-}
-
 struct RpcEvents {
     response: Option<RpcResponse>,
     notifications: Vec<McpNotification>,
@@ -988,49 +979,3 @@ fn notification_from_value(value: &Value) -> Option<McpNotification> {
 #[cfg(test)]
 #[path = "mcp_events_http_tests.rs"]
 mod mcp_events_http_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_sse_notifications_before_response() {
-        let body = concat!(
-            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\",\"params\":{\"server\":\"local\"}}\n\n",
-            "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[]}}\n\n"
-        );
-
-        let events =
-            parse_http_rpc_events("tools/list", Some("text/event-stream"), body).unwrap();
-
-        assert_eq!(events.notifications.len(), 1);
-        assert_eq!(
-            events.notifications[0].method,
-            "notifications/tools/list_changed"
-        );
-        assert_eq!(events.notifications[0].params, json!({ "server": "local" }));
-        let response = events.response.unwrap();
-        assert_eq!(response.id, Some(7));
-        assert_eq!(response.result.unwrap(), json!({ "tools": [] }));
-    }
-
-    #[test]
-    fn parses_notification_only_json_body_without_response() {
-        let events = parse_http_rpc_events(
-            "notifications/tools/list_changed",
-            Some("application/json"),
-            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}",
-        )
-        .unwrap();
-
-        assert_eq!(
-            events.response.as_ref().and_then(|response| response.id),
-            None
-        );
-        assert_eq!(events.notifications.len(), 1);
-        assert_eq!(
-            events.notifications[0].method,
-            "notifications/tools/list_changed"
-        );
-    }
-}

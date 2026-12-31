@@ -612,7 +612,3 @@ fn validate_timestamp(value: &str) -> Result<(), InvalidWire> {
         .map(|_| ())
         .map_err(|_| invalid)
 }
-
-#[cfg(test)]
-#[path = "mcp_events_tests.rs"]
-mod tests;

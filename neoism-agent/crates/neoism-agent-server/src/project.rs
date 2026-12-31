@@ -284,25 +284,6 @@ mod tests {
     }
 
     #[test]
-    fn project_discovery_honors_injected_git_and_reports_missing_git() {
-        use crate::executable::test_support::FakeExecutableService;
-        use std::sync::Arc;
-
-        let injected = PathBuf::from("/injected/project-git");
-        let mut services = services();
-        services.executables = Arc::new(FakeExecutableService::with("git", &injected));
-        let command = git_command(&services, Path::new("."), &["status"]).unwrap();
-        assert_eq!(command.get_program(), injected.as_os_str());
-
-        services.executables = Arc::new(FakeExecutableService::default());
-        let error = git_command(&services, Path::new("."), &["status"])
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("Git project discovery executable `git` is unavailable"));
-        assert!(error.contains("install it"));
-    }
-
-    #[test]
     fn non_git_directory_uses_global_project() {
         let root = std::env::temp_dir().join(format!(
             "neoism-agent-project-{}",

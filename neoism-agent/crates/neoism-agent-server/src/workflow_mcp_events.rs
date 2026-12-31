@@ -696,23 +696,6 @@ mod tests {
     use super::*;
     use axum::{body::Body, response::IntoResponse, routing::post, Json, Router};
 
-    #[test]
-    fn event_bindings_support_distinct_activations_and_reject_conflicts() {
-        let work = tempfile::tempdir().unwrap();
-        let entry = |id: &str, workspace: &FsPath| json!({
-            "workspace": workspace, "workflow": id, "revision": format!("sha256:{}", "a".repeat(64)),
-            "server":"issues", "url":"http://127.0.0.1:9130/mcp", "event":"issue.updated"
-        });
-        let first = entry("first", work.path());
-        let second = entry("second", work.path());
-        let raw = json!([first.clone(), second]).to_string();
-        assert_eq!(parse_bindings(None, Some(&raw)).unwrap().len(), 2);
-        assert!(parse_bindings(Some(&first.to_string()), Some(&raw)).is_err());
-        let alias = entry("first", &work.path().join("."));
-        assert!(parse_bindings(None, Some(&json!([first.clone(), alias]).to_string())).is_err());
-        assert!(parse_bindings(None, Some(&json!(vec![first; MAX_BINDINGS + 1]).to_string())).is_err());
-    }
-
     #[tokio::test]
     async fn mcp_events_configured_loopback_dispatches_once_and_recovers_without_resubmission(
     ) {

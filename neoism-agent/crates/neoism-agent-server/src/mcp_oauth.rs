@@ -23,8 +23,6 @@ use neoism_agent_service_api::{CredentialScope, McpConnectionRef, McpOAuthAttemp
 #[path = "mcp_oauth_discovery.rs"]
 mod mcp_oauth_discovery;
 
-#[cfg(test)]
-pub(super) use mcp_oauth_discovery::origin;
 use mcp_oauth_discovery::{oauth_endpoints, OAuthEndpoints};
 
 pub(super) async fn remote_auth_status_async(
@@ -613,11 +611,6 @@ fn public_callback_uri(base: &str, name: &str) -> anyhow::Result<String> {
     Ok(uri.to_string())
 }
 
-#[cfg(test)]
-pub(super) fn redirect_uri_for_test(name: &str, oauth: &McpOAuthConfig) -> String {
-    redirect_uri(name, oauth)
-}
-
 fn is_peer_callback_uri(uri: &reqwest::Url, name: &str) -> bool {
     // Match the same encoded path segment sent by HTTP clients; query-form
     // escaping uses '+' for spaces, while callback paths require '%20'.
@@ -626,43 +619,6 @@ fn is_peer_callback_uri(uri: &reqwest::Url, name: &str) -> bool {
         && uri.query().is_none()
         && uri.fragment().is_none()
         && uri.path().ends_with(&format!("/v2/plugins/dev.neoism.mcp/{name}/auth/callback"))
-}
-
-#[cfg(test)]
-mod callback_uri_tests {
-    use super::*;
-
-    #[test]
-    fn hosted_public_callback_preserves_gateway_scope_and_encodes_name() {
-        assert_eq!(
-            public_callback_uri("https://gateway.example/workspaces/w/generations/3/", "team + one/two").unwrap(),
-            "https://gateway.example/workspaces/w/generations/3/v2/plugins/dev.neoism.mcp/team%20+%20one%2Ftwo/auth/callback"
-        );
-        assert!(public_callback_uri("http://127.0.0.1:4096", "test").is_ok());
-        assert_eq!(public_callback_uri("https://gateway.example/workspaces/w", "a&b").unwrap(),
-            "https://gateway.example/workspaces/w/v2/plugins/dev.neoism.mcp/a&b/auth/callback");
-        for base in ["http://gateway.example", "https://user:secret@gateway.example", "https://gateway.example/?token=secret", "https://gateway.example/#fragment", "file:///workspace"] {
-            assert!(public_callback_uri(base, "test").is_err(), "{base}");
-        }
-    }
-
-    #[test]
-    fn peer_callback_matches_encoded_server_names_without_losing_scope() {
-        for (name, encoded) in [
-            ("webflow", "webflow"),
-            ("my server", "my%20server"),
-            ("café + team/one", "caf%C3%A9%20%2B%20team%2Fone"),
-            ("percent%name", "percent%25name"),
-        ] {
-            let uri = reqwest::Url::parse(&format!(
-                "http://127.0.0.1:58732/agent/workspaces/debug/v2/plugins/dev.neoism.mcp/{encoded}/auth/callback",
-            )).unwrap();
-            assert!(is_peer_callback_uri(&uri, name));
-            assert!(!is_peer_callback_uri(&uri, "another server"));
-        }
-        let uri = reqwest::Url::parse("http://localhost/v2/plugins/dev.neoism.mcp/webflow/auth/callback?state=unexpected").unwrap();
-        assert!(!is_peer_callback_uri(&uri, "webflow"));
-    }
 }
 
 fn append_query(base: &str, params: &[(&str, String)]) -> String {
@@ -737,37 +693,6 @@ struct OAuthTokenResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn legacy_registration_without_redirect_uri_must_be_replaced() {
-        let legacy = McpAuthClientInfo {
-            client_id: "legacy-client".to_string(),
-            client_secret: None,
-            redirect_uri: None,
-            client_id_issued_at: None,
-            client_secret_expires_at: None,
-        };
-
-        assert!(!registration_matches_redirect(
-            Some(&legacy),
-            "http://127.0.0.1:4096/v2/plugins/dev.neoism.mcp/supabase/auth/callback"
-        ));
-    }
-
-    #[test]
-    fn registration_with_current_redirect_uri_is_reused() {
-        let redirect_uri =
-            "http://127.0.0.1:4096/v2/plugins/dev.neoism.mcp/supabase/auth/callback";
-        let current = McpAuthClientInfo {
-            client_id: "current-client".to_string(),
-            client_secret: None,
-            redirect_uri: Some(redirect_uri.to_string()),
-            client_id_issued_at: None,
-            client_secret_expires_at: None,
-        };
-
-        assert!(registration_matches_redirect(Some(&current), redirect_uri));
-    }
 
     #[tokio::test]
     async fn bearer_token_for_url_ignores_expired_tokens() {

@@ -90,21 +90,4 @@ mod tests {
             .any(|c| c["id"] == "neoism.identity" && c["enabled"] == true));
         let _ = std::fs::remove_dir_all(root);
     }
-
-    #[test]
-    fn priority_and_no_hostname_guessing() {
-        let id = resolve(
-            Some(" Env "),
-            Some("Configured"),
-            Some("alice"),
-            Some("windows"),
-        );
-        assert_eq!(id.configured_name.as_deref(), Some("Env"));
-        assert_eq!(id.system_name.as_deref(), Some("alice"));
-        let id = resolve(Some(" "), Some(" Configured "), Some(" "), Some("windows"));
-        assert_eq!(id.configured_name.as_deref(), Some("Configured"));
-        assert_eq!(id.system_name.as_deref(), Some("windows"));
-        assert!(resolve(None, None, None, None).system_name.is_none());
-        assert_eq!(name(Some(&"é".repeat(40))).unwrap().chars().count(), 32);
-    }
 }

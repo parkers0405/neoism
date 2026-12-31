@@ -106,16 +106,14 @@ fn profile_floats_over_selectable_transcript() {
             let first = rt.elements().iter().find(|e| e.text.as_deref() == Some(PROMPT)).unwrap().rect;
             assert!(first[1] > y+h);
             let start = rt.presented("msg:u0").unwrap().0;
-            wheel(&mut rt, cy, cy - first[1] - 12.);
+            // A wheel notch avoids platform-specific trackpad coasting during selection.
+            rt.pointer_move(680., cy);
+            rt.wheel_event(WheelEvent::new(0., -40.).at(680., cy));
+            for _ in 0..60 { rt.frame(0.016); }
+            assert!(rt.presented("msg:u0").unwrap().0[1] < start[1]);
+            let offset = first[1] + 12. - cy;
+            rt.update(|_, tx| tx.scroll_to_instant("conversation:map", 0., offset));
             for _ in 0..4 { rt.frame(0.016); }
-            if !cfg!(target_os = "macos") || !tabs {
-                // Stop synthetic wheel momentum at the same 12pt text inset as the native gesture.
-                assert!(rt.presented("msg:u0").unwrap().0[1] < start[1]);
-                let prompt = rt.elements().iter().find(|e| e.text.as_deref() == Some(PROMPT)).unwrap().rect;
-                let offset = rt.state.sessions["map"].scroll.get().0 + prompt[1] + 12. - cy;
-                rt.update(|_, tx| tx.scroll_to_instant("conversation:map", 0., offset));
-                for _ in 0..4 { rt.frame(0.016); }
-            }
             let moved = rt.presented("msg:u0").unwrap().0;
             assert!(moved[1] < start[1]);
             assert!(moved[1] < cy && moved[1]+moved[3] > cy, "{role}: {first:?} -> {moved:?}, {rect:?}");

@@ -220,7 +220,6 @@ pub(crate) type Offsets = std::rc::Rc<std::cell::RefCell<std::collections::HashM
 
 pub(crate) struct Bar {
     pub tab: u64,
-    offset: rune::Live<[f32; 2]>,
     visible: rune::Live<f32>,
     place: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
 }
@@ -264,9 +263,9 @@ fn viewport(chat: &Horizontal, scroll_key: String, grid: El, radius: f32, pad: f
     // Shift-wheel glide must keep reading the current extent as more lines arrive.
     let mut bars = chat.offsets.borrow_mut();
     let state = bars.entry(scroll_key.clone()).or_insert_with(|| Bar {
-        tab, offset: rune::Live::new([0.; 2]), visible: rune::Live::new(0.), place: Default::default(),
+        tab, visible: rune::Live::new(0.), place: Default::default(),
     });
-    let (bar_offset, visible, place) = (state.offset.clone(), state.visible.clone(), state.place.clone());
+    let (visible, place) = (state.visible.clone(), state.place.clone());
     let (mirror, source) = (place.clone(), place.clone());
     let (wheel_key, session, line_h) = (scroll_key.clone(), chat.session.clone(), chat.line_h);
     let viewport = el().key(scroll_key.clone()).w_full().scroll_x();
@@ -283,7 +282,7 @@ fn viewport(chat: &Horizontal, scroll_key: String, grid: El, radius: f32, pad: f
             let width = at.viewport[0];
             let track = (width - 2.0 * s).max(1.0);
             let (w, travel) = thumb(track, width, width + at.max[0], s);
-            strip_size.set([s, reserve - bar_h, track, bar_h]);
+            strip_size.set([s, 0., track, bar_h]);
             follow.set([travel * (at.offset[0] / at.max[0].max(1.0)).clamp(0.0, 1.0), rail_y, w, RAIL_H * s]);
         })
         // Over a table the pointer scrolls as it does over the rest of the transcript: a
@@ -337,7 +336,10 @@ fn viewport(chat: &Horizontal, scroll_key: String, grid: El, radius: f32, pad: f
     // Shown while the pointer is over the table, and while the wheel turns over it: a scroll
     // holds hover on what was under the pointer when it began, so a table that slides under
     // the pointer mid-scroll would otherwise keep its bar hidden until the scroll stops.
-    let bar = el().w_full().h(reserve).live_offset(&bar_offset);
+    // Stick the full grab strip so the parent's top pushes it off intact. Code
+    // overlaps the existing padding; only tables reserve extra layout space.
+    let bar = el().w_full().h(bar_h).mt(reserve - bar_h)
+        .sticky_bottom_above(format!("composer-card-bounds:{tab}"), 8. * s);
     let bar = bar.live_opacity(&visible).child(strip);
     col().key(hover_key.clone()).w_full().py(pad).hover_group_shared(hover_key).child(viewport).child(bar)
         .on_hover_change(move |a: &mut App, inside: bool, tx: &mut Tx| {
@@ -346,16 +348,6 @@ fn viewport(chat: &Horizontal, scroll_key: String, grid: El, radius: f32, pad: f
                 if let Some(previous) = a.table_hover.replace(hover_id.clone()) { a.show_bar(&previous); }
             } else if a.table_hover.as_deref() == Some(hover_id.as_str()) { a.table_hover = None; }
             a.show_bar(&hover_id);
-        })
-        .on_layout_tx(move |a: &mut App, r: [f32; 4], tx: &mut Tx| {
-            tx.live_only();
-            let natural_bottom = r[1] + r[3] - pad;
-            let visible_bottom = a.rects.get(&format!("composer-card:{tab}"))
-                .map(|card| card[1] - 8.0 * s)
-                .or_else(|| a.rects.get(&format!("timeline-view:{tab}")).map(|view| view[1] + view[3]))
-                .unwrap_or(natural_bottom);
-            let bottom = visible_bottom.min(natural_bottom).max(r[1] + pad + bar_h);
-            bar_offset.set([0.0, bottom - natural_bottom]);
         })
 }
 

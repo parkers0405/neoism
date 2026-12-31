@@ -18,6 +18,11 @@ use rune::{Cx, El, col, el, row, text};
 pub(super) const HEADER_HEIGHT: f32 = 56.0;
 pub(super) const HEADER_INSET: f32 = 12.0;
 pub(super) const HEADER_BUTTON: f32 = 44.0;
+const TITLE_HEIGHT: f32 = 40.0;
+
+#[cfg(test)]
+#[path = "tests/floating_header.rs"]
+mod floating_header;
 
 pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let p = app.pal;
@@ -93,10 +98,11 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .and_then(|id| app.appointment(id).map(|(role, profile)| (id, role, profile)));
     let has_title = chat_visible && (session.is_some() || opening_neo) && (!history || docked) && (opening_neo || app.is_neo() || minister.is_some() || !(desktop_chrome && app.chat_chrome.hide_chat_title));
     let show_link = !link.is_empty();
+    let floating = desktop_chrome && !split && has_title && (opening_neo || app.is_neo() || minister.is_some());
+    let title_colors = if floating { p } else { header_colors };
     let title_below_tabs = tabs_visible && (has_title || show_link);
-    let title_height = 40.0;
-    let with_sidebar_divider = |panel: El| if title_below_tabs {
-        panel.child(el().key("sidebar-divider").pin(None, Some(title_height), Some(0.0), Some(0.0))
+    let with_sidebar_divider = |panel: El| if title_below_tabs && !floating {
+        panel.child(el().key("sidebar-divider").pin(None, Some(TITLE_HEIGHT), Some(0.0), Some(0.0))
             .w(1.0).fill(rgb(p.border)))
     } else { panel.border_sides([0.0, 1.0, 0.0, 0.0], rgb(p.border)) };
     let sidebar_frame = |panel: El| {
@@ -110,10 +116,10 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(has_title, || {
             if let Some((id, role, profile)) = minister {
                 let control = row().key("minister-profile").min_w(0.0).shrink().gap(7.0).center_y()
-                    .h(if compact && !show_link { 44.0 } else { 34.0 })
+                    .h(if compact && !floating && !show_link { 44.0 } else { 34.0 })
                     .child(crate::ui::neo::chat_portrait(app, profile.avatar, 34.0, id, "header", None))
                     .child(text(profile.name.clone()).key("mobile-chat-title").font(app.ty.sans(15.0, 600.0))
-                        .color(rgb(header_colors.fg)).truncate().min_w(0.0).shrink());
+                        .color(rgb(title_colors.fg)).truncate().min_w(0.0).shrink());
                 // Center within the padded space left by the controls, not the intrinsic title width.
                 let slot = row().w_full().justify_center();
                 if !app.can_manage_cabinet() { return slot.child(control); }
@@ -122,9 +128,9 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
                     .on_press(move |a: &mut App| a.edit_minister(&session)));
             }
             let title = text(if opening_neo { app.neo_lights.name.clone() } else { app.tab_title(app.active_tab()) }).key("mobile-chat-title")
-                .max_w(f32::INFINITY).font(app.ty.sans(15.0, 600.0)).color(rgb(header_colors.fg)).truncate();
+                .max_w(f32::INFINITY).font(app.ty.sans(15.0, 600.0)).color(rgb(title_colors.fg)).truncate();
             if opening_neo || app.is_neo() {
-                let header = row().key("neo-customize").h(if compact && !show_link { 44.0 } else { 34.0 })
+                let header = row().key("neo-customize").h(if compact && !floating && !show_link { 44.0 } else { 34.0 })
                     .label(format!("Customize {}", app.neo_lights.name)).cursor(rune::Cursor::Pointer)
                     .on_press(|a: &mut App| {
                         a.tabs[a.active].draft.focused = false;
@@ -135,7 +141,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
                 header.gap(7.0).center_y().child(crate::ui::neo::navigation_avatar(app, 34.0, app.neo_typing(), "neo-avatar").key("neo-avatar")).child(title.shrink())
             } else { title }
         })
-        .child_if(show_link, || text(link).font(app.ty.sans(11.0, 550.0)).color(rgb(header_colors.dim)));
+        .child_if(show_link, || text(link).font(app.ty.sans(11.0, 550.0)).color(rgb(title_colors.dim)));
     let sidebar_switch = filesystem && desktop_chrome && side_open;
     let switch_gap = 6.0;
     let switch_width = if sidebar_switch { HEADER_BUTTON + switch_gap } else { 0.0 };
@@ -157,11 +163,12 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
                 .child_if(content_tabs, || row().w_full().center_y()
                     .child(tab_arrows(app, header_colors).ml(12.0))
                     .child(crate::panes::tab_row(app, app.layout.focused(), false).w(0.0).grow(1.0).min_w(0.0)))
-        } else { heading().grow(1.0).shrink() })
+        } else if floating { el().grow(1.0) } else { heading().grow(1.0).shrink() })
         .child_if(filesystem && desktop_chrome, || button(app, "mobile-new-terminal", "New terminal tab", Icon::Terminal, true)
             .mr(if show_new_chat { 6.0 } else { 0.0 }).on_press(new_terminal_tab))
         .child_if(show_new_chat, || button(app, "mobile-new-chat", "New chat", Icon::Edit, desktop_chrome).on_press(new_chat))
         .child_if(!desktop_chrome && !show_new_chat, || el().w(HEADER_BUTTON));
+    let render: fn(&App, f32) -> El = if floating { floating_chat } else { tab_content };
     let chat = row().key("mobile-chat-body").w_full().grow(1.0).shrink().clip_rounded(0.0)
         .child_if(history && !pairing, || sidebar_frame(sidebar(app)))
         .child_if((files || notes) && !pairing, || sidebar_frame(col().h_full().fill(rgb(p.bg))
@@ -171,7 +178,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
             // On a phone, push the full-width chat offscreen rather than crushing its layout.
             .min_w(chat_width)
             .child_if(cfg!(target_os = "ios") && show_wallpaper, || crate::ui::wallpaper::view(app))
-            .child_if(title_below_tabs, || row().key("desktop-content-header").w_full().h(title_height)
+            .child_if(title_below_tabs && !floating, || row().key("desktop-content-header").w_full().h(TITLE_HEIGHT)
                 .fill(header_fill).center().child(heading().w_full().shrink()))
             .child(if pairing {
                 let height = app.window[1] - top - bottom - titlebar_height;
@@ -179,10 +186,12 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
             } else if let Some(loading) = resolving {
                 loading
             } else if split || content_tabs {
-                crate::panes::view(app, chat_width, tab_content)
+                crate::panes::view(app, chat_width, render)
             } else {
-                tab_content(app, chat_width)
+                render(app, chat_width)
             }.w_full().grow(1.0).shrink())
+            // Only the intrinsic portrait/name control handles input, not the centering slot.
+            .child_if(floating, || heading().pin(Some(0.0), Some(3.0), Some(0.0), None))
             .child_if(side_open && !docked && !pairing, || el().key("mobile-close-chats-edge").label("Close sidebar")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(close_history)))
         .child_if(studio, || super::studio::panel(app, studio_width))
@@ -323,6 +332,11 @@ pub(crate) fn composer_footer(app: &App, plus: Option<El>, send: Option<El>) -> 
                 tx.animated();
             }))
         .children(send.map(|button| button.ml(8.0 * s)))
+}
+
+fn floating_chat(app: &App, width: f32) -> El {
+    let TabKind::Agent { session } = &app.active_tab().kind else { return tab_content(app, width); };
+    crate::agent::timeline::pane_at_width(app, session.as_deref(), Some(width), TITLE_HEIGHT)
 }
 
 fn tab_content(app: &App, width: f32) -> El {

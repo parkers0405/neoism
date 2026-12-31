@@ -15,7 +15,8 @@ impl El {
         self.vis.cold_mut().append_limit = points.max(0.0);
         self
     }
-    /// Keep this descendant on the painted bottom of an `ease_appends` row.
+    /// Keep this descendant or the immediately following stack row on the
+    /// painted bottom of an `ease_appends` row, without changing layout.
     pub fn growth_bottom(mut self) -> Self {
         self.vis.cold_mut().growth_bottom = true;
         self

@@ -106,6 +106,43 @@ fn live_delta(state: &AppState, session: &Id, part: &str, delta: &str) {
 }
 
 #[tokio::test]
+async fn running_session_tail_delivers_snapshot_then_each_increment_before_final() {
+    let path = std::env::temp_dir().join(format!("tail-{}.sqlite3", Id::ascending(IdKind::Event)));
+    let state = AppState::open_database(path.clone()).await.unwrap();
+    let session = neoism_agent_core::new_session_id();
+    state.inner.store.insert_session(&store_test_session(&session, now_millis())).await.unwrap();
+    seed_live_message(&state, &session);
+    live_delta(&state, &session, "b-text", "starting");
+    for (prefix, chunks) in [("starting", [" one", " two"]), ("starting one two", [" three", " four"])] {
+        let response = app(state.clone()).oneshot(Request::builder()
+            .uri(format!("/v2/events?sessionId={session}&tail=true"))
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        for (field, expected) in [("text", prefix), ("delta", chunks[0]), ("delta", chunks[1])] {
+            if field == "delta" { live_delta(&state, &session, "b-text", expected); }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let frame = body.next().await.unwrap().unwrap();
+                    for line in std::str::from_utf8(&frame).unwrap().lines() {
+                        let Some(data) = line.strip_prefix("data: ") else { continue };
+                        let event: serde_json::Value = serde_json::from_str(data).unwrap();
+                        let p = &event["data"];
+                        if p["part"]["id"] == "b-text" || p["partID"] == "b-text" {
+                            let value = if field == "text" { &p["part"][field] } else { &p[field] };
+                            assert_eq!(value, expected, "{event}");
+                            return;
+                        }
+                    }
+                }
+            }).await.expect("tail must deliver before the next publish");
+        }
+    }
+    drop(state);
+    cleanup_sqlite_files(&path);
+}
+
+#[tokio::test]
 async fn live_baseline_and_subscription_partition_concurrent_tokens_exactly_once() {
     let path = std::env::temp_dir().join(format!(
         "neoism-live-baseline-{}.sqlite3",

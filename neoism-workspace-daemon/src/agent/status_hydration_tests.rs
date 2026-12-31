@@ -1,6 +1,108 @@
 use super::*;
 use events::SessionStatusEvidence;
 
+#[tokio::test]
+async fn desktop_and_paired_running_tail_progresses_across_history_and_reopen() {
+    use axum::{response::sse::Event, routing::get, Json};
+    use AgentClientMessage as Request;
+    use AgentServerMessage as Reply;
+    let (connections, mut tails) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new()
+        .route("/v2/health", get(|| async { Json(json!({"healthy":true,"version":"test","providerCredentialStore":"test"})) }))
+        .route("/v2/sessions/root", get(|| async { Json(json!({"id":"root"})) }))
+        .route("/v2/sessions/status", get(|| async { Json(busy()) }))
+        .route("/v2/sessions/root/runtime", get(|| async { Json(json!({"rootSessionId":"root","familyRevision":1,"branches":[]})) }))
+        .route("/v2/sessions/root/todos", get(|| async { Json(json!([])) }))
+        .route("/v2/interactions/questions", get(|| async { Json(json!([])) }))
+        .route("/v2/interactions/permissions", get(|| async { Json(json!([])) }))
+        .route("/v2/sessions/root/messages", get(|| async { Json(json!([{
+            "info":{"id":"prompt","role":"user","sessionId":"root","time":{"created":1}},
+            "parts":[{"id":"question","type":"text","text":"Check the map"}]
+        }])) }))
+        .route("/v2/events", get(move |uri: axum::http::Uri| {
+            assert_eq!(uri.query(), Some("sessionId=root&tail=true"));
+            let (tx, rx) = futures::channel::mpsc::unbounded::<Value>();
+            connections.send(tx).unwrap();
+            async move {
+                use futures::StreamExt;
+                axum::response::Sse::new(rx.map(|v| Ok::<_, std::convert::Infallible>(
+                    Event::default().event(v["type"].as_str().unwrap()).data(v.to_string())
+                )))
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for paired in [false, true] {
+        let (tx, mut rx) = reply_queue::channel();
+        let desktop = AgentSession::with_endpoint(None, String::new(), tx.clone(), url.clone());
+        let mut mobile = mobile::MobileAgent::new(url.clone(), "test".into(), tx);
+        let mut send = |request| {
+            if paired { mobile.admit(request).unwrap(); }
+            else { dispatcher::dispatch(&desktop, request); }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            send(Request::SwitchThread { session_id:"root".into() });
+            for (prefix, chunks) in [("Started", [" one", " two"]), ("Started one two", [" three", " four"])] {
+                let tail = tails.recv().await.unwrap();
+                let snapshot = |text: &str| json!({"type":"message.part.updated","data":{
+                    "sessionID":"root","part":{"id":"part","type":"text","messageId":"answer","sessionId":"root","text":text}
+                }});
+                tail.unbounded_send(snapshot(prefix)).unwrap();
+                while let Some(reply) = rx.recv().await {
+                    if let Reply::MessageUpdated { message, .. } = reply {
+                        assert_eq!(message.text, prefix);
+                        break;
+                    }
+                }
+                send(Request::ResumeStream { session_id:"root".into() });
+                send(Request::GetHistory { session_id:"root".into(), cursor:None, limit:Some(80) });
+                let mut history = false;
+                for chunk in chunks {
+                    tail.unbounded_send(json!({"type":"message.part.delta","data":{
+                        "sessionID":"root","messageID":"answer","partID":"part","partType":"text","field":"text","delta":chunk
+                    }})).unwrap();
+                    loop {
+                        match rx.recv().await.unwrap() {
+                            Reply::ContentDelta { session_id, message_id, parent_message_id, text, .. } => {
+                                assert_eq!((session_id.as_str(), message_id.as_str(), parent_message_id.as_deref(), text.as_str()),
+                                    ("root", "part", Some("answer"), chunk));
+                                break;
+                            }
+                            Reply::HistoryChunk { messages, .. } => {
+                                assert!(messages.iter().any(|m| m.text == "Check the map"));
+                                history = true;
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+                while !history {
+                    if let Reply::HistoryChunk { messages, .. } = rx.recv().await.unwrap() {
+                        assert!(messages.iter().any(|m| m.text == "Check the map"));
+                        history = true;
+                    }
+                }
+                assert!(tails.try_recv().is_err());
+                if prefix == "Started" {
+                    send(Request::StopStream { session_id:"root".into() });
+                    send(Request::ResumeStream { session_id:"root".into() });
+                } else {
+                    tail.unbounded_send(snapshot("Started one two three four")).unwrap();
+                    loop {
+                        if let Reply::MessageUpdated { message, .. } = rx.recv().await.unwrap() {
+                            assert_eq!(message.text, "Started one two three four");
+                            break;
+                        }
+                    }
+                    send(Request::StopStream { session_id:"root".into() });
+                }
+            }
+        }).await.unwrap_or_else(|_| panic!("stalled tail, paired={paired}"));
+    }
+    server.abort();
+}
+
 fn busy() -> Value {
     json!({"root": {"type": "busy", "startedAt": 41}})
 }

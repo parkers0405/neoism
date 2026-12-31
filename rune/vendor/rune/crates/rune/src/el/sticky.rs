@@ -13,6 +13,7 @@ pub(crate) enum StickyEdge { Top, Bottom, Left }
 pub(crate) struct Sticky {
     pub edge: Option<StickyEdge>,
     pub inset: f32,
+    pub above: Option<String>,
     /// `inset` counts from the element's bottom (`El::sticky_top_showing`).
     pub tail: bool,
     pub shadows: Vec<Shadow>,
@@ -64,7 +65,15 @@ impl El {
     pub fn sticky_bottom(mut self, inset: f32) -> Self {
         let s = self.cold_mut().sticky.get_or_insert_with(Default::default);
         s.edge = Some(StickyEdge::Bottom);
+        s.above = None;
         s.inset = if inset.is_finite() { inset } else { 0.0 };
+        self
+    }
+    /// Like [`El::sticky_bottom`], but leave `gap` above the layout top of a fixed
+    /// overlay (outside the scroller). Without that key, use the viewport bottom.
+    pub fn sticky_bottom_above(mut self, key: impl Into<String>, gap: f32) -> Self {
+        self = self.sticky_bottom(gap);
+        self.cold_mut().sticky.as_mut().unwrap().above = Some(key.into());
         self
     }
     /// Hold this element `inset` points right of the left edge of the nearest horizontal scroll

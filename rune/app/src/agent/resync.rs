@@ -131,7 +131,7 @@ impl App {
 
     /// Fetch `session_id`'s newest page over what is loaded.
     pub(super) fn refresh_transcript(&mut self, session_id: &str) {
-        self.stream_pace.forget_neo(session_id);
+        self.stream_pace.forget_append(session_id);
         let session = self.sessions.entry(session_id.to_owned()).or_default();
         if session.older_limit == 0 { session.older_limit = 24; }
         session.resync = true;

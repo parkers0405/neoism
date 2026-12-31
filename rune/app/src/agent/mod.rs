@@ -91,7 +91,7 @@ pub struct StreamPace {
     shown: Option<std::time::Instant>,
     // Only live deltas opt in. Opacity, never a clipped source string, paces the words.
     live_append: Option<(String, String, u64)>,
-    neo_pending: bool,
+    portrait_pending: bool,
     #[cfg(any(target_os = "ios", test))]
     activation: usize,
     #[cfg(any(target_os = "ios", test))]
@@ -99,9 +99,9 @@ pub struct StreamPace {
 }
 
 impl StreamPace {
-    fn forget_neo(&mut self, session: &str) {
+    fn forget_append(&mut self, session: &str) {
         if self.live_append.take_if(|(id, _, _)| id == session).is_some() {
-            self.neo_pending = false;
+            self.portrait_pending = false;
         }
     }
 
@@ -111,7 +111,7 @@ impl StreamPace {
     /// Whether pending text is due a view run now, else how long until it is.
     pub fn due(&self, now: std::time::Instant) -> (bool, Option<std::time::Duration>) {
         if !self.pending { return (false, None); }
-        let interval = if self.neo_pending { std::time::Duration::from_millis(16) } else { Self::INTERVAL };
+        let interval = if self.portrait_pending { std::time::Duration::from_millis(16) } else { Self::INTERVAL };
         match self.shown.map(|shown| now.saturating_duration_since(shown)) {
             Some(since) if since < interval => (false, Some(interval - since)),
             _ => (true, None),
@@ -120,7 +120,7 @@ impl StreamPace {
 
     /// Pixel-only animation is stepped by Rune on subsequent display frames.
     pub fn ran(&mut self, now: std::time::Instant) {
-        self.neo_pending = false;
+        self.portrait_pending = false;
         if std::mem::take(&mut self.pending) { self.shown = Some(now); }
     }
 }
@@ -1259,7 +1259,7 @@ impl App {
             s.neo_waiting = None;
             s.neo_stopped = true;
         }
-        self.stream_pace.forget_neo(session_id);
+        self.stream_pace.forget_append(session_id);
         self.send_agent(AgentClientMessage::CancelInflight { session_id: session_id.into() });
     }
 
@@ -1699,7 +1699,10 @@ impl App {
                 self.agent_history_edited(&session_id, error, messages, next_cursor);
             }
             AgentServerMessage::MessageUpdated { session_id, mut message, parent_message_id } => {
-                let paired_reply = message.kind == HistoryMessageKind::Assistant && self.paired_neo_stream(&session_id);
+                // A snapshot on either connection may trail the live deltas for
+                // this same part, even within one drain of the window inbox.
+                let preserve_append = message.kind == HistoryMessageKind::Assistant
+                    && (self.paired_neo_stream(&session_id) || self.cabinet_profile(&session_id).is_some());
                 let local_echo = message.kind == HistoryMessageKind::User && self.active_session().as_deref() == Some(session_id.as_str()) && self.is_neo_session(&session_id);
                 let immediate = message.kind == HistoryMessageKind::User && self.instant_crafting() && !self.is_neo_session(&session_id);
                 if message.tool == "neo_task" && self.is_neo_session(&session_id) { self.refresh_neo_tasks(); }
@@ -1732,7 +1735,7 @@ impl App {
                 settle_task_card(&self.families, &mut message, session.streaming);
                 let at = session.message_position(&message.id);
                 let previous = at.map(|at| &session.messages[at]);
-                if paired_reply && session.streaming && let Some(old) = previous {
+                if preserve_append && session.streaming && let Some(old) = previous.filter(|m| m.kind == HistoryMessageKind::Assistant) {
                     keep_streamed_text(old, &mut message);
                 }
                 if previous.is_none() && message.kind == HistoryMessageKind::System && message.title == "Goal Started" {
@@ -1766,10 +1769,10 @@ impl App {
             }
             AgentServerMessage::ContentDelta { session_id, message_id, text, kind, parent_message_id } => {
                 if matches!(kind, ContentKind::Text) && !text.is_empty() { self.note_neo_reply(&session_id); }
-                let neo = if matches!(kind, ContentKind::Text) && self.is_neo_session(&session_id) {
+                let portrait = if matches!(kind, ContentKind::Text) && (self.is_neo_session(&session_id) || self.cabinet_profile(&session_id).is_some()) {
                     self.active_session().filter(|id| id == &session_id)
                 } else { None };
-                let paired = neo.is_some() && self.paired_neo_stream(&session_id);
+                let paired = portrait.is_some() && self.paired_neo_stream(&session_id);
                 let session = self.sessions.entry(session_id).or_default();
                 if matches!(kind, ContentKind::Text) && !text.is_empty() { session.thinking_phase = false; }
                 if paired && !session.loaded { session.first_history.live_fragment = true; }
@@ -1800,11 +1803,11 @@ impl App {
                     session.invalidate_message_positions();
                 }
                 session.order_stream_parts(&part, parent_message_id);
-                if let Some(session_id) = neo && session.streaming && session.loaded && !session.resync && let Some(m) = session.messages.last()
+                if let Some(session_id) = portrait && session.streaming && session.loaded && !session.resync && let Some(m) = session.messages.last()
                     && m.id == part && m.kind == HistoryMessageKind::Assistant {
                     let version = session.message_versions[&part];
                     self.stream_pace.live_append = Some((session_id, part, version));
-                    self.stream_pace.neo_pending = true;
+                    self.stream_pace.portrait_pending = true;
                 }
             }
             AgentServerMessage::Compaction { session_id, phase, run_continues, .. } => {
@@ -2856,7 +2859,7 @@ mod cache_tests {
         assert!(!app.drain_current(), "text alone does not re-run the views by itself");
         assert!(app.stream_pace.pending);
         assert_eq!(app.sessions["s"].messages[0].text, "word ", "but it is applied at once");
-        assert!(!app.stream_pace.neo_pending);
+        assert!(!app.stream_pace.portrait_pending);
         inbox.lock().unwrap().extend([delta(), crate::daemon::Inbound::Agent(Box::new(AgentServerMessage::SessionIdle { session_id: "s".into() }))]);
         assert!(app.drain_current(), "a visible state event re-runs them now");
     }

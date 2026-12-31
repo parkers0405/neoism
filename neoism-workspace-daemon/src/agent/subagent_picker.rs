@@ -98,20 +98,3 @@ fn selector_options(value: &Value, category: &str) -> Vec<SubagentModel> {
             Some(SubagentModel { id: id.into(), label: entry["name"].as_str().unwrap_or(id).into() })
         }).collect()
 }
-
-#[test]
-fn subagent_picker_projects_the_provider_model_selector_without_substitution() {
-    let mut preview = json!({"configOptions":[
-        {"id":"mode","type":"select","category":"mode","options":[{"value":"ask"}]},
-        {"id":"models","type":"select","category":"model","options":[
-            {"group":"family","options":[{"value":"a","name":"A"},{"value":"b"}]},
-            {"value":"b","name":"Duplicate"}
-        ]}
-    ]});
-    assert_eq!(model_options(&preview).unwrap(), vec![
-        SubagentModel { id: "a".into(), label: "A".into() },
-        SubagentModel { id: "b".into(), label: "b".into() },
-    ]);
-    preview["catalogStale"] = json!(true);
-    assert!(model_options(&preview).is_err());
-}

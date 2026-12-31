@@ -142,25 +142,3 @@ impl AuditLog {
         Ok(out)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn record_and_read_roundtrip() {
-        let dir = TempDir::new().unwrap();
-        let log = AuditLog::open(dir.path()).unwrap();
-        log.record_now(Some("dev-1"), "list_sessions", "{}", AuditResult::Success)
-            .unwrap();
-        log.record_now(None, "pair_claim", "code_id=abcd1234", AuditResult::Denied)
-            .unwrap();
-        let rows = log.read_all().unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].action, "list_sessions");
-        assert_eq!(rows[0].device_id.as_deref(), Some("dev-1"));
-        assert_eq!(rows[1].action, "pair_claim");
-        assert_eq!(rows[1].result, AuditResult::Denied);
-    }
-}

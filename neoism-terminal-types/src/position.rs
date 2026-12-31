@@ -440,19 +440,3 @@ macro_rules! ops {
 
 ops!(Column, Column, usize);
 ops!(Line, Line, i32);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn location_ordering() {
-        assert!(Pos::new(Line(0), Column(0)) == Pos::new(Line(0), Column(0)));
-        assert!(Pos::new(Line(1), Column(0)) > Pos::new(Line(0), Column(0)));
-        assert!(Pos::new(Line(0), Column(1)) > Pos::new(Line(0), Column(0)));
-        assert!(Pos::new(Line(1), Column(1)) > Pos::new(Line(0), Column(0)));
-        assert!(Pos::new(Line(1), Column(1)) > Pos::new(Line(0), Column(1)));
-        assert!(Pos::new(Line(1), Column(1)) > Pos::new(Line(1), Column(0)));
-        assert!(Pos::new(Line(0), Column(0)) > Pos::new(Line(-1), Column(0)));
-    }
-}

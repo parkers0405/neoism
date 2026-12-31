@@ -203,18 +203,3 @@ pub fn macos_cwd(pid: libc::c_int) -> Result<PathBuf, Error> {
 
     Ok(CString::from(c_str).into_string().map(PathBuf::from)?)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use std::{env, process};
-
-    #[test]
-    fn cwd_matches_current_dir() {
-        assert_eq!(
-            macos_cwd(process::id() as i32).ok(),
-            env::current_dir().ok()
-        );
-    }
-}

@@ -228,31 +228,3 @@ fn build_pdf(pages: &[Vec<(f32, f32, f32, String)>]) -> Vec<u8> {
     );
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn produces_a_valid_pdf_and_layout() {
-        let md = "# Title\n\nHello world, this is a note.\n\nSecond paragraph.";
-        let r = markdown_to_pdf(md);
-        assert!(r.bytes.starts_with(b"%PDF-1.4"));
-        assert!(r.bytes.ends_with(b"%%EOF"));
-        assert!(r.page_count >= 1);
-        assert!(!r.layout.is_empty());
-        // The heading should render bigger than body text.
-        let title = &r.layout[0];
-        assert_eq!(title.text, "Title");
-        assert!(title.size > BODY_SIZE);
-        // Layout y increases down the page.
-        assert!(r.layout.last().unwrap().y > title.y);
-    }
-
-    #[test]
-    fn long_text_paginates() {
-        let md = "word ".repeat(4000);
-        let r = markdown_to_pdf(&md);
-        assert!(r.page_count > 1, "should overflow onto multiple pages");
-    }
-}

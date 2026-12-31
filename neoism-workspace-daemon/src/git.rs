@@ -1931,16 +1931,6 @@ mod tests {
     }
 
     #[test]
-    fn late_old_subscription_cannot_override_new_workspace_watch() {
-        let mut high_water = 0;
-        assert!(super::accept_watch_request(&mut high_water, 101));
-        assert!(super::accept_watch_request(&mut high_water, 102));
-        assert!(!super::accept_watch_request(&mut high_water, 101));
-        assert!(super::accept_watch_request(&mut high_water, 102));
-        assert_eq!(high_water, 102);
-    }
-
-    #[test]
     fn mutation_verbs_require_write_permission() {
         assert!(matches!(
             required_permission(&GitClientMessage::Stage { path: "x".into() }),

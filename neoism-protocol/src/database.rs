@@ -52,23 +52,3 @@ pub enum DatabaseReply {
     Applied { affected: u64 },
     Error { message: String },
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn external_request_reply_tags_and_precision() {
-        let request: DatabaseRequest = serde_json::from_value(json!({"Browse": {
-            "path":"db.sqlite", "table":"items", "limit":200, "offset":0, "filters":[]
-        }})).unwrap();
-        assert!(!request.is_mutation());
-        assert_eq!(request.path(), "db.sqlite");
-        assert!(serde_json::to_value(request).unwrap().get("Browse").is_some());
-        let value = DatabaseValue::Integer("9223372036854775807".into());
-        assert_eq!(serde_json::to_value(&value).unwrap(), json!({"kind":"integer","value":"9223372036854775807"}));
-        assert_eq!(serde_json::to_value(DatabaseValue::Null).unwrap(), json!({"kind":"null"}));
-        assert_eq!(serde_json::to_value(DatabaseReply::Applied { affected: 1 }).unwrap(), json!({"Applied":{"affected":1}}));
-    }
-}

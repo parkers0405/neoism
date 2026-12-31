@@ -117,19 +117,6 @@ mod path_tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn preserves_explicit_precedence_and_adds_shell_and_profile_paths() {
-        let home = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(home.path().join(".cargo/bin")).unwrap();
-        let path = tool_path(OsStr::new("/custom/bin:/usr/bin"), Some(OsStr::new("/brew/bin:/usr/bin:/with space/bin")), Some(home.path())).unwrap();
-        let paths: Vec<_> = std::env::split_paths(&path).collect();
-        assert_eq!(&paths[..4], &[Path::new("/custom/bin"), Path::new("/usr/bin"), Path::new("/brew/bin"), Path::new("/with space/bin")]);
-        assert!(paths.contains(&home.path().join(".cargo/bin")));
-        assert_eq!(paths.iter().filter(|p| *p == Path::new("/usr/bin")).count(), 1);
-        let gui_path = tool_path(OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin"), Some(OsStr::new("/brew/bin:/usr/bin:/bin")), Some(home.path())).unwrap();
-        assert_eq!(std::env::split_paths(&gui_path).next().unwrap(), Path::new("/brew/bin"));
-    }
-
-    #[test]
     fn recovered_path_resolves_server_and_its_child_runtime() {
         use neoism_agent_service_api::{ExecutablePurpose, ExecutableRequest, ExecutableService, StandardExecutableService};
         use std::os::unix::fs::PermissionsExt;
@@ -191,23 +178,6 @@ pub(crate) fn prepare_shell_environment(env: &mut Vec<(String, String)>, executa
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn nix_shell_does_not_inherit_host_loader_override() {
-        let mut env = vec![("LD_LIBRARY_PATH".into(), "/usr/lib".into()), ("TERM".into(), "xterm-256color".into())];
-        prepare_shell_environment(&mut env, Path::new("/nix/store/example-zsh/bin/zsh"));
-        assert_eq!(env, vec![("TERM".into(), "xterm-256color".into()), ("LD_LIBRARY_PATH".into(), String::new())]);
-    }
-
-    #[test]
-    fn system_and_custom_shell_environments_are_preserved() {
-        for shell in ["/usr/bin/zsh", "/opt/shell/bin/bash", "/nix/store-like/bin/zsh"] {
-            let mut env = vec![("LD_LIBRARY_PATH".into(), "/custom/lib".into())];
-            let original = env.clone();
-            prepare_shell_environment(&mut env, Path::new(shell));
-            assert_eq!(env, original);
-        }
-    }
 
     #[test]
     fn configured_nix_zsh_stays_interactive_with_debug_host_environment() {

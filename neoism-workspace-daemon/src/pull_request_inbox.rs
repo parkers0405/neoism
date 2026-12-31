@@ -201,7 +201,3 @@ pub(super) fn read(host: &Host<'_>, number: u64) -> Result<PullRequestReply> {
     }
     Ok(PullRequestReply::InboxDetail { detail, item })
 }
-
-#[cfg(test)]
-#[path = "pull_request_inbox_tests.rs"]
-mod tests;

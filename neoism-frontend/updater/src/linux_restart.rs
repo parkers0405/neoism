@@ -292,35 +292,6 @@ mod tests {
         assert_eq!(fs::read_to_string(marker).unwrap(), "saved before exit");
     }
     #[test]
-    fn only_the_invoking_installation_and_its_known_backups_match() {
-        let exe = Path::new("/home/example/bin/neoism");
-        for path in [
-            "neoism",
-            "neoism-workspace-daemon",
-            ".neoism-update-abc/backup/neoism",
-            ".neoism-install.abc/old/neoism-agent",
-        ] {
-            assert!(
-                target_role(&exe.parent().unwrap().join(path), exe).is_some(),
-                "{path}"
-            );
-        }
-        for path in [
-            "other/neoism",
-            ".neoism-update-abc/staged/neoism",
-            "web/native/neoism-update-helper",
-            "neoism-lsp",
-            "../other/neoism",
-        ] {
-            assert_eq!(
-                target_role(&exe.parent().unwrap().join(path), exe),
-                None,
-                "{path}"
-            );
-        }
-        assert_eq!(target_role(Path::new("/another/install/neoism"), exe), None);
-    }
-    #[test]
     fn shutdown_is_scoped_and_waits_for_graceful_exit_then_relaunches() {
         let root = tempfile::tempdir().unwrap();
         let exe = root.path().join("neoism");

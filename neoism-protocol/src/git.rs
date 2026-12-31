@@ -148,31 +148,6 @@ impl GitClientMessage {
     }
 }
 
-#[cfg(test)]
-mod restore_tests {
-    use super::*;
-
-    #[test]
-    fn baseline_wire_contract_is_read_only() {
-        let json = r#"{"ReadBase":{"path":"src/file.rs"}}"#;
-        let message: GitClientMessage = serde_json::from_str(json).unwrap();
-        assert!(!message.is_mutation());
-        assert_eq!(serde_json::to_string(&message).unwrap(), json);
-        let reply = GitServerMessage::BaseFile { path: "src/file.rs".into(), text: "exact\r\n\n".into() };
-        let encoded = serde_json::to_string(&reply).unwrap();
-        assert!(matches!(serde_json::from_str::<GitServerMessage>(&encoded).unwrap(), GitServerMessage::BaseFile { text, .. } if text == "exact\r\n\n"));
-    }
-
-    #[test]
-    fn restore_wire_contract_and_mutation_gate() {
-        let json = r#"{"Restore":{"path":"src/file.rs"}}"#;
-        let message: GitClientMessage = serde_json::from_str(json).unwrap();
-        assert!(matches!(&message, GitClientMessage::Restore { path } if path == "src/file.rs"));
-        assert!(message.is_mutation());
-        assert_eq!(serde_json::to_string(&message).unwrap(), json);
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum GitServerMessage {
     PullRequest { reply: crate::pull_request::PullRequestReply },

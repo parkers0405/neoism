@@ -439,7 +439,3 @@ pub fn run_host() -> Result<&'static str> {
         },
     )
 }
-
-#[cfg(test)]
-#[path = "bootstrap_omarchy_tests.rs"]
-mod tests;

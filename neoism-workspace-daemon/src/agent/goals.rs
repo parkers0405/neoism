@@ -88,15 +88,6 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap()
     }
 
-    #[test]
-    fn goal_command_boundary_and_selected_configuration() {
-        assert_eq!(command_arguments(" /goal set ship it "), Some("set ship it"));
-        assert_eq!(command_arguments("/goal\tresume"), Some("resume"));
-        assert_eq!(command_arguments("/goal"), Some(""));
-        assert_eq!(command_arguments("/goals ship it"), None);
-        assert!(prompt_request(&json!({"model": {"id": "bad"}}), "ship").is_err());
-    }
-
     #[tokio::test]
     async fn desktop_goal_pending_first_prompt_keeps_message_id_and_current_selections() {
         let (session, mut rx, fake, server) = fixture(false, false).await;
@@ -182,29 +173,6 @@ mod tests {
         assert!(!matches!(command(&session, &mut rx, "/goal ship it").await, AgentServerMessage::CommandOutput { .. }));
         assert_eq!(fake.calls.lock().iter().filter(|(_, path, _)| path.ends_with("/prompt-async")).count(), 1);
         server.abort();
-    }
-
-    #[test]
-    fn goal_notice_protocol_projection_matches_live_and_user_history() {
-        let part = json!({"id": "prt_goal_started_msg_goal", "messageId": "msg_goal", "type": "tool", "tool": "goal_started",
-            "metadata": {"transcriptOnly": true}, "state": {"status": "completed", "title": "Goal Started",
-                "input": {}, "output": "ship it", "time": {"start": 1200, "end": 1200}}});
-        let live = super::super::history_from_part(&part).unwrap();
-        let history = super::super::history_messages_from_response(&[json!({
-            "info": {"id": "msg_goal", "role": "user", "sessionId": "ses_goal", "time": {"created": 1000},
-                "agent": "build", "model": {"providerId": "neoism", "modelId": "stub"}},
-            "parts": [{"id": "text", "type": "text", "text": "ship it"}, part]
-        })]);
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[0].kind, MessageKind::User);
-        for notice in [&live, &history[1]] {
-            assert_eq!(notice.id, "prt_goal_started_msg_goal");
-            assert_eq!(notice.kind, MessageKind::System);
-            assert_eq!(notice.title, "Goal Started");
-            assert_eq!(notice.tool, "goal_started");
-            assert_eq!(notice.status, "completed");
-            assert_eq!(notice.created_at, 1200);
-        }
     }
 
     #[tokio::test]

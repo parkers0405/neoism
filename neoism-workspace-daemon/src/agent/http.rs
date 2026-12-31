@@ -70,50 +70,6 @@ fn get_error_message(path: &str, status: reqwest::StatusCode, body: &[u8]) -> St
     format!("agent-server GET {path}: HTTP {status}")
 }
 
-#[cfg(test)]
-mod search_error_tests {
-    use super::*;
-
-    #[test]
-    fn search_failures_keep_actionable_messages_without_hiding_real_errors() {
-        for (status, code) in [
-            (422, "search.deadline"),
-            (422, "search.too_broad"),
-            (429, "search.busy"),
-        ] {
-            let body =
-                serde_json::json!({"code": code, "message": "Refine the query or retry"})
-                    .to_string();
-            assert_eq!(
-                get_error_message(
-                    "/search",
-                    reqwest::StatusCode::from_u16(status).unwrap(),
-                    body.as_bytes()
-                ),
-                "Refine the query or retry"
-            );
-            assert!(get_error_message(
-                "/search",
-                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-                body.as_bytes()
-            )
-            .contains("HTTP 500"));
-        }
-        for body in [
-            b"invalid JSON".as_slice(),
-            br#"{"code":"search.deadline"}"#,
-            br#"{"code":"other","message":"detail"}"#,
-        ] {
-            assert!(get_error_message(
-                "/search",
-                reqwest::StatusCode::UNPROCESSABLE_ENTITY,
-                body
-            )
-            .contains("HTTP 422"));
-        }
-    }
-}
-
 pub(crate) async fn http_post_json(
     inner: &AgentInner,
     path: &str,

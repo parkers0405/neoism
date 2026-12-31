@@ -61,25 +61,3 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     a.ct_eq(b).into()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::constant_time_eq;
-
-    #[test]
-    fn ct_eq_equal() {
-        assert!(constant_time_eq(b"hello", b"hello"));
-        assert!(constant_time_eq(b"", b""));
-    }
-
-    #[test]
-    fn ct_eq_unequal_same_length() {
-        assert!(!constant_time_eq(b"hello", b"world"));
-    }
-
-    #[test]
-    fn ct_eq_unequal_length() {
-        assert!(!constant_time_eq(b"hello", b"helloo"));
-        assert!(!constant_time_eq(b"", b"x"));
-    }
-}

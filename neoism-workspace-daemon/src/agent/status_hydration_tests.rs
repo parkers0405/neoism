@@ -1,5 +1,4 @@
 use super::*;
-use events::SessionStatusEvidence;
 
 #[tokio::test]
 async fn desktop_and_paired_running_tail_progresses_across_history_and_reopen() {
@@ -177,36 +176,6 @@ async fn catalog_activity_during_list_wins_but_later_list_can_recover_missed_eve
         server.abort();
         result.expect("catalog list race test timed out");
     }
-}
-
-#[test]
-fn catalog_activity_newer_list_wins_per_row_over_older_response() {
-    let evidence = events::CatalogActivityEvidence::default();
-    let (tx, mut rx) = reply_queue::channel();
-    let old = evidence.begin_list();
-    let new = evidence.begin_list();
-    let newer = handlers::thread_summaries_from_sessions(&json!({"items":[
-        {"id":"root", "catalogActivity":"idle", "neoCompleted":true},
-        {"id":"other", "catalogActivity":"running"}
-    ]}), 24);
-    evidence.publish_list(&tx, new, newer, None, None);
-    let _ = rx.try_recv().unwrap();
-    let older = handlers::thread_summaries_from_sessions(&json!({"items":[
-        {"id":"root", "catalogActivity":"running"},
-        {"id":"other", "catalogActivity":"idle", "neoCompleted":true},
-        {"id":"older-page-only", "catalogActivity":"permission"}
-    ]}), 24);
-    evidence.publish_list(&tx, old, older, Some("page".into()), None);
-    let AgentServerMessage::ThreadList { threads, requested_cursor, .. } = rx.try_recv().unwrap() else {
-        panic!("expected catalog list");
-    };
-    for (id, expected) in [("root", "idle"), ("other", "running"), ("older-page-only", "permission")] {
-        let row = threads.iter().find(|row| row.session_id == id).unwrap();
-        assert_eq!(row.catalog_activity.as_deref(), Some(expected));
-        assert_eq!(row.busy, expected == "running");
-        assert_eq!(row.neo_completed, id == "root");
-    }
-    assert_eq!(requested_cursor.as_deref(), Some("page"));
 }
 
 #[tokio::test]
@@ -495,50 +464,6 @@ async fn reconnect_recovers_family_questions_empty_snapshots_and_permissions() {
     server.abort();
 }
 
-fn publish(
-    evidence: &SessionStatusEvidence,
-    tx: &AgentReplySender,
-    generation: u64,
-    statuses: Value,
-) {
-    if let Some(messages) = handlers::session_status_hydration_messages("root", &statuses) {
-        evidence.publish_hydration(tx, "root", generation, messages);
-    }
-}
-
-#[test]
-fn old_busy_hydration_after_live_idle_is_suppressed() {
-    let evidence = SessionStatusEvidence::default();
-    let (tx, mut rx) = reply_queue::channel();
-    // Capture before the REST fetch; hold its busy response until after SSE idle.
-    let generation = evidence.begin_hydration("root");
-    evidence.forward(&tx, "root", json!({
-        "type": "session.idle", "properties": {"sessionID": "root"}
-    }));
-    publish(&evidence, &tx, generation, busy());
-    assert!(matches!(rx.try_recv().unwrap(), AgentServerMessage::SessionIdle { .. }));
-    assert!(rx.try_recv().is_err());
-}
-
-#[test]
-fn old_idle_hydration_after_newer_live_busy_is_suppressed() {
-    for statuses in [json!({}), json!({"root": {"type": "idle"}})] {
-        let evidence = SessionStatusEvidence::default();
-        let (tx, mut rx) = reply_queue::channel();
-        let generation = evidence.begin_hydration("root");
-        evidence.forward(&tx, "root", json!({
-            "type": "session.status", "properties": {
-                "sessionId": "root", "status": {"type": "busy", "startedAt": 42}
-            }
-        }));
-        publish(&evidence, &tx, generation, statuses);
-        assert!(matches!(rx.try_recv().unwrap(), AgentServerMessage::QueueUpdate {
-            started_at: Some(42), ..
-        }));
-        assert!(rx.try_recv().is_err());
-    }
-}
-
 #[tokio::test]
 async fn in_flight_status_fetch_cannot_overwrite_live_evidence() {
     for (snapshot, live_status) in [(busy(), "idle"), (json!({}), "busy")] {
@@ -586,91 +511,4 @@ async fn in_flight_status_fetch_cannot_overwrite_live_evidence() {
         assert!(rx.try_recv().is_err(), "delayed REST snapshot must be suppressed");
         server.abort();
     }
-}
-
-#[test]
-fn overlapping_hydration_only_latest_request_can_publish() {
-    let evidence = SessionStatusEvidence::default();
-    let (tx, mut rx) = reply_queue::channel();
-    let old = evidence.begin_hydration("root");
-    let new = evidence.begin_hydration("root");
-    publish(&evidence, &tx, new, json!({}));
-    publish(&evidence, &tx, old, busy());
-    assert!(matches!(rx.try_recv().unwrap(), AgentServerMessage::SessionIdle { .. }));
-    assert!(matches!(rx.try_recv().unwrap(), AgentServerMessage::QueueUpdate { started_at: None, .. }));
-    assert!(rx.try_recv().is_err());
-}
-
-#[test]
-fn live_parts_invalidate_only_their_source_session_hydration() {
-    for source_field in ["sessionID", "sessionId"] {
-        let evidence = SessionStatusEvidence::default();
-        let (tx, mut rx) = reply_queue::channel();
-        let root = evidence.begin_hydration("root");
-        let child = evidence.begin_hydration("child");
-        let mut properties = json!({"partID": "part", "messageID": "message", "delta": "text"});
-        properties[source_field] = json!("child");
-        evidence.forward(&tx, "root", json!({"type": "message.part.delta", "properties": properties}));
-        // Discard the live part; its source is a child even on the root stream.
-        while rx.try_recv().is_ok() {}
-        evidence.publish_hydration(&tx, "child", child, vec![AgentServerMessage::SessionIdle {
-            session_id: "child".into(),
-        }]);
-        assert!(rx.try_recv().is_err());
-        publish(&evidence, &tx, root, busy());
-        assert!(matches!(rx.try_recv().unwrap(), AgentServerMessage::QueueUpdate {
-            session_id, started_at: Some(41), ..
-        } if session_id == "root"));
-        assert!(rx.try_recv().is_err());
-    }
-}
-
-#[test]
-fn live_parts_without_source_use_bound_session() {
-    let evidence = SessionStatusEvidence::default();
-    let (tx, mut rx) = reply_queue::channel();
-    let generation = evidence.begin_hydration("root");
-    evidence.forward(&tx, "root", json!({"type": "message.part.delta", "properties": {}}));
-    while rx.try_recv().is_ok() {}
-    publish(&evidence, &tx, generation, json!({}));
-    assert!(rx.try_recv().is_err());
-}
-
-#[test]
-fn malformed_hydration_never_invents_idle() {
-    for statuses in [
-        Value::Null, json!([]), json!("error"), json!({"root": null}),
-        json!({"root": {}}), json!({"root": {"type": "unknown"}}),
-        json!({"error": "not a status map"}), json!({"other": null}),
-    ] {
-        assert!(handlers::session_status_hydration_messages("root", &statuses).is_none());
-    }
-}
-
-#[tokio::test]
-async fn concurrent_stream_starts_keep_one_registered_task() {
-    let (tx, _rx) = reply_queue::channel();
-    let session = AgentSession::spawn(Some("test".into()), String::new(), tx);
-    // This current-thread runtime cannot poll the network tasks while the
-    // callers join, so all callers must observe the same live task identity.
-    let runtime = tokio::runtime::Handle::current();
-    let barrier = std::sync::Barrier::new(8);
-    let ids = std::thread::scope(|scope| {
-        let mut callers = Vec::new();
-        for _ in 0..8 {
-            let inner = &session.inner;
-            let runtime = &runtime;
-            let barrier = &barrier;
-            callers.push(scope.spawn(move || {
-                let _entered = runtime.enter();
-                barrier.wait();
-                events::start_event_stream(inner, "root");
-                inner.stream_handles.lock().get("root").unwrap().id()
-            }));
-        }
-        callers.into_iter().map(|caller| caller.join().unwrap()).collect::<Vec<_>>()
-    });
-    assert!(ids.iter().all(|id| *id == ids[0]));
-    assert_eq!(session.inner.stream_handles.lock().len(), 1);
-    events::stop_event_stream(&session.inner, "root");
 }

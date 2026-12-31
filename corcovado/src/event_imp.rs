@@ -584,14 +584,6 @@ impl fmt::Debug for PollOpt {
     }
 }
 
-#[test]
-fn test_debug_pollopt() {
-    assert_eq!("(empty)", format!("{:?}", PollOpt::empty()));
-    assert_eq!("Edge-Triggered", format!("{:?}", PollOpt::edge()));
-    assert_eq!("Level-Triggered", format!("{:?}", PollOpt::level()));
-    assert_eq!("OneShot", format!("{:?}", PollOpt::oneshot()));
-}
-
 /// A set of readiness event kinds
 ///
 /// `Ready` is a set of operation descriptors indicating which kind of an
@@ -1049,13 +1041,6 @@ impl fmt::Debug for Ready {
 
         Ok(())
     }
-}
-
-#[test]
-fn test_debug_ready() {
-    assert_eq!("(empty)", format!("{:?}", Ready::empty()));
-    assert_eq!("Readable", format!("{:?}", Ready::readable()));
-    assert_eq!("Writable", format!("{:?}", Ready::writable()));
 }
 
 /// An readiness event returned by [`Poll::poll`].

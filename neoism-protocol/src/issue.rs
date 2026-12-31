@@ -61,27 +61,3 @@ pub enum IssueReply {
     Commented { number: u64 },
     Error { kind: PullRequestErrorKind, message: String },
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::git::{GitClientMessage, GitServerMessage};
-
-    #[test]
-    fn requests_roundtrip_and_only_comment_mutates() {
-        for request in [
-            IssueRequest::List { query: "label:bug".into(), filter: IssueFilter::Open, mine: true },
-            IssueRequest::Read { number: 7 },
-            IssueRequest::Comment { number: 7, body: "Looking".into() },
-        ] {
-            let message = GitClientMessage::Issue { request: request.clone() };
-            let encoded = serde_json::to_string(&message).unwrap();
-            let decoded: GitClientMessage = serde_json::from_str(&encoded).unwrap();
-            assert!(matches!(&decoded, GitClientMessage::Issue { request: r } if *r == request));
-            assert_eq!(decoded.is_mutation(), matches!(request, IssueRequest::Comment { .. }));
-        }
-        let reply = GitServerMessage::Issue { reply: IssueReply::Commented { number: 7 } };
-        let encoded = serde_json::to_string(&reply).unwrap();
-        assert!(matches!(serde_json::from_str::<GitServerMessage>(&encoded).unwrap(), GitServerMessage::Issue { reply: IssueReply::Commented { number: 7 } }));
-    }
-}

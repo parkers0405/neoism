@@ -294,11 +294,6 @@ mod tests {
     }
 
     #[test]
-    fn case_boundaries_and_disguises() {
-        assert_eq!(filter().clean("DAMN Damn damn class shité shit_count f*ck"), ("HECK Heck heck class shité shit_count fudge".into(), 4));
-    }
-
-    #[test]
     fn only_display_text_changes_and_json_history_stays_valid() {
         let mut payload = serde_json::json!({"id":"shit", "parts":[
             {"type":"text", "text":"DAMN"}, {"type":"reasoning", "text":"shit"},

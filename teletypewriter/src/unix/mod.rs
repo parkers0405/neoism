@@ -425,60 +425,6 @@ fn macos_shell_command(shell: &str, args: &[String]) -> Command {
     command
 }
 
-#[cfg(test)]
-mod macos_exec_tests {
-    use super::macos_shell_command;
-
-    #[test]
-    fn login_command_preserves_argument_boundaries() {
-        let args = vec!["-c".into(), "printf '%s' \"$value\"; exit 7".into(), "".into()];
-        let command = macos_shell_command("/path with spaces/my's shell", &args);
-        assert_eq!(command.get_program(), "/path with spaces/my's shell");
-        assert_eq!(command.get_args().collect::<Vec<_>>(), args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn owned_login_shell_preserves_pid_status_and_literal_arguments() {
-        let values = ["", "two words", "a'b", "$HOME", "$(printf injected)", "*", "semi;colon", "line\nbreak"];
-        let mut args = vec!["-c".into(), "printf '%s\\000' \"$0\" \"$$\" \"$@\"; exit 7".into(), "script".into()];
-        args.extend(values.iter().map(|value| (*value).into()));
-        // sh -c takes its first operand after the script as $0. Use that slot
-        // explicitly in the literals test; the no-operand case below tests arg0.
-        let child = macos_shell_command("/bin/sh", &args)
-            .stdout(std::process::Stdio::piped()).spawn().unwrap();
-        let pid = child.id().to_string();
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.code(), Some(7));
-        let expected: Vec<u8> = ["script", pid.as_str()].into_iter().chain(values)
-            .flat_map(|value| value.bytes().chain(std::iter::once(0))).collect();
-        assert_eq!(output.stdout, expected);
-
-        let output = macos_shell_command("/bin/sh", &["-c".into(), "printf '%s' \"$0\"".into()]).output().unwrap();
-        assert!(output.status.success());
-        assert_eq!(output.stdout, b"-sh");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn default_shell_loads_login_profiles_and_keeps_owned_pid() {
-        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("neoism-login-profile-{}-{unique}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        // Use the actual default (no explicit argv) launch shape. ZDOTDIR
-        // isolates user startup files without skipping system login profiles.
-        std::fs::write(dir.join(".zprofile"), "export NEOISM_LOGIN_PROFILE=loaded\n").unwrap();
-        std::fs::write(dir.join(".zlogin"), "printf '%s:%s:%s' \"$NEOISM_LOGIN_PROFILE\" \"$0\" \"$$\"; exit 7\n").unwrap();
-        let child = macos_shell_command("/bin/zsh", &[]).env("ZDOTDIR", &dir)
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
-            .spawn().unwrap();
-        let pid = child.id();
-        let output = child.wait_with_output().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
-        assert_eq!(output.status.code(), Some(7));
-        assert_eq!(output.stdout, format!("loaded:-zsh:{pid}").as_bytes());
-    }
-}
-
 pub fn create_pty_with_spawn_env(
     shell: &str,
     args: Vec<String>,

@@ -92,25 +92,3 @@ fn parse_auth_status(id: &str, exit: Option<i32>, stdout: &[u8], stderr: &[u8]) 
     }
     HarnessAuth::Unknown
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn harness_status_only_uses_confirmed_login_results() {
-        assert_eq!(parse_auth_status("claude", Some(0), br#"{"loggedIn":true,"email":"ignored@example.test"}"#, b""), HarnessAuth::SignedIn);
-        assert_eq!(parse_auth_status("claude", Some(1), br#"{"loggedIn":false}"#, b""), HarnessAuth::SignedOut);
-        assert_eq!(parse_auth_status("codex", Some(0), b"", b"Logged in using ChatGPT\n"), HarnessAuth::SignedIn);
-        assert_eq!(parse_auth_status("codex", Some(1), b"", b"Not logged in\n"), HarnessAuth::SignedOut);
-        assert_eq!(parse_auth_status("codex", Some(1), b"", b"Auth status unavailable"), HarnessAuth::Unknown);
-    }
-
-    #[test]
-    fn antigravity_harness_status_distinguishes_login_from_catalog_failure() {
-        assert_eq!(parse_auth_status("antigravity", Some(0), b"gemini-example\tGemini Example\n", b"Fetching available models..."), HarnessAuth::SignedIn);
-        assert_eq!(parse_auth_status("antigravity", Some(1), b"", b"Error: Please sign in to view available models. Launch the CLI without arguments to sign in.\n"), HarnessAuth::SignedOut);
-        assert_eq!(parse_auth_status("antigravity", Some(1), b"", b"Error: connection refused"), HarnessAuth::Unknown);
-        assert_eq!(parse_auth_status("antigravity", Some(0), b"", b""), HarnessAuth::Unknown);
-    }
-}

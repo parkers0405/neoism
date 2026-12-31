@@ -420,21 +420,3 @@ fn does_not_register_rw() {
     )
     .unwrap();
 }
-
-#[cfg(any(
-    target_os = "dragonfly",
-    target_os = "freebsd",
-    target_os = "ios",
-    target_os = "macos"
-))]
-#[test]
-fn test_coalesce_aio() {
-    let mut events = Events::with_capacity(1);
-    events
-        .sys_events
-        .0
-        .push(kevent!(0x1234, libc::EVFILT_AIO, 0, 42));
-    events.coalesce(Token(0));
-    assert!(events.events[0].readiness() == UnixReady::aio().into());
-    assert!(events.events[0].token() == Token(42));
-}

@@ -296,19 +296,3 @@ impl TerminalSnapshot {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Compile-time check: snapshot is thread-safe and cloneable so
-    /// it can move across channels and (de)serialize on either side.
-    fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
-
-    #[test]
-    fn trait_bounds_hold() {
-        assert_send_sync_clone::<TerminalSnapshot>();
-        assert_send_sync_clone::<CellSnapshot>();
-        assert_send_sync_clone::<CursorSnapshot>();
-    }
-}

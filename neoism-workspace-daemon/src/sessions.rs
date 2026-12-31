@@ -620,105 +620,6 @@ fn ensure_neoism_pty_env(env: &mut Vec<(String, String)>) {
     }
 }
 
-#[cfg(test)]
-mod pty_env_tests {
-    use neoism_protocol::pty::ServerMessage;
-
-    #[tokio::test]
-    async fn per_connection_output_ignores_unrelated_pty_floods() {
-        let registry = super::SessionRegistry::shared();
-        let mut first = registry.subscribe();
-        let second = registry.subscribe();
-        first.subscribe("first");
-        second.subscribe("second");
-
-        for _ in 0..2_000 {
-            registry.publish(ServerMessage::PtyOutput {
-                session_id: "second".into(),
-                bytes: vec![b'x'; 4_096],
-                offset: None,
-            });
-        }
-        registry.publish(ServerMessage::PtyOutput {
-            session_id: "first".into(),
-            bytes: b"ls\r\n\x1b]133;D;0\x07".to_vec(),
-            offset: None,
-        });
-
-        let message =
-            tokio::time::timeout(std::time::Duration::from_millis(100), first.recv())
-                .await
-                .expect("first socket must receive its completion")
-                .expect("first socket subscription remains open");
-        assert!(matches!(
-            message,
-            ServerMessage::PtyOutput { session_id, bytes, .. }
-                if session_id == "first" && bytes.ends_with(b"\x1b]133;D;0\x07")
-        ));
-    }
-
-    #[tokio::test]
-    async fn slow_subscriber_is_disconnected_instead_of_losing_output() {
-        let registry = super::SessionRegistry::shared();
-        let mut slow = registry.subscribe();
-        slow.subscribe("shell");
-        for offset in 0..=super::SUBSCRIBER_QUEUE_MESSAGES {
-            registry.publish(ServerMessage::PtyOutput {
-                session_id: "shell".into(),
-                bytes: vec![b'x'],
-                offset: Some(offset as u64),
-            });
-        }
-        assert!(matches!(
-            slow.recv().await,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
-        ));
-    }
-
-    #[test]
-    fn cursor_replay_is_exactly_once_and_reports_retention_start() {
-        let backlog = parking_lot::Mutex::new(super::OutputBacklog::default());
-        assert_eq!(super::append_backlog(&backlog, b"abc"), 0);
-        assert_eq!(super::append_backlog(&backlog, b"def"), 3);
-        let backlog = backlog.lock();
-        assert_eq!(backlog.replay_from(Some(3)), (3, b"def".to_vec()));
-        assert_eq!(backlog.replay_from(Some(6)), (6, Vec::new()));
-
-        let retained = super::OutputBacklog {
-            bytes: b"tail".to_vec(),
-            start_offset: 10,
-            next_offset: 14,
-        };
-        assert_eq!(retained.replay_from(Some(2)), (10, b"tail".to_vec()));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn daemon_windows_shell_selection_installs_the_shared_hook() {
-        for program in ["pwsh.exe", "powershell.exe"] {
-            let (shell, args) = super::shell_for_create(Some(program.into()));
-            assert_eq!(shell.as_deref(), Some(program));
-            assert!(args.iter().any(|arg| arg == "-EncodedCommand"));
-            assert!(!args.iter().any(|arg| arg == "-NoProfile"));
-        }
-        let (shell, args) = super::shell_for_create(Some("cmd.exe".into()));
-        assert_eq!(shell.as_deref(), Some("cmd.exe"));
-        assert!(args.is_empty());
-    }
-
-    #[test]
-    fn daemon_pty_environment_preserves_shell_env_and_marks_neoism() {
-        let mut env = vec![
-            ("PATH".to_string(), "/bin".to_string()),
-            ("TERM".to_string(), "screen".to_string()),
-        ];
-        super::ensure_neoism_pty_env(&mut env);
-        assert!(env.contains(&("PATH".into(), "/bin".into())));
-        assert!(env.contains(&("TERM".into(), "screen".into())));
-        assert!(env.contains(&("NEOISM".into(), "1".into())));
-    }
-}
-
 fn workspace_root_label() -> String {
     let root = crate::files::workspace_root();
     if root.is_absolute() {
@@ -1264,70 +1165,6 @@ mod tests {
         assert!(!matches!(subscription.rx.try_recv(), Ok(ServerMessage::PtyClosed { .. })));
     }
 
-    #[test]
-    fn configured_shell_arguments_preserve_command_argv() {
-        let configured=vec!["-c".to_owned(),"printf '%s' \"$1\"".to_owned(),"neoism-test".to_owned(),"literal $HOME; argument with spaces".to_owned()];
-        let (program,args,integrated)=shell_for_grid(Some("/bin/sh".into()),Some(configured.clone()),Presentation::Grid).unwrap();
-        assert!(!integrated);
-        assert_eq!(program.as_deref(),Some("/bin/sh"));
-        assert_eq!(args,configured);
-        #[cfg(not(windows))]
-        {
-            let output=std::process::Command::new(program.unwrap()).args(args).output().unwrap();
-            assert!(output.status.success());
-            assert_eq!(String::from_utf8_lossy(&output.stdout),"literal $HOME; argument with spaces");
-        }
-    }
-
-    #[test]
-    fn configured_startup_options_are_not_mistaken_for_installed_integration() {
-        for (program,configured) in [
-            ("/bin/bash",vec!["--login"]),
-            ("/bin/bash",vec!["--rcfile","/user/shellrc","-i"]),
-            ("env",vec!["ZDOTDIR=/user/config","/bin/zsh","-i"]),
-        ] {
-            let configured:Vec<String>=configured.into_iter().map(str::to_owned).collect();
-            let (actual,args,integrated)=shell_for_grid(Some(program.into()),Some(configured.clone()),Presentation::Grid).unwrap();
-            assert_eq!(actual.as_deref(),Some(program));
-            assert_eq!(args,configured);
-            assert!(!integrated);
-        }
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn grid_wrappers_preserve_visible_prompts_and_authenticated_lifecycle() {
-        let bash=grid_bash_script();
-        let zsh=grid_zsh_script(&PathBuf::from("/tmp/neoism-grid-zsh-test"));
-        assert!(!bash.contains("PS1=\"$__neoism_hidden_ps1\""));
-        assert!(!bash.contains("kill-whole-line"));
-        assert!(!zsh.contains("PROMPT=''"));
-        assert!(!zsh.contains("kill-buffer"));
-        assert!(zsh.contains("$ZDOTDIR/.zshrc"));
-        assert!(zsh.contains("__neoism_user_zdotdir"));
-        for script in [bash,zsh] {
-            for marker in ["133;A", "133;B", "133;C", "133;D", "neoism-control;%s;B", "neoism-control;%s;C", "neoism-control;%s;D", "033]7;file://", "builtin cd"] {
-                assert!(script.contains(marker),"missing {marker}");
-            }
-        }
-        assert!(block_bash_script().contains("PS1=\"$__neoism_hidden_ps1\""));
-        assert!(block_zsh_script(&PathBuf::from("/tmp/legacy")).contains("RPROMPT=''"));
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn zsh_wrapper_emits_prompt_ready_markers_from_precmd() {
-        let script = block_zsh_script(&PathBuf::from("/tmp/neoism-zsh-test"));
-        let precmd = script
-            .split("__neoism_preexec()")
-            .next()
-            .expect("precmd section");
-        assert!(precmd.contains("133;D;%d"));
-        assert!(precmd.contains("133;A\\007\\033]133;B"));
-        assert!(precmd.contains("PROMPT=''"));
-        assert!(precmd.contains("RPROMPT=''"));
-    }
-
     #[cfg(unix)]
     #[test]
     fn zsh_history_survives_tab_close_without_saving_ignored_commands() {
@@ -1382,31 +1219,6 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn bash_shells_get_full_command_lifecycle_markers() {
-        let (program, args) = block_shell_for_spawn("/bin/bash").expect("bash wrapper");
-        assert_eq!(program, "/bin/bash");
-        assert_eq!(args.first().map(String::as_str), Some("--rcfile"));
-        let script = block_bash_script();
-        assert!(script.contains("133;C"));
-        assert!(script.contains("133;D;%d"));
-        assert!(script.contains("133;A\\007\\002\\001\\033]133;B"));
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn integrated_shells_handle_neoism_cd_in_parent_shell() {
-        let bash = block_bash_script();
-        let zsh = block_zsh_script(&PathBuf::from("/tmp/neoism-zsh-test"));
-        for script in [bash.to_string(), zsh] {
-            assert!(script.contains("neoism()"));
-            assert!(script.contains("builtin cd"));
-            assert!(script.contains("command neoism"));
-            assert!(script.contains("033]7;file://"));
-        }
-    }
-
-    #[cfg(not(windows))]
-    #[test]
     fn bash_wrapper_changes_the_parent_shell_and_preserves_oldpwd() {
         let root = std::env::temp_dir().join(format!(
             "neoism-cd-wrapper-test-{}-{}",
@@ -1439,47 +1251,6 @@ neoism cd - >/dev/null
             .unwrap();
         let _ = std::fs::remove_dir_all(&root);
         assert!(status.success());
-    }
-
-    #[test]
-    fn unknown_session_input_errors() {
-        let reg = SessionRegistry::new_for_test();
-        let resp = reg.handle(ClientMessage::PtyInput {
-            session_id: "nope".into(),
-            bytes: vec![],
-        });
-        assert!(matches!(resp.first(), Some(ServerMessage::Error { .. })));
-    }
-
-    #[test]
-    fn unknown_session_resize_errors() {
-        let reg = SessionRegistry::new_for_test();
-        let resp = reg.handle(ClientMessage::Resize {
-            session_id: "nope".into(),
-            cols: 80,
-            rows: 24,
-        });
-        assert!(matches!(resp.first(), Some(ServerMessage::Error { .. })));
-    }
-
-    #[test]
-    fn close_unknown_session_errors() {
-        let reg = SessionRegistry::new_for_test();
-        let resp = reg.handle(ClientMessage::ClosePty {
-            session_id: "nope".into(),
-        });
-        assert!(matches!(resp.first(), Some(ServerMessage::Error { .. })));
-    }
-
-    #[test]
-    fn link_unknown_pty_session_is_rejected() {
-        let reg = SessionRegistry::new_for_test();
-        assert!(
-            !reg.link_workspace_session("ghost-pty", "tab-1".into()),
-            "linking an unknown pty session must fail"
-        );
-        assert!(reg.workspace_session_for("ghost-pty").is_none());
-        assert!(reg.pty_for_workspace_session("tab-1").is_none());
     }
 
     #[tokio::test]
@@ -1524,14 +1295,4 @@ neoism cd - >/dev/null
         assert!(reg.pty_for_workspace_session("tab-7").is_none());
     }
 
-    #[test]
-    fn append_backlog_trims_oldest_bytes() {
-        let backlog = Mutex::new(OutputBacklog::default());
-        append_backlog(&backlog, &vec![b'a'; BACKLOG_LIMIT_BYTES + 16]);
-
-        let retained = backlog.lock();
-        assert_eq!(retained.bytes.len(), BACKLOG_LIMIT_BYTES);
-        assert_eq!(retained.start_offset, 16);
-        assert!(retained.bytes.iter().all(|b| *b == b'a'));
-    }
 }

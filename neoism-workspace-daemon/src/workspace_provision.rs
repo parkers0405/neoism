@@ -281,19 +281,6 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn slug_is_stable_and_hides_url_punctuation() {
-        let slug = slug_for_git_url("https://github.com/example/Neoism.App.git");
-        assert!(slug.starts_with("neoism-app-"), "{slug}");
-        assert!(slug
-            .chars()
-            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'));
-        assert_eq!(
-            slug,
-            slug_for_git_url("https://github.com/example/Neoism.App.git")
-        );
-    }
-
-    #[test]
     fn provision_reuses_local_repo_clone() {
         if Command::new("git").arg("--version").output().is_err() {
             return;

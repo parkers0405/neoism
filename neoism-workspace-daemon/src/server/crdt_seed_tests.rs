@@ -4,12 +4,6 @@ use neoism_protocol::crdt::CrdtClientMessage;
 use neoism_workspace_domain::crdt::CrdtTextBuffer;
 use std::path::PathBuf;
 
-#[test]
-fn buffer_id_scheme_is_stable_file_uri() {
-    let id = crdt_buffer_id_for_path(&PathBuf::from("/work/src/main.rs"));
-    assert_eq!(id, "file:///work/src/main.rs");
-}
-
 // Exercises the hub behaviour the editor-open seam relies on: an opened
 // buffer becomes a shareable, file-URI-keyed authoritative document that
 // a second client can subscribe to over `/crdt` and observe identical

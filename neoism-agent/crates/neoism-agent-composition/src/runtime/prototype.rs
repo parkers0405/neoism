@@ -2,7 +2,6 @@
 use super::*;
 
 pub(super) type Links = BTreeMap<usize, usize>;
-pub(super) const MAX_CHAIN: usize = 64;
 
 pub(super) fn safe_slot(v: &V) -> bool {
     !matches!(v,V::Tool(_) | V::ToolNamespace(_) | V::Resolver {..} | V::Builtin(_) | V::Method(..)) && !matches!(v,V::Function(f,..) if f.generator)
@@ -11,7 +10,8 @@ pub(super) fn safe_slot(v: &V) -> bool {
 pub(super) fn denied() -> Fault { fault("security","Prototype fields cannot carry native authority or generator callables",usize::MAX,false) }
 
 pub(super) fn chain(links: &Links, id: usize) -> impl Iterator<Item = usize> + '_ {
-    std::iter::successors(Some(id), |i| links.get(i).copied()).take(MAX_CHAIN)
+    // Even a malformed checkpoint with a cycle must terminate before validation.
+    std::iter::successors(Some(id), |i| links.get(i).copied()).take(links.len().saturating_add(1))
 }
 
 pub(super) fn owner(links: &Links, objects: &[BTreeMap<String,V>], id: usize, key: &str) -> Option<usize> {
@@ -32,9 +32,10 @@ impl Engine {
                 if s.instances.contains_key(&id) || s.caught_errors.contains(&id) { return Err(fault("unsupported","Expected an ordinary script record",0,false)); }
                 if !create { return Ok(s.prototypes.get(&id).map_or(V::Null,|p| s.record_handle(*p))); }
                 let fields = s.objects[id].len();
-                self.charge_steps(&mut s,0,depth,fields as u64)?;
+                let parents = chain(&s.prototypes,id).take(self.limits.value_depth()).count();
+                self.charge_steps(&mut s,0,depth,fields.saturating_add(parents) as u64)?;
                 if !s.objects[id].values().all(safe_slot) { return Err(denied()); }
-                if chain(&s.prototypes,id).count() >= MAX_CHAIN.min(self.limits.max_depth) { return Err(fault("limit","Prototype chain too deep",0,true)); }
+                if parents >= self.limits.value_depth() { return Err(fault("limit","Prototype chain too deep",0,true)); }
                 Some(id)
             }
             V::Null if create => None,

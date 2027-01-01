@@ -46,14 +46,13 @@ impl Engine {
         depth: usize,
     ) -> R<Vec<u8>> {
         self.buffer_scratch(end - start, depth)?;
-        Ok(self
+        copy_bytes(&self
             .state
             .lock()
             .unwrap()
             .byte_codecs
             .bytes(id)
-            .ok_or_else(invalid_handle)?[start..end]
-            .to_vec())
+            .ok_or_else(invalid_handle)?[start..end])
     }
 
     fn compare_parts(
@@ -104,7 +103,7 @@ impl Engine {
                 len = n as usize;
             }
             self.buffer_scratch(len, depth)?;
-            let mut out = Vec::with_capacity(len);
+            let mut out = scratch(len)?;
             let state = self.state.lock().unwrap();
             for item in items {
                 let V::ByteCodec(id) = item else {
@@ -143,7 +142,7 @@ impl Engine {
             start + index(args.get(2), len - start, safe)?.min(len - start)
         };
         self.buffer_scratch((end - start) * width, depth)?;
-        let copy = self.state.lock().unwrap().byte_codecs.raw(*id).ok_or_else(invalid_handle)?[start * width..end * width].to_vec();
+        let copy = copy_bytes(&self.state.lock().unwrap().byte_codecs.raw(*id).ok_or_else(invalid_handle)?[start * width..end * width])?;
         self.branded_bytes(copy, depth)
     }
 
@@ -393,7 +392,7 @@ impl Engine {
                 &mut state,
                 0,
                 depth,
-                ((hi - lo) * needle.len()) as u64 + 1,
+                ((hi - lo) as u64).saturating_mul(needle.len() as u64).saturating_add(1),
             )?;
             let hay = state.byte_codecs.bytes(id).ok_or_else(invalid_handle)?;
             let same = |i: &usize| hay[*i..*i + needle.len()] == needle;

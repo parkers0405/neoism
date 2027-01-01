@@ -346,7 +346,7 @@ impl Engine {
             && self.is_iterator_instance(&receiver)
         {
             let f = self.member(receiver, key.clone())?;
-            if matches!(&f,V::Function(f,..) if f.body.first().is_some_and(|s| s.at > 65536)) {
+            if matches!(&f,V::Function(f,..) if f.body.first().is_some_and(|s| s.at > crate::SOURCE_BYTES)) {
                 self.reserve(key.len() + 24)?;
                 return Ok(V::Builtin(format!("#iterator:unbound:{key}")));
             }

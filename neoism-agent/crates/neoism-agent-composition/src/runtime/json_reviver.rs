@@ -2,8 +2,6 @@
 use super::*;
 use serde_json::value::RawValue;
 
-const SOURCE_LIMIT: usize = 256 * 1024;
-
 // RawValue skips nested tokens iteratively. Only deserialize one layer per
 // frame; serde's default recursion guard remains intact everywhere else.
 pub(super) fn parse_tree(text: &str, engine: Option<&Engine>) -> R<Value> {
@@ -19,7 +17,7 @@ pub(super) fn parse_tree(text: &str, engine: Option<&Engine>) -> R<Value> {
                 if let Some(e) = engine { e.step(0, 0)?; }
                 remaining = remaining.checked_sub(64).ok_or_else(|| fault("limit", "JSON tree allocation exceeded", 0, true))?;
                 let first = text.as_bytes()[0];
-                if depth >= 256 && matches!(first, b'[' | b'{') {
+                if depth >= crate::VALUE_DEPTH && matches!(first, b'[' | b'{') {
                     return Err(fault("range", "JSON value exceeds 256 container levels", usize::MAX, false));
                 }
                 match first {
@@ -68,7 +66,16 @@ impl TryFrom<Arc<String>> for Source {
     type Error = &'static str;
 
     fn try_from(text: Arc<String>) -> Result<Self, Self::Error> {
-        if text.len() > SOURCE_LIMIT { return Err("JSON reviver source size exceeded"); }
+        // Checkpoint decoding has no live Engine to account for the span tree.
+        if Self::retained_bytes(&text) > MAX_CHECKPOINT_BYTES {
+            return Err("JSON reviver tree exceeds checkpoint budget");
+        }
+        Self::parse(text)
+    }
+}
+
+impl Source {
+    fn parse(text: Arc<String>) -> Result<Self, &'static str> {
         let raw: &RawValue = serde_json::from_str(&text).map_err(|_| "Invalid JSON reviver source")?;
         let mut work = text.len() as u64;
         let mut root = Span::Leaf(0, 0);
@@ -78,7 +85,7 @@ impl TryFrom<Arc<String>> for Source {
             work += token.len() as u64;
             let invalid = |_| "Invalid JSON reviver source";
             match token.as_bytes()[0] {
-                b'[' | b'{' if depth >= 256 => return Err("JSON reviver exceeds 256 levels"),
+                b'[' | b'{' if depth >= crate::VALUE_DEPTH => return Err("JSON reviver exceeds 256 levels"),
                 b'[' => {
                     let items: Vec<&RawValue> = serde_json::from_str(token).map_err(invalid)?;
                     *slot = Span::Array(items.iter().map(|_| Span::Leaf(0, 0)).collect());
@@ -109,7 +116,23 @@ impl From<Source> for Arc<String> {
 }
 
 impl Source {
-    fn retained_bytes(len: usize) -> usize { len.saturating_mul(128).saturating_add(128) }
+    fn retained_bytes(text: &str) -> usize {
+        // Budget a span per value, not per byte of string content. Count structural
+        // separators before allocating the index, including on checkpoint restore.
+        let mut spans = 1usize;
+        let mut quoted = false;
+        let mut bytes = text.bytes();
+        while let Some(b) = bytes.next() {
+            match b {
+                b'\\' if quoted => { bytes.next(); }
+                b'"' => quoted = !quoted,
+                b'[' | b'{' | b',' if !quoted => spans += 1,
+                _ => {}
+            }
+        }
+        // Account for source bytes and any copied object keys.
+        text.len().saturating_mul(2).saturating_add(spans.saturating_mul(128))
+    }
 
     fn current<'a>(&'a self, stack: &[Node]) -> Option<&'a Span> {
         let mut span = self.tree.as_ref();
@@ -167,11 +190,8 @@ pub(super) fn prepare(engine: &Engine, input: V, callback: Option<&V>, depth: us
     match callback {
         None => Ok(Parse::Value(value)),
         Some(callback) => {
-            if text.len() > SOURCE_LIMIT {
-                return Err(fault("limit", "JSON reviver source exceeds 256 KiB", usize::MAX, true));
-            }
-            engine.reserve(Source::retained_bytes(text.len()))?;
-            let source = Source::try_from(text).map_err(|message| fault("limit", message, usize::MAX, true))?;
+            engine.reserve(Source::retained_bytes(&text))?;
+            let source = Source::parse(text).map_err(|message| fault("limit", message, usize::MAX, true))?;
             engine.charge_steps(&mut engine.state.lock().unwrap(), 0, depth, source.work)?;
             Ok(Parse::Revive(Iteration { callback, stack: vec![Node::new(engine, value, depth + 1)?], source: Some(source) }))
         }
@@ -307,11 +327,11 @@ impl Iteration {
     }
 
     pub(super) fn valid(&self, arrays: &[Vec<V>], objects: &[BTreeMap<String, V>], max_depth: usize, allocated: usize, in_callback: bool) -> bool {
-        let levels = if max_depth < 64 { max_depth } else { 256 };
+        let levels = max_depth.min(crate::VALUE_DEPTH);
         if self.stack.is_empty() || self.stack.len() > levels + 1 {
             return false;
         }
-        let mut bytes = self.source.as_ref().map_or(0, |source| Source::retained_bytes(source.text.len()));
+        let mut bytes = self.source.as_ref().map_or(0, |source| Source::retained_bytes(&source.text));
         if let Some(source) = &self.source {
             let Some(node) = self.stack.last() else { return false; };
             let valid = match (source.current(&self.stack), &node.value) {

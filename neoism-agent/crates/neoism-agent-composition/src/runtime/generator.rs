@@ -2,7 +2,6 @@
 //! async pulls can also park in an operand, owned by a loop or a native pull job.
 use super::*;
 
-const MAX_GENERATORS: usize = 4096;
 const SLOT_BYTES: usize = 128;
 
 #[derive(Serialize, Deserialize)]
@@ -123,7 +122,7 @@ impl<'a> AsyncCode<'a> {
 
     fn emit(out: &mut Vec<Instruction<'a>>, stmt: &'a Stmt, nesting: usize, scopes: usize,
         regions: Regions, mut loop_jumps: Option<&mut LoopJumps>, asynchronous: bool) -> Option<()> {
-        if nesting >= 128 {
+        if nesting >= crate::VALUE_DEPTH {
             return None;
         }
         let instruction = |op| Instruction { at: stmt.at, nesting, scopes, regions, op };
@@ -974,8 +973,7 @@ fn invalid() -> Fault {
 pub(super) fn valid_slots(slots: &[Slot], envs: &[Env], array_heap: &[Vec<V>], objects: usize, iterators: &[collection::Cursor], allocated: usize, steps: u64, callbacks: &BTreeMap<usize,Arc<Function>>, function_ids: usize,
     valid_value: impl Fn(&V) -> bool) -> bool {
     let arrays = array_heap.len();
-    slots.len() <= MAX_GENERATORS
-        && slots.len() * SLOT_BYTES <= allocated
+    slots.len() <= allocated / SLOT_BYTES
         && slots.iter().all(|slot| match slot {
             Slot::Done | Slot::AsyncDone => true,
             Slot::Running => false,
@@ -1085,10 +1083,9 @@ pub(super) fn start(
     let env = engine.function_env(&function, captured, &args, depth)?;
     let mut state = engine.state.lock().unwrap();
     let id = state.generators.len();
-    if id >= MAX_GENERATORS {
-        return Err(fault("limit", "Too many generator instances", 0, true));
-    }
-    engine.admit(&mut state, SLOT_BYTES)?;
+    // Keep the historical per-slot minimum when validating saved cursors.
+    engine.admit(&mut state, SLOT_BYTES.max(std::mem::size_of::<Slot>()))?;
+    state.generators.try_reserve(1).map_err(|_| fault("limit", "Generator allocation failed", 0, true))?;
     state.generators.push(Slot::Ready(Cursor {
         function,
         env,

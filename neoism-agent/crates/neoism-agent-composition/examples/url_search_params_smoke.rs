@@ -201,7 +201,6 @@ async fn main() {
         ("const p = new URLSearchParams(); const key = 'forEach'; return p[key](1);", "type"),
         ("return new URLSearchParams('a=1').entries();", "type"),
         ("return JSON.stringify(new URLSearchParams('a=1').entries());", "type"),
-        ("return new URLSearchParams('x'.repeat(16385)).size;", "limit"),
     ] {
         for result in both(script, &limits).await {
             assert!(result.tool_calls.is_empty());
@@ -209,14 +208,13 @@ async fn main() {
         }
     }
     let wide_steps = Limits { max_steps: Some(1_000_000), ..limits.clone() };
-    for (script, message) in [
-        ("const p = new URLSearchParams(); p.append('x', 'a'.repeat(16384)); p.append('y', 'a'.repeat(16384)); p.append('z', 'a'.repeat(16384)); p.append('w', 'a'.repeat(16384));", "64 KiB decoded list"),
-        ("const u = new URL('https://example.org'); u.searchParams.set('x', '%'.repeat(5500));", "URL exceeds the 16 KiB"),
+    for (script, expected) in [
+        ("return new URLSearchParams('x'.repeat(16385)).size;", 1),
+        ("const p = new URLSearchParams(); p.append('x', 'a'.repeat(16384)); p.append('y', 'a'.repeat(16384)); p.append('z', 'a'.repeat(16384)); p.append('w', 'a'.repeat(16384)); return p.size;", 4),
+        ("const u = new URL('https://example.org'); u.searchParams.set('x', '%'.repeat(5500)); return u.search.length;", 16503),
     ] {
         for result in both(script, &wide_steps).await {
-            let error = result.error.unwrap();
-            assert_eq!(error.kind, "limit");
-            assert!(error.message.contains(message), "{script}: {error:?}");
+            expect(result, &json!(expected));
         }
     }
     let script = "return new URLSearchParams('a=xy&'.repeat(600)).getAll('a').length;";

@@ -63,18 +63,19 @@ async fn main() {
         ("BigInt('-0xff')", "syntax"), ("BigInt('1_000')", "syntax"),
         ("(1n).toString(37)", "range"), ("1n / 0n", "range"), ("1n % 0n", "range"),
         ("2n ** -1n", "range"), ("2n ** (2n ** 100n)", "range"),
-        ("2n ** 4096n", "range"), ("1n << (2n ** 100n)", "range"),
-        ("(1n << 4095n) * 2n", "range"), ("BigInt('9'.repeat(1234))", "range"),
-        ("BigInt(' '.repeat(4099))", "range"), ("JSON.stringify({ n: [1n] })", "type"),
+        ("2n ** 1048576n", "range"), ("1n << (2n ** 100n)", "range"),
+        ("JSON.stringify({ n: [1n] })", "type"),
          ("tools.example({ n: 1n })", "type"), ("BigInt.asIntN(8, 1)", "type"),
-         ("BigInt.asUintN(4097, -1n)", "range"), ("BigInt.asIntN(-1, 1n)", "range"),
+         ("BigInt.asUintN(1048576, -1n)", "range"), ("BigInt.asIntN(-1, 1n)", "range"),
     ] {
         let source = format!("return {expr};");
         let error = execute(&source, host.clone(), limits.clone(), cancel.clone()).await.error.unwrap();
         assert_eq!(error.kind, kind, "{source}: {error:?}");
     }
-    let oversized_literal = format!("return 0x{}n;", "f".repeat(1025));
-    assert_eq!(execute(&oversized_literal, host.clone(), limits.clone(), cancel.clone()).await.error.unwrap().kind, "limit");
+    let large = format!("return [(0x{}n).toString(16).length, (1n << 4095n) * 2n === 2n ** 4096n, String(BigInt('9'.repeat(1234))).length, BigInt(' '.repeat(4099)) === 0n, BigInt.asUintN(4097, -1n).toString(2).length];", "f".repeat(1025));
+    let result = execute(&large, host.clone(), limits.clone(), cancel.clone()).await;
+    assert!(result.ok, "{:?}", result.error);
+    assert_eq!(result.value, json!([1025, true, 1234, true, 4097]));
     assert_eq!(run("return { n: [1n] };").await.error.unwrap().kind, "type");
 
     let payloads = r#"
@@ -110,7 +111,9 @@ async fn main() {
     let wire = String::from_utf8(snapshot.clone()).unwrap();
     let canonical = "\"BigInt\":\"-18ee90ff6c373e0ee4e3f0ad2\"";
     assert!(wire.contains(canonical));
-    for encoding in ["-0".to_owned(), "01".into(), "FF".into(), "f".repeat(1025)] {
+    // Four bits per hex digit. Exceed PsychoScript's positive BigInt range by one digit.
+    let too_wide = "f".repeat(((1 << 20) - 64) / 4 + 1);
+    for encoding in ["-0".to_owned(), "01".into(), "FF".into(), too_wide] {
         let malformed = wire.replacen(canonical, &format!("\"BigInt\":\"{encoding}\""), 1);
         let DurableOutcome::Finished(result) = resume_durable_with_value(
             malformed.as_bytes(), &Value::Null, host.clone(), limits.clone(), cancel.clone(),

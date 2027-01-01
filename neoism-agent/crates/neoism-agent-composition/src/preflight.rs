@@ -102,7 +102,7 @@ struct Check<'c> {
 impl Check<'_> {
     fn step(&mut self, at: usize, depth: usize) -> Result<(), Diagnostic> {
         self.steps = self.steps.saturating_add(1);
-        let too_deep = depth >= self.limits.max_depth.min(64);
+        let too_deep = depth >= self.limits.value_depth();
         if self.limits.max_steps.is_some_and(|max| self.steps > max) || too_deep {
             return Err(diagnostic(
                 self.code,
@@ -981,11 +981,6 @@ impl Check<'_> {
                 }
                 let right = self.expr(right, env, depth + 1)?;
                 match op.as_str() {
-                    "==" | "!=" if !matches!(left, Ty::BigInt | Ty::Unknown)
-                        && !matches!(right, Ty::BigInt | Ty::Unknown) => {
-                        return Err(diagnostic(self.code, expr.at, "unsupported",
-                            "Loose equality requires a BigInt operand; otherwise use === or !=="));
-                    }
                     "+" if left == Ty::String || right == Ty::String => Ty::String,
                     op if op.starts_with("#super-method:") => Ty::Unknown,
                     op if op.starts_with("#lookup:") || op=="#bind-method" => Ty::Unknown,

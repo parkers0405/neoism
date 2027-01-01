@@ -272,7 +272,7 @@ impl Iteration {
     }
 
     pub(super) fn valid(&self, arrays: &[Vec<V>], objects: &[BTreeMap<String, V>], max_depth: usize, allocated: usize, in_callback: bool, valid_value: &dyn Fn(&V) -> bool) -> bool {
-        let max_depth = if max_depth < 64 { max_depth } else { 256 } + 1;
+        let max_depth = max_depth.min(crate::VALUE_DEPTH) + 1;
         if self.stack.len() >= max_depth || self.indent.len() > 30 || self.indent.encode_utf16().count() > 10 {
             return false;
         }

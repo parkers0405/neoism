@@ -58,7 +58,7 @@ type DesktopSection = (&'static str, Category, &'static str, &'static str, &'sta
 
 fn desktop_sections() -> [DesktopSection; 7] {
     [
-        ("Chat", Category::Layout, "Layout", "mobile-settings-top-chrome", "header style show chat title chat width input bar neo activity delegated sessions bubble footer window show content tabs show workspace tabs show status bar show skills show automations"),
+        ("Chat", Category::Layout, "Layout", "mobile-settings-top-chrome", "header style show chat title single-line profile single line avatar name liquid glass transparent governor minister chat width input bar neo activity delegated sessions bubble footer window show content tabs show workspace tabs show status bar show skills show automations"),
         ("Chat", Category::Agent, Category::Agent.label(), "mobile-settings-models", "models default model providers connect manage accounts"),
         ("Appearance", Category::Themes, "Themes", "mobile-settings-themes", "colors light dark"),
         ("Appearance", Category::Backgrounds, "Backgrounds", "mobile-settings-backgrounds", "wallpaper image"),
@@ -274,6 +274,8 @@ fn layout_preferences(app: &App, settings: &Settings, s: f32, wide: bool) -> El 
         conversation.push(preference("Chat width", "Set how much of the window messages can use.",
             layout_trigger(app, settings, LayoutDropdown::ChatWidth, "chat-width-trigger", "Chat width", width)).key("chat-width-setting"));
     }
+    conversation.push(toggle("single-line-profile", "Single-line profile", "Show the avatar beside the name without glass for Neo, Governors and Ministers.", app.chat_chrome.single_line_profile)
+        .on_press(|a: &mut App| { a.chat_chrome.single_line_profile = !a.chat_chrome.single_line_profile; a.chat_chrome.save(); }));
     conversation.push(preference("Input bar", "Choose how the message field and send button are arranged.",
         layout_trigger(app, settings, LayoutDropdown::InputBar, "input-bar-style-trigger", "Input bar style", input_style)));
     conversation.push(preference("Neo activity", "Choose where activity from delegated sessions appears relative to Neo’s message.",

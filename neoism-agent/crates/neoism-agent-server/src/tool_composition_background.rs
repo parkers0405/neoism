@@ -489,7 +489,7 @@ impl LiveLaunch {
             return Err("composition source exceeds the bounded source limit".into());
         }
         if self.input.as_ref().is_some_and(|input| super::serialized_size(input, neoism_agent_composition::MAX_INPUT_BYTES).is_err()) {
-            return Err("composition input exceeds 64 KiB".into());
+            return Err("composition input exceeds 16 MiB".into());
         }
         let coordinator = &state.inner.session_coordinator;
         coordinator.with_live_run(self.owner.session.as_str(), turn, || ()).await
@@ -709,7 +709,7 @@ impl Launch {
                     return Err("composition source exceeds the bounded source limit".into());
                 }
                 if input.as_ref().is_some_and(|input| super::serialized_size(input, neoism_agent_composition::MAX_INPUT_BYTES).is_err()) {
-                    return Err("composition input exceeds 64 KiB".into());
+                    return Err("composition input exceeds 16 MiB".into());
                 }
                 if let Some(authority) = wait {
                     authority.authorize(state, &self.owner, &self.snapshot).await?;

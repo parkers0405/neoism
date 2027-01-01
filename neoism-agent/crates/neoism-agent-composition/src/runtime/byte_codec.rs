@@ -9,9 +9,51 @@ mod uint8;
 mod wide;
 use crate::members::Wide;
 
-pub(super) const MAX_BYTES: usize = 16 * 1024;
-const MAX_ENCODED_BYTES: usize = 2 * MAX_BYTES;
 const SLOT_BYTES: usize = 64;
+
+// PsychoScript 0.22 stdlib/typed-array and stdlib/buffer apply runtime's
+// MAX_ARRAY_LENGTH to backing bytes, not encoded strings or scratch space.
+pub(super) const MAX_ARRAY_LENGTH: usize = 10_000_000;
+
+fn allocation_error() -> Fault {
+    fault("limit", "Byte codec allocation failed", usize::MAX, true)
+}
+
+// Call only after charging the shared budget for the requested storage.
+fn scratch<T>(len: usize) -> R<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| allocation_error())?;
+    Ok(out)
+}
+
+fn zeroed(len: usize) -> R<Vec<u8>> {
+    let mut out = scratch(len)?;
+    out.resize(len, 0);
+    Ok(out)
+}
+
+fn copy_bytes(bytes: &[u8]) -> R<Vec<u8>> {
+    let mut out = scratch(bytes.len())?;
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
+fn scratch_text(cap: usize) -> R<String> {
+    let mut text = String::new();
+    text.try_reserve_exact(cap).map_err(|_| allocation_error())?;
+    Ok(text)
+}
+
+fn decoded_len(digits: usize) -> usize {
+    digits - digits.div_ceil(4)
+}
+
+fn encode_base64(codec: &GeneralPurpose, data: &[u8]) -> R<String> {
+    let mut out = zeroed(data.len().div_ceil(3) * 4)?;
+    let written = codec.encode_slice(data, &mut out).map_err(|_| allocation_error())?;
+    out.truncate(written);
+    String::from_utf8(out).map_err(|_| allocation_error())
+}
 
 #[derive(Serialize, Deserialize)]
 enum Entry {
@@ -124,8 +166,8 @@ impl SavedLinks {
                     }
                 }
                 let len = match entry { Entry::Bytes(bytes) => bytes.len(), _ => 0 };
-                (len <= MAX_BYTES).then_some(())?;
-                remaining.checked_sub(SLOT_BYTES + len)
+                if len > MAX_ARRAY_LENGTH { return None; }
+                remaining.checked_sub(SLOT_BYTES)?.checked_sub(len)
             }).is_some()
     }
 }
@@ -247,7 +289,9 @@ fn buffer_encoding(value: Option<&V>) -> Option<&'static str> {
 }
 
 fn byte_entries(values: &[V]) -> R<Entry> {
-    values.iter().map(to_byte).collect::<R<_>>().map(Entry::Bytes)
+    let mut bytes = scratch(values.len())?;
+    for value in values { bytes.push(to_byte(value)?); }
+    Ok(Entry::Bytes(bytes))
 }
 
 fn byte_number(byte: Option<&u8>) -> V {
@@ -290,7 +334,6 @@ impl Engine {
             V::Undefined | V::Null | V::Bool(_) | V::Num(_) | V::BigInt(_) => { converted = self.text(value)?; &converted }
             _ => return Err(type_error("Buffer.byteLength accepts only Uint8Array or primitive text")),
         };
-        Self::codec_size(text.len())?;
         self.charge_steps(&mut self.state.lock().unwrap(), usize::MAX, depth, text.len() as u64 + 1)?;
         let n = match buffer_encoding(args.get(1)) {
             Some("ascii" | "binary" | "latin1") => text.encode_utf16().count(),
@@ -298,7 +341,7 @@ impl Engine {
             Some("hex") => text.len() / 2,
             Some("base64" | "base64url") => {
                 let text = text.strip_suffix('=').unwrap_or(text);
-                text.strip_suffix('=').unwrap_or(text).len() * 3 / 4
+                decoded_len(text.strip_suffix('=').unwrap_or(text).len())
             }
             _ => text.len(),
         };
@@ -311,15 +354,15 @@ impl Engine {
         Ok(V::ArrayBuffer(copy))
     }
     pub(super) fn codec_size(len: usize) -> R<()> {
-        if len <= MAX_BYTES { Ok(()) } else {
-            Err(fault("limit", "Byte codec input exceeds the 16 KiB limit", usize::MAX, true))
-        }
+        if len > MAX_ARRAY_LENGTH { return Err(fault("range", "Invalid array length", usize::MAX, false)); }
+        Ok(())
     }
 
     fn codec_store(&self, state: &mut State, len: usize, depth: usize, make: impl FnOnce(&State) -> R<Entry>) -> R<V> {
         Self::codec_size(len)?;
         self.charge_steps(state, usize::MAX, depth, len as u64 + 1)?;
         self.admit(state, SLOT_BYTES + len)?;
+        state.byte_codecs.0.try_reserve(1).map_err(|_| allocation_error())?;
         let entry = make(state)?;
         let id = state.byte_codecs.0.len();
         state.byte_codecs.0.push(entry);
@@ -329,7 +372,7 @@ impl Engine {
     pub(super) fn clone_bytes(&self, state: &mut State, id: usize, depth: usize, buffer: bool) -> R<V> {
         let len = state.byte_codecs.raw(id).ok_or_else(structured_clone::unsupported)?.len();
         let kind = state.byte_codecs.wide(id);
-        let copy = self.codec_store(state, len, depth, |s| Ok(Entry::Bytes(s.byte_codecs.raw(id).unwrap().to_vec())))?;
+        let copy = self.codec_store(state, len, depth, |s| Ok(Entry::Bytes(copy_bytes(s.byte_codecs.raw(id).unwrap())?)))?;
         if let (Some(kind), V::ByteCodec(owner)) = (kind, &copy) {
             return self.codec_store(state, 0, depth, |_| Ok(Entry::WideView { kind, owner: *owner, start: 0, len }));
         }
@@ -349,7 +392,7 @@ impl Engine {
         if name == "ArrayBuffer" {
             let len = index(first)?;
             let V::ByteCodec(owner) = self.codec_store(&mut self.state.lock().unwrap(), len, depth,
-                |_| Ok(Entry::Bytes(vec![0; len])))? else { unreachable!() };
+                |_| Ok(Entry::Bytes(zeroed(len)?)))? else { unreachable!() };
             return Ok(V::ArrayBuffer(owner));
         }
         if let ("Uint8Array", V::ArrayBuffer(owner)) = (name, first) {
@@ -369,7 +412,6 @@ impl Engine {
                 const LABELS: [&str; 6] = ["unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8", "utf-8", "utf8", "x-unicode20utf8"];
                 if !matches!(first, V::Undefined) {
                     let V::Str(label) = first else { return Err(type_error("TextDecoder label must be a string")); };
-                    Self::codec_size(label.len())?;
                     self.charge_steps(&mut state, usize::MAX, depth, label.len() as u64)?;
                     let label = label.trim_matches(|c: char| c.is_ascii_whitespace());
                     if !LABELS.iter().any(|name| label.eq_ignore_ascii_case(name)) {
@@ -391,7 +433,7 @@ impl Engine {
                     };
                     let len = bytes.len();
                     self.codec_store(&mut state, len, depth, |state| {
-                        Ok(Entry::Bytes(state.byte_codecs.bytes(*id).ok_or_else(invalid_handle)?.to_vec()))
+                        Ok(Entry::Bytes(copy_bytes(state.byte_codecs.bytes(*id).ok_or_else(invalid_handle)?)?))
                     })
                 }
                 _ => {
@@ -399,7 +441,7 @@ impl Engine {
                     if !len.is_finite() || len < 0.0 {
                         return Err(fault("range", "Invalid typed array length", usize::MAX, false));
                     }
-                    self.codec_store(&mut state, len as usize, depth, |_| Ok(Entry::Bytes(vec![0; len as usize])))
+                    self.codec_store(&mut state, len as usize, depth, |_| Ok(Entry::Bytes(zeroed(len as usize)?)))
                 }
             },
             _ => unreachable!(),
@@ -417,23 +459,24 @@ impl Engine {
         };
         self.charge_steps(&mut state, 0, depth, len as u64)?;
         self.admit(&mut state, len.saturating_mul(std::mem::size_of::<V>()))?;
-        Ok((0..len).map(|i| V::Num(state.byte_codecs.element(id,i).unwrap())).collect())
+        let mut values = scratch(len)?;
+        values.extend((0..len).map(|i| V::Num(state.byte_codecs.element(id,i).unwrap())));
+        Ok(values)
     }
 
     pub(super) fn codec_from_text(&self, name: &str, first: &V, options: Option<&V>, depth: usize) -> R<V> {
         let V::Str(text) = first else { return Err(type_error("Uint8Array text conversion requires a string")); };
         let mut state = self.state.lock().unwrap();
-        if text.len() > MAX_ENCODED_BYTES {
-            return Err(fault("limit", "Encoded byte input exceeds the 32 KiB limit", usize::MAX, true));
-        }
         self.charge_steps(&mut state, usize::MAX, depth, text.len() as u64)?;
         let invalid = || fault("syntax", format!("Invalid input to {name}"), usize::MAX, false);
         if name == "Uint8Array.fromHex" {
             if text.len() % 2 != 0 { return Err(invalid()); }
             return self.codec_store(&mut state, text.len() / 2, depth, |_| {
                 let digit = |b: u8| char::from(b).to_digit(16).map(|n| n as u8).ok_or_else(&invalid);
-                let bytes = text.as_bytes().chunks_exact(2)
-                    .map(|pair| Ok((digit(pair[0])? << 4) | digit(pair[1])?)).collect::<R<_>>()?;
+                let mut bytes = scratch(text.len() / 2)?;
+                for pair in text.as_bytes().chunks_exact(2) {
+                    bytes.push((digit(pair[0])? << 4) | digit(pair[1])?);
+                }
                 Ok(Entry::Bytes(bytes))
             });
         }
@@ -447,7 +490,7 @@ impl Engine {
             _ => return Err(type_error("Invalid Base64 lastChunkHandling option")),
         };
         self.admit(&mut state, text.len())?;
-        let mut input = Vec::with_capacity(text.len());
+        let mut input = scratch(text.len())?;
         for b in text.bytes().filter(|b| !matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | b' ')) {
             if b != b'=' && !alphabet.as_str().as_bytes().contains(&b) { return Err(invalid()); }
             input.push(b);
@@ -459,12 +502,12 @@ impl Engine {
         } else if padding > 0 && (input.len() % 4 != 0 || !matches!((digits % 4, padding), (2, 2) | (3, 1))) {
             return Err(invalid());
         }
-        let len = digits.min(input.len()) * 6 / 8;
+        let len = decoded_len(digits.min(input.len()));
         let config = GeneralPurposeConfig::new()
             .with_decode_allow_trailing_bits(!strict)
             .with_decode_padding_mode(if strict { DecodePaddingMode::RequireCanonical } else { DecodePaddingMode::Indifferent });
         self.codec_store(&mut state, len, depth, |_| {
-            let mut bytes = vec![0; len];
+            let mut bytes = zeroed(len)?;
             let written = GeneralPurpose::new(alphabet, config).decode_slice(&input, &mut bytes).map_err(|_| invalid())?;
             debug_assert_eq!(written, len);
             Ok(Entry::Bytes(bytes))
@@ -568,7 +611,7 @@ impl Engine {
             let capacity = len.saturating_mul(3).saturating_add(len.saturating_sub(1).saturating_mul(sep.len()));
             self.charge_steps(&mut state, usize::MAX, depth, capacity as u64)?;
             self.admit(&mut state, capacity.saturating_add(32))?;
-            let mut out = String::with_capacity(capacity);
+            let mut out = scratch_text(capacity)?;
             for (index, byte) in state.byte_codecs.bytes(id).ok_or_else(invalid_handle)?.iter().enumerate() {
                 if index != 0 { out.push_str(sep); }
                 write!(out, "{byte}").expect("writing to a String is infallible");
@@ -602,7 +645,7 @@ impl Engine {
                 return self.object(BTreeMap::from([("read".into(), V::Num(read as f64)), ("written".into(), V::Num(written as f64))]));
             }
             return self.codec_store(&mut self.state.lock().unwrap(), text.len(), depth,
-                |_| Ok(Entry::Bytes(text.as_bytes().to_vec())));
+                |_| Ok(Entry::Bytes(copy_bytes(text.as_bytes())?)));
         }
         if matches!(name, "slice" | "subarray") {
             let (owner, range) = self.state.lock().unwrap().byte_codecs.window(id).ok_or_else(invalid_handle)?;
@@ -625,7 +668,7 @@ impl Engine {
             } else {
                 self.codec_store(&mut state, end - start, depth, |state| {
                     let bytes = state.byte_codecs.bytes(id).ok_or_else(invalid_handle)?;
-                    Ok(Entry::Bytes(bytes[start..end].to_vec()))
+                    Ok(Entry::Bytes(copy_bytes(&bytes[start..end])?))
                 })
             };
         }
@@ -657,15 +700,17 @@ impl Engine {
                 self.codec_store(&mut state, len, depth, |state| {
                     let original = state.byte_codecs.bytes(id).ok_or_else(invalid_handle)?;
                     let bytes = if let Some((index, byte)) = replacement {
-                        let mut bytes = original.to_vec();
+                        let mut bytes = copy_bytes(original)?;
                         bytes[index] = byte;
                         bytes
                     } else if name == "toReversed" {
-                        original.iter().rev().copied().collect()
+                        let mut bytes = copy_bytes(original)?;
+                        bytes.reverse();
+                        bytes
                     } else {
                         let mut counts = [0usize; 256];
                         for &byte in original { counts[usize::from(byte)] += 1; }
-                        let mut bytes = Vec::with_capacity(len);
+                        let mut bytes = scratch(len)?;
                         for (byte, count) in counts.into_iter().enumerate() { bytes.resize(bytes.len() + count, byte as u8); }
                         bytes
                     };
@@ -708,16 +753,16 @@ impl Engine {
                 self.admit(&mut state, len.div_ceil(3) * 4 + 32)?;
                 let bytes = state.byte_codecs.bytes(id).ok_or_else(invalid_handle)?;
                 let codec = GeneralPurpose::new(alphabet, GeneralPurposeConfig::new().with_encode_padding(pad));
-                Ok(V::Str(Arc::new(codec.encode(bytes))))
+                Ok(V::Str(Arc::new(encode_base64(&codec, bytes)?)))
             }
             "toHex" => {
                 let bytes = state.byte_codecs.bytes(id).ok_or_else(invalid_handle)?;
                 let len = bytes.len();
                 self.charge_steps(&mut state, usize::MAX, depth, len as u64)?;
-                self.admit(&mut state, 2 * len + 32)?;
+                self.admit(&mut state, (2 * len).saturating_add(32))?;
                 let bytes = state.byte_codecs.bytes(id).ok_or_else(invalid_handle)?;
                 const HEX: &[u8] = b"0123456789abcdef";
-                let mut text = String::with_capacity(2 * len);
+                let mut text = scratch_text(2 * len)?;
                 for b in bytes {
                     text.push(HEX[(b >> 4) as usize] as char);
                     text.push(HEX[(b & 15) as usize] as char);
@@ -745,27 +790,34 @@ impl Engine {
                 prefix[..pending_len].copy_from_slice(pending);
                 let len = pending_len + source.and_then(|source| state.byte_codecs.bytes(source)).map_or(0, <[u8]>::len);
                 self.charge_steps(&mut state, usize::MAX, depth, len as u64)?;
-                self.admit(&mut state, len * if fatal { 1 } else { 3 } + if pending_len == 0 { 32 } else { len + 32 })?;
+                let cap = len.checked_mul(if fatal { 1 } else { 3 }).ok_or_else(allocation_error)?;
+                self.admit(&mut state, cap.saturating_add(if pending_len == 0 { 32 } else { len + 32 }))?;
                 let chunk = source.and_then(|source| state.byte_codecs.bytes(source)).unwrap_or_default();
-                let joined;
+                let mut joined;
                 let bytes = if pending_len == 0 { chunk } else {
-                    joined = [&prefix[..pending_len], chunk].concat();
+                    joined = scratch(len)?;
+                    joined.extend_from_slice(&prefix[..pending_len]);
+                    joined.extend_from_slice(chunk);
                     &joined
                 };
                 let tail = if stream { incomplete_suffix(bytes) } else { 0 };
                 let (part, pending) = bytes.split_at(bytes.len() - tail);
-                let decoded = if fatal {
-                    std::str::from_utf8(part).map(Cow::Borrowed)
-                } else {
-                    Ok(String::from_utf8_lossy(part))
-                };
-                let decoded_seen = decoded.as_ref().is_ok_and(|text| !text.is_empty());
-                let next = if stream && decoded.is_ok() && (seen || decoded_seen || !pending.is_empty()) {
+                let mut text = scratch_text(part.len())?;
+                for chunk in part.utf8_chunks() {
+                    if fatal && !chunk.invalid().is_empty() {
+                        state.byte_codecs.0[id] = Entry::Decoder { fatal, ignore_bom };
+                        return Err(type_error("TextDecoder.decode: the input is not valid utf-8."));
+                    }
+                    text.try_reserve(chunk.valid().len() + if chunk.invalid().is_empty() { 0 } else { 3 })
+                        .map_err(|_| allocation_error())?;
+                    text.push_str(chunk.valid());
+                    if !chunk.invalid().is_empty() { text.push('\u{fffd}'); }
+                }
+                let decoded_seen = !text.is_empty();
+                let next = if stream && (seen || decoded_seen || !pending.is_empty()) {
                     Entry::DecoderStream { fatal, ignore_bom, seen: seen || decoded_seen, pending: pending.to_vec() }
                 } else { Entry::Decoder { fatal, ignore_bom } };
-                let text = decoded.map(Cow::into_owned);
                 state.byte_codecs.0[id] = next;
-                let mut text = text.map_err(|_| type_error("TextDecoder.decode: the input is not valid utf-8."))?;
                 if !ignore_bom && !seen && text.starts_with('\u{feff}') { text.drain(..3); }
                 Ok(V::Str(Arc::new(text)))
             }

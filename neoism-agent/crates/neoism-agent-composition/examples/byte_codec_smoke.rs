@@ -158,7 +158,9 @@ async fn main() {
     assert!(corrupt_id(&mut bad_handle["heap"]["envs"], "ByteCodec", 99999));
     for bad in [bad_handle, {
         let mut bad = saved.clone();
-        bad["heap"]["byte_codecs"][2] = json!({"Bytes": vec![0; 16385]});
+        // A large buffer is valid; a buffer larger than the recorded allocation is not.
+        let claimed = bad["heap"]["allocated"].as_u64().unwrap() as usize;
+        bad["heap"]["byte_codecs"][2] = json!({"Bytes": vec![0; claimed + 1]});
         bad
     }, {
         let mut bad = saved.clone();
@@ -310,12 +312,9 @@ async fn main() {
         ("const b = new Uint8Array([65]); const k = '01'; b[k] = 0;", "security"),
         ("const b = new Uint8Array([65]); b[0] = {};", "type"),
         ("const enc = new TextEncoder(); const k = 0; enc[k] = 7;", "security"),
-        ("return new Uint8Array(16385).length;", "limit"),
-        ("return new ArrayBuffer(16385).byteLength;", "limit"),
         ("return new ArrayBuffer(-1).byteLength;", "range"),
         ("return new ArrayBuffer(1).slice({});", "type"),
         ("return Buffer.byteLength({});", "type"),
-        ("return Buffer.alloc(16385);", "limit"),
         ("return Buffer.from('x', 'bogus');", "type"),
         ("return Buffer.alloc(0.5);", "range"),
         ("return Buffer.alloc(8).slice(3,5).writeInt32BE(1);", "range"),
@@ -332,13 +331,15 @@ async fn main() {
         ("return Uint8Array.fromBase64('YWJj?X', {lastChunkHandling: 'stop-before-partial'}).length;", "syntax"),
         ("return Uint8Array.fromBase64('YQ', {lastChunkHandling: 'strict'}).length;", "syntax"),
         ("return Uint8Array.fromBase64('YQ', {alphabet: 7}).length;", "type"),
-        ("return Uint8Array.fromBase64('AAAA'.repeat(5462)).length;", "limit"),
-        ("return new TextEncoder().encode('é'.repeat(8193)).length;", "limit"),
     ] {
         for result in both(script, &limits).await {
             assert_eq!(result.error.unwrap().kind, kind, "{script}");
             assert!(result.tool_calls.is_empty(), "{script}");
         }
+    }
+    let wide = "return [new Uint8Array(16385).length, new ArrayBuffer(16385).byteLength, Buffer.alloc(16385).length, Uint8Array.fromBase64('AAAA'.repeat(5462)).length, new TextEncoder().encode('é'.repeat(8193)).length];";
+    for result in both(wide, &limits).await {
+        expect(result, &json!([16385, 16385, 16385, 16386, 16386]));
     }
     let script = "return new TextDecoder().decode(new Uint8Array(4096)).length;";
     for result in both(script, &limits).await { expect(result, &json!(4096)); }

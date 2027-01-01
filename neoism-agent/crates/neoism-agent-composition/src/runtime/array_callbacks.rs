@@ -147,7 +147,7 @@ impl Iteration {
             _ => false,
         } { return false; }
         if matches!(self.method, Method::ToSortedBytes) {
-            return self.index == 0 && self.items.len() <= byte_codec::MAX_BYTES
+            return self.index == 0
                 && state.byte_codecs.bytes(self.array).is_some_and(|bytes| bytes.len() == self.items.len())
                 && (matches!(&self.callback, V::Function(f, ..) if !f.asynchronous && !f.generator) || self.byte_walk.is_some() && Self::byte_callable(&self.callback))
                 && matches!(self.accumulator, V::Undefined) && self.groups.is_empty()
@@ -163,7 +163,7 @@ impl Iteration {
         if matches!(self.method, Method::Sort) && self.array >= state.arrays.len() {
             return false;
         }
-        if self.method.produces_bytes() && (self.output.len() > byte_codec::MAX_BYTES
+        if self.method.produces_bytes() && (self.output.len() > byte_codec::MAX_ARRAY_LENGTH
             || self.output.iter().any(|v| !matches!(v, V::Num(n) if (0.0..=255.0).contains(n) && n.fract() == 0.0))) {
             return false;
         }
@@ -173,10 +173,10 @@ impl Iteration {
                 && self.items.is_empty() && self.output.len() == self.index
                 && matches!(self.accumulator, V::Undefined) && self.groups.is_empty() && self.sort.is_none();
         }
-        if let Method::FromWide(k) = self.method { if !self.valid_wide_output(k) || self.items.len() > byte_codec::MAX_BYTES/k.size() { return false; } }
+        if let Method::FromWide(k) = self.method { if !self.valid_wide_output(k) || self.items.len() > byte_codec::MAX_ARRAY_LENGTH/k.size() { return false; } }
         if matches!(self.method, Method::FromBytes | Method::FromWide(_)) {
             return self.array < state.arrays.len() && self.index <= self.items.len()
-                && self.items.len() <= byte_codec::MAX_BYTES && self.output.len() == self.index
+                && self.items.len() <= byte_codec::MAX_ARRAY_LENGTH && self.output.len() == self.index
                 && matches!(self.accumulator, V::Undefined) && self.groups.is_empty() && self.sort.is_none();
         }
         if matches!(self.method, Method::SearchParamsForEach) {
@@ -341,7 +341,7 @@ impl Iteration {
     }
 
     fn valid_wide_output(&self,k:crate::members::Wide) -> bool {
-        self.output.len() <= byte_codec::MAX_BYTES/k.size() && self.output.iter().all(|v| matches!(v,V::Num(_)))
+        self.output.len() <= byte_codec::MAX_ARRAY_LENGTH/k.size() && self.output.iter().all(|v| matches!(v,V::Num(_)))
     }
 
     pub(super) fn from_source(engine: &Engine, args: Vec<V>, depth: usize, name: &str) -> R<ArrayFrom> {

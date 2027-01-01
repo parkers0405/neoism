@@ -353,7 +353,8 @@ impl State {
             }
             fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
         }
-        let slots = self.promises.len().saturating_mul(std::mem::size_of::<Promise>())
+        // Include the channel and shared future, not just the pointer to it.
+        let slots = self.promises.len().saturating_mul(PROMISE_BYTES)
             .saturating_add(self.envs.len().saturating_mul(std::mem::size_of::<Env>()))
             .saturating_add(self.arrays.iter().map(|a| a.capacity().saturating_mul(std::mem::size_of::<V>())).sum::<usize>());
         let Some(bytes) = limit.checked_sub(slots) else { return false };
@@ -362,6 +363,7 @@ impl State {
             (&self.urls, &self.search_params, &self.headers, &self.regex, &self.byte_codecs),
             (&self.generators, &self.script_errors, &self.holes, &self.literal_order, &self.console),
             (&self.integrity, &self.attributes, &self.getters, &self.instances, &self.date_updates),
+            (&self.records, &self.logs),
         )).is_ok()
     }
 }
@@ -561,7 +563,9 @@ impl Engine {
     }
     fn charge_steps(&self, s: &mut State, at: usize, depth: usize, count: u64) -> R<()> {
         s.steps = s.steps.saturating_add(count);
-        let too_deep = depth >= self.limits.max_depth.min(64);
+        // Recursive async polls use the worker's native stack. This is not
+        // the JSON or AST depth; flat operator chains use an explicit stack.
+        let too_deep = depth >= self.limits.max_depth.min(NATIVE_DEPTH);
         if too_deep || self.limits.max_steps.is_some_and(|max| s.steps > max) {
             let error = fault("limit", if too_deep { "Evaluation depth exceeded; reduce nesting or recursion" } else { "Host step policy exceeded; reduce work" }, at, true);
             if s.fatal.is_none(){s.fatal=Some(error.clone());}
@@ -965,14 +969,6 @@ impl Engine {
         if aliases.is_empty() {
             return Ok(value);
         }
-        if aliases.len() > 32 {
-            return Err(fault(
-                "limit",
-                "Host result alias count exceeds 32",
-                usize::MAX,
-                true,
-            ));
-        }
         let V::Object(root) = value else {
             return Err(fault(
                 "type",
@@ -981,9 +977,11 @@ impl Engine {
                 false,
             ));
         };
-        for (index, alias) in aliases.iter().enumerate() {
+        self.reserve(aliases.len().saturating_mul(64))?;
+        let mut names = std::collections::BTreeSet::new();
+        for alias in aliases {
             self.step(usize::MAX, 0)?;
-            if alias.path.len() >= self.limits.max_depth.min(64) {
+            if alias.path.len() >= self.limits.value_depth() {
                 return Err(fault(
                     "limit",
                     "Host result alias path exceeds depth limit",
@@ -993,23 +991,19 @@ impl Engine {
             }
             if alias.name.is_empty()
                 || blocked(alias.name)
-                || alias.name.len() > 1024
                 || alias
                     .path
                     .iter()
-                    .any(|key| key.is_empty() || blocked(key) || key.len() > 1024)
+                    .any(|key| key.is_empty() || blocked(key))
             {
                 return Err(fault(
                     "security",
-                    "Forbidden or oversized host result alias name/path",
+                    "Forbidden host result alias name/path",
                     usize::MAX,
                     false,
                 ));
             }
-            if aliases[..index]
-                .iter()
-                .any(|previous| previous.name == alias.name)
-            {
+            if !names.insert(alias.name) {
                 return Err(fault(
                     "alias",
                     "Duplicate host result alias name",
@@ -1018,7 +1012,7 @@ impl Engine {
                 ));
             }
         }
-        self.reserve(aliases.len().saturating_mul(64))?;
+        drop(names);
         let mut resolved = Vec::with_capacity(aliases.len());
         for alias in aliases {
             let mut target = Some(V::Object(root));
@@ -1657,9 +1651,10 @@ impl Engine {
     }
 
     fn promise_slot_locked(&self, s: &mut State) -> R<(usize, PromiseSender)> {
-        self.admit(s, 512)?;
+        self.admit(s, PROMISE_BYTES)?;
         let (tx, promise) = promise_channel();
-        if s.promises.len() >= 4096 {
+        if s.promises.len() >= crate::MAX_PENDING_PROMISES
+            && s.promises.iter().filter(|p| p.peek().is_none()).take(crate::MAX_PENDING_PROMISES).count() == crate::MAX_PENDING_PROMISES {
             let error = fault("limit", "Promise count limit exceeded", usize::MAX, true);
             s.fatal = Some(error.clone());
             self.local.store(true, Ordering::Relaxed);
@@ -1863,26 +1858,31 @@ impl Engine {
                         let v = scheduler::adopt_thenable(self, v, depth + 1, false)?;
                         self.resolve(v, depth + 1).await?
                     }
-                    E::Unary(op, e) => {
-                        let v = self.eval(e, env, depth + 1).await?;
-                        self.unary(op, v)?
-                    }
                     E::TypeofName(name) => self.unary("typeof", self.lookup_name(env, name, true)?)?,
-                    E::Binary(op, a, b) => {
-                        let a = self.eval(a, env, depth + 1).await?;
-                        if (op == "&&" && !a.truthy())
-                            || (op == "||" && a.truthy())
-                            || (op == "??" && !matches!(a, V::Undefined | V::Null))
-                        {
-                            a
-                        } else {
-                            let b = self.eval(b, env, depth + 1).await?;
-                            if matches!(op.as_str(), "&&" | "||" | "??") {
-                                b
-                            } else {
-                                self.binary(op, a, b)?
-                            }
+                    E::Unary(..) | E::Binary(..) => {
+                        // Follow the left spine in source evaluation order without
+                        // reassociation. Each node still pays its own checkpoint.
+                        let mut pending = Vec::new();
+                        let mut node = e;
+                        loop {
+                            let (op, left, right) = match &node.kind {
+                                E::Unary(op, a) => (op.as_str(), a.as_ref(), None),
+                                E::Binary(op, a, b) => (op.as_str(), a.as_ref(), Some(b.as_ref())),
+                                _ => break,
+                            };
+                            if !pending.is_empty() { self.checkpoint(node.at, depth + 1).await?; }
+                            pending.push((op, right));
+                            node = left;
                         }
+                        let mut v = self.eval(node, env, depth + 1).await?;
+                        for (op, right) in pending.into_iter().rev() {
+                            let Some(rhs) = right else { v = self.unary(op, v)?; continue; };
+                            if (op == "&&" && !v.truthy()) || (op == "||" && v.truthy())
+                                || (op == "??" && !matches!(v, V::Undefined | V::Null)) { continue; }
+                            let b = self.eval(rhs, env, depth + 1).await?;
+                            v = if matches!(op, "&&" | "||" | "??") { b } else { self.binary(op, v, b)? };
+                        }
+                        v
                     }
                     E::Conditional(t, a, b) => {
                         let t = self.eval(t, env, depth + 1).await?;
@@ -2233,7 +2233,7 @@ impl Engine {
                 };
                 V::Num(f64::from(value))
             }
-            "==" | "!=" => return Err(fault("unsupported", "Loose equality requires a BigInt operand; otherwise use === or !==", usize::MAX, false)),
+            "==" | "!=" => V::Bool(self.loose_equal(&a, &b)? == (op == "==")),
             "===" => V::Bool(equal(&a, &b)),
             "!==" => V::Bool(!equal(&a, &b)),
             "in" => V::Bool(self.has_own(b, &a, None)?),
@@ -2871,7 +2871,7 @@ impl Engine {
             let (V::Object(id) | V::GetterRecord(id)) = receiver else { unreachable!() };
             let map = if matches!(key,V::AsyncIteratorSymbol) { &s.async_iterator_methods } else { &s.iterator_methods };
             let k=getters::symbol_name(sym);
-            return Ok(prototype::chain(&s.prototypes,id).take(if primitive_depth.is_none() { prototype::MAX_CHAIN } else { 1 }).any(|i| matches!(key,V::IteratorSymbol|V::AsyncIteratorSymbol) && map.contains_key(&i) || s.symbol_records.get(&i).is_some_and(|h|s.objects[*h].contains_key(k))));
+            return Ok(prototype::chain(&s.prototypes,id).take(if primitive_depth.is_none() { usize::MAX } else { 1 }).any(|i| matches!(key,V::IteratorSymbol|V::AsyncIteratorSymbol) && map.contains_key(&i) || s.symbol_records.get(&i).is_some_and(|h|s.objects[*h].contains_key(k))));
         }
         if !matches!(receiver, V::Object(_) | V::GetterRecord(_) | V::Array(_) | V::ScriptError(_))
             && !(primitive_depth.is_some() && matches!(receiver, V::Str(_) | V::Bool(_) | V::Num(_) | V::BigInt(_))) {
@@ -3777,7 +3777,7 @@ impl Engine {
                 return Err(fault("type", "namespace must be string", usize::MAX, false))
             }
         };
-        let limit = integer_option(o.get("limit"), 20)?.min(100);
+        let limit = integer_option(o.get("limit"), 10)?;
         let offset = integer_option(o.get("offset"), 0)?;
         let mut matches = Vec::new();
         for d in self.catalog.iter() {
@@ -4296,9 +4296,6 @@ impl Engine {
                         if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
                             return Err(fault("range", "Expected NFC, NFD, NFKC or NFKD", usize::MAX, false));
                         }
-                        if s.len() > 4096 {
-                            return Err(fault("limit", "String.normalize input exceeds 4096 bytes", usize::MAX, false));
-                        }
                         self.charge_steps(&mut self.state.lock().unwrap(), 0, depth, s.len() as u64)?;
                         // Count the fully expanded compatibility form before allocating the
                         // library's combining-sequence buffer or the result.
@@ -4684,7 +4681,7 @@ fn validate_graph(
                 true,
             ));
         }
-        let restricted_depth = engine.limits.max_depth < 64 && depth >= engine.limits.max_depth;
+        let restricted_depth = engine.limits.max_depth < VALUE_DEPTH && depth >= engine.limits.max_depth;
         if restricted_depth
             || engine.limits.max_steps.is_some_and(|max| state.steps.saturating_add(*used) > max)
         {
@@ -4721,7 +4718,7 @@ fn validate_graph(
         }
         // A shared subtree can appear exponentially often in a small DAG.
         // Check active ancestors first, then skip already validated branches.
-        if !visited.insert((identity, if engine.limits.max_depth < 64 { depth } else { 0 })) {
+        if !visited.insert((identity, if engine.limits.max_depth < VALUE_DEPTH { depth } else { 0 })) {
             continue;
         }
         path.push(identity);
@@ -4899,6 +4896,28 @@ fn js_whitespace(ch: char) -> bool {
 }
 
 impl Engine {
+    // BigInt comparisons are handled by bigint_binary before this point. Do not
+    // coerce two strings to numbers, even if they contain numeric text.
+    fn loose_equal(&self, a: &V, b: &V) -> R<bool> {
+        match (a, b) {
+            (V::Null | V::Undefined, V::Null | V::Undefined) => Ok(true),
+            (V::Str(_) | V::Str16(_), V::Str(_) | V::Str16(_)) => {
+                Ok(a.units().unwrap().eq(b.units().unwrap()))
+            }
+            (V::Num(_) | V::Bool(_), V::Str(_) | V::Bool(_) | V::Num(_))
+            | (V::Str(_), V::Num(_) | V::Bool(_)) => {
+                Ok(self.builtin_number(a, 0)? == self.builtin_number(b, 0)?)
+            }
+            (V::Array(_) | V::Object(_), V::Str(_) | V::Bool(_) | V::Num(_)) => {
+                self.loose_equal(&self.string(self.text(a)?)?, b)
+            }
+            (V::Str(_) | V::Bool(_) | V::Num(_), V::Array(_) | V::Object(_)) => {
+                self.loose_equal(a, &self.string(self.text(b)?)?)
+            }
+            _ => Ok(equal(a, b)),
+        }
+    }
+
     fn builtin_number(&self, value: &V, depth: usize) -> R<f64> {
         match value {
             V::Undefined => Ok(f64::NAN),
@@ -5086,6 +5105,7 @@ async fn execute_inner(
         return result;
     }
     let start = Instant::now();
+    if let Some(snapshot) = &saved { snapshot.retain_legacy_policy(&mut limits); }
     let owned;
     let program = match program {
         ProgramInput::Compiled(p) => p,
@@ -5249,7 +5269,7 @@ async fn execute_inner(
     let run = async {
         if let Some(input) = input {
             bounded_json(input, MAX_INPUT_BYTES)
-                .map_err(|_| fault("limit", "SillyScript input exceeds 64 KiB", 0, true))?;
+                .map_err(|_| fault("limit", "SillyScript input exceeds 16 MiB", 0, true))?;
             let input = engine.import_host_tree(input)?;
             engine.bind(0, "input", input, true)?;
         }

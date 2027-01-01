@@ -6,8 +6,8 @@ use num_traits::{FromPrimitive, One, Signed, ToPrimitive, Zero};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{cmp::Ordering, fmt, sync::Arc};
 
-const MAX_BITS: u64 = 4096;
-const MAX_TEXT: usize = MAX_BITS as usize + 2;
+// PsychoScript 0.22 runtime/limits: [-2^MAX_BITS, 2^MAX_BITS).
+const MAX_BITS: u64 = (1 << 20) - 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Big(Arc<BigInt>);
@@ -28,7 +28,10 @@ impl Big {
     }
 
     fn checked(value: BigInt) -> R<Self> {
-        check_size(value.bits())?;
+        if value.bits() > MAX_BITS && !(value.is_negative() && value.bits() == MAX_BITS + 1
+            && value.magnitude().trailing_zeros() == Some(MAX_BITS)) {
+            return Err(size_error());
+        }
         Ok(Self(Arc::new(value)))
     }
 
@@ -64,13 +67,13 @@ impl<'de> Deserialize<'de> for Big {
 
             fn visit_str<E: de::Error>(self, text: &str) -> Result<Big, E> {
                 let (negative, digits) = text.strip_prefix('-').map_or((false, text), |s| (true, s));
-                if digits.is_empty() || digits.len() > MAX_BITS as usize / 4
+                if digits.is_empty() || digits.len() > MAX_BITS as usize / 4 + usize::from(negative)
                     || (digits.starts_with('0') && (negative || digits.len() != 1))
                     || !digits.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
                 {
                     return Err(E::invalid_value(de::Unexpected::Other("invalid BigInt encoding"), &self));
                 }
-                Ok(Big(Arc::new(read_digits(digits, 16, negative))))
+                Big::checked(read_digits(digits, 16, negative)).map_err(|_| E::custom("BigInt out of range"))
             }
         }
         deserializer.deserialize_str(CanonicalHex)
@@ -82,11 +85,7 @@ fn error(kind: &'static str, message: &'static str) -> super::Fault {
 }
 
 fn size_error() -> super::Fault {
-    error("range", "Maximum BigInt size exceeded (4096 bits)")
-}
-
-fn check_size(bits: u64) -> R<()> {
-    if bits > MAX_BITS { Err(size_error()) } else { Ok(()) }
+    error("range", "Maximum BigInt size exceeded")
 }
 
 fn js_space(c: char) -> bool {
@@ -95,12 +94,8 @@ fn js_space(c: char) -> bool {
         | '\u{205f}' | '\u{3000}' | '\u{feff}')
 }
 
-// Check text length before scanning, and magnitude before bigint parsing. At
-// most one radix digit (four bits) of scratch growth is allowed at the edge.
+// Validate syntax before the upstream trimmed-input guard and limb allocation.
 fn integer_parts(text: &str) -> R<(&str, u32, bool, u64)> {
-    if text.len() > MAX_TEXT {
-        return Err(error("range", "BigInt input exceeds the text size limit (4098 bytes)"));
-    }
     let text = text.trim_matches(js_space);
     if text.is_empty() {
         return Ok(("", 10, false, 0));
@@ -116,12 +111,12 @@ fn integer_parts(text: &str) -> R<(&str, u32, bool, u64)> {
     if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
         return Err(error("syntax", "Cannot convert text to BigInt: expected an integer"));
     }
-    let digits = digits.trim_start_matches('0');
-    let len = digits.len() as u64;
-    let lower = if radix == 10 { 3321 } else { scaled_bits };
-    if len != 0 && (len - 1) * lower >= MAX_BITS * 1000 {
+    // stdlib/number's /^[+-]?\d/ guard also matches prefixed integers.
+    if text.len() > (MAX_BITS as f64 * std::f64::consts::LOG10_2).ceil() as usize + 1 {
         return Err(size_error());
     }
+    let digits = digits.trim_start_matches('0');
+    let len = digits.len() as u64;
     Ok((digits, radix, negative, (len * scaled_bits).div_ceil(1000)))
 }
 
@@ -136,6 +131,7 @@ fn read_digits(digits: &str, radix: u32, negative: bool) -> BigInt {
 
 impl Engine {
     fn big_work(&self, bits: u64, steps: u64) -> R<()> {
+        self.step(usize::MAX, 0)?;
         let mut state = self.state.lock().unwrap();
         self.charge_steps(&mut state, usize::MAX, 0, steps)?;
         // Include results and bounded limb/carry scratch, not just retained bytes.
@@ -143,9 +139,7 @@ impl Engine {
     }
 
     fn parse_big(&self, text: &str) -> R<Big> {
-        if text.len() <= MAX_TEXT {
-            self.charge_steps(&mut self.state.lock().unwrap(), usize::MAX, 0, (text.len() as u64).div_ceil(16))?;
-        }
+        self.charge_steps(&mut self.state.lock().unwrap(), usize::MAX, 0, (text.len() as u64).div_ceil(16))?;
         let (digits, radix, negative, bound) = integer_parts(text)?;
         // The library normalizes ASCII into a separate digit buffer first.
         self.reserve(digits.len())?;
@@ -175,7 +169,9 @@ impl Engine {
 
     pub(super) fn bigint_text(&self, big: &Big, radix: u32) -> R<String> {
         let bits = big.bits().max(1);
-        self.big_work(bits * 2, bits.div_ceil(64).pow(2).div_ceil(8))?;
+        let words = bits.div_ceil(64);
+        self.big_work(bits * 2, if radix.is_power_of_two() { words } else { words.pow(2).div_ceil(8) })?;
+        self.reserve(bits as usize + 1)?;
         Ok(big.0.to_str_radix(radix))
     }
 
@@ -199,7 +195,7 @@ impl Engine {
             return if signed || !value.0.is_negative() {
                 Ok(V::BigInt(value))
             } else {
-                Err(error("range", "BigInt unsigned wrap exceeds the magnitude limit"))
+                Err(size_error())
             };
         }
         self.big_work(value.bits().max(width + 1), value.bits().max(width).div_ceil(64))?;
@@ -323,11 +319,9 @@ impl Engine {
 
     fn bigint_mul(&self, x: &BigInt, y: &BigInt) -> R<BigInt> {
         let bits = if x.is_zero() || y.is_zero() { 0 } else { x.bits() + y.bits() };
-        check_size(bits.saturating_sub(1))?;
+        if bits > MAX_BITS + 2 { return Err(size_error()); }
         self.big_work(bits, (x.bits().div_ceil(64) * y.bits().div_ceil(64)).div_ceil(8))?;
-        let product = x * y;
-        check_size(product.bits())?;
-        Ok(product)
+        Ok(x * y)
     }
 
     fn bigint_pow(&self, x: &BigInt, exponent: &BigInt) -> R<BigInt> {
@@ -339,12 +333,12 @@ impl Engine {
                 else { x.clone() });
         }
         let mut exponent = exponent.to_u64().ok_or_else(size_error)?;
-        check_size((x.bits() - 1).saturating_mul(exponent).saturating_add(1))?;
+        if exponent == 1 { self.big_work(x.bits(), 1)?; return Ok(x.clone()); }
+        if (x.bits() - 1).saturating_mul(exponent) >= MAX_BITS { return Err(size_error()); }
         self.big_work(x.bits(), 1)?;
         let mut base = x.clone();
         let mut result = BigInt::one();
-        // Bound each intermediate before multiplying. Using only an upper
-        // estimate for the whole power would reject e.g. 2 ** 4095.
+        // Bound each intermediate before multiplying.
         loop {
             if exponent & 1 != 0 { result = self.bigint_mul(&result, &base)?; }
             exponent >>= 1;
@@ -362,7 +356,7 @@ impl Engine {
         if left != by.is_negative() {
             let shift = amount.ok_or_else(size_error)?;
             let bits = x.bits().saturating_add(shift);
-            check_size(bits)?;
+            if shift >= MAX_BITS || bits > MAX_BITS + 1 { return Err(size_error()); }
             self.big_work(bits, bits.div_ceil(64))?;
             Ok(x << shift as usize)
         } else {

@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-agent-core"
-version = "0.7.225"
+version = "0.7.226"
 dependencies = [
  "getrandom 0.2.17",
  "rand 0.8.8",
@@ -848,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-crdt"
-version = "0.7.225"
+version = "0.7.226"
 dependencies = [
  "serde",
  "thiserror 1.0.69",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-customization"
-version = "0.7.225"
+version = "0.7.226"
 dependencies = [
  "serde",
  "serde_json",
@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-protocol"
-version = "0.7.225"
+version = "0.7.226"
 dependencies = [
  "serde",
  "serde_json",
@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-workspace-domain"
-version = "0.7.225"
+version = "0.7.226"
 dependencies = [
  "base64 0.22.1",
  "image",

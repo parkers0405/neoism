@@ -182,7 +182,7 @@ impl ProviderRegistry {
         }
 
         if let Some(api) = request.api.clone() {
-            if let Some(adapter) = ProviderAdapter::from_api(&api) {
+            if let Some(mut adapter) = ProviderAdapter::from_api(&api) {
                 let scoped_auth = self
                     .auth_store
                     .scoped(credential_scope, request.connection_id.clone());
@@ -192,6 +192,20 @@ impl ProviderRegistry {
                     self.provider_auth(&scoped_auth, &provider_id, &request.auth_env)
                         .await?
                 };
+                if provider_id == "xai" && api.id == crate::provider_catalog::GROK_5 {
+                    use crate::provider_catalog::{GROK_5_BASE_URL, XAI_BASE_URL};
+                    // The catalog advertises the global API endpoint. Keep login tokens
+                    // on xAI's established OAuth origin, including on refresh and replay.
+                    match (&auth, adapter.base_url.as_str()) {
+                        (Some(AuthInfo::OAuth { .. }), GROK_5_BASE_URL | XAI_BASE_URL) => {
+                            adapter.base_url = XAI_BASE_URL.into();
+                        }
+                        (Some(AuthInfo::Api { .. }), GROK_5_BASE_URL) | (None, _) => {}
+                        _ => anyhow::bail!("Grok 5 Beta cannot forward this xAI credential to the configured endpoint"),
+                    }
+                    adapter.kind = ProviderAdapterKind::OpenAiCompatible;
+                    request.api.as_mut().unwrap().url = adapter.base_url.clone();
+                }
                 let model_id = request.model_id.clone();
                 request.provider_id = provider_id.clone();
                 return match adapter.kind {

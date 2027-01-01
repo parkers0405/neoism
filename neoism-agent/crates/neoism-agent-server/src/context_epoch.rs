@@ -37,7 +37,11 @@ pub(crate) async fn reconcile(
         .store
         .get_context_epoch(info.id.as_str())
         .await?;
-    let observed = observe(state, info, previous.as_ref()).await?;
+    let rebase = info.is_neo() && previous.as_ref().is_some_and(|epoch| {
+        epoch.baseline.sources.get("instructionState")
+            .and_then(|state| state.pointer("/key/personal_neo")) != Some(&Value::Bool(true))
+    });
+    let observed = observe(state, info, previous.as_ref(), rebase).await?;
     let (epoch, changed) = match previous {
         None => (
             ContextEpoch {
@@ -53,7 +57,14 @@ pub(crate) async fn reconcile(
             },
             true,
         ),
-        Some(mut epoch) if epoch.snapshot != observed => {
+        Some(mut epoch) if rebase || epoch.snapshot != observed => {
+            // Pre-policy Neo epochs can contain AGENTS.md in both the frozen
+            // system prefix and the replacement journal. Rebase only instructions.
+            if rebase {
+                for key in ["instructions", "instructionState", "instructionUpdates"] {
+                    epoch.baseline.sources.insert(key.into(), observed.sources[key].clone());
+                }
+            }
             epoch.snapshot = observed;
             epoch.generation = epoch.generation.saturating_add(1);
             epoch.updated = crate::now_millis();
@@ -124,6 +135,7 @@ pub(crate) async fn refresh_request(
         &[],
         None,
         &instruction_updates(&info),
+        !info.is_neo(),
     ) {
         if !messages.iter().any(|message| message.content == update.content) {
             messages.push(update);
@@ -167,6 +179,7 @@ async fn observe(
     state: &AppState,
     info: &SessionInfo,
     previous: Option<&ContextEpoch>,
+    rebase: bool,
 ) -> Result<ContextSnapshot, ApiError> {
     let mut sources = BTreeMap::new();
     let plugins = state.plugin_snapshot(&info.directory).await;
@@ -202,6 +215,7 @@ async fn observe(
     let instructions = crate::instruction::load(
         state.services(),
         &info.directory,
+        info.is_neo(),
         project_root,
         plugins.config(),
         plugins.generation,
@@ -209,6 +223,7 @@ async fn observe(
     )
     .await;
     let contents = json!(instructions.contents());
+    let previous = previous.filter(|_| !rebase);
     let mut updates = previous
         .and_then(|epoch| epoch.snapshot.sources.get("instructionUpdates"))
         .and_then(Value::as_array)

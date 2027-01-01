@@ -1,91 +1,49 @@
 //! Deterministic sequences for constructs PikeVM cannot represent. No choice
 //! stack and no retry within an attempt: each node is visited at most once.
 use super::*;
-use regex_automata::{
-    nfa::thompson::pikevm::Cache, util::captures::Captures, Match, PatternID, Span,
-};
+use regex_automata::{Match, PatternID, Span};
+use super::scan::{Cache, Meter};
 
 pub(super) enum Matcher {
     Regular(PikeVM),
     Sequence(Sequence),
 }
-pub(super) enum Groups {
-    Regular(Captures),
-    Sequence(Slots),
-}
-type Slots = [Option<Span>; MAX_CAPTURES + 1];
+type Slots = Vec<Option<Span>>;
+pub(super) struct Groups(Slots);
 impl Groups {
-    pub(super) fn get_group(&self, i: usize) -> Option<Span> {
-        match self {
-            Self::Regular(c) => c.get_group(i),
-            Self::Sequence(s) => s[i],
-        }
-    }
+    pub(super) fn get_group(&self, i: usize) -> Option<Span> { self.0.get(i).copied().flatten() }
 }
 impl Matcher {
-    pub(super) fn factor(&self) -> usize {
-        match self {
-            Self::Regular(re) => {
-                (1 + re.get_nfa().states().len())
-                    * re.get_nfa().group_info().slot_len().max(1)
-            }
-            Self::Sequence(s) => s.factor,
-        }
-    }
     pub(super) fn scratch_bytes(&self) -> usize {
         match self {
             Self::Regular(re) => {
-                (1 + re.get_nfa().states().len())
-                    * (128 + 16 * re.get_nfa().group_info().slot_len())
-                    + 512
+                let nfa = re.get_nfa();
+                nfa.states().len().saturating_mul(128 + 16 * nfa.group_info().slot_len())
             }
-            Self::Sequence(_) => (MAX_GROUP_OPENS + 3) * std::mem::size_of::<Slots>(),
+            Self::Sequence(s) => (s.count + 1) * size_of::<Option<Span>>() * (s.looks + 1),
         }
     }
-    pub(super) fn create_cache(&self) -> Option<Cache> {
-        match self {
-            Self::Regular(re) => Some(re.create_cache()),
-            Self::Sequence(_) => None,
-        }
-    }
+    pub(super) fn create_cache(&self) -> Cache { Cache::default() }
     pub(super) fn create_captures(&self) -> Groups {
+        let count = match self {
+            Self::Regular(re) => re.get_nfa().group_info().slot_len() / 2,
+            Self::Sequence(s) => s.count + 1,
+        };
+        Groups(vec![None; count.max(1)])
+    }
+    pub(super) fn captures(&self, engine: &Engine, cache: &mut Cache, input: Input<'_>, groups: &mut Groups) -> R<()> {
         match self {
-            Self::Regular(re) => Groups::Regular(re.create_captures()),
-            Self::Sequence(_) => Groups::Sequence([None; MAX_CAPTURES + 1]),
+            Self::Regular(re) => cache.search(engine, re, input, &mut groups.0),
+            Self::Sequence(s) => s.search(engine, input, &mut groups.0),
         }
     }
-    pub(super) fn captures(
-        &self,
-        cache: &mut Option<Cache>,
-        input: Input<'_>,
-        groups: &mut Groups,
-    ) {
-        match (self, groups) {
-            (Self::Regular(re), Groups::Regular(c)) => {
-                re.captures(cache.as_mut().unwrap(), input, c)
-            }
-            (Self::Sequence(s), Groups::Sequence(c)) => s.search(input, c),
-            _ => unreachable!("captures must belong to matcher"),
-        }
-    }
-    pub(super) fn find(
-        &self,
-        cache: &mut Option<Cache>,
-        input: Input<'_>,
-    ) -> Option<Match> {
-        match self {
-            Self::Regular(re) => re.find(cache.as_mut().unwrap(), input),
-            Self::Sequence(s) => {
-                let mut c = [None; MAX_CAPTURES + 1];
-                s.search(input, &mut c);
-                c[0].map(|span| Match::new(PatternID::ZERO, span))
-            }
-        }
-    }
-    pub(super) fn is_match(&self, cache: &mut Option<Cache>, text: &str) -> bool {
-        self.find(cache, Input::new(text)).is_some()
+    pub(super) fn find(&self, engine: &Engine, cache: &mut Cache, input: Input<'_>) -> R<Option<Match>> {
+        let mut groups = self.create_captures();
+        self.captures(engine, cache, input, &mut groups)?;
+        Ok(groups.get_group(0).map(|span| Match::new(PatternID::ZERO, span)))
     }
 }
+
 
 pub(super) fn needed(body: &ast::Disjunction<'_>) -> bool {
     fn term(t: &ast::Term<'_>) -> bool {
@@ -121,8 +79,9 @@ enum Set {
     List(ast::CharacterClassContentsKind, bool, Vec<Set>),
 }
 impl Set {
-    fn contains(&self, point: u32, insensitive: bool) -> bool {
-        match self {
+    fn contains(&self, point: u32, insensitive: bool, meter: &mut Meter<'_>) -> R<bool> {
+        meter.visit(1)?;
+        Ok(match self {
             Self::Range(a, b) => {
                 let within = |p| *a <= p && p <= *b;
                 within(point)
@@ -134,14 +93,18 @@ impl Set {
             Self::Short(k) => shorthand(*k, point),
             Self::List(kind, neg, list) => {
                 use ast::CharacterClassContentsKind::*;
-                let mut matches = list.iter().map(|s| s.contains(point, insensitive));
-                *neg != match kind {
-                    Union => matches.any(|x| x),
-                    Intersection => matches.all(|x| x),
-                    Subtraction => matches.next() == Some(true) && !matches.any(|x| x),
+                let mut matched = matches!(kind, Intersection);
+                for (i, member) in list.iter().enumerate() {
+                    let hit = member.contains(point, insensitive, meter)?;
+                    matched = match kind {
+                        Union | Intersection => hit,
+                        Subtraction => (i == 0) == hit,
+                    };
+                    if matched == matches!(kind, Union) { break; }
                 }
+                *neg != matched
             }
-        }
+        })
     }
 }
 fn shorthand(k: ast::CharacterClassEscapeKind, point: u32) -> bool {
@@ -158,14 +121,15 @@ fn shorthand(k: ast::CharacterClassEscapeKind, point: u32) -> bool {
 }
 pub(super) struct Sequence {
     ops: Vec<Op>,
-    factor: usize,
+    count: usize,
+    looks: usize,
     flags: ast::Modifier,
 }
 struct Builder {
     count: usize,
     names: BTreeMap<String, usize>,
-    nodes: usize,
-    refs: usize,
+    looks: usize,
+    nesting: usize,
     ascii_fold: bool,
 }
 impl Builder {
@@ -179,7 +143,6 @@ impl Builder {
         use ast::CharacterClassContents::*;
         let mut list = Vec::new();
         for e in &c.body {
-            self.nodes += 1;
             list.push(match e {
                 Character(x) => Set::Range(self.literal(x.value)?, x.value),
                 CharacterClassRange(r) => {
@@ -199,7 +162,6 @@ impl Builder {
         };
         let mut ops = Vec::new();
         for t in &alt.body {
-            self.nodes += 1;
             ops.push(match t {
                 Character(c) => Op::Char(self.literal(c.value)?),
                 Dot(_) => Op::Dot,
@@ -207,12 +169,6 @@ impl Builder {
                 CharacterClass(c) => Op::Set(self.class(c)?),
                 CapturingGroup(g) => {
                     self.count += 1;
-                    if self.count > MAX_CAPTURES {
-                        return Err(error(
-                            "limit",
-                            "RegExp capture count limit exceeded",
-                        ));
-                    }
                     let id = self.count;
                     if let Some(name) = &g.name {
                         if blocked(name)
@@ -227,19 +183,23 @@ impl Builder {
                     ops.extend(self.body(&g.body, in_capture)?);
                     continue;
                 }
-                LookAroundAssertion(a) => Op::Look {
-                    reverse: matches!(a.kind, Lookbehind | NegativeLookbehind),
-                    positive: matches!(a.kind, Lookahead | Lookbehind),
-                    body: self.body(&a.body, in_capture)?,
-                },
+                LookAroundAssertion(a) => {
+                    self.nesting += 1;
+                    self.looks = self.looks.max(self.nesting);
+                    let body = self.body(&a.body, in_capture)?;
+                    self.nesting -= 1;
+                    Op::Look {
+                        reverse: matches!(a.kind, Lookbehind | NegativeLookbehind),
+                        positive: matches!(a.kind, Lookahead | Lookbehind),
+                        body,
+                    }
+                }
                 // Captures cannot consume references; hence their byte lengths
                 // are bounded by four times the number of nodes in the tree.
                 IndexedReference(r) if !in_capture => {
-                    self.refs += 1;
                     Op::Ref(r.index as usize)
                 }
                 NamedReference(r) if !in_capture => {
-                    self.refs += 1;
                     Op::Ref(*self.names.get(r.name.as_str()).ok_or_else(unsupported)?)
                 }
                 _ => return Err(unsupported()),
@@ -255,13 +215,12 @@ pub(super) fn compile(
     let mut b = Builder {
         count: 0,
         names: BTreeMap::new(),
-        nodes: 0,
-        refs: 0,
+        looks: 0,
+        nesting: 0,
         ascii_fold: flags.contains(ast::Modifier::I),
     };
     let ops = b.body(d, false)?;
-    let factor = (1 + b.nodes) * (MAX_CAPTURES + 4 + 4 * b.refs);
-    Ok((Sequence { ops, factor, flags }, b.count, b.names))
+    Ok((Sequence { ops, count: b.count, looks: b.looks, flags }, b.count, b.names))
 }
 
 // The caller supplies valid UTF-8 and scalar boundaries. Decode only the
@@ -287,51 +246,57 @@ fn adjacent(text: &[u8], pos: usize, reverse: bool) -> Option<(char, usize)> {
     ))
 }
 impl Sequence {
-    fn search(&self, input: Input<'_>, slots: &mut Slots) {
+    fn search(&self, engine: &Engine, input: Input<'_>, slots: &mut Slots) -> R<()> {
         self.scan(
+            engine,
             Text::Bytes(input.haystack()),
             input.start(),
             input.end(),
             input.get_anchored() != Anchored::No,
             slots,
-        );
+        )
     }
     pub(super) fn units(
         &self,
+        engine: &Engine,
         text: &[u16],
         pos: usize,
         unicode: bool,
         sticky: bool,
-    ) -> Slots {
-        let mut slots = [None; MAX_CAPTURES + 1];
+    ) -> R<Slots> {
+        let mut slots = vec![None; self.count + 1];
         if pos <= text.len() {
             self.scan(
+                engine,
                 Text::Units(text, unicode),
                 pos,
                 text.len(),
                 sticky,
                 &mut slots,
-            );
+            )?;
         }
-        slots
+        Ok(slots)
     }
     fn scan(
         &self,
+        engine: &Engine,
         text: Text<'_>,
         mut pos: usize,
         limit: usize,
         sticky: bool,
         slots: &mut Slots,
-    ) {
+    ) -> R<()> {
+        let mut meter = Meter::new(engine);
         loop {
+            meter.visit(slots.len())?;
             slots.fill(None);
-            if let Some(end) = self.run(&self.ops, text, pos, false, slots) {
+            if let Some(end) = self.run(&self.ops, text, pos, false, slots, &mut meter)? {
                 slots[0] = Some(Span { start: pos, end });
-                return;
+                return meter.flush();
             }
             if sticky || pos == limit {
                 slots.fill(None);
-                return;
+                return meter.flush();
             }
             pos = text.adjacent(pos, false).unwrap().1;
         }
@@ -343,12 +308,14 @@ impl Sequence {
         mut pos: usize,
         reverse: bool,
         slots: &mut Slots,
-    ) -> Option<usize> {
+        meter: &mut Meter<'_>,
+    ) -> R<Option<usize>> {
         let insensitive = self.flags.contains(ast::Modifier::I);
         for i in 0..ops.len() {
+            meter.visit(1)?;
             match &ops[if reverse { ops.len() - 1 - i } else { i }] {
                 Op::Group(id, body) => {
-                    let end = self.run(body, text, pos, reverse, slots)?;
+                    let Some(end) = self.run(body, text, pos, reverse, slots, meter)? else { return Ok(None); };
                     slots[*id] = Some(Span {
                         start: pos.min(end),
                         end: pos.max(end),
@@ -360,11 +327,12 @@ impl Sequence {
                     positive,
                     body,
                 } => {
-                    let mut tmp = *slots;
-                    if self.run(body, text, pos, *reverse, &mut tmp).is_some()
+                    meter.visit(slots.len())?;
+                    let mut tmp = slots.clone();
+                    if self.run(body, text, pos, *reverse, &mut tmp, meter)?.is_some()
                         != *positive
                     {
-                        return None;
+                        return Ok(None);
                     }
                     if *positive {
                         *slots = tmp;
@@ -375,17 +343,19 @@ impl Sequence {
                         continue;
                     };
                     let a = if reverse {
-                        pos.checked_sub(span.len())?
+                        let Some(start) = pos.checked_sub(span.len()) else { return Ok(None); };
+                        start
                     } else {
                         pos
                     };
+                    meter.visit(span.len())?;
                     if !text.equal(span, a, insensitive) {
-                        return None;
+                        return Ok(None);
                     }
                     pos = if reverse { a } else { a + span.len() };
                 }
                 op => {
-                    let (point, next) = text.adjacent(pos, reverse)?;
+                    let Some((point, next)) = text.adjacent(pos, reverse) else { return Ok(None); };
                     let c = char::from_u32(point).unwrap_or('\u{fffd}'); // shorthands and line breaks exclude surrogates
                     let ok = match op {
                         Op::Char(x) => {
@@ -400,17 +370,17 @@ impl Sequence {
                                 || !matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}')
                         }
                         Op::Short(k) => shorthand(*k, point),
-                        Op::Set(s) => s.contains(point, insensitive),
+                        Op::Set(s) => s.contains(point, insensitive, meter)?,
                         _ => unreachable!(),
                     };
                     if !ok {
-                        return None;
+                        return Ok(None);
                     }
                     pos = next;
                 }
             }
         }
-        Some(pos)
+        Ok(Some(pos))
     }
 }
 

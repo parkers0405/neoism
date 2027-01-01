@@ -82,6 +82,9 @@ impl OpenAiClient {
     pub(super) fn with_base_url(base_url: impl Into<String>) -> anyhow::Result<Self> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let mut builder = reqwest::Client::builder();
+        if matches!(base_url.as_str(), crate::provider_catalog::GROK_5_BASE_URL | crate::provider_catalog::XAI_BASE_URL) {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
         if std::env::var("NEOISM_AGENT_HOSTED_GATEWAY_URLS")
             .ok()
             .is_some_and(|urls| urls.split(',').any(|url| url == base_url))
@@ -356,6 +359,9 @@ impl ProviderRuntime for OpenAiRuntime {
         }
         let provider_id = request.provider_id.clone();
         Box::pin(async_stream::try_stream! {
+            let wire_model = request.api.as_ref().map_or(request.model_id.as_str(), |api| &api.id);
+            let grok_5 = provider_id == "xai" && wire_model == crate::provider_catalog::GROK_5;
+            let replay_format = grok_5_replay_format(wire_model, &client.base_url);
             if request.messages.iter().flat_map(|message| &message.attachments)
                 .any(|attachment| attachment.mime == "application/pdf")
             {
@@ -384,8 +390,7 @@ impl ProviderRuntime for OpenAiRuntime {
 
             let xai = matches!(provider_id.as_str(), "xai" | "x-ai")
                 || request.api.as_ref().is_some_and(|api| api.npm == "@ai-sdk/xai");
-            let wire_model = request.api.as_ref().map_or(request.model_id.as_str(), |api| &api.id);
-            let xai_responses = provider_id == "xai"
+            let xai_responses = grok_5 || provider_id == "xai"
                 && request.api.as_ref().is_some_and(|api| api.npm == "@ai-sdk/xai")
                 && (matches!(auth, Some(AuthInfo::OAuth { .. })) || wire_model.starts_with("grok-4.20-multi-agent"));
             let (body, thinking) = if xai_responses {
@@ -447,7 +452,7 @@ impl ProviderRuntime for OpenAiRuntime {
                 http = http.bearer_auth(api_key);
             }
             for (name, value) in &request.headers {
-                if xai && name.eq_ignore_ascii_case("authorization") && auth_mode == ProviderAuthMode::Required {
+                if xai && name.eq_ignore_ascii_case("authorization") && (grok_5 || auth_mode == ProviderAuthMode::Required) {
                     continue;
                 }
                 http = http.header(name, value);
@@ -470,6 +475,17 @@ impl ProviderRuntime for OpenAiRuntime {
                     let rejection = error.body.take();
                     error.message = match status.as_u16() {
                         _ if error.context_overflow => "Context length exceeded",
+                        401 if grok_5 => "xAI rejected authentication for Grok 5 Beta; check the selected connection",
+                        403 if grok_5 => "xAI denied this connection access to Grok 5 Beta; check team beta access and model permissions",
+                        404 if grok_5 => {
+                            let detail = rejection.as_deref().unwrap_or_default().to_ascii_lowercase();
+                            if detail.contains("grok-5-beta") && detail.contains("does not exist")
+                                && detail.contains("does not have access") {
+                                "xAI reports that Grok 5 Beta does not exist on this endpoint or this connection lacks access. Check beta availability for the same account in Grok Build."
+                            } else {
+                                "Grok 5 Beta is unavailable on this endpoint or for this connection"
+                            }
+                        }
                         401 if matches!(auth, Some(AuthInfo::OAuth { .. })) => "OAuth token rejected; reconnect xAI or use an xAI API key",
                         401 => "Check the selected xAI API key",
                         402 | 403 => "Check xAI access, billing and model permissions for this connection",
@@ -515,6 +531,10 @@ impl ProviderRuntime for OpenAiRuntime {
                             for mut event in events {
                                 use ProviderStreamEvent::*;
                                 match &mut event {
+                                    ReplayItem { format, item, .. } if grok_5 && replay_format.is_some()
+                                        && item["type"] == "reasoning" && item["encrypted_content"].is_string() => {
+                                        *format = replay_format.unwrap().into();
+                                    }
                                     ReasoningStart { .. } | ReasoningEnd { .. } | ReasoningDelta { .. }
                                     | ReasoningMetadata { .. } | ReplayItem { .. } => continue,
                                     Error { .. } => Err::<(), anyhow::Error>(anyhow::anyhow!("xAI reported an error during generation"))?,
@@ -703,12 +723,27 @@ fn xai_rejection_hint(body: &str) -> &'static str {
     }
 }
 
+fn grok_5_replay_format(model: &str, url: &str) -> Option<&'static str> {
+    use crate::provider_catalog::{GROK_5, GROK_5_BASE_URL, XAI_BASE_URL};
+    match (model, url.trim_end_matches('/')) {
+        (GROK_5, GROK_5_BASE_URL) => Some("xai-grok-5-beta-responses"),
+        (GROK_5, XAI_BASE_URL) => Some("xai-grok-5-beta-responses-api.x.ai"),
+        _ => None,
+    }
+}
+
 fn xai_responses_body(request: &ProviderGenerationRequest, model: &str) -> (Value, bool) {
     // Reuse Responses message/tool encoding, not Codex's authentication,
     // replay items, summaries or GPT-specific generation parameters.
     let mut messages = request.messages.clone();
+    let replay_format = request.api.as_ref().and_then(|api| grok_5_replay_format(model, &api.url));
     for message in &mut messages {
-        message.provider_replay = None;
+        message.provider_replay = message.provider_replay.take().filter(|replay| {
+            Some(replay.format.as_str()) == replay_format
+        });
+        if let Some(replay) = &mut message.provider_replay {
+            replay.format = "openai-responses".into();
+        }
         message.reasoning.clear();
     }
     let tools = if request.api.as_ref().is_some_and(|a| a.tool_call == Some(false)) {
@@ -739,6 +774,10 @@ fn xai_responses_body(request: &ProviderGenerationRequest, model: &str) -> (Valu
     merge_provider_options(&mut body, &request.options);
     let thinking = configure_xai_chat(request, &mut body);
     let fields = body.as_object_mut().unwrap();
+    if model == crate::provider_catalog::GROK_5 {
+        // Responses accepts one sample, even if inherited Chat options request a batch.
+        fields.remove("n");
+    }
     fields.insert("store".into(), json!(false));
     if let Some(effort) = fields.remove("reasoning_effort") {
         fields.insert("reasoning".into(), json!({"effort": effort}));

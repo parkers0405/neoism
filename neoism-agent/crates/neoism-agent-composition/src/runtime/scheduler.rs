@@ -561,7 +561,7 @@ fn fulfill_unadopted(engine: &Engine, target: usize, receiver: V) -> R<()> {
 fn probe(engine: &Engine, value: &V, mut depth: usize) -> Option<(R<V>, usize)> {
     let mut value = value.clone();
     loop {
-        if depth >= engine.limits.max_depth.min(64) {
+        if depth >= engine.limits.value_depth() {
             return Some((Err(fault("limit", "Evaluation depth exceeded; reduce async nesting", 0, true)), depth));
         }
         let V::Promise(id) = value else { return Some((Ok(value), depth)); };
@@ -900,7 +900,7 @@ async fn advance(engine: &Engine, id: usize, job: Job, value: &Value, pause: &Pa
             let result = match phase {
                 ThenablePhase::Queued(callback) => {
                     if !matches!(&callback, V::Function(f, ..) if !f.asynchronous && !f.generator)
-                        || !continuation::valid_saved_value(&callback, &engine.state.lock().unwrap(), engine.limits.max_depth.min(64))
+                        || !continuation::valid_saved_value(&callback, &engine.state.lock().unwrap(), engine.limits.value_depth())
                     {
                         return Err(fault("checkpoint", "Invalid thenable callback", 0, true));
                     }
@@ -1063,7 +1063,7 @@ async fn advance_reaction(
             match reaction.dispatch(engine, result)? {
                 Dispatch::Pass(result) => return result.map(Ok),
                 Dispatch::Invoke { callback, args, prior } => {
-                    if !continuation::valid_saved_value(&callback, &engine.state.lock().unwrap(), engine.limits.max_depth.min(64)) {
+                    if !continuation::valid_saved_value(&callback, &engine.state.lock().unwrap(), engine.limits.value_depth()) {
                         return Err(fault("checkpoint", "Invalid promise callback", 0, true));
                     }
                     (continuation::start_reaction_call(engine, callback, args, depth, pause).await?, prior)

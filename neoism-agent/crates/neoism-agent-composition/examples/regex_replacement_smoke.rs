@@ -120,7 +120,7 @@ async fn main() {
     operand["regex_replacement"]["iteration"]["literal"][0] = json!("b");
     assert!(validate_checkpoint(&serde_json::to_vec(&damaged).unwrap(), &[], &limits).is_err());
     expect(finished(resume_durable_with_value(&saved, &json!("!"), host.clone(), limits.clone(), cancel()).await),
-        &json!(["🌻!a3", [2, 3], "0🌻2", "$&a"]));
+        &json!(["🌻!a4", [2, 3], "0🌻2", "$&a"]));
 
     // A legacy operand has no regex_replacement field; a template operation
     // still uses the pre-existing suspension encoding rather than a new state.
@@ -131,7 +131,10 @@ async fn main() {
     expect(finished(resume_durable_with_value(&encoded, &json!("<$1>"), host.clone(), limits.clone(), cancel()).await), &json!("<a>b"));
 
     let over_budget = "return 'a'.repeat(2000).replace(/a/g, () => { throw 'called before planning completed'; });";
-    let result = execute(over_budget, host, limits, cancel()).await;
+    let ordinary = "return 'a'.repeat(2000).replace(/a/g, () => 'x').length;";
+    expect(execute(ordinary, host.clone(), limits.clone(), cancel()).await, &json!(2000));
+    let restricted = Limits { max_steps: Some(1000), ..limits };
+    let result = execute(over_budget, host, restricted, cancel()).await;
     assert_eq!(result.error.unwrap().kind, "limit");
-    println!("Regex replacement smoke passed (ordinary, durable, legacy operands, invalid plans, work limit)");
+    println!("Regex replacement smoke passed (ordinary, durable, legacy operands, invalid plans, explicit policy)");
 }

@@ -64,7 +64,11 @@ pub(super) fn read_tool(
     let limit = usize_arg(&arguments, "limit")
         .unwrap_or(DEFAULT_READ_LIMIT)
         .max(1);
-    let loaded = crate::instruction::nearby(&context.cwd, &path);
+    let loaded = if context.session_scope.as_ref().is_some_and(|info| info.is_neo()) {
+        Vec::new()
+    } else {
+        crate::instruction::nearby(&context.cwd, &path)
+    };
     // These are discovery candidates, not refreshed session instructions. The
     // successful-result save path admits them against model-visible history via
     // message_model::admit_instruction_context, before persisting metadata. Keep

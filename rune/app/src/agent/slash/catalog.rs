@@ -111,6 +111,7 @@ fn grok_levels(model: &str) -> Option<&'static [(&'static str, &'static str)]> {
     const MEDIUM: (&str, &str) = ("medium", "Balanced reasoning");
     const HIGH: (&str, &str) = ("high", "Deep reasoning");
     Some(match id.strip_suffix("-latest").unwrap_or(id) {
+        "grok-5-beta" => &[("", "Model default (medium)"), LOW, MEDIUM, HIGH, ("max", "Maximum reasoning")],
         "grok-4.3" => &[("", "Model default (low)"), ("none", "Disable reasoning"), LOW, MEDIUM],
         "grok-4.5" | "grok-build" => &[("", "Model default (high)"), LOW, MEDIUM, HIGH],
         "grok-4.6" | "grok-4.7" => &[("", "Model default (high)"), LOW, MEDIUM, HIGH, ("xhigh", "Maximum reasoning")],

@@ -5,16 +5,50 @@ use std::cell::Cell;
 use url::{form_urlencoded, quirks, Url};
 pub(super) mod headers;
 
-const MAX_URL_BYTES: usize = 16 * 1024;
-const MAX_BLOB_ORIGIN_HOPS: usize = 8;
 const ENTRY_OVERHEAD: usize = 128;
-const MAX_PARAMS_INPUT_BYTES: usize = 16 * 1024;
-// Decoding invalid UTF-8 may triple the input size. Include two bytes per pair
-// so even empty names and values consume the list budget.
-const MAX_PARAMS_LIST_BYTES: usize = 64 * 1024;
 const PAIR_OVERHEAD: usize = 128;
 
 type Pairs = Vec<(String, String)>;
+
+fn allocation_error() -> Fault {
+    fault("limit", "URL or header storage allocation failed", usize::MAX, true)
+}
+
+fn buffer<T>(len: usize) -> R<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| allocation_error())?;
+    Ok(out)
+}
+
+fn copy_text(text: &str) -> R<String> {
+    let mut out = String::new();
+    out.try_reserve_exact(text.len()).map_err(|_| allocation_error())?;
+    out.push_str(text);
+    Ok(out)
+}
+
+fn copy_pairs(rows: &[(String, String)]) -> R<Pairs> {
+    let mut out = buffer(rows.len())?;
+    for (k, v) in rows { out.push((copy_text(k)?, copy_text(v)?)); }
+    Ok(out)
+}
+
+// Tie-break by original position so the in-place sort needs no hidden scratch allocation.
+fn ordered_pairs(pairs: Pairs, headers: bool) -> R<Pairs> {
+    let mut indexed = buffer(pairs.len())?;
+    indexed.extend(pairs.into_iter().enumerate());
+    indexed.sort_unstable_by(|(i, (a, _)), (j, (b, _))| {
+        let order = if headers {
+            (a == headers::COOKIE, a).cmp(&(b == headers::COOKIE, b))
+        } else {
+            a.encode_utf16().cmp(b.encode_utf16())
+        };
+        order.then_with(|| i.cmp(j))
+    });
+    let mut out = buffer(indexed.len())?;
+    out.extend(indexed.into_iter().map(|(_, pair)| pair));
+    Ok(out)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) enum ParamsId {
@@ -35,9 +69,11 @@ impl ParamsId {
     }
 
     pub(super) fn max_position(self) -> usize {
+        // A live list can shrink after a pull. Bound the historical position by
+        // representability, not the current length; cursor validation also checks steps.
         match self {
-            Self::Owned(_) | Self::Headers(_) => MAX_PARAMS_LIST_BYTES / 2,
-            Self::Linked(_) => MAX_URL_BYTES.div_ceil(2),
+            Self::Owned(_) | Self::Headers(_) => isize::MAX as usize / std::mem::size_of::<(String, String)>(),
+            Self::Linked(_) => (isize::MAX as usize).min(u32::MAX as usize).div_ceil(2),
         }
     }
 }
@@ -47,11 +83,11 @@ impl ParamsId {
 pub(super) struct ParamsHeap(Vec<Pairs>);
 
 fn list_size(pairs: &[(String, String)]) -> usize {
-    pairs.iter().map(|(k, v)| k.len() + v.len() + 2).sum()
+    pairs.iter().fold(0usize, |size, (k, v)| size.saturating_add(k.len()).saturating_add(v.len()).saturating_add(2))
 }
 
-fn list_storage(size: usize, len: usize) -> usize {
-    size + len * PAIR_OVERHEAD + ENTRY_OVERHEAD
+fn list_storage(size: usize, len: usize) -> Option<usize> {
+    size.checked_add(len.checked_mul(PAIR_OVERHEAD)?)?.checked_add(ENTRY_OVERHEAD)
 }
 
 impl ParamsHeap {
@@ -62,11 +98,7 @@ impl ParamsHeap {
 
     fn remaining(&self, allocated: usize) -> Option<usize> {
         self.0.iter().try_fold(allocated, |remaining, pairs| {
-            let size = list_size(pairs);
-            (size <= MAX_PARAMS_LIST_BYTES && pairs.iter().all(|(k, v)| {
-                k.len() <= MAX_PARAMS_INPUT_BYTES && v.len() <= MAX_PARAMS_INPUT_BYTES
-            })).then_some(())?;
-            remaining.checked_sub(list_storage(size, pairs.len()))
+            remaining.checked_sub(list_storage(list_size(pairs), pairs.len())?)
         })
     }
 }
@@ -186,9 +218,8 @@ mod canonical {
     use super::*;
 
     pub(super) fn parse(href: &str) -> Option<Url> {
-        if href.len() > MAX_URL_BYTES {
-            return None;
-        }
+        // url stores component offsets in u32, including when restored URLs are mutated.
+        u32::try_from(href.len()).ok()?;
         let url = Url::parse(href).ok()?;
         (url.as_str() == href).then_some(url)
     }
@@ -225,8 +256,18 @@ pub(super) enum Operation {
     Parse,
 }
 
-fn size_limit() -> Fault {
-    fault("limit", "URL exceeds the 16 KiB UTF-8 limit", usize::MAX, true)
+fn parse_storage(bytes: usize) -> R<usize> {
+    bytes.checked_mul(16).and_then(|n| n.checked_add(512)).ok_or_else(allocation_error)
+}
+
+// In-place url setters can unwrap offset conversions. Check representability
+// before mutating, allowing for percent expansion and component delimiters.
+fn mutation_storage(url: &Url, input: &str) -> R<usize> {
+    let bound = input.len().checked_mul(3)
+        .and_then(|n| n.checked_add(url.as_str().len()))
+        .and_then(|n| n.checked_add(8)).ok_or_else(allocation_error)?;
+    u32::try_from(bound).map_err(|_| allocation_error())?;
+    parse_storage(url.as_str().len() + input.len())
 }
 
 impl Engine {
@@ -242,9 +283,6 @@ impl Engine {
             V::Undefined | V::Null | V::Bool(_) | V::Num(_) | V::BigInt(_) => Cow::Owned(self.text(value)?),
             _ => return Err(fault("type", "URL input and base require a primitive or URL value", usize::MAX, false)),
         };
-        if text.len() > MAX_URL_BYTES {
-            return Err(size_limit());
-        }
         Ok(text)
     }
 
@@ -252,7 +290,7 @@ impl Engine {
         self.step(0, depth)?;
         self.charge_steps(&mut self.state.lock().unwrap(), 0, depth, bytes as u64)?;
         // Account up front for percent expansion, parser/IDNA scratch, and failed parses.
-        self.reserve(bytes.saturating_mul(16).saturating_add(512))
+        self.reserve(parse_storage(bytes)?)
     }
 
     pub(super) fn url_create(&self, operation: Operation, input: &V, base: &V, argc: usize, depth: usize) -> R<V> {
@@ -269,9 +307,6 @@ impl Engine {
         let parsed = match parsed {
             Ok(url) => {
                 let href = url.as_str();
-                if href.len() > MAX_URL_BYTES {
-                    return Err(size_limit());
-                }
                 // Use precisely the representation a checkpoint can reconstruct.
                 self.charge_url_parse(href.len(), depth)?;
                 canonical::parse(href)
@@ -286,6 +321,7 @@ impl Engine {
                 let mut state = self.state.lock().unwrap();
                 self.admit(&mut state, ENTRY_OVERHEAD + url.as_str().len())?;
                 let id = state.urls.0.len();
+                state.urls.0.try_reserve(1).map_err(|_| allocation_error())?;
                 state.urls.0.push(Entry(Arc::new(url)));
                 Ok(V::Url(id))
             }
@@ -295,7 +331,7 @@ impl Engine {
     pub(super) fn url_href(&self, id: usize) -> R<String> {
         let url = self.url_get(id)?;
         self.reserve(url.as_str().len() + 32)?;
-        Ok(url.as_str().to_owned())
+        copy_text(url.as_str())
     }
 
     pub(super) fn url_member(&self, id: usize, key: String) -> R<V> {
@@ -324,7 +360,7 @@ impl Engine {
             _ => return Err(fault("unsupported", "Unsupported URL member", usize::MAX, false)),
         };
         self.reserve(text.len() + 32)?;
-        Ok(V::Str(Arc::new(text.to_owned())))
+        Ok(V::Str(Arc::new(copy_text(text)?)))
     }
 
     pub(super) fn url_set(&self, id: usize, key: &str, value: &V) -> R<()> {
@@ -335,7 +371,7 @@ impl Engine {
         })?.0.clone();
         let estimate = previous.as_str().len() + text.len();
         self.charge_steps(&mut state, 0, 0, estimate as u64 + 1)?;
-        self.admit(&mut state, 16 * estimate + 512)?;
+        self.admit(&mut state, mutation_storage(&previous, &text)?)?;
         let mut changed = (*previous).clone();
         match key {
             "href" => quirks::set_href(&mut changed, &text).map_err(|_| {
@@ -354,7 +390,6 @@ impl Engine {
         }
         let href = changed.as_str();
         if href == previous.as_str() { return Ok(()); }
-        if href.len() > MAX_URL_BYTES { return Err(size_limit()); }
         let canonical = canonical::parse(href).ok_or_else(|| {
             fault("type", "Updated URL cannot round-trip through the URL parser", usize::MAX, false)
         })?;
@@ -366,15 +401,12 @@ impl Engine {
     fn url_origin(&self, url: &Url) -> R<V> {
         let mut current = None;
         // url::Url::origin recurses for blob URLs. Keep those reparses iterative and metered.
-        for hop in 0..=MAX_BLOB_ORIGIN_HOPS {
+        loop {
             let url = current.as_ref().unwrap_or(url);
             match url.scheme() {
                 "ftp" | "http" | "https" | "ws" | "wss" => {
-                    self.reserve(3 * quirks::host(url).len() + 64)?;
+                    self.reserve(quirks::host(url).len().checked_mul(3).and_then(|n| n.checked_add(64)).ok_or_else(allocation_error)?)?;
                     return Ok(V::Str(Arc::new(quirks::origin(url))));
-                }
-                "blob" if hop == MAX_BLOB_ORIGIN_HOPS => {
-                    return Err(fault("limit", "URL origin exceeds the nested blob limit", usize::MAX, true));
                 }
                 "blob" => {
                     let path = url.path();
@@ -390,10 +422,6 @@ impl Engine {
     }
 }
 
-fn params_limit() -> Fault {
-    fault("limit", "URLSearchParams exceeds the 16 KiB text input or 64 KiB decoded list limit", usize::MAX, true)
-}
-
 fn bad_params() -> Fault {
     fault("checkpoint", "Invalid URLSearchParams handle", usize::MAX, true)
 }
@@ -406,8 +434,11 @@ impl Engine {
     fn params_text(&self, value: &V, depth: usize) -> R<String> {
         let text = match value {
             V::SearchParams(ParamsId::Headers(_)) => "[object Headers]".to_owned(),
-            V::Str(s) if s.len() > MAX_PARAMS_INPUT_BYTES => return Err(params_limit()),
-            V::Str(_) | V::Undefined | V::Null | V::Bool(_) | V::Num(_) | V::BigInt(_) | V::Object(_) => self.text(value)?,
+            V::Str(s) => {
+                self.reserve(s.len() + 32)?;
+                copy_text(s)?
+            }
+            V::Undefined | V::Null | V::Bool(_) | V::Num(_) | V::BigInt(_) | V::Object(_) => self.text(value)?,
             V::Url(id) => self.url_href(*id)?,
             V::SearchParams(id) => {
                 let mut state = self.state.lock().unwrap();
@@ -416,17 +447,24 @@ impl Engine {
             }
             _ => return Err(fault("type", "Unsupported URLSearchParams text conversion", usize::MAX, false)),
         };
-        if text.len() > MAX_PARAMS_INPUT_BYTES { return Err(params_limit()); }
         self.charge_steps(&mut self.state.lock().unwrap(), 0, depth, text.len() as u64)?;
         Ok(text)
     }
 
     fn params_parse(&self, state: &mut State, input: &str, depth: usize) -> R<Pairs> {
-        if input.len() > MAX_PARAMS_INPUT_BYTES { return Err(params_limit()); }
         self.charge_steps(state, 0, depth, input.len() as u64 + 1)?;
-        let rows = 1 + input.bytes().filter(|b| *b == b'&').count();
-        self.admit(state, list_storage(input.len() * 5, rows))?;
-        Ok(form_urlencoded::parse(input.as_bytes()).into_owned().collect())
+        let rows = input.split('&').filter(|s| !s.is_empty()).count();
+        let bytes = input.len().checked_mul(5).ok_or_else(allocation_error)?;
+        self.admit(state, list_storage(bytes, rows).ok_or_else(allocation_error)?)?;
+        let mut pairs = buffer(rows)?;
+        let own = |s: Cow<'_, str>| match s {
+            Cow::Owned(s) => Ok(s),
+            Cow::Borrowed(s) => copy_text(s),
+        };
+        for (k, v) in form_urlencoded::parse(input.as_bytes()) {
+            pairs.push((own(k)?, own(v)?));
+        }
+        Ok(pairs)
     }
 
     pub(super) fn params_snapshot(&self, state: &mut State, id: ParamsId, depth: usize) -> R<Pairs> {
@@ -435,10 +473,10 @@ impl Engine {
             ParamsId::Owned(id) => {
                 let pairs = state.search_params.0.get(id).ok_or_else(bad_params)?;
                 let size = list_size(pairs);
-                let memory = list_storage(size, pairs.len());
+                let memory = list_storage(size, pairs.len()).ok_or_else(allocation_error)?;
                 self.charge_steps(state, 0, depth, size as u64)?;
                 self.admit(state, memory)?;
-                Ok(state.search_params.0[id].clone())
+                copy_pairs(&state.search_params.0[id])
             }
             ParamsId::Linked(id) => {
                 let url = state.urls.0.get(id).ok_or_else(bad_params)?.0.clone();
@@ -450,13 +488,13 @@ impl Engine {
     pub(super) fn params_pull(
         &self, state: &mut State, target: ParamsId, position: usize, projection: Projection, depth: usize,
     ) -> R<Option<(V, Option<V>)>> {
-        let project = |key: &str, value: &str| {
-            let string = |text: &str| V::Str(Arc::new(text.to_owned()));
-            Some(match projection {
-                Projection::Keys => (string(key), None),
-                Projection::Values => (string(value), None),
-                Projection::Entries => (string(key), Some(string(value))),
-            })
+        let project = |key: &str, value: &str| -> R<_> {
+            let string = |text: &str| copy_text(text).map(|s| V::Str(Arc::new(s)));
+            Ok(Some(match projection {
+                Projection::Keys => (string(key)?, None),
+                Projection::Values => (string(value)?, None),
+                Projection::Entries => (string(key)?, Some(string(value)?)),
+            }))
         };
         match target {
             ParamsId::Headers(id) => {
@@ -466,7 +504,7 @@ impl Engine {
                 self.charge_steps(state, 0, depth, 1 + size as u64)?;
                 self.admit(state, size + PAIR_OVERHEAD)?;
                 let (k,v) = &state.headers.0[id][position];
-                Ok(project(k,v))
+                project(k,v)
             }
             ParamsId::Owned(id) => {
                 let pairs = state.search_params.0.get(id).ok_or_else(bad_params)?;
@@ -479,7 +517,7 @@ impl Engine {
                 self.charge_steps(state, 0, depth, 1 + bytes as u64)?;
                 self.admit(state, bytes + PAIR_OVERHEAD)?;
                 let (key, value) = &state.search_params.0[id][position];
-                Ok(project(key, value))
+                project(key, value)
             }
             ParamsId::Linked(id) => {
                 // The URL remains the sole source of truth. Locate one field
@@ -489,9 +527,9 @@ impl Engine {
                 self.charge_steps(state, 0, depth, 1 + query.len() as u64)?;
                 let Some(field) = query.split('&').filter(|field| !field.is_empty()).nth(position) else { return Ok(None); };
                 self.charge_steps(state, 0, depth, field.len() as u64)?;
-                self.admit(state, field.len() * 8 + PAIR_OVERHEAD)?;
+                self.admit(state, field.len().checked_mul(8).and_then(|n| n.checked_add(PAIR_OVERHEAD)).ok_or_else(allocation_error)?)?;
                 let (key, value) = form_urlencoded::parse(field.as_bytes()).next().expect("nonempty query field");
-                Ok(project(&key, &value))
+                project(&key, &value)
             }
         }
     }
@@ -499,18 +537,19 @@ impl Engine {
     fn params_encode(&self, state: &mut State, pairs: &[(String, String)], depth: usize) -> R<String> {
         let size = list_size(pairs);
         self.charge_steps(state, 0, depth, size as u64)?;
-        self.admit(state, 3 * size + 32)?;
-        Ok(form_urlencoded::Serializer::new(String::with_capacity(3 * size)).extend_pairs(pairs).finish())
+        let bytes = size.checked_mul(3).ok_or_else(allocation_error)?;
+        self.admit(state, bytes.checked_add(32).ok_or_else(allocation_error)?)?;
+        let mut out = String::new();
+        out.try_reserve_exact(bytes).map_err(|_| allocation_error())?;
+        Ok(form_urlencoded::Serializer::new(out).extend_pairs(pairs).finish())
     }
 
     pub(super) fn search_params_create(&self, init: V, depth: usize, headers: bool) -> R<V> {
         self.step(0, depth)?;
         let mut pairs = Vec::new();
-        let mut size = 0;
         let mut push = |k: String, v: String| -> R<()> {
-            size += k.len() + v.len() + 2;
-            if size > MAX_PARAMS_LIST_BYTES { return Err(params_limit()); }
-            self.reserve(k.len() + v.len() + PAIR_OVERHEAD)?;
+            self.reserve(k.len().checked_add(v.len()).and_then(|n| n.checked_add(PAIR_OVERHEAD)).ok_or_else(allocation_error)?)?;
+            pairs.try_reserve(1).map_err(|_| allocation_error())?;
             pairs.push((k, v));
             Ok(())
         };
@@ -534,7 +573,6 @@ impl Engine {
             }
             V::SearchParams(id) => pairs = self.params_snapshot(&mut self.state.lock().unwrap(), id, depth)?,
             V::Object(id) => for (key, value) in self.object_snapshot(id)? {
-                if key.len() > MAX_PARAMS_INPUT_BYTES { return Err(params_limit()); }
                 self.charge_steps(&mut self.state.lock().unwrap(), 0, depth, key.len() as u64 + 1)?;
                 push(key, self.params_text(&value, depth)?)?;
             },
@@ -550,10 +588,10 @@ impl Engine {
             _ => return Err(fault("type", "URLSearchParams requires a query string, native record, native pairs, or URLSearchParams", usize::MAX, false)),
         }
         if headers { return self.finish_headers(pairs, depth); }
-        if pairs.iter().any(|(k,v)| k.len() > MAX_PARAMS_INPUT_BYTES || v.len() > MAX_PARAMS_INPUT_BYTES) { return Err(params_limit()); }
         let mut state = self.state.lock().unwrap();
-        self.admit(&mut state, list_storage(list_size(&pairs), pairs.len()))?;
+        self.admit(&mut state, list_storage(list_size(&pairs), pairs.len()).ok_or_else(allocation_error)?)?;
         let id = state.search_params.0.len();
+        state.search_params.0.try_reserve(1).map_err(|_| allocation_error())?;
         state.search_params.0.push(pairs);
         Ok(V::SearchParams(ParamsId::Owned(id)))
     }
@@ -622,21 +660,24 @@ impl Engine {
             "get" => return Ok(pairs.into_iter().find(matches).map_or(V::Null, |(_, v)| V::Str(Arc::new(v)))),
             "has" => return Ok(V::Bool(pairs.iter().any(matches))),
             "getAll" => {
-                self.admit(&mut state, pairs.len() * 64 + 32)?;
-                let found = pairs.into_iter().filter(matches).map(|(_, v)| V::Str(Arc::new(v))).collect();
+                let count = pairs.iter().filter(|p| matches(p)).count();
+                self.admit(&mut state, list_storage(0, count).ok_or_else(allocation_error)?)?;
+                let mut found = buffer(count)?;
+                found.extend(pairs.into_iter().filter(matches).map(|(_, v)| V::Str(Arc::new(v))));
                 drop(state);
                 return self.array(found);
             }
             "delete" => pairs.retain(|pair| !matches(pair)),
             "sort" => {
                 let rounds = pairs.len().checked_ilog2().unwrap_or(0) as usize + 1;
-                self.charge_steps(&mut state, 0, depth, (2 * rounds * list_size(&pairs)) as u64)?;
-                self.admit(&mut state, pairs.len() * std::mem::size_of::<(String, String)>())?;
-                pairs.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+                self.charge_steps(&mut state, 0, depth, (list_size(&pairs) as u64).saturating_mul(2 * rounds as u64))?;
+                self.admit(&mut state, list_storage(0, pairs.len()).ok_or_else(allocation_error)?)?;
+                pairs = ordered_pairs(pairs, false)?;
             }
             "append" | "set" => {
                 let value = value.expect("required second argument");
-                self.admit(&mut state, pairs.capacity() * std::mem::size_of::<(String, String)>() + PAIR_OVERHEAD)?;
+                self.admit(&mut state, list_storage(0, pairs.len()).ok_or_else(allocation_error)?)?;
+                pairs.try_reserve_exact(1).map_err(|_| allocation_error())?;
                 if name == "set" {
                     let mut value = Some(value);
                     pairs.retain_mut(|(k, v)| {
@@ -652,21 +693,17 @@ impl Engine {
             }
             _ => unreachable!(),
         }
-        let size = list_size(&pairs);
-        if size > MAX_PARAMS_LIST_BYTES { return Err(params_limit()); }
         match id {
             ParamsId::Headers(_) => unreachable!(),
             ParamsId::Owned(id) => state.search_params.0[id] = pairs,
             ParamsId::Linked(id) => {
                 let text = self.params_encode(&mut state, &pairs, depth)?;
-                if text.len() > MAX_URL_BYTES { return Err(size_limit()); }
                 let url = state.urls.0[id].0.clone();
                 let estimate = url.as_str().len() + text.len();
                 self.charge_steps(&mut state, 0, depth, estimate as u64)?;
-                self.admit(&mut state, 16 * estimate + 512)?;
+                self.admit(&mut state, mutation_storage(&url, &text)?)?;
                 let mut changed = (*url).clone();
                 changed.set_query((!pairs.is_empty()).then_some(text.as_str()));
-                if changed.as_str().len() > MAX_URL_BYTES { return Err(size_limit()); }
                 let canonical = canonical::parse(changed.as_str()).ok_or_else(|| {
                     fault("type", "Updated URL cannot round-trip through the URL parser", usize::MAX, false)
                 })?;

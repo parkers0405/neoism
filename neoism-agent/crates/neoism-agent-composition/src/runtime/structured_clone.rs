@@ -33,12 +33,16 @@ impl Engine {
         let Some(key) = identity(v)? else { return Ok(v.clone()) };
         if let Some(copy) = memo.get(&key) { return Ok(copy.clone()) }
         self.admit(s, 256)?; // memo entry, arena header and growth
+        let allocation = |_| fault("limit", "structuredClone allocation failed", 0, true);
+        memo.try_reserve(1).map_err(allocation)?;
         let copy = match key {
             Id::Array(i) => {
                 let n = s.arrays[i].len();
                 self.admit(s, n.saturating_mul(std::mem::size_of::<V>().max(64)))?;
                 let id = s.arrays.len();
-                s.arrays.push(Vec::with_capacity(n));
+                let mut array = Vec::new();
+                array.try_reserve_exact(n).map_err(allocation)?;
+                s.arrays.push(array);
                 if let Some(mask) = s.holes.get(&i).cloned() { s.holes.insert(id, mask); }
                 memo.insert(key, V::Array(id));
                 for index in 0..n {

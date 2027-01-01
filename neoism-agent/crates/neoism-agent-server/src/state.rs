@@ -2131,6 +2131,7 @@ impl AppState {
                         (session_id, baseline_json, snapshot_json, generation, baseline_seq, updated)
                     VALUES (?, ?, ?, ?, ?, ?)
                     ON CONFLICT(session_id) DO UPDATE SET
+                        baseline_json = excluded.baseline_json,
                         snapshot_json = excluded.snapshot_json,
                         generation = excluded.generation,
                         updated = excluded.updated

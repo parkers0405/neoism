@@ -171,14 +171,24 @@ pub struct Limits {
     pub max_depth: usize,
     pub cleanup_timeout: Duration,
 }
+const BUFFER_BYTES: usize = 1 << 24;
+// The parser reserves 64 bytes per source byte. Keep private helper sites
+// outside this range even for hosts with a larger allocation policy.
+const SOURCE_BYTES: usize = BUFFER_BYTES / 64;
+const VALUE_DEPTH: usize = 256;
+// Recursive parser and evaluator frames must fit a standard 2 MiB worker.
+const NATIVE_DEPTH: usize = 64;
+const MAX_PENDING_PROMISES: usize = 10_000;
+const PROMISE_BYTES: usize = 512;
+
 impl Limits {
     fn value_depth(&self) -> usize {
-        if self.max_depth < 64 { self.max_depth } else { 256 }
+        self.max_depth.min(VALUE_DEPTH)
     }
 
     /// Bound individual reservations and native buffers independently of throughput.
     fn allocation_limit(&self) -> usize {
-        self.max_data_bytes.unwrap_or(16 * 1024 * 1024)
+        self.max_data_bytes.unwrap_or(BUFFER_BYTES)
     }
 }
 impl Default for Limits {
@@ -186,13 +196,14 @@ impl Default for Limits {
         Self {
             wall_clock: None,
             max_steps: None,
-            max_calls: 64,
+            // No independent call quota. Records and promises still cost heap.
+            max_calls: usize::MAX,
             concurrency: 8,
-            max_source_bytes: 64 * 1024,
-            max_output_bytes: 64 * 1024,
-            max_log_bytes: 16 * 1024,
+            max_source_bytes: SOURCE_BYTES,
+            max_output_bytes: BUFFER_BYTES,
+            max_log_bytes: BUFFER_BYTES,
             max_data_bytes: None,
-            max_depth: 64,
+            max_depth: VALUE_DEPTH,
             cleanup_timeout: Duration::from_millis(250),
         }
     }
@@ -246,7 +257,7 @@ pub async fn execute_with_input(
 
 pub const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_RESUME_VALUE_BYTES: usize = 64 * 1024;
-pub const MAX_INPUT_BYTES: usize = 64 * 1024;
+pub const MAX_INPUT_BYTES: usize = BUFFER_BYTES;
 
 /// Formats a catalog path as a SillyScript tool expression.
 pub fn tool_expression(path: &str) -> String {

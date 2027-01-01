@@ -187,14 +187,6 @@ pub(crate) fn failure(status: std::process::ExitStatus) -> Option<&'static str> 
 mod tests {
     use super::*;
 
-    #[test]
-    fn throttle_recovers_without_oscillating() {
-        assert!(should_throttle(false, 100, 10));
-        assert!(should_throttle(true, 100, 15));
-        assert!(!should_throttle(true, 100, 22));
-        assert!(!should_throttle(false, 100, 15));
-    }
-
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn isolated_shell_preserves_arguments_and_limits_descendants() {
@@ -207,19 +199,5 @@ mod tests {
         let out = child.wait_with_output().await.unwrap();
         assert_eq!(out.stdout, b"$HOME");
         assert_eq!(out.status.code(), Some(42));
-    }
-
-    #[test]
-    fn parallelism_tracks_headroom_without_overriding_user_choices() {
-        let mut cmd = Command::new("cargo");
-        cmd.env("RUST_TEST_THREADS", "7");
-        rust_defaults(cmd.as_std_mut(), budget(128 << 30, 112 << 30), 24);
-        assert_eq!(cmd.as_std().get_envs().count(), 1);
-        rust_defaults(cmd.as_std_mut(), budget(128 << 30, 8 << 30), 24);
-        let env: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
-        assert_eq!(env[std::ffi::OsStr::new("RUST_TEST_THREADS")], Some(std::ffi::OsStr::new("7")));
-        if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
-            assert_eq!(env[std::ffi::OsStr::new("CARGO_BUILD_JOBS")], Some(std::ffi::OsStr::new("2")));
-        }
     }
 }

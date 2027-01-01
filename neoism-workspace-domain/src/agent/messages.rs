@@ -204,34 +204,6 @@ fn empty_provider_reply(parts: &[Value], finish: Option<&str>) -> bool {
         })
 }
 
-#[cfg(test)]
-#[test]
-fn provider_outcome_requires_a_completed_empty_response_or_terminal_error() {
-    let mut envelope = json!({
-        "info": {"role":"assistant", "id":"msg_response", "sessionId":"ses_chat", "parentId":"msg_request",
-            "mode":"build", "agent":"build", "modelId":"model", "providerId":"test",
-            "time":{"created":1}, "path":{"cwd":"/", "root":"/"}, "cost":0,
-            "tokens":{"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}},
-        "parts":[{"type":"step-finish","reason":"stop"}]
-    });
-    let outcome = |message: &Value| message_blocks(message).into_iter()
-        .find(|m| m.id == "agent-outcome:msg_response");
-    assert!(outcome(&envelope).is_none());
-    envelope["info"]["time"]["completed"] = json!(2);
-    assert_eq!(outcome(&envelope).unwrap().title, "No reply");
-    envelope["info"]["finish"] = json!("tool-calls");
-    assert!(outcome(&envelope).is_none());
-    envelope["info"]["finish"] = json!("stop");
-    envelope["parts"] = json!([{"type":"text", "text":"Answer"}]);
-    assert!(outcome(&envelope).is_none());
-    envelope["info"]["error"] = json!({"message":"Session aborted", "interrupted":true});
-    assert!(outcome(&envelope).is_none());
-    envelope["info"]["error"] = json!({"message":"Provider declined"});
-    let row = outcome(&envelope).unwrap();
-    assert_eq!(row.title, "Agent error");
-    assert_eq!(row.text, "Provider declined");
-}
-
 fn assistant_response_footer(
     assistant: &AssistantMessage,
     response_started_at: Option<u64>,

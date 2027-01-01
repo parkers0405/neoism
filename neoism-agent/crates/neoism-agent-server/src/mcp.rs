@@ -22,8 +22,6 @@ mod mcp_transport;
 mod mcp_wire;
 #[cfg(test)]
 pub(crate) use mcp_oauth::auth_start;
-#[cfg(test)]
-use mcp_oauth::origin;
 pub(crate) use mcp_oauth::{
     auth_callback_with_attempt, auth_callback_with_config, auth_start_with_config,
     authenticate_status_with_config,
@@ -38,8 +36,6 @@ pub(crate) use mcp_transport::credential_free::{DetachedBinding, DetachedRemote,
 pub(crate) use mcp_transport::credential_free::SMOKE_TRUST;
 #[cfg(test)]
 pub(crate) use mcp_transport::credential_free::CredentialFreeRemote;
-#[cfg(test)]
-use mcp_transport::parse_http_rpc_response;
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 

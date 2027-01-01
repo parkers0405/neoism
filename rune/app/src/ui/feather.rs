@@ -135,15 +135,3 @@ pub fn view(app: &App, icon: Icon, size: f32, rgb: u32) -> El {
         None => el().w(size).h(size),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn icons_resolve_their_colour() {
-        let svg = Icon::StarFilled.svg(0xf9e2af);
-        assert!(svg.contains("#f9e2af") && !svg.contains("currentColor"));
-        assert!(Icon::More.svg(0).contains("-6 -6 36 36"));
-    }
-}

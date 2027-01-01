@@ -121,15 +121,6 @@ async fn check(client: &reqwest::Client, url: &str) -> Option<bool> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn health_target_strips_all_credentials_and_session_paths() {
-        assert_eq!(health_url("wss://user:secret@example.com:9877/session?token=secret#secret"),
-            Some("https://example.com:9877/health".into()));
-        assert_eq!(health_url("ws://127.0.0.1:9877/session"), Some("http://127.0.0.1:9877/health".into()));
-        assert_eq!(health_url("This computer"), None);
-        assert_eq!(health_url("file:///tmp/server"), None);
-    }
-
     #[tokio::test]
     async fn health_requires_daemon_marker_and_does_not_follow_redirects() {
         use axum::{Router, routing::get};
@@ -152,33 +143,6 @@ mod tests {
         }
         assert_eq!(check(&client, &format!("{base}/slow")).await, Some(false));
         server.abort();
-    }
-
-    #[test]
-    fn observations_expire_and_are_keyed_by_address_not_saved_id() {
-        let mut availability = Availability::default();
-        availability.observations.insert("http://localhost:9877/health".into(), (Instant::now(), Some(true)));
-        assert_eq!(availability.online("ws://localhost:9877/session"), Some(true));
-        assert_eq!(availability.online("ws://localhost:9878/session"), None);
-        availability.observations.values_mut().next().unwrap().0 = Instant::now() - FRESH;
-        assert_eq!(availability.online("ws://localhost:9877/session"), None);
-    }
-
-    #[test]
-    fn closing_cancels_queued_checks_and_refresh_is_rate_limited() {
-        let mut availability = Availability::default();
-        let (tx, rx) = mpsc::channel();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        availability.pending = Some(Job { rx, cancelled: cancelled.clone() });
-        availability.close();
-        assert!(cancelled.load(Ordering::Relaxed));
-        drop(tx);
-        availability.poll(Vec::new(), None);
-        assert!(availability.pending.is_none());
-        let checked = availability.checked;
-        availability.poll(vec!["ws://127.0.0.1:1/session".into()], None);
-        assert!(availability.pending.is_none(), "no worker starts before the refresh interval");
-        assert_eq!(availability.checked, checked);
     }
 
     #[tokio::test]

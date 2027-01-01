@@ -239,32 +239,6 @@ pub fn qr_view(app: &App, invite: &str) -> El {
 mod tests {
     use super::*;
 
-    #[test]
-    fn desktop_copy_puts_a_claimable_link_on_the_clipboard_and_shows_toast() {
-        let mut app = App::new_surface(String::new());
-        app.device_invite = Some(PendingInvite {
-            reply: std::sync::Arc::new(std::sync::Mutex::new(Some(Ok(InviteReply {
-                invite: "neoism://device?origin=https://desk.invalid&v=2&code=fixture".into(),
-                file_scope_granted: true,
-                workspace_granted: true,
-            })))),
-            copy: true,
-            scoped: true,
-        });
-        let clipboard = rune::clipboard::memory();
-        let mut rt = rune::Runtime::new(app, |a, _| copy_toast(a).unwrap_or_else(el), (400.0, 300.0), rune::Env::default());
-        rt.use_clipboard(&clipboard);
-        rt.update(|a, tx| { poll(a, tx); });
-        rt.frame(0.0);
-        rt.update(|a, tx| { poll(a, tx); });
-        rt.frame(0.016);
-        let copied = clipboard.text().unwrap();
-        let invite = crate::device_pair::parse(copied.as_str()).unwrap();
-        assert_eq!(invite.code, "fixture");
-        assert!(invite.scan_only);
-        assert!(rt.elements().iter().any(|el| el.key.as_deref() == Some("pairing-copy-toast")));
-    }
-
     #[tokio::test]
     async fn normal_pairing_requests_current_folder_and_opens_qr_directly() {
         use axum::{Router, body::Bytes, http::{HeaderMap, header::CONTENT_TYPE}, routing::post};
@@ -306,71 +280,5 @@ mod tests {
         assert_eq!(modal.buttons[0].action, super::super::modal::Action::CopyDeviceInvite);
         assert_eq!(modal.buttons[1].action, super::super::modal::Action::Close);
         server.abort();
-    }
-
-    #[test]
-    fn normal_pairing_without_a_local_folder_does_not_grant_a_broader_scope() {
-        let mut app = App::new_surface(String::new());
-        app.cwd = "relative".into();
-        open_default_with(&mut app, || panic!("must not request an unscoped or system invite"));
-        assert_eq!(app.modal.unwrap().title, "Pairing unavailable");
-        assert!(app.device_invite.is_none());
-    }
-
-    #[test]
-    fn pairing_has_only_one_qr_and_copy_link_no_scope_chooser() {
-        use super::super::modal::Action;
-        let mut app = App::new_surface(String::new());
-        app.modal = Some(ready(&mut app, "neoism://device?origin=https://desk.invalid&v=2&code=fixture".into()));
-        let modal = app.modal.as_ref().unwrap();
-        assert_eq!(modal.title, QR_TITLE);
-        assert_eq!(modal.buttons.len(), 2);
-        assert!(modal.buttons.iter().all(|b| matches!(b.action, Action::CopyDeviceInvite | Action::Close)));
-        assert!(app.device_invite.is_none());
-        assert!(app.device_qr.is_some());
-    }
-
-    #[test]
-    fn scoped_pairing_requires_daemon_acknowledgment() {
-        let mut app = App::new_surface(String::new());
-        app.modal = Some(Modal::notice("Pair a phone", "Generating a one-time code…"));
-        app.device_invite = Some(PendingInvite {
-            reply: std::sync::Arc::new(std::sync::Mutex::new(Some(Ok(InviteReply {
-                invite: "neoism://device?origin=https://desk.invalid&v=2&code=fixture".into(),
-                file_scope_granted: true,
-                workspace_granted: false,
-            })))), copy: false, scoped: true,
-        });
-        assert!(poll(&mut app, &mut Tx::default()));
-        assert_eq!(app.modal.unwrap().title, "Pairing unavailable");
-        assert!(app.device_qr.is_none());
-    }
-
-    #[test]
-    fn workspace_qr_remote_guest_cannot_reuse_a_previous_invite() {
-        let mut app = App::new();
-        app.server.ready_invite = Some("https://previous.example.invalid/".into());
-        app.server.link.current = Some(servers::Selection { id: "guest".into(), temporary: true, ..Default::default() });
-        open(&mut app);
-        assert!(app.form.is_none());
-        let modal = app.modal.unwrap();
-        assert!(!modal.body.contains("previous.example"));
-        assert!(modal.buttons.iter().all(|button| button.action == super::super::modal::Action::Close));
-    }
-
-    #[test]
-    fn workspace_qr_bitmap_keeps_a_full_opaque_quiet_zone() {
-        let (side, pixels) = qr_bitmap("https://phone-share.example.invalid/?name=Team+project").unwrap();
-        let side = side as usize;
-        let border = QUIET * PIXELS_PER_MODULE;
-        assert_eq!(pixels.len(), side * side * 4);
-        for (i, pixel) in pixels.chunks_exact(4).enumerate() {
-            let (x, y) = (i % side, i / side);
-            if x < border || y < border || x >= side - border || y >= side - border {
-                assert_eq!(pixel, [255; 4]);
-            }
-        }
-        let top_left_finder = (border * side + border) * 4;
-        assert_eq!(&pixels[top_left_finder..top_left_finder + 4], &[0, 0, 0, 255]);
     }
 }

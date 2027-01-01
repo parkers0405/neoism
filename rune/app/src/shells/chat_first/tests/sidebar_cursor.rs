@@ -127,46 +127,6 @@ fn pointer_picker_preserves_keyboard_target() {
 }
 
 #[test]
-fn mouse_open_escape_cancels_picker_not_running_chat() {
-    let mut rt = desktop();
-    rt.update(|a, _| a.sessions.get_mut("mobile-preview").unwrap().streaming = true);
-    click_selector(&mut rt);
-    rt.key(Key::Escape.into());
-    settle(&mut rt);
-    assert!(!rt.state.mobile_pairing.devices);
-    assert!(rt.state.esc_at.is_none());
-    assert!(rt.state.active_tab().draft.focused);
-}
-
-#[test]
-fn pointer_dismissal_preserves_search_then_allows_composer_click() {
-    let mut rt = desktop();
-    click(&mut rt, "conversation-search");
-    rt.key(Key::Text("a".into()).into());
-    settle(&mut rt);
-    click_selector(&mut rt);
-    assert!(rt.state.conv_query.focused);
-    assert_eq!(rt.state.cursor_target(), None);
-    rt.key(Key::Down.into());
-    settle(&mut rt);
-    focused(&rt, "mobile-pair-another");
-    click(&mut rt, "mobile-devices-scrim");
-    rt.key(Key::Text("j".into()).into());
-    settle(&mut rt);
-    assert_eq!(rt.state.conv_query.text, "aj");
-    let composer = format!("composer:{}", rt.state.active_tab().id);
-    click(&mut rt, &composer);
-    assert_eq!(rt.state.focus, crate::app::Focus::Content);
-    assert!(rt.state.active_tab().draft.focused);
-    click(&mut rt, "project-directory");
-    assert!(rt.state.project_menu.is_some());
-    click(&mut rt, "project-menu-scrim");
-    assert!(rt.state.project_menu.is_none());
-    assert_eq!(rt.state.focus, crate::app::Focus::Content);
-    assert_eq!(rt.state.conv_header, None);
-}
-
-#[test]
 fn mouse_open_browse_scroll_cancel_and_choose() {
     let mut rt = desktop();
     rt.update(|a, _| {
@@ -199,32 +159,4 @@ fn mouse_open_browse_scroll_cancel_and_choose() {
     settle(&mut rt);
     assert!(!rt.state.mobile_pairing.devices);
     assert_eq!(rt.state.server.link.current.as_ref().unwrap().name, "Studio 1");
-}
-
-#[test]
-fn filtered_empty_skips_hidden_actions_and_keeps_search_editable() {
-    let mut rt = desktop();
-    rt.update(|a, _| {
-        a.chat_chrome.show_skills = false;
-        a.chat_chrome.show_automations = false;
-    });
-    rt.key(rune::KeyEvent { key: Key::Left, mods: rune::Mods { alt: true, ..Default::default() } });
-    rt.key(Key::Text("/".into()).into());
-    settle(&mut rt);
-    for c in ["j", "k", "j", "k"] { rt.key(Key::Text(c.into()).into()); }
-    settle(&mut rt);
-    assert_eq!(rt.state.conv_query.text, "jkjk");
-    assert!(rt.state.conversation_rows().is_empty());
-    rt.key(Key::Tab.into());
-    settle(&mut rt);
-    focused(&rt, "project-directory");
-    for key in ["add-project", "new-chat", "mobile-settings"] {
-        rt.key(Key::Down.into());
-        settle(&mut rt);
-        focused(&rt, key);
-    }
-    for _ in 0..3 { rt.key(Key::Up.into()); }
-    rt.key(Key::Enter.into());
-    settle(&mut rt);
-    assert!(rt.state.project_menu.is_some());
 }

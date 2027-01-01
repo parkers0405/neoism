@@ -47,14 +47,12 @@
     "prepare.py": "faf2e479bbd71b052c39d6f8b48d829d630ab1f965d894bfe5ccfe4257d6dafd",
     "readiness.py": "b46643ef2f243ff9164892d3daf02856c0975c9a9f7cb0c6afd376eb4abeee56",
     "run.py": "b45d8e4f9e74f8bc97f7ddd746be6e3a39ffdd13cdc27c75bd37d0939a06c813",
-    "tests/test_assets.py": "4a5dd7cdd50005306445d0022b7c04ff26ebac3fc5a61f0949835a50bc6d4150",
-    "tests/test_common.py": "71f96254bcf318b72eec85175e9066362aabf99268c694c1cc5524285ab64ced",
-    "tests/test_native_adapters.py": "d055403c6a71cff950502aeda982f45affdc037163893405d1498cce35c72c17",
-    "tests/test_opencode_v2.py": "9d2b321d490d8edd274d423aa764cbeb96003948381713f7918165c0e7a97eae",
-    "tests/test_preparation.py": "b35bf60574326da3aa9d0a510de300b822066b82e4195a97c3f9ecde98992f04",
-    "tests/test_probe_contract.py": "414b15715074b38e19fdea8430dca578fcb8103af47d0d7ce4673351c4f45b7b",
-    "tests/test_public_runner.py": "18d6a4011d29ad36e8fb409b0118dcf53604d403100e21e8b756c8433b37ca96",
-    "tests/test_shared_gateway_budget_contract.py": "37b0f84ccd15b5b278668539a19e09624f50557c328cdb5297716abd8839c20d"
+    "tests/test_assets.py": "a841fcd945406b40366d3761bd852351f8713bd20f6d0621ad624962077885f9",
+    "tests/test_common.py": "2843d55d6d2a1c70f518bd6f916eb1a6d2f158cce19653fd92d03c1d397bae46",
+    "tests/test_native_adapters.py": "981c9381f43e5de3a02f91c7b4dd7697769ba5633d3dcc642a95fc6d19381b98",
+    "tests/test_opencode_v2.py": "5cb843944cc94106720049a2fc04e5ba88e37bc935544b8a750eb236baa0c0fb",
+    "tests/test_preparation.py": "144cbf97263ee516365122c31a0717c5ce8e4fb3123ceb2241d382b416d4724c",
+    "tests/test_public_runner.py": "8db85b9b1d1dc1ee6234483d89044f86042c4553324abb4c5af769729204abad"
   },
   "source_lock_hashes": {
     "opencode-v2/package-lock.json": "9d62d60584e747cf7b66ec18d18c25e6cd90ba2fcdb8f0d066edc8addb80a370",

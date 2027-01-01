@@ -92,38 +92,3 @@ fn value_type(value: &Value) -> &'static str {
         Value::Object(_) => "object",
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_yaml_frontmatter_properties() {
-        let parsed = parse_frontmatter(
-            "---\ntitle: Roadmap\ntags:\n  - neoism\npriority: 2\n---\n# Body\n",
-        )
-        .unwrap();
-
-        assert_eq!(parsed.end_line, 6);
-        assert!(parsed
-            .properties
-            .iter()
-            .any(|property| property.key == "title" && property.value == "\"Roadmap\""));
-        assert!(parsed
-            .properties
-            .iter()
-            .any(|property| property.key == "tags" && property.value_type == "array"));
-    }
-
-    #[test]
-    fn parses_toml_frontmatter_properties() {
-        let parsed =
-            parse_frontmatter("+++\ntitle = \"Roadmap\"\ndone = false\n+++\n").unwrap();
-
-        assert_eq!(parsed.end_line, 4);
-        assert!(parsed
-            .properties
-            .iter()
-            .any(|property| property.key == "done" && property.value == "false"));
-    }
-}

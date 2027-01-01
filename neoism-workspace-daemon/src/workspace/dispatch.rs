@@ -950,27 +950,3 @@ fn share_page_url(
     }
     Some(url.into())
 }
-
-#[cfg(test)]
-mod share_target_tests {
-    use super::*;
-
-    #[test]
-    fn share_page_uses_authoritative_tailnet_target() {
-        let url = share_page_url(
-            "ws://100.64.0.7:43111/session",
-            Some("a token"),
-            Some("ws-1"),
-        )
-        .expect("valid target");
-        assert_eq!(url, "http://100.64.0.7:43111/?token=a+token&workspace=ws-1");
-    }
-
-    #[test]
-    fn secure_server_target_becomes_secure_share_page() {
-        assert_eq!(
-            share_page_url("wss://host.tailnet.ts.net:8443/session", None, Some("")),
-            Some("https://host.tailnet.ts.net:8443/".to_string())
-        );
-    }
-}

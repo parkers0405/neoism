@@ -25,10 +25,6 @@ const RADIUS: f32 = 14.0;
 /// Geist Mono advances 0.6 em; used to wrap activity text and right-align footers.
 const ADVANCE: f32 = 0.6;
 
-#[cfg(test)]
-#[path = "view_tests.rs"]
-mod tests;
-
 fn width_of(text: &str, size: f32) -> f32 { text.chars().count() as f32 * size * ADVANCE }
 
 pub(super) fn mono(size: f32, bold: bool) -> TextStyle { TextStyle::new(size, if bold { 700.0 } else { 400.0 }).mono() }

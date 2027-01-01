@@ -63,21 +63,3 @@ pub(crate) fn merge_agent_system(
         (None, None) => None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn config_model_ref_preserves_reasoning_variant() {
-        let model = model_ref_from_config_with_variant(
-            "openai/gpt-5.5",
-            Some("xhigh".to_string()),
-        )
-        .expect("model ref should parse");
-
-        assert_eq!(model.provider_id, "openai");
-        assert_eq!(model.id, "gpt-5.5");
-        assert_eq!(model.variant.as_deref(), Some("xhigh"));
-    }
-}

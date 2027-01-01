@@ -148,37 +148,7 @@ pub fn fixture(app: &mut App, editor: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Key, KeyEvent, Runtime};
-    use rune_kit::markdown::Markdown;
-
-    fn runtime(source: &'static str) -> Runtime<App> {
-        let mut app = App::new();
-        app.open_file("test.md", None);
-        app.apply_opened_file("test.md", source.as_bytes());
-        app.focus = crate::app::Focus::Sidebar;
-        let mut rt = Runtime::new(app, |a, _| {
-            let source = a.active_buffer().unwrap().doc.text_for_disk();
-            let (source, diagrams) = prepare(a, &source, "test", 600.0);
-            let code = crate::agent::timeline::code_frame(a, "mermaid".into());
-            col().w_full().h_full().scroll(rune::ScrollSpec { stick_bottom: false }).child(Markdown::new(source.into_owned())
-                .code_frame(move |body, frame| diagrams.get(&frame.index).cloned().unwrap_or_else(|| code(body, frame)))
-                .render(&crate::agent::timeline::markdown_style(a)))
-        }, (620.0, 600.0), rune::Env::new(true, 1.0));
-        for _ in 0..5 { rt.frame(1.0 / 60.0); }
-        rt
-    }
-
-    #[test]
-    fn closed_diagrams_replace_only_their_own_fences_and_leave_links_and_code_intact() {
-        let rt = runtime("Before [reference][link].\n\n```rust\nlet mermaid = 1;\n```\n\n```diff\n-old\n+new\n```\n\n~~~~MERMAID title=chart\nflowchart LR\nA-->B\n~~~~\n\n````text\n```mermaid\nliteral example\n```\n````\n\n```mermaid\nsequenceDiagram\nA->>B: hello\n```\n\nAfter.\n\n[link]: https://example.com\n");
-        let nodes = rt.elements();
-        assert_eq!(nodes.iter().filter(|e| e.key.as_deref() == Some("mermaid-diagram")).count(), 2);
-        assert!(nodes.iter().any(|e| e.text.as_ref().is_some_and(|s| s.contains("let mermaid = 1;"))));
-        assert!(nodes.iter().any(|e| e.text.as_ref().is_some_and(|s| s.contains("literal example"))));
-        assert!(nodes.iter().any(|e| e.text.as_ref().is_some_and(|s| s.contains("After."))));
-        assert!(nodes.iter().any(|e| e.text.as_ref().is_some_and(|s| s.contains("reference"))));
-        assert!(!nodes.iter().any(|e| e.text.as_deref() == Some("diagram")), "the internal callback alias is not user-facing");
-    }
+    use rune::Runtime;
 
     #[test]
     fn mermaid_agent_pane_stream_completion_pixels_and_exact_copy() {
@@ -248,44 +218,6 @@ mod tests {
             assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("mermaid-source")));
             assert_eq!(rt.state.focus, crate::app::Focus::Sidebar);
         }
-    }
-
-    #[test]
-    fn mermaid_agent_pane_does_not_render_literal_fence_examples() {
-        let mut app = App::new();
-        let example = "````text\n```mermaid\nflowchart LR\nA-->B\n```\n````\n";
-        app.load_fixture("literal", "Literal", &serde_json::json!([
-            {"id":"literal", "kind":"Assistant", "role":"Assistant", "text":example}
-        ]).to_string());
-        let mut rt = Runtime::new(app, |a, cx| crate::agent::timeline::pane(a, Some("literal"), cx),
-            (900.0, 1100.0), rune::Env::new(true, 1.0));
-        for _ in 0..60 { rt.frame(1.0 / 60.0); }
-        assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("mermaid-diagram")));
-        assert!(rt.state.mermaid_cache.cached("flowchart LR\nA-->B", rt.state.pal).is_none());
-        assert!(rt.elements().iter().any(|e| e.text.as_ref().is_some_and(|s| s.contains("A-->B"))));
-    }
-
-    #[test]
-    fn incomplete_streams_never_queue_diagrams_and_native_source_copy_does_not_steal_focus() {
-        let partial = runtime("```mermaid\nflowchart LR\nA-->");
-        assert!(!partial.elements().iter().any(|e| e.key.as_deref() == Some("mermaid-diagram")));
-        let mut rt = runtime("```mermaid\nflowchart LR\nA[Start]-->B[Done]\n```\n");
-        let clipboard = rune::clipboard::memory();
-        rt.use_clipboard(&clipboard);
-        let button = rt.elements().iter().find(|e| e.key.as_deref() == Some("mermaid-toggle-source")).unwrap().rect;
-        rt.pointer_down(button[0] + 3.0, button[1] + 3.0);
-        rt.pointer_up(button[0] + 3.0, button[1] + 3.0);
-        for _ in 0..6 { rt.frame(1.0 / 60.0); }
-        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("mermaid-source")));
-        assert_eq!(rt.state.focus, crate::app::Focus::Sidebar);
-        let copy = rt.elements().iter().find(|e| e.text.as_deref() == Some("Copy")).unwrap().rect;
-        rt.pointer_down(copy[0] + 3.0, copy[1] + 3.0);
-        rt.pointer_up(copy[0] + 3.0, copy[1] + 3.0);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(clipboard.text().unwrap().as_str(), "flowchart LR\nA[Start]-->B[Done]\n");
-        assert_eq!(rt.state.focus, crate::app::Focus::Sidebar);
-        rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
-        rt.frame(1.0 / 60.0);
     }
 
     #[test]

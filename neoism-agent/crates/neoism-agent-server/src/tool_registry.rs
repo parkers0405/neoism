@@ -20,18 +20,6 @@ pub(super) enum ToolOwner {
     Interactions,
 }
 
-#[test]
-fn cabinet_tool_contract() {
-    let message = definitions(ToolOwner::Subagents).into_iter().find(|t| t.id == "session_message").unwrap();
-    let properties = &message.parameters["properties"];
-    assert_eq!(properties["action"]["enum"], json!(["send","list","read","configure","appoint"]));
-    assert_eq!(properties["office"]["enum"], json!(["minister","governor"]));
-    assert!(!message.parameters["required"].as_array().unwrap().contains(&json!("role")));
-    let name = properties["role"]["description"].as_str().unwrap();
-    assert!(name.contains("Governor of {directory basename}") && name.contains("Minister of {portfolio}"));
-    assert!(name.contains("Minister of General Affairs") && name.contains("omit on edits"));
-}
-
 #[cfg(test)]
 #[path = "xai_oauth_smoke.rs"]
 mod xai_oauth_smoke;
@@ -733,43 +721,6 @@ fn tool(
     })
 }
 
-#[cfg(test)]
-#[test]
-fn neo_memory_schema_distinguishes_profile_from_topics() {
-    let tools = definitions(ToolOwner::Memory);
-    let memory = tools.iter().find(|tool| tool.id == "memory").unwrap();
-    assert_eq!(memory.parameters["required"], serde_json::json!(["operation"]));
-    let fields = &memory.parameters["properties"];
-    for field in ["path", "fileName"] {
-        assert!(fields[field]["description"].as_str().unwrap().contains("USER.md"));
-    }
-    assert_eq!(fields["body"]["type"], "string");
-    assert!(memory.description.contains("Topic writes require name and description"));
-}
-
-#[cfg(test)]
-mod move_chat_tests {
-    use super::*;
-
-    #[test]
-    fn workspace_tools_advertise_deferred_chat_move() {
-        let tools = definitions(ToolOwner::Workspace);
-        let move_chat = tools
-            .iter()
-            .find(|tool| tool.id == "move_chat")
-            .expect("move_chat workspace tool");
-        assert!(move_chat.description.contains("after the current response"));
-        assert_eq!(
-            move_chat.parameters["required"],
-            serde_json::json!(["directory"])
-        );
-        assert_eq!(
-            move_chat.parameters["properties"]["switch_workspace"]["type"],
-            "boolean"
-        );
-    }
-}
-
 fn object_required(properties: &[(&str, &str)], required: &[&str]) -> Value {
     object_with_required(properties, required)
 }
@@ -784,125 +735,4 @@ fn object_with_required(properties: &[(&str, &str)], required: &[&str]) -> Value
         "properties": properties,
         "required": required,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn composition_schema_guides_bounded_independent_native_and_mcp_calls() {
-        let tools = definitions(ToolOwner::Workspace);
-        let compose = tools.iter().find(|tool| tool.id == "compose").unwrap();
-        assert_eq!(compose.description, crate::tool_composition::DESCRIPTION);
-        assert_eq!(compose.parameters["oneOf"][0]["required"], json!(["code"]));
-        assert_eq!(compose.parameters["oneOf"][1]["required"], json!(["resume"]));
-        for required in [
-            "small Promise.all batches",
-            "native, plugin, custom and MCP tools",
-            "Call a known exact signature immediately",
-            "search({query, namespace, limit, offset}) once",
-            "await tools[row.path](args)",
-            "preserve bracket notation",
-            "Discover and call in the same script",
-            "Await dependent calls",
-            "never conflicting mutations",
-            "without a model round trip",
-            "Native file tools first still applies",
-            "no ambient filesystem, process or network",
-        ] {
-            assert!(compose.description.contains(required), "missing {required}");
-        }
-    }
-
-    #[test]
-    fn shell_tools_advertise_native_file_tools_first() {
-        let tools = definitions(ToolOwner::Workspace);
-        let bash = tools.iter().find(|tool| tool.id == "bash").unwrap();
-        for required in [
-            "IMPORTANT:",
-            "quick terminal commands",
-            "call background_task directly",
-            "running job_id, not a successful exit",
-            "DO NOT use it for file discovery",
-            "File search: use glob",
-            "Content search: use grep",
-            "Read files and list directories: use read",
-            "selected native mutation tool (apply_patch, or edit/write)",
-            "required native tool is unavailable or cannot support the operation",
-        ] {
-            assert!(bash.description.contains(required), "missing {required}");
-        }
-        if cfg!(windows) {
-            assert!(bash.description.contains("PowerShell"));
-            assert!(bash.description.contains("curl.exe"));
-            assert!(bash.description.contains("Get-ChildItem"));
-            assert!(bash.description.contains("Select-String"));
-        }
-        let background = tools
-            .iter()
-            .find(|tool| tool.id == "background_task")
-            .unwrap();
-        for required in [
-            "native-file-tools-first",
-            "glob for file discovery",
-            "grep for content search",
-            "read for files/directories",
-            "selected native mutation tool",
-            "Do not use background commands to bypass these tools",
-        ] {
-            assert!(
-                background.description.contains(required),
-                "missing {required}"
-            );
-        }
-        for (id, forbidden) in [("glob", "find"), ("grep", "rg"), ("read", "cat")] {
-            let tool = tools.iter().find(|tool| tool.id == id).unwrap();
-            assert!(tool.description.contains("Use this tool instead of shell"));
-            assert!(tool.description.contains(forbidden));
-        }
-    }
-
-    #[test]
-    fn read_advertises_exact_file_continuation() {
-        let tools = definitions(ToolOwner::Workspace);
-        let read = tools.iter().find(|tool| tool.id == "read").unwrap();
-        assert_eq!(read.parameters["properties"]["cursor"]["type"], "string");
-        assert_eq!(read.parameters["required"], json!(["filePath"]));
-        assert!(read
-            .description
-            .contains("cursor takes precedence over offset"));
-        assert!(read.description.contains("pass an empty string"));
-    }
-
-    #[test]
-    fn grep_advertises_query_bound_continuation() {
-        let tools = definitions(ToolOwner::Workspace);
-        let grep = tools.iter().find(|tool| tool.id == "grep").unwrap();
-        assert_eq!(grep.parameters["properties"]["cursor"]["type"], "string");
-        assert_eq!(grep.parameters["required"], json!(["pattern"]));
-        assert!(grep.description.contains("never retry as fuzzy"));
-        assert!(!grep.parameters.to_string().contains("nextFileOffset"));
-    }
-
-    #[test]
-    fn standard_tool_descriptions_are_product_neutral() {
-        let visible = definitions(ToolOwner::Workspace)
-            .into_iter()
-            .map(|tool| format!("{}\n{}", tool.description, tool.parameters))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .to_ascii_lowercase();
-
-        // Whitelist only the actual composition protocol identifiers; prose
-        // and paths must remain independent of the embedding product.
-        let visible = visible.replace("tools.neoism.", "tools.native.")
-            .replace("namespace: 'neoism'", "namespace: 'native'");
-        for assumption in ["neoism", "vault", "product documentation"] {
-            assert!(
-                !visible.contains(assumption),
-                "tool description contains {assumption}"
-            );
-        }
-    }
 }

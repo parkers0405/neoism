@@ -934,45 +934,6 @@ impl LexicalPath {
     }
 }
 
-#[cfg(test)]
-mod lexical_tests {
-    use super::*;
-
-    #[test]
-    fn slash_coverage_does_not_depend_on_expression_end() {
-        let limits = Limits::default();
-        assert!(guard_lexical("return (7 ^ 3) / 2;", &limits).is_ok());
-        assert!(guard_lexical("return 1 ^ /x/;", &limits).is_ok());
-    }
-
-    #[test]
-    fn do_while_and_switch_keep_parser_guards() {
-        let limits = Limits::default();
-        let nested = format!("{}; {}", "do ".repeat(257), "while (false); ".repeat(257));
-        assert_eq!(guard_lexical(&nested, &limits).unwrap_err().kind, "limit");
-        for source in ["do /x/; while (false);", "switch (0) { case /x/: break; }"] {
-            assert!(guard_lexical(source, &limits).is_ok());
-        }
-    }
-
-    #[test]
-    fn template_substitutions_do_not_bypass_parser_budgets() {
-        let limits = Limits::default();
-        let assert_limited = |source: &str| {
-            assert_eq!(guard_lexical(source, &limits).unwrap_err().kind, "limit");
-        };
-        assert_limited(&format!("return {}0{};", "`${".repeat(64), "}`".repeat(64)));
-        assert_limited(&format!("return `${{{}0{}}}`;", "(".repeat(64), ")".repeat(64)));
-        assert_limited(&format!("return `${{x{}}}`;", ".a".repeat(256)));
-        assert_limited(&format!("return `{}`;", "${!0}".repeat(128)));
-        // The closing substitution must not reset an already-long enclosing run.
-        assert_limited(&format!("return `a${{0}}`{};", ".a".repeat(253)));
-        for terminator in ['\r', '\n', '\u{2028}', '\u{2029}'] {
-            assert_limited(&format!("return `${{// comment{terminator}{}0}}`;", "!".repeat(256)));
-        }
-    }
-}
-
 /// Immutable, process-local source and lowered code. Clones share all program data.
 #[derive(Clone)]
 pub struct CompiledProgram {

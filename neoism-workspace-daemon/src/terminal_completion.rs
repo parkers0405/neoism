@@ -293,34 +293,3 @@ pub(super) async fn complete(snapshot: &Snapshot, line: &str, cursor: u32) -> Re
 }
 
 const WORKER: &str = include_str!("terminal_completion.bash");
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn validation_and_spans() {
-        assert!(validate("é", 1).is_err());
-        assert!(validate("echo $(touch /tmp/no)", 24).is_err());
-        assert!(validate("a\n", 2).is_err());
-        let p = input("cat 'two wo' --flag", 11);
-        assert_eq!(p.prefix, "two wo");
-        assert_eq!(&"cat 'two wo' --flag"[p.end..], " --flag");
-        assert_eq!(quote("a'b $x"), "'a'\\''b $x'");
-        assert_eq!(unquote(r#""a\b""#), r"a\b");
-        assert_eq!(unquote(r"two\ words"), "two words");
-    }
-
-    #[test]
-    fn completion_delimiters_are_outside_quotes_and_preserve_suffix() {
-        for kind in ["command", "alias", "function", "branch", "remote", "script", "file", "option", "argument"] {
-            let line = "cmd par";
-            assert_eq!(completion_line(line, &input(line, line.len()), line.len() as u32, kind, "two words'"), "cmd 'two words'\\''' ");
-        }
-        assert_eq!(completion_line("gi", &input("gi", 2), 2, "command", "git"), "git ");
-        assert_eq!(completion_line("cd tw", &input("cd tw", 5), 5, "directory", "two words/"), "cd 'two words/'");
-        assert_eq!(completion_line("echo $PA", &input("echo $PA", 8), 8, "variable", "PATH"), "echo $PATH");
-        assert_eq!(completion_line("tool --ou", &input("tool --ou", 9), 9, "option", "--output="), "tool --output=");
-        let line = "cmd par --keep";
-        assert_eq!(completion_line(line, &input(line, 7), 7, "file", "two words"), "cmd 'two words' --keep");
-    }
-}

@@ -93,32 +93,3 @@ impl<T> Drop for FromRawArc<T> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::FromRawArc;
-
-    #[test]
-    fn smoke() {
-        let a = FromRawArc::new(1);
-        assert_eq!(*a, 1);
-        assert_eq!(*a, 1);
-    }
-
-    #[test]
-    fn drops() {
-        struct A<'a>(&'a mut bool);
-        impl Drop for A<'_> {
-            fn drop(&mut self) {
-                *self.0 = true;
-            }
-        }
-        let mut a = false;
-        {
-            let a = FromRawArc::new(A(&mut a));
-            let _ = a.clone();
-            assert!(!*a.0);
-        }
-        assert!(a);
-    }
-}

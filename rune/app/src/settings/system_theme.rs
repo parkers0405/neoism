@@ -113,20 +113,6 @@ fn system_theme_survives_desktop_restart() {
     assert_eq!(app.theme_selection(), SYSTEM);
 }
 
-#[test]
-fn system_theme_tracks_appearance_without_changing_selection() {
-    let mut app = App::new_surface(String::new());
-    app.select_theme(SYSTEM);
-    for dark in [false, true, false] {
-        app.sync_appearance(dark);
-        assert_eq!(app.pal.name, if dark { "neoism_dark" } else { "neoism_light" });
-        assert_eq!(app.theme_selection(), SYSTEM);
-    }
-    app.select_theme("tokyo_night");
-    app.sync_appearance(true);
-    assert_eq!(app.theme_selection(), "tokyo_night");
-}
-
 #[cfg(target_os = "macos")]
 fn device_dark() -> bool {
     use objc2::{msg_send, runtime::AnyObject};

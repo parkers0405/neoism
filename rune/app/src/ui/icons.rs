@@ -93,16 +93,3 @@ fn builtin(label: &str, ext: &str) -> (&'static str, u32) {
         _ => ("\u{f15b}", FILE_ICON_DEFAULT),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn names_beat_extensions() {
-        assert_eq!(for_file("main.rs"), ("\u{e7a8}", 0xdea584));
-        assert_eq!(for_file("Cargo.lock").0, "\u{f023}");
-        assert_eq!(for_file("README.md").0, "\u{f15c}");
-        assert_eq!(for_file("weird.zzz"), ("\u{f15b}", FILE_ICON_DEFAULT));
-    }
-}

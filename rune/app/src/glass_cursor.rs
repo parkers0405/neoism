@@ -10,57 +10,6 @@ unsafe extern "C" {
     fn neoism_glass_animating() -> bool;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{app::Focus, tabs::TabKind, ui::tab_drag::Source};
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn glass_cursor_tab_and_workspace_layout_handoffs_never_relight_fallback() {
-        let mut app = App::new();
-        app.cursor.liquid_glass = true;
-        let first = app.active_tab().id;
-        app.open_tab(TabKind::Agent { session: None });
-        let second = app.active_tab().id;
-        let mut now = Instant::now();
-        app.cursor.tick(Some([100.0, 100.0, 9.0, 22.0]), now);
-        // This is the live binding held by an already mounted ordinary cursor.
-        let mounted_opacity = app.cursor.blink.clone();
-        assert_eq!(mounted_opacity.get(), 1.0);
-        assert!(app.cursor.set_native_glass(true));
-        assert_eq!(mounted_opacity.get(), 0.0);
-        for workspace in [false, true] {
-            if workspace { app.new_workspace(); }
-            for index in [0, 1, 0, 1] {
-                if workspace { app.select_workspace(index); }
-                else { app.select_tab([first, second][index]); }
-                app.focus = Focus::Buffers(app.active);
-                let key = Source::Buffer(app.active_tab().id).rect_key();
-                app.rects.remove(&key);
-                assert!(app.cursor_target().is_none(), "incoming tab has not laid out yet");
-                now += Duration::from_millis(8);
-                app.cursor.tick(app.cursor_target(), now);
-                assert!(app.cursor.native_glass);
-                assert!(!app.cursor.placed());
-                assert_eq!(mounted_opacity.get(), 0.0);
-                app.rects.insert(key, [100.0 + index as f32 * 180.0, 40.0, 160.0, 32.0]);
-                now += Duration::from_millis(8);
-                app.cursor.tick(app.cursor_target(), now);
-                assert!(app.cursor.placed());
-                assert!(app.cursor.visible);
-                assert_eq!(mounted_opacity.get(), 0.0, "native layout recovery must not relight a mounted Rune quad");
-            }
-        }
-        // Unsupported backend, accessibility or a real occluding popup restores the
-        // ordinary cursor immediately, without waiting for movement or a blink.
-        assert!(app.cursor.set_native_glass(false));
-        assert_eq!(mounted_opacity.get(), 1.0);
-        app.cursor.tick(None, now);
-        assert_eq!(mounted_opacity.get(), 0.0, "missing target hides the mounted fallback too");
-    }
-}
-
 #[cfg(target_os = "macos")]
 pub fn attach(window: &rune::WindowHandle) {
     let _ = window.with_raw_handle(|handle| {

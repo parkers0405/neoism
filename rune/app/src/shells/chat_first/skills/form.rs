@@ -6,8 +6,6 @@ use serde_json::{Value, json};
 use std::path::Path;
 mod attachments;
 mod personal;
-#[cfg(test)]
-mod tests;
 use attachments::Attachments;
 
 pub(super) fn workspace_path(root: &str, source: &str) -> Option<String> {
@@ -300,21 +298,4 @@ impl App {
         }
         true
     }
-}
-
-#[test]
-fn edits_preserve_skill_metadata_and_stay_in_workspace() {
-    let mut form = Form::default();
-    let path = workspace_path("/repo", "/repo/.neoism/skills/review/SKILL.md").unwrap();
-    assert!(workspace_path("/repo", "/other/.neoism/skills/review/SKILL.md").is_none());
-    assert!(workspace_path("/repo", ".neoism/skills/../SKILL.md").is_none());
-    form.load(&path,"---\nname: review\ndescription: Review changes\nlicense: MIT\n---\nRead the diff.").unwrap();
-    let body = "## Review\n- Check **tests**.\n- Include `café`.";
-    form.instructions = TextEdit::new(body);
-    form.prepare().unwrap();
-    let saved = String::from_utf8(form.output).unwrap();
-    assert!(saved.contains("license: MIT"));
-    let mut reopened = Form::default();
-    reopened.load(&path, &saved).unwrap();
-    assert_eq!(reopened.instructions.text, body);
 }

@@ -161,32 +161,3 @@ impl DrawPane {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn layout_is_centered_and_within_rect() {
-        let rect = [0.0, 0.0, 2000.0, 1000.0];
-        let bar = build_toolbar(rect);
-        let [bx, _, bw, _] = bar.bar_rect;
-        let center = bx + bw * 0.5;
-        assert!((center - 1000.0).abs() < 0.5, "bar horizontally centered");
-        assert_eq!(bar.buttons.len(), 10 + 8 + 4);
-    }
-
-    #[test]
-    fn hit_test_matches_first_tool_button() {
-        let rect = [0.0, 0.0, 2000.0, 1000.0];
-        let first = build_toolbar(rect).buttons[0];
-        let cx = first.rect[0] + first.rect[2] * 0.5;
-        let cy = first.rect[1] + first.rect[3] * 0.5;
-        assert_eq!(
-            toolbar_hit(rect, cx, cy),
-            Some(ToolbarItem::Tool(Tool::Select))
-        );
-        assert!(point_on_toolbar(rect, cx, cy));
-        assert_eq!(toolbar_hit(rect, 5.0, 5.0), None);
-    }
-}

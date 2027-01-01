@@ -102,38 +102,3 @@ pub fn layout_text(
         line_height,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn layout_wraps_at_box_width_and_preserves_explicit_blank_lines() {
-        let layout = layout_text("hello world\n\nlast\n", 10.0, Some(40.0), |text| {
-            text.graphemes(true).count() as f32 * 5.0
-        });
-        assert_eq!(
-            layout
-                .rows
-                .iter()
-                .map(|row| row.text.as_str())
-                .collect::<Vec<_>>(),
-            vec!["hello ", "world", "", "last", ""]
-        );
-        assert_eq!(layout.bounds, Vec2::new(40.0, 62.5));
-    }
-    #[test]
-    fn legacy_labels_remain_auto_sized_and_long_words_keep_graphemes() {
-        let layout =
-            layout_text("long label", 10.0, None, |text| text.len() as f32 * 5.0);
-        assert_eq!(layout.bounds.x, 50.0);
-        let layout = layout_text(
-            "a\u{301}b\u{1f469}\u{200d}\u{1f4bb}",
-            10.0,
-            Some(16.0),
-            |text| text.graphemes(true).count() as f32 * 16.0,
-        );
-        assert_eq!(layout.rows.len(), 3);
-        assert_eq!(layout.rows[0].text, "a\u{301}");
-        assert_eq!(layout.rows[2].text, "\u{1f469}\u{200d}\u{1f4bb}");
-    }
-}

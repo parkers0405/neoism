@@ -72,34 +72,3 @@ pub fn is_filesystem_root(path: &std::path::Path) -> bool {
             Some(Component::RootDir) | Some(Component::Prefix(_))
         )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::{Path, PathBuf};
-
-    #[test]
-    fn strips_windows_verbatim_prefixes() {
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\C:\Users\src")),
-            PathBuf::from(r"C:\Users\src")
-        );
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share")),
-            PathBuf::from(r"\\server\share")
-        );
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"C:\Users\src")),
-            PathBuf::from(r"C:\Users\src")
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn detects_drive_and_verbatim_roots() {
-        assert!(is_filesystem_root(Path::new(r"C:\")));
-        assert!(is_filesystem_root(Path::new(r"\\?\C:\")));
-        assert!(!is_filesystem_root(Path::new(r"C:\Users")));
-        assert!(!is_filesystem_root(Path::new(r"\\?\C:\Users")));
-    }
-}

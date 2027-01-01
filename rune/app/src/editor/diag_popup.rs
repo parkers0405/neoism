@@ -152,28 +152,3 @@ pub fn view(app: &App) -> El {
         .on_press(|a: &mut App| a.diag_popup = None)
         .child(card)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_list_scrolls_to_keep_the_selection_in_its_ten_rows() {
-        assert_eq!(scrolled(0, 3, 25), 0);
-        assert_eq!(scrolled(0, 10, 25), 1, "one past the last visible row");
-        assert_eq!(scrolled(5, 2, 25), 2, "above the first visible row");
-        assert_eq!(scrolled(20, 24, 25), 15, "never past the end");
-        assert_eq!(scrolled(0, 2, 4), 0, "a short list never scrolls");
-    }
-
-    #[test]
-    fn a_pill_toggles_its_own_popup_and_switches_from_the_other() {
-        let mut app = App::new();
-        app.toggle_diag_popup(Severity::Error);
-        assert_eq!(app.diag_popup.map(|p| p.severity), Some(Severity::Error));
-        app.toggle_diag_popup(Severity::Warn);
-        assert_eq!(app.diag_popup.map(|p| p.severity), Some(Severity::Warn));
-        app.toggle_diag_popup(Severity::Warn);
-        assert_eq!(app.diag_popup, None);
-    }
-}

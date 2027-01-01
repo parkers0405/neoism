@@ -725,8 +725,3 @@ pub(in crate::lsp) const LANGUAGE_SPECS: &[LanguageSpec] = &[
         rename: true,
     },
 ];
-
-#[cfg(test)]
-pub(in crate::lsp) fn adapter_by_id(id: &str) -> Option<&'static LanguageSpec> {
-    LANGUAGE_SPECS.iter().find(|spec| spec.id == id)
-}

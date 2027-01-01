@@ -1,5 +1,9 @@
 # Agent instructions
 
+## No unit tests
+
+Do not add or restore unit tests anywhere in Neoism. Verify changes with builds, integration tests, end-to-end checks, or direct checks of the affected behavior.
+
 ## Frontend: use Rune chat-first by default
 
 The app we use is the native **Rune chat-first** desktop shell (`rune/app/src/shells/chat_first/`). Target it for UI requests unless the user explicitly asks for the full-workspace IDE shell. Both ship in `neoism-rune`, but the full-workspace shell and GPUiX are not the default UI or screenshot references.

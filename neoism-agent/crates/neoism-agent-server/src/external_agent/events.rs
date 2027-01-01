@@ -497,33 +497,6 @@ fn echo_of_user_chunk(
     false
 }
 
-#[cfg(test)]
-mod echo_tests {
-    use super::*;
-
-    #[test]
-    fn prompt_echo_requires_same_stable_id_not_just_identical_text() {
-        let mut collector = AcpRunCollector::default();
-        collector.user_chunks.insert("user-1".into(), "hey".into());
-        assert!(!echo_of_user_chunk(
-            &mut collector,
-            Some("assistant-1"),
-            "hey"
-        ));
-        assert!(!echo_of_user_chunk(&mut collector, None, "hey"));
-        assert!(!echo_of_user_chunk(
-            &mut collector,
-            Some("user-1"),
-            "different response"
-        ));
-        assert!(echo_of_user_chunk(&mut collector, Some("user-1"), "hey"));
-        assert!(!echo_of_user_chunk(&mut collector, Some("user-1"), "hey"));
-        collector.text.push_str("already responding");
-        collector.user_chunks.insert("user-2".into(), "hey".into());
-        assert!(!echo_of_user_chunk(&mut collector, Some("user-2"), "hey"));
-    }
-}
-
 /// ACP `plan` is a replacement snapshot. Reject malformed snapshots in full
 /// instead of silently dropping entries or inventing tasks from status text.
 fn structured_plan_todos(update: &Value) -> Option<Vec<neoism_agent_core::TodoInfo>> {

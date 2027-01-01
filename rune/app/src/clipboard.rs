@@ -98,30 +98,3 @@ impl App {
         tx.copy(text);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tabs::TabKind;
-
-    #[test]
-    fn pasting_a_chat_image_without_composer_focus_attaches_it_to_the_draft() {
-        let mut app = App::new();
-        app.open_tab(TabKind::Agent { session: None });
-        app.tabs[app.active].draft.focused = false;
-        let tab = app.active_tab().id;
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::from_pixel(2, 3, image::Rgba([0, 0, 0, 255]))
-            .write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let image = rune::ClipboardImage::from_png(png.into_inner()).unwrap();
-        let content = rune::ClipboardContent::default().with_image(image.clone());
-        let mut rt = rune::Runtime::new(app, crate::shells::chat_first::root, (900.0, 600.0), rune::Env::new(true, 1.0));
-        rt.frame(0.0);
-        assert!(!rt.has_focus());
-        rt.paste_content(content);
-        rt.frame(0.0);
-        let attachment = &rt.state.attach.pending[&tab][0];
-        assert_eq!(attachment.mime, "image/png");
-        assert_eq!(attachment.bytes.as_ref(), image.png());
-    }
-}

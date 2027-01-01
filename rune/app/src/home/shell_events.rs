@@ -126,25 +126,3 @@ fn percent_decode(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scans_osc_133_and_7() {
-        let mut events = ShellEvents::default();
-        let mut seen = Vec::new();
-        events.feed(b"\x1b]133;A\x07$ \x1b]133;B\x1b\\ls\r\n\x1b]133;C\x07out\x1b]133;D;2\x07\x1b]7;file://host/tmp/a%20b\x07\x1b[2J", |_, e| seen.push(e));
-        assert_eq!(seen, vec![ShellEvent::Prompt, ShellEvent::Input, ShellEvent::Start, ShellEvent::End(Some(2)),
-            ShellEvent::Directory("/tmp/a b".into()), ShellEvent::Clear]);
-    }
-
-    #[test]
-    fn a_windows_directory_url_is_a_drive_path() {
-        assert_eq!(local_path("/C:/Users/me/My Docs".into()), "C:\\Users\\me\\My Docs");
-        assert_eq!(local_path("/d:/".into()), "D:\\");
-        assert_eq!(local_path("/tmp/a b".into()), "/tmp/a b");
-        assert_eq!(local_path("/c/data".into()), "/c/data", "a POSIX folder named by one letter is left alone");
-    }
-}

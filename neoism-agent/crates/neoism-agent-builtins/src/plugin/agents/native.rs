@@ -147,50 +147,6 @@ For large or complex changes, lead with the solution, then explain what you did 
 
 Use `todowrite` only when a long task materially benefits from visible progress tracking. Do not create a task list for ordinary debugging or let planning delay the first useful inspection or edit."#;
 
-#[cfg(test)]
-mod prompt_tests {
-    #[test]
-    fn working_agents_prefer_native_file_tools_over_shell() {
-        for agent in [
-            super::build_agent(),
-            super::plan_agent(),
-            super::explore_agent(),
-        ] {
-            let prompt = agent.prompt.unwrap();
-            for required in [
-                "`glob`",
-                "`grep`",
-                "`read`",
-                "required native tool is unavailable or cannot support the operation",
-            ] {
-                assert!(
-                    prompt.contains(required),
-                    "{} missing {required}",
-                    agent.name
-                );
-            }
-            assert!(!prompt.contains("Use Bash only for read-only file operations"));
-        }
-    }
-
-    #[test]
-    fn build_and_neo_choose_shell_tools_by_expected_duration() {
-        for agent in [super::build_agent(), super::neo_agent()] {
-            let prompt = agent.prompt.unwrap();
-            assert!(prompt.contains("`bash` for quick terminal commands"));
-            assert!(prompt.contains("`background_task` immediately for commands expected to take a while"));
-        }
-    }
-
-    #[test]
-    fn build_agent_distinguishes_source_paragraphs_from_visual_wrapping() {
-        let prompt = super::build_agent().prompt.unwrap();
-        assert!(prompt.contains("keep each prose paragraph on one source line"));
-        assert!(prompt.contains("Preserve intentional hard breaks"));
-        assert!(prompt.contains("Do not reflow unrelated existing text"));
-    }
-}
-
 pub(super) fn native_agents() -> BTreeMap<String, AgentInfo> {
     [
         build_agent(),

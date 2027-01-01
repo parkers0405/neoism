@@ -164,33 +164,3 @@ fn cleanup_old_outputs(dir: PathBuf) -> std::io::Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keeps_small_output_unchanged() {
-        let output = truncate_output("hello").unwrap();
-        assert_eq!(output.output, "hello");
-        assert!(!output.truncated);
-        assert!(output.output_path.is_none());
-    }
-
-    #[test]
-    fn truncates_large_output_and_saves_full_text() {
-        let text = (0..=MAX_LINES + 5)
-            .map(|line| line.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let output = truncate_output(&text).unwrap();
-        assert!(output.truncated);
-        assert!(output.output.contains("...output truncated..."));
-        assert!(output.output.contains("0"));
-        assert!(output.output.contains(&(MAX_LINES + 5).to_string()));
-        let path = output.output_path.expect("full output path");
-        assert!(is_managed_output_path(path.to_str().unwrap()));
-        assert_eq!(fs::read_to_string(&path).unwrap(), text);
-        let _ = fs::remove_file(path);
-    }
-}

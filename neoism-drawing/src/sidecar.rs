@@ -67,31 +67,3 @@ pub fn try_load_ink_layer(note: &Path) -> io::Result<Scene> {
 pub fn load_ink_layer(note: &Path) -> Scene {
     try_load_ink_layer(note).unwrap_or_default()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn migration_preserves_original_and_never_replaces_hidden_ink() {
-        let dir = tempfile::tempdir().unwrap();
-        let note = dir.path().join("note.md");
-        let legacy = legacy_ink_sidecar_path(&note);
-        let hidden = ink_sidecar_path(&note);
-        fs::write(&legacy, "broken").unwrap();
-        assert!(try_load_ink_layer(&note).is_err());
-        assert!(!hidden.exists());
-        assert_eq!(fs::read_to_string(&legacy).unwrap(), "broken");
-
-        let json = Scene::empty().to_json();
-        fs::write(&legacy, &json).unwrap();
-        migrate_legacy_ink(&note);
-        assert_eq!(fs::read_to_string(&legacy).unwrap(), json);
-        assert_eq!(fs::read_to_string(&hidden).unwrap(), json);
-        fs::write(&hidden, "unrecognized").unwrap();
-        migrate_legacy_ink(&note);
-        assert!(crate::DrawPane::load(hidden.clone()).save().is_err());
-        assert_eq!(fs::read_to_string(hidden).unwrap(), "unrecognized");
-    }
-}

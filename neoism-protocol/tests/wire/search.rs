@@ -1,8 +1,8 @@
-//! Wire-contract tests for daemon-backed file, grep, and git search.
+//! Wire-contract tests for daemon-backed file and grep search.
 
 use neoism_protocol::search::{
-    SearchClientMessage, SearchDirectoryHit, SearchFileHit, SearchFileMode, SearchGitHit,
-    SearchGitStatus, SearchGrepHit, SearchGrepMode, SearchServerMessage,
+    SearchClientMessage, SearchDirectoryHit, SearchFileHit, SearchFileMode,
+    SearchGrepHit, SearchGrepMode, SearchServerMessage,
 };
 
 use super::roundtrip as roundtrip_client;
@@ -55,14 +55,6 @@ fn client_requests_roundtrip() {
         case_sensitive: Some(false),
         file_patterns: vec!["src/**".into(), "tests/**".into()],
     });
-    roundtrip_client(&SearchClientMessage::SearchGitChanges {
-        req_id: 7,
-        cwd: ".".into(),
-    });
-    roundtrip_client(&SearchClientMessage::GitRepoRoot {
-        req_id: 8,
-        cwd: "neoism-protocol/tests".into(),
-    });
     roundtrip_client(&SearchClientMessage::CancelSearch { req_id: 9 });
 }
 
@@ -96,23 +88,6 @@ fn server_results_roundtrip() {
             text: "pub enum SearchClientMessage".into(),
         }],
     });
-    roundtrip_server(&SearchServerMessage::SearchGitChangesResult {
-        req_id: 4,
-        hits: vec![SearchGitHit {
-            path: "tests/search.rs".into(),
-            status: SearchGitStatus::Untracked,
-            line: 1,
-            text: "new test".into(),
-        }],
-    });
-    roundtrip_server(&SearchServerMessage::GitRepoRootResult {
-        req_id: 5,
-        path: Some("/workspace/neoism".into()),
-    });
-    roundtrip_server(&SearchServerMessage::GitRepoRootResult {
-        req_id: 6,
-        path: None,
-    });
     roundtrip_server(&SearchServerMessage::SearchProgress {
         req_id: 7,
         found_so_far: u64::MAX,
@@ -121,25 +96,6 @@ fn server_results_roundtrip() {
         req_id: 8,
         message: "cancelled".into(),
     });
-}
-
-#[test]
-fn git_status_names_are_stable() {
-    let statuses = [
-        (SearchGitStatus::Modified, "Modified"),
-        (SearchGitStatus::Staged, "Staged"),
-        (SearchGitStatus::Mixed, "Mixed"),
-        (SearchGitStatus::Added, "Added"),
-        (SearchGitStatus::Deleted, "Deleted"),
-        (SearchGitStatus::Renamed, "Renamed"),
-        (SearchGitStatus::Untracked, "Untracked"),
-        (SearchGitStatus::Conflict, "Conflict"),
-    ];
-
-    for (status, expected) in statuses {
-        let json = serde_json::to_string(&status).expect("serialize git status");
-        assert_eq!(json, format!(r#""{expected}""#));
-    }
 }
 
 #[test]

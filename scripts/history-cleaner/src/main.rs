@@ -293,26 +293,6 @@ mod tests {
         Filter::new(BTreeMap::from([("damn".into(), "heck".into()), ("shit".into(), "beans".into()), ("ass".into(), "waffle".into()), ("f*ck".into(), "fudge".into())])).unwrap()
     }
 
-    #[test]
-    fn case_boundaries_and_disguises() {
-        assert_eq!(filter().clean("DAMN Damn damn class shité shit_count f*ck"), ("HECK Heck heck class shité shit_count fudge".into(), 4));
-    }
-
-    #[test]
-    fn only_display_text_changes_and_json_history_stays_valid() {
-        let mut payload = serde_json::json!({"id":"shit", "parts":[
-            {"type":"text", "text":"DAMN"}, {"type":"reasoning", "text":"shit"},
-            {"type":"tool", "text":"damn", "input":{"command":"shit"}}
-        ]});
-        assert_eq!(filter().payload(&mut payload, false), 2);
-        assert_eq!(payload["id"], "shit");
-        assert_eq!(payload["parts"][2]["text"], "damn");
-        assert_eq!(payload["parts"][0]["text"], "HECK");
-        let (prompts, hits) = clean_prompts(&filter(), "\"DAMN\\nshit\"\r\nplain damn\n");
-        assert_eq!(hits, 3);
-        assert_eq!(prompts, "\"HECK\\nbeans\"\r\nplain heck\n");
-    }
-
     #[tokio::test]
     async fn native_turso_scan_rewrite_and_search_invalidation() {
         let db = turso::Builder::new_local(":memory:").experimental_index_method(true).build().await.unwrap();

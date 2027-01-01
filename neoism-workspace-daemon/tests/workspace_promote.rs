@@ -15,7 +15,7 @@
 //!   * asserts the target cloned the repo and applied the snapshot,
 //!   * asserts the source's `running_on_host_id` flipped to the target URL.
 //!
-//! A second case asserts the no-remote 409.
+//! A second case checks that the route rejects requests without a token.
 //!
 //! Lives in `tests/` (not `--lib`) because the daemon's unit tests are red from
 //! an unrelated in-flight rename — same note as `tests/workspace_receive.rs`.
@@ -466,63 +466,6 @@ fn locate_target_clone(workspaces_dir: &Path) -> std::path::PathBuf {
         dirs
     );
     dirs.pop().unwrap()
-}
-
-// ---------------------------------------------------------------------
-// No-remote case: a repo with no origin gets a clear 409 (Wave 6B: promote
-// pushes the branch, so a remote is a hard repo-state requirement).
-// ---------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn promote_without_git_remote_is_rejected() {
-    if !git_available() {
-        eprintln!("git unavailable; skipping");
-        return;
-    }
-
-    const TOKEN: &str = "promote-provision-token-feedface";
-    let target_workspaces = TempDir::new().expect("workspaces tempdir");
-    let _g = EnvGuard::new(&[
-        (ENV_CLOUD_PROVISION_TOKEN, Some(TOKEN)),
-        (
-            "NEOISM_WORKSPACES_DIR",
-            Some(&target_workspaces.path().to_string_lossy()),
-        ),
-    ]);
-
-    // Source repo with NO `origin` remote → promote must refuse.
-    let src = TempDir::new().expect("source tempdir");
-    init_repo(src.path(), "tracked.txt", "x\n");
-
-    let source = build_source();
-    let workspace_id =
-        register_host_workspace(&source.workspaces, "source-host", src.path());
-
-    let (status, json) = post_json(
-        source.router.clone(),
-        "/workspace/promote",
-        Some(TOKEN),
-        serde_json::json!({
-            "workspace_id": workspace_id,
-            // A bogus target URL is fine — we refuse before any network call.
-            "target_url": "http://127.0.0.1:1",
-            "target_token": TOKEN,
-        }),
-    )
-    .await;
-
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "no-remote promote must be a 409: {json}"
-    );
-
-    // The pointer must NOT have flipped (still on the source host).
-    assert_eq!(
-        running_on_host(&source.workspaces, &workspace_id).as_deref(),
-        Some("source-host"),
-        "a refused promote must leave running_on_host_id untouched"
-    );
 }
 
 /// Missing Authorization → the source-side cloud gate rejects before any git

@@ -947,27 +947,6 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_http_addresses_for_the_session_socket() {
-        assert_eq!(
-            normalize_server_address("https://neoism.example.com").unwrap(),
-            "wss://neoism.example.com/session"
-        );
-        assert_eq!(
-            normalize_server_address("ws://127.0.0.1:7878/").unwrap(),
-            "ws://127.0.0.1:7878/session"
-        );
-    }
-
-    #[test]
-    fn rejects_credentials_in_addresses() {
-        assert!(normalize_server_address(
-            "wss://neoism.example.com/session?token=secret"
-        )
-        .unwrap_err()
-        .contains("token field"));
-    }
-
-    #[test]
     fn credentials_are_stored_outside_the_registry() {
         let directory = test_dir();
         let mut registry = ServerRegistry::load(directory.clone()).unwrap();

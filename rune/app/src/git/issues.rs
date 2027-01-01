@@ -296,34 +296,3 @@ pub(super) fn fixture(app: &mut App, open: bool) {
         ],
     });
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_chat_starts_with_the_issue_as_its_draft() {
-        let mut app = App::new();
-        super::fixture(&mut app, true);
-        let tabs = app.tabs.len();
-        app.git_issue_chat();
-        assert_eq!(app.tabs.len(), tabs + 1);
-        assert!(matches!(app.active_tab().kind, TabKind::Agent { session: None }));
-        let draft = app.active_tab().draft.text.clone();
-        assert!(draft.starts_with("Work on issue #96: Fork from an answer does nothing on an old daemon\nhttps://github.com/neoism/neoism/issues/96\n"));
-        assert!(draft.contains("Expected: a note"));
-    }
-
-    #[test]
-    fn replies_are_matched_to_their_request_and_an_empty_comment_is_not_sent() {
-        let mut app = App::new();
-        super::fixture(&mut app, true);
-        app.git_issue_comment();
-        assert_eq!(app.git_panel.issues.detail_error.as_deref(), Some("Write a comment first."));
-        app.git_panel.issues.listing = Some(Pending { id: 5, cwd: app.cwd.clone(), kind: Operation::Remote });
-        assert!(!app.git_issues_reply(&GitServerMessage::Issue { reply: IssueReply::Listed { items: vec![] } }, 6));
-        assert_eq!(app.git_panel.issues.items.len(), 4);
-        assert!(app.git_issues_reply(&GitServerMessage::Issue { reply: IssueReply::Listed { items: vec![] } }, 5));
-        assert!(app.git_panel.issues.items.is_empty());
-    }
-}

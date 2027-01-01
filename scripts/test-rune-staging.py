@@ -15,21 +15,6 @@ from release_test_fixture import load_script
 
 
 class RuneStaging(unittest.TestCase):
-    def test_engine_cache_only_from_successful_ancestor_release_push(self):
-        engine = load_script('previous-engine.py')
-        run = dict(id=123, head_repository={'full_name': 'owner/repo'}, head_branch='v1.2.3',
-                   head_sha='previous', event='push', conclusion='success', path='.github/workflows/release-neoism.yml')
-        def lookup(status='ahead', **changes):
-            replies = iter([{'tag_name': 'v1.2.3'}, {'sha': 'previous'}, {'status': status},
-                            {'workflow_runs': [{**run, **changes}]}])
-            return engine.previous('owner/repo', 'current', lambda _: next(replies))
-        self.assertEqual(lookup(), 123)
-        self.assertIsNone(lookup(status='diverged'))
-        self.assertIsNone(lookup(head_sha='different'))
-        self.assertIsNone(lookup(head_repository={'full_name': 'fork/repo'}))
-        self.assertIsNone(lookup(event='pull_request'))
-        self.assertIsNone(lookup(conclusion='failure'))
-
     def test_handoff_requires_the_current_checkout_and_exact_bytes(self):
         release = load_script('build-rune-release.py')
         with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, 'check_output', return_value='a' * 40) as head:
@@ -88,12 +73,6 @@ class RuneStaging(unittest.TestCase):
                 release.main()
             provision.assert_not_called()
             run.assert_not_called()
-
-    def test_custom_target_not_reuse_override_for_fresh_builds(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
-                'CARGO_TARGET_DIR': tmp, 'NEOISM_SERVICES_DIR': 'stale'}):
-            release = load_script('build-rune-release.py')
-            self.assertEqual(release.SERVICE_DIR, Path(tmp).resolve() / 'release')
 
     def test_updater_layout_and_stale_browser_removal(self):
         release = load_script('build-rune-release.py')

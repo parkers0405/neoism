@@ -262,21 +262,4 @@ mod tests {
         verify_gui(&client, &url).await.unwrap();
         task.await.unwrap();
     }
-
-    #[test]
-    fn origin_only_no_secret_urls() {
-        assert_eq!(
-            server_url("http://127.0.0.1:4096").unwrap().as_str(),
-            "http://127.0.0.1:4096/"
-        );
-        for url in [
-            "file:///tmp/gui",
-            "http://token@localhost",
-            "http://localhost/?token=secret",
-            "http://localhost/#secret",
-            "http://localhost/v2",
-        ] {
-            assert!(server_url(url).is_err());
-        }
-    }
 }

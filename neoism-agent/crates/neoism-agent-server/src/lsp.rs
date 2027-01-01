@@ -37,8 +37,6 @@ use lsp_adapters::{
     best_route_in, AdapterOrigin, LanguageAdapter, ResolvedLanguageRoute,
     ResolvedLspTransport,
 };
-#[cfg(test)]
-use lsp_client::read_lsp_message;
 use lsp_languages::{LspOperation, WorkspaceScan};
 #[cfg(test)]
 use lsp_query::query_workspace_symbols_with_command;

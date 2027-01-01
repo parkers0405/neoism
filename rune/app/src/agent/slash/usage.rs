@@ -282,22 +282,3 @@ impl App {
         true
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn usage_windows_show_remaining_and_utc_resets() {
-        let mut window = Window { label: "Weekly".into(), used_percent: 27.5, reset_at: Some(1_735_689_600) };
-        assert_eq!(window.remaining(), Some(72.5));
-        assert_eq!(window.reset_label(1_735_600_000), "Resets in 1d 0h · 01/01, 00:00 UTC");
-        assert_eq!(window.reset_label(1_735_689_600), "Reset due now");
-        window.reset_at = None;
-        assert_eq!(window.reset_label(0), "Reset unavailable");
-        window.used_percent = f64::NAN;
-        assert_eq!(window.remaining(), None);
-        window.used_percent = 150.0;
-        assert_eq!(window.remaining(), Some(0.0));
-    }
-}

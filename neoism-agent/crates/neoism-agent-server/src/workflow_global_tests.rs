@@ -317,22 +317,3 @@ async fn installation_http_routes_enforce_real_root_and_operator_boundaries() {
     state.shutdown().await.unwrap();
     fs::remove_dir_all(temp).unwrap();
 }
-
-#[test]
-fn workflow_scope_is_explicit_and_workspace_compatible() {
-    assert!(matches!(
-        serde_json::from_value::<WorkflowQuery>(json!({}))
-            .unwrap()
-            .scope,
-        WorkflowScope::Workspace
-    ));
-    assert!(matches!(
-        serde_json::from_value::<WorkflowQuery>(json!({"scope":"installation"}))
-            .unwrap()
-            .scope,
-        WorkflowScope::Installation
-    ));
-    assert!(
-        serde_json::from_value::<WorkflowQuery>(json!({"scope":"global-guess"})).is_err()
-    );
-}

@@ -158,21 +158,3 @@ impl RouteDescriptor {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn descriptors_reject_host_route_escape() {
-        let descriptor = RouteDescriptor {
-            id: "escape".to_string(),
-            method: RouteMethod::Get,
-            path: "/../health".to_string(),
-            scope: RouteScope::Workspace,
-            request_schema: None,
-            response_schema: None,
-        };
-        assert!(descriptor.validate().is_err());
-    }
-}

@@ -1092,16 +1092,6 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    #[test]
-    fn concurrent_segments_use_model_seconds() {
-        let snapshot = ExecutionActivitySnapshot {
-            completed_ms: 500,
-            active_segments: [("a".into(), 1_000), ("b".into(), 1_500)].into(),
-            ..Default::default()
-        };
-        assert_eq!(snapshot.elapsed_ms_at(2_000), 2_000);
-    }
-
     #[tokio::test]
     async fn new_top_level_prompt_reconciles_settled_execution_before_admission() {
         let path = std::env::temp_dir().join(format!(

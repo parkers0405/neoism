@@ -113,24 +113,6 @@ async fn preview_stale_last_good_refresh_failure_backs_off() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[test]
-fn preview_cache_rejects_tampered_snapshots() {
-    let response = ExternalOptionsResponse {
-        provider: "opencode".into(),
-        config_options: vec![
-            json!({"id":"model","type":"select","currentValue":"base","options":[{"value":"base"}]}),
-        ],
-        mode_fallback: false,
-        selected_options: BTreeMap::from([("model".into(), "invented".into())]),
-        external_session_id: None,
-        available_commands: vec![],
-        replay_error: None,
-        catalog_stale: None,
-        pending_selection: None,
-    };
-    assert!(cache::sanitized(response).is_none());
-}
-
 #[tokio::test]
 async fn preview_post_reveals_conditional_effort_without_creating_root() {
     let root = std::env::temp_dir().join(format!(
@@ -525,40 +507,6 @@ async fn preview_rejects_scoped_claims_before_launch() {
     assert_eq!(std::fs::read_to_string(&log).unwrap(), before);
     state.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn claude_commands_without_arguments_accept_null_input() {
-    let commands = validate_commands(&json!({"availableCommands": [
-        {"name": "compact", "description": "Compact context\nPreserve key decisions:\tfiles and links", "input": null},
-        {"name": "review", "description": "Review changes", "input": {"hint": "optional focus"}}
-    ]}))
-    .unwrap();
-    assert_eq!(commands.len(), 2);
-    assert!(validate_commands(&json!({"availableCommands": [
-        {"name": "broken", "description": "No hint", "input": {}}
-    ]}))
-    .unwrap()
-    .is_empty());
-    assert!(validate_commands(&json!({"availableCommands": [
-        {"name": "broken", "description": "bad\u{0000}control"}
-    ]}))
-    .unwrap()
-    .is_empty());
-}
-
-#[test]
-fn codex_command_snapshot_cannot_block_valid_options() {
-    let commands = validate_commands(&json!({"availableCommands": [
-        {"name": "/review", "description": "Review changes"},
-        {"name": "review", "description": "Duplicate"},
-        {"name": "agent:explain", "description": "Explain code"},
-        {"name": "invalid name", "description": "Not a slash command"}
-    ]}))
-    .unwrap();
-    assert_eq!(commands.len(), 2);
-    assert_eq!(commands[0]["name"], "review");
-    assert_eq!(commands[1]["name"], "agent:explain");
 }
 
 fn request(method: Method, uri: &str, body: Option<Value>) -> Request<Body> {
@@ -1157,19 +1105,4 @@ done
     drop(app);
     drop(state);
     let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn grouped_values_and_legacy_mode_only_when_config_mode_absent() {
-    let response = json!({"configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"a","options":[{"group":"available","name":"Available","options":[{"value":"a","name":"A"}]}]}],"modes":{"currentModeId":"ask","availableModes":[{"id":"ask","name":"Ask"},{"id":"code","name":"Code"}]}});
-    let (options, fallback) = from_setup(&response).unwrap();
-    assert!(fallback);
-    assert_eq!(options.len(), 2);
-    assert!(option(&options, "model", "a").is_ok());
-    assert!(option(&options, "mode", "code").is_ok());
-    assert!(option(&options, "model", "not-real").is_err());
-    let with_mode = json!({"configOptions":[{"id":"native-mode","name":"Native Mode","type":"select","category":"mode","currentValue":"ask","options":[{"value":"ask","name":"Ask"}]}],"modes":response["modes"]});
-    let (options, fallback) = from_setup(&with_mode).unwrap();
-    assert!(!fallback);
-    assert_eq!(options.len(), 1);
 }

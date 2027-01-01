@@ -75,4 +75,4 @@ Host/bridge responses and streamed reads are bounded to 64 KiB with total deadli
 
 For manually configured agent clients, `HttpTransportOptions.token` accepts a string or callback resolved per HTTP request and per SSE reconnect. Callback failures are sanitized, terminal authentication errors; no mutation is replayed. Explicit authorization headers override a token callback case-insensitively. The broker helper does not accept those overrides, keeping its identity cache authoritative. SSE reconnects retain cursor and event-ID deduplication. The native WebSocket API cannot set authorization headers; regular transports never append callback bearers to WebSocket URLs.
 
-See [`examples/cloud-workspace.ts`](examples/cloud-workspace.ts). Generated files are maintained by the parent canonical OpenAPI generation workflow; SDK-owned tests are `scripts/cloud.test.mjs`, `scripts/http-token.test.mjs` and `scripts/host.test.mjs`.
+See [`examples/cloud-workspace.ts`](examples/cloud-workspace.ts). Generated files are maintained by the parent canonical OpenAPI generation workflow.

@@ -42,11 +42,6 @@ impl App {
         self.appointment(id).map(|(_, profile)| profile)
     }
 
-    #[cfg(test)]
-    pub(crate) fn minister(&self, id: &str) -> Option<&Minister> {
-        self.appointment(id).filter(|(role, _)| *role == CabinetRole::Minister).map(|(_, m)| m)
-    }
-
     pub(crate) fn can_promote(&self, id: &str) -> bool {
         self.can_appoint(id, CabinetRole::Minister)
     }

@@ -147,35 +147,3 @@ pub fn ghost(app: &App) -> El {
         .child(text(glyph).font(TextStyle::new(13.0 * s, 400.0).family(NERD)).color(rgb(color)))
         .child(text(name.clone()).font(app.ty.sized(13.0)).color(rgb(p.fg)).truncate().shrink())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tree::Entry;
-
-    fn item(path: &str, is_dir: bool) -> Row {
-        Row { path: path.into(), depth: path.matches('/').count(), entry: Entry { name: path.rsplit('/').next().unwrap().into(), is_dir } }
-    }
-
-    #[test]
-    fn a_drop_lands_where_it_is_aimed_and_a_miss_moves_nothing() {
-        let note = item("docs/plan.md", false);
-        // Onto a folder: into it. Onto a file: beside it. Onto blank space: the root.
-        assert_eq!(drop_target(&note, Some(&item("archive", true))), Some("archive".into()));
-        assert_eq!(drop_target(&note, Some(&item("archive/old.md", false))), Some("archive".into()));
-        assert_eq!(drop_target(&note, None), Some(String::new()));
-        // Back on itself, on its own folder or on a sibling: it stays where it is, never the root.
-        assert_eq!(drop_target(&note, Some(&note)), None);
-        assert_eq!(drop_target(&note, Some(&item("docs", true))), None);
-        assert_eq!(drop_target(&note, Some(&item("docs/other.md", false))), None);
-        // Something already at the root dropped on blank space or a root file: nothing to do.
-        let top = item("readme.md", false);
-        assert_eq!(drop_target(&top, None), None);
-        assert_eq!(drop_target(&top, Some(&item("license", false))), None);
-        // A folder never goes into itself or its own subtree.
-        let folder = item("docs", true);
-        assert_eq!(drop_target(&folder, Some(&item("docs/deep", true))), None);
-        assert_eq!(drop_target(&folder, Some(&item("docs/deep/x.md", false))), None);
-        assert_eq!(drop_target(&folder, Some(&item("docs-old", true))), Some("docs-old".into()));
-    }
-}

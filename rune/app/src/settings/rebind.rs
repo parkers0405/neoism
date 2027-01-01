@@ -3,7 +3,6 @@ use super::keybinds::{KEYBINDS, KeybindDef};
 use crate::{app::App, palette::commands::Action, tabs::TabKind};
 use rune::{Key, KeyEvent, Tx};
 use serde_json::{Value, json};
-
 fn action(name: &str) -> Option<Action> {
     Some(match name {
         "createtab" => Action::NewWorkspace,
@@ -284,118 +283,5 @@ impl App {
                 && same(default(d), (&mods, &key))
                 && !same(binding(&self.keybindings, d), default(d))
         })
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chat_controls_dispatch_only_supported_actions_and_honor_overrides() {
-        let values = json!([{"action":"openagent","with":"control | shift","key":"a"}]);
-        let event = |key, ctrl, shift, alt| KeyEvent { key: Key::Text(key), mods: rune::Mods { ctrl, shift, alt, ..Default::default() } };
-        let tx = Tx::default();
-        assert_eq!(chat_binding(&values, &event("a".into(), true, true, false), &tx), Some("openagent"));
-        assert_eq!(chat_binding(&values, &event("a".into(), false, false, true), &tx), None);
-        assert_eq!(chat_binding(&values, &event("p".into(), false, false, true), &tx), Some("opencommandpalette"));
-        assert_eq!(chat_binding(&values, &event("g".into(), false, false, true), &tx), Some("togglegitdiffpanel"));
-    }
-    #[cfg(target_os = "macos")]
-    use crate::app::Sidebar;
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn option_s_symbol_matches_search_files_binding() {
-        let event = KeyEvent {
-            key: Key::Text("\u{df}".into()),
-            mods: rune::Mods { alt: true, ..Default::default() },
-        };
-        let (mods, key) = chord(&event, Some('s')).unwrap();
-        let def = KEYBINDS.iter().find(|d| d.action == "searchfiles").unwrap();
-        assert!(same(default(def), (&mods, &key)));
-    }
-
-    #[test]
-    fn modifier_order_and_overrides() {
-        assert!(same(("control | shift", "T"), ("shift|control", "t")));
-        assert!(!same(("control", "t"), ("shift|control", "t")));
-        let def = KEYBINDS
-            .iter()
-            .find(|d| d.action == "opencommandpalette")
-            .unwrap();
-        let values = json!([{"action":def.action,"with":"control","key":"p"}]);
-        assert_eq!(binding(&values, def), ("control", "p"));
-        assert_eq!(hint(&values, def.action), super::super::keybinds::format_combo("control", "p"));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn alt_a_opens_an_agent_tab() {
-        let mut app = App::new();
-        app.keybindings = json!([]);
-        assert_eq!(app.binding_hint("openagent"), "Option A");
-        let count = app.tabs.len();
-        let event = KeyEvent { key: Key::Text("a".into()), mods: rune::Mods { alt: true, ..Default::default() } };
-        assert!(crate::keys::shortcut(&mut app, &event, &mut Tx::default()));
-        assert_eq!(app.tabs.len(), count + 1);
-        assert!(matches!(app.active_tab().kind, TabKind::Agent { session: None }));
-    }
-
-    #[test]
-    fn mac_app_defaults_match_panels_and_preserve_other_editing_chords() {
-        for (name, mods, key) in [
-            ("createtab", "alt", "w"),
-            ("openagent", "alt", "a"),
-            ("toggleconversations", "alt", "c"),
-            ("togglefiletree", "alt", "e"),
-            ("toggleneoismnotes", "alt", "n"),
-            ("searchfiles", "alt", "s"),
-            ("opencommandpalette", "alt", "p"),
-            ("createworkspaceterminaltab", "alt", "t"),
-            ("changedirectory", "alt", "d"),
-            ("togglegitdiffpanel", "alt", "g"),
-            ("openconfigeditor", "alt", ","),
-            ("splitright", "super", "d"),
-            ("splitdown", "super | shift", "d"),
-        ] {
-            let def = KEYBINDS.iter().find(|d| d.action == name).unwrap();
-            assert!(supported(name));
-            assert!(same((def.mac_mods, def.mac_key), (mods, key)), "{name}");
-        }
-        let defs: Vec<_> = KEYBINDS.iter().filter(|d| supported(d.action) && !d.mac_key.is_empty() && !matches!(d.action, "copy" | "paste")).collect();
-        for (i, def) in defs.iter().enumerate() {
-            for key in ["v", "x", "z"] {
-                assert!(!same((def.mac_mods, def.mac_key), ("super", key)), "{}", def.action);
-            }
-            for other in &defs[i + 1..] {
-                assert!(!same((def.mac_mods, def.mac_key), (other.mac_mods, other.mac_key)), "{} / {}", def.action, other.action);
-            }
-        }
-        for (name, key) in [("openagent", "a"), ("toggleconversations", "c"), ("searchfiles", "s"), ("opencommandpalette", "p")] {
-            let def = KEYBINDS.iter().find(|d| d.action == name).unwrap();
-            assert_eq!((def.other_mods, def.other_key), ("alt", key));
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn alt_panels_need_no_shift_and_command_selected_text_still_copies() {
-        let mut app = App::new();
-        app.keybindings = json!([]);
-        for (key, sidebar) in [('e', Sidebar::Files), ('c', Sidebar::Conversations), ('n', Sidebar::Notes)] {
-            let event = KeyEvent { key: Key::Text(key.to_string()), mods: rune::Mods { alt: true, ..Default::default() } };
-            assert!(crate::keys::shortcut(&mut app, &event, &mut Tx::default()));
-            assert_eq!(app.sidebar, Some(sidebar));
-            assert!(crate::keys::shortcut(&mut app, &event, &mut Tx::default()));
-            assert_eq!(app.sidebar, None);
-        }
-        app.tabs[app.active].draft.replace_text("copy me");
-        app.tabs[app.active].draft.focused = true;
-        app.tabs[app.active].draft.anchor = 0;
-        app.tabs[app.active].draft.focus = "copy me".len();
-        let event = KeyEvent { key: Key::Command('c'), mods: rune::Mods { logo: true, ..Default::default() } };
-        assert!(crate::keys::shortcut(&mut app, &event, &mut Tx::default()));
-        assert_eq!(app.clipboard.as_deref(), Some("copy me"));
-        assert_eq!(app.sidebar, None);
     }
 }

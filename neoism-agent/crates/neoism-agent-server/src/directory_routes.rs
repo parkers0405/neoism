@@ -235,10 +235,4 @@ mod tests {
         let temp = Temp::new();
         assert!(browse(Some(&self::claims(temp.path())), Some("~")).is_err());
     }
-    #[test]
-    fn hosted_browsing_requires_explicit_roots() {
-        let mut claims = claims(std::path::Path::new("/"));
-        claims.directory_prefixes.clear();
-        assert!(browse(Some(&claims), None).is_err());
-    }
 }

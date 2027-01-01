@@ -1685,25 +1685,6 @@ mod tests {
     }
 
     #[test]
-    fn mac_loose_staging_allowlist_accepts_legacy_and_includes_new_docs() {
-        let root = tempfile::tempdir().unwrap();
-        loose_fixture(root.path(), "new");
-        let hashes = loose_manifest(root.path(), std::ffi::OsStr::new("neoism")).unwrap();
-        assert_eq!(
-            loose_payload_components(&hashes).collect::<Vec<_>>(),
-            BINS.into_iter()
-                .chain(["web", "resources"])
-                .collect::<Vec<_>>()
-        );
-        fs::remove_dir_all(root.path().join("resources")).unwrap();
-        let hashes = loose_manifest(root.path(), std::ffi::OsStr::new("neoism")).unwrap();
-        assert_eq!(
-            loose_payload_components(&hashes).collect::<Vec<_>>(),
-            BINS.into_iter().chain(["web"]).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
     fn mac_bundle_docs_upgrade_from_legacy_rolls_back_then_retains_old_bundle() {
         let root = tempfile::tempdir().unwrap();
         let target = bundle(root.path(), "installed.app");
@@ -1758,42 +1739,6 @@ mod tests {
         ] {
             assert!(check_compiled_version(bad, "neoism", "v0.7.8").is_err());
         }
-    }
-
-    #[test]
-    fn bundle_release_version_prefers_full_version_and_falls_back_for_stable_bundles() {
-        let full = release_version_from_plist(|key| match key {
-            "NeoismReleaseVersion" => Ok(Some("0.7.8-nightly.20260801".into())),
-            _ => panic!(
-                "the stable version must not be read when the release version exists"
-            ),
-        })
-        .unwrap();
-        assert_eq!(full, "0.7.8-nightly.20260801");
-
-        let stable = release_version_from_plist(|key| match key {
-            "NeoismReleaseVersion" => Ok(None),
-            "CFBundleShortVersionString" => Ok(Some("0.7.8".into())),
-            _ => unreachable!(),
-        })
-        .unwrap();
-        assert_eq!(stable, "0.7.8");
-    }
-
-    #[test]
-    fn nightly_bundle_and_binary_versions_remain_exact() {
-        let expected = "v0.7.8-nightly.20260801";
-        assert!(check_version("0.7.8-nightly.20260801", expected).is_ok());
-        assert!(check_version("0.7.8", expected).is_err());
-        assert!(check_version("0.7.8-nightly.20260802", expected).is_err());
-
-        assert!(check_compiled_version(
-            "neoism 0.7.8-nightly.20260801\n",
-            "neoism",
-            expected,
-        )
-        .is_ok());
-        assert!(check_compiled_version("neoism 0.7.8\n", "neoism", expected).is_err());
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -2160,18 +2105,6 @@ mod tests {
         let nested = app.join("Contents/Resources/neoism");
         fs::write(&nested, "neoism").unwrap();
         assert!(resolve(&nested).is_err());
-    }
-
-    #[test]
-    fn mounted_and_translocated_targets_fail_explicitly() {
-        assert!(reject_ephemeral_target(Path::new(
-            "/Volumes/Neoism/Neoism.app/Contents/MacOS/neoism"
-        ))
-        .is_err());
-        assert!(reject_ephemeral_target(Path::new(
-            "/private/var/folders/x/AppTranslocation/id/d/Neoism.app"
-        ))
-        .is_err());
     }
 
     #[test]

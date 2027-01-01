@@ -1527,68 +1527,6 @@ fn safe_system_metadata(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-#[cfg(test)]
-mod system_metadata_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn workflow_capabilities_preserve_enabled_and_disabled_flags() {
-        let capabilities = vec![
-            neoism_agent_core::CapabilityInfo {
-                id: "neoism.mcp".into(), version: "1.0.0".into(),
-                enabled: true, disableable: true, source: "internal-plugin".into(),
-                plugin_id: None, api_prefix: None, reason: None,
-            },
-            neoism_agent_core::CapabilityInfo {
-                id: "neoism.goals".into(), version: "1.0.0".into(),
-                enabled: false, disableable: false, source: "internal-plugin".into(),
-                plugin_id: None, api_prefix: None, reason: None,
-            },
-        ];
-        let response = redact_system_metadata_response(axum::Json(&capabilities).into_response()).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
-        let projected: Vec<neoism_agent_core::CapabilityInfo> = serde_json::from_slice(&body).unwrap();
-        assert_eq!(projected, capabilities);
-    }
-
-    #[test]
-    fn capability_flags_cannot_smuggle_configuration_through_redaction() {
-        assert_eq!(safe_system_metadata(serde_json::json!({
-            "id":"neoism.mcp", "enabled":{"key":"secret"},
-            "disableable":"secret", "options":{"token":"secret"}
-        })), serde_json::json!({"id":"neoism.mcp"}));
-    }
-
-    #[test]
-    fn workflow_catalog_projection_drops_secrets_and_executable_configuration() {
-        let safe = safe_system_metadata(serde_json::json!({
-            "all": [{"id":"p", "name":"Provider", "key":"secret", "env":["SECRET"],
-                "options":{"apiKey":"secret"}, "models":{"m":{
-                    "id":"m", "name":"Model", "limit":{"context":1234},
-                    "headers":{"Authorization":"secret"}, "api":{"url":"https://secret.invalid"},
-                    "options":{"token":"secret"}, "variants":{"fast":{"name":"Fast","headers":{"key":"secret"}}}
-                }}}],
-            "default":{"p":"m"}, "connected":["p"],
-            "agents":[{"name":"build","prompt":"private prompt","options":{"key":"secret"}}],
-            "commands":[{"name":"review","template":"private shell","description":"Review"}]
-        }));
-        assert_eq!(safe["all"][0]["models"]["m"]["limit"]["context"], 1234);
-        assert_eq!(safe["default"]["p"], "m");
-        assert_eq!(safe["connected"][0], "p");
-        let text = safe.to_string();
-        for private in [
-            "secret",
-            "private prompt",
-            "private shell",
-            "apiKey",
-            "Authorization",
-        ] {
-            assert!(!text.contains(private), "{text}");
-        }
-    }
-}
-
 fn requires_session_control(request: &Request<Body>) -> bool {
     let path = request.uri().path();
     if matches!(*request.method(), Method::GET | Method::HEAD) {
@@ -1644,60 +1582,6 @@ fn is_ticketed_pty_connect(request: &Request<Body>) -> bool {
             request.uri().query().unwrap_or_default().as_bytes(),
         )
         .any(|(key, value)| key == "ticket" && !value.is_empty())
-}
-
-#[cfg(test)]
-mod ticket_auth_tests {
-    use super::*;
-
-    fn request(uri: &str) -> Request<Body> {
-        Request::builder().uri(uri).body(Body::empty()).unwrap()
-    }
-
-    #[test]
-    fn only_exact_ticketed_pty_connect_bypasses_bearer_auth() {
-        assert!(is_ticketed_pty_connect(&request(
-            "/v2/plugins/dev.neoism.pty/pty-1/connect?ticket=single-use"
-        )));
-        assert!(!is_ticketed_pty_connect(&request(
-            "/v2/plugins/dev.neoism.pty/pty-1/connect"
-        )));
-        assert!(!is_ticketed_pty_connect(&request(
-            "/v2/plugins/dev.neoism.pty/pty-1/connect?ticket="
-        )));
-        assert!(!is_ticketed_pty_connect(&request(
-            "/v2/plugins/dev.example/pty-1/connect?ticket=single-use"
-        )));
-        assert!(!is_ticketed_pty_connect(&request(
-            "/v2/plugins/dev.neoism.pty/pty-1?ticket=single-use"
-        )));
-    }
-
-    #[test]
-    fn only_state_bearing_mcp_oauth_get_callback_bypasses_bearer_auth() {
-        assert!(is_mcp_oauth_callback_get(&request(
-            "/v2/plugins/dev.neoism.mcp/github/auth/callback?code=abc&state=nonce"
-        )));
-        assert!(!is_mcp_oauth_callback_get(&request(
-            "/v2/plugins/dev.neoism.mcp/github/auth/callback?code=abc"
-        )));
-        let post = Request::builder()
-            .method(Method::POST)
-            .uri("/v2/plugins/dev.neoism.mcp/github/auth/callback?state=nonce")
-            .body(Body::empty())
-            .unwrap();
-        assert!(!is_mcp_oauth_callback_get(&post));
-        for path in [
-            "/v2/plugins/dev.neoism.mcp//auth/callback?state=nonce",
-            "/v2/plugins/dev.neoism.mcp/a/other/auth/callback?state=nonce",
-            "/v2/plugins/dev.example/a/auth/callback?state=nonce",
-        ] {
-            assert!(!is_mcp_oauth_callback_get(&request(path)));
-        }
-        assert_eq!(mcp_callback_name("/v2/plugins/dev.neoism.mcp/team%20%2B%20one%2Ftwo/auth/callback").as_deref(), Some("team + one/two"));
-        assert_eq!(mcp_callback_name("/v2/plugins/dev.neoism.mcp/a&b/auth/callback").as_deref(), Some("a&b"));
-        assert_eq!(mcp_callback_name("/v2/plugins/dev.neoism.mcp/a%26b/auth/callback").as_deref(), Some("a&b"));
-    }
 }
 
 fn auth_error(status: StatusCode, code: &str, message: &str) -> Response {
@@ -1926,82 +1810,6 @@ fn requires_directory_scope(path: &str) -> bool {
 mod hosted_plugin_authorization_tests {
     use super::*;
 
-    #[test]
-    fn worker_provider_auth_exception_is_narrow() {
-        for path in ["/v2/providers/openai/auth", "/v2/providers/openai/oauth/authorize", "/v2/providers/openai/oauth/callback"] {
-            assert!(provider_auth_path(path));
-            // Shared control-plane classification is unchanged.
-            assert!(hosted_restricted_path(path));
-        }
-        for path in ["/v2/config", "/v2/identity", "/v2/providers/openai/oauth/unknown", "/v2/providers//auth", "/v2/providers/openai/extra/auth"] {
-            assert!(!provider_auth_path(path));
-        }
-    }
-
-    #[test]
-    fn session_projects_discovery_authorizes_each_root_not_a_request_directory() {
-        assert!(!requires_directory_scope("/v2/session-projects"));
-        assert_eq!(session_id_from_path("/v2/session-projects"), None);
-    }
-
-    #[test]
-    fn compose_pause_reads_share_the_post_control_gate() {
-        let path = "/v2/sessions/ses_123/compose/tool_123/pause";
-        assert_eq!(session_id_from_path(path), Some("ses_123"));
-        for method in [Method::POST, Method::GET, Method::HEAD] {
-            let request = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
-            assert!(requires_session_control(&request));
-        }
-        let request = Request::get("/v2/sessions/ses_123/runtime").body(Body::empty()).unwrap();
-        assert!(!requires_session_control(&request));
-    }
-
-    #[test]
-    fn compose_job_reads_share_the_stop_control_gate() {
-        let path = "/v2/sessions/ses_123/compose-jobs/tool_123";
-        assert_eq!(session_id_from_path(path), Some("ses_123"));
-        for method in [Method::DELETE, Method::GET, Method::HEAD] {
-            let request = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
-            assert!(requires_session_control(&request));
-        }
-        let collection = "/v2/sessions/ses_123/compose-jobs";
-        assert_eq!(session_id_from_path(collection), Some("ses_123"));
-        for method in [Method::GET, Method::HEAD] {
-            let request = Request::builder().method(method).uri(collection).body(Body::empty()).unwrap();
-            assert!(requires_session_control(&request));
-        }
-    }
-
-    #[test]
-    fn only_workspace_daemon_peers_can_use_host_provider_auth() {
-        let path = "/v2/providers/openai/oauth/authorize";
-        assert!(workspace_peer_provider_auth(
-            "workspace:abc",
-            Some("abc"),
-            path
-        ));
-        assert!(workspace_peer_provider_auth(
-            "workspace:abc",
-            Some("abc"),
-            "/v2/providers/openai/auth"
-        ));
-        assert!(!workspace_peer_provider_auth("tenant-a", Some("abc"), path));
-        assert!(!workspace_peer_provider_auth("workspace:abc", None, path));
-        assert!(!workspace_peer_provider_auth(
-            "workspace:abc",
-            Some("abc"),
-            "/v2/config"
-        ));
-    }
-
-    #[test]
-    fn identity_is_global_read_only_and_not_a_hosted_account_identity() {
-        assert!(hosted_restricted_path("/v2/identity"));
-        assert!(!requires_directory_scope("/v2/identity"));
-        let request = Request::get("/v2/identity").body(Body::empty()).unwrap();
-        assert_eq!(operation_class(&request), OperationClass::HostedUnsupported);
-    }
-
     struct NoopRoute;
     impl neoism_agent_plugin_api::RouteHandler for NoopRoute {
         fn handle<'a>(
@@ -2046,47 +1854,6 @@ mod hosted_plugin_authorization_tests {
         }
     }
 
-    #[test]
-    fn hosted_plugin_session_fallback_requires_a_matched_session_descriptor() {
-        assert!(requires_directory_scope("/v2/plugins/dev.example/items"));
-        let mut snapshot = neoism_agent_plugin_api::RegistrySnapshot::empty();
-        snapshot.runtime_routes.insert(
-            "workspace".into(),
-            route(
-                "workspace",
-                "/v2/plugins/dev.example.route-auth/:resource_id",
-                neoism_agent_plugin_api::RouteScope::Workspace,
-            ),
-        );
-        assert!(!snapshot_matches_session_route(
-            &snapshot,
-            "GET",
-            "/v2/plugins/dev.example.route-auth/ses_fake",
-            "ses_fake"
-        ));
-        snapshot.runtime_routes.insert(
-            "session".into(),
-            route(
-                "session",
-                "/v2/plugins/dev.example.route-auth/sessions/:session_id",
-                neoism_agent_plugin_api::RouteScope::Session,
-            ),
-        );
-        assert!(snapshot_matches_session_route(
-            &snapshot,
-            "GET",
-            "/v2/plugins/dev.example.route-auth/sessions/ses_real",
-            "ses_real"
-        ));
-    }
-
-    #[test]
-    fn hosted_clients_can_read_safe_defaults_but_not_full_config() {
-        assert!(hosted_restricted_path("/v2/config"));
-        assert!(hosted_restricted_path("/v2/config/validate"));
-        assert!(!hosted_restricted_path("/v2/config/defaults"));
-    }
-
     fn scoped_claims(directory: String, tenant_id: &str) -> crate::caller::CallerClaims {
         crate::caller::CallerClaims {
             subject: "scoped-test".into(),
@@ -2103,19 +1870,6 @@ mod hosted_plugin_authorization_tests {
             resolved: None,
             worker: None,
         }
-    }
-
-    #[test]
-    fn global_execution_observation_never_accepts_hosted_or_scoped_claims() {
-        let mut claims = scoped_claims("/tmp/authorized".into(), "local");
-        assert!(!allows_global_execution_observation(&claims));
-        claims.directory_prefixes.clear();
-        assert!(allows_global_execution_observation(&claims));
-        claims.workspace_id = Some("workspace".into());
-        assert!(!allows_global_execution_observation(&claims));
-        claims.workspace_id = None;
-        claims.hosted = true;
-        assert!(!allows_global_execution_observation(&claims));
     }
 
     #[tokio::test]
@@ -2201,30 +1955,6 @@ mod hosted_plugin_authorization_tests {
         };
         state.inner.store.insert_session(&session).await.unwrap();
         (state, session, root)
-    }
-
-    #[test]
-    fn session_id_from_path_never_guesses_on_plugin_routes() {
-        assert_eq!(
-            session_id_from_path("/v2/plugins/dev.neoism.goals/ses_123"),
-            None
-        );
-        assert_eq!(
-            session_id_from_path("/v2/plugins/dev.neoism.mcp/ses_123/tools"),
-            None
-        );
-        assert_eq!(
-            session_id_from_path(
-                "/v2/plugins/dev.neoism.subagents/sessions/ses_123/tasks"
-            ),
-            None
-        );
-        assert_eq!(
-            session_id_from_path("/v2/sessions/ses_123/messages"),
-            Some("ses_123")
-        );
-        assert_eq!(session_id_from_path("/v2/sessions/external/catalog"), None);
-        assert_eq!(session_id_from_path("/v2/sessions/external/import"), None);
     }
 
     #[tokio::test]

@@ -255,25 +255,3 @@ fn assistant_response_to<'a>(
             })
         })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn synchronous_run_selects_only_the_submitted_turn_response() {
-        let messages = json!({
-            "items": [
-                { "info": { "role": "assistant", "id": "stale", "parentId": "old-prompt" } },
-                { "info": { "role": "assistant", "id": "final", "parentId": "prompt" } },
-                { "info": { "role": "user", "id": "prompt" } },
-                { "info": { "role": "assistant", "id": "old", "parentId": "older-prompt" } }
-            ]
-        });
-        assert_eq!(
-            assistant_response_to(&messages, "prompt").unwrap()["info"]["id"],
-            "final"
-        );
-        assert!(assistant_response_to(&messages, "failed-prompt").is_none());
-    }
-}

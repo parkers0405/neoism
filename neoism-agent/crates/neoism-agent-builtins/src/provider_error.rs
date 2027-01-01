@@ -120,39 +120,3 @@ pub fn is_context_overflow(message: &str) -> bool {
         || lower.contains("context length")
         || lower.contains("too many tokens")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn provider_error_parses_retry_after_ms() {
-        let mut headers = HeaderMap::new();
-        headers.insert("retry-after-ms", "1250".parse().unwrap());
-
-        let error = ProviderError::from_response(
-            "OpenAI",
-            StatusCode::TOO_MANY_REQUESTS,
-            &headers,
-            r#"{"error":{"message":"rate limit"}}"#.to_string(),
-        );
-
-        assert!(error.retryable);
-        assert_eq!(error.retry_after_ms, Some(1250));
-        assert_eq!(error.message, "rate limit");
-        assert_eq!(error.status, Some(429));
-    }
-
-    #[test]
-    fn provider_error_does_not_retry_context_overflow() {
-        let error = ProviderError::from_response(
-            "OpenAI",
-            StatusCode::BAD_REQUEST,
-            &HeaderMap::new(),
-            r#"{"error":{"message":"exceeds the context window"}}"#.to_string(),
-        );
-
-        assert!(!error.retryable);
-        assert!(error.context_overflow);
-    }
-}

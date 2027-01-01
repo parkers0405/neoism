@@ -94,29 +94,3 @@ fn sender_history_transport() {
         }
     }
 }
-
-#[test]
-fn sender_live_and_invalid() {
-    for sender in [profile("Display"), profile(""), Value::Null] {
-        let live = events::history_from_part(&json!({"id":"prt_test","messageID":"msg_test",
-            "role":"user","type":"text","text":"Hello","author":"legacy","sender":sender})).unwrap();
-        assert_eq!(live.author.as_deref(), Some("legacy"));
-        let saved = history_messages_from_response(&[json!({
-            "info":{"role":"user","id":"msg_test","sessionId":"test-session","time":{"created":1},
-                "agent":"build","model":{"providerId":"mock","modelId":"model"},"author":"legacy","sender":sender},
-            "parts":[{"type":"text","id":"prt_test","text":"Hello"}]
-        })]);
-        assert_eq!(saved[0].author, live.author);
-        assert_eq!(saved[0].sender, live.sender);
-        let body = prompt_body("msg_test", "Hello".into(), Some("legacy".into()),
-            serde_json::from_value(sender.clone()).unwrap(), vec![], None, None, None, None,
-            neoism_protocol::agent::PromptDelivery::Queue);
-        assert_eq!(body["author"], "legacy");
-        if sender == profile("Display") {
-            assert_eq!(serde_json::to_value(live.sender).unwrap(), sender);
-            assert_eq!(body["sender"], sender);
-        } else {
-            assert!(live.sender.is_none() && body.get("sender").is_none());
-        }
-    }
-}

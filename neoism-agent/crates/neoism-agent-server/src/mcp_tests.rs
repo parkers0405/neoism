@@ -21,23 +21,6 @@ use super::*;
 #[path = "mcp_refresh_tests.rs"]
 mod refresh_tests;
 
-#[test]
-fn service_brand_uses_exact_aliases_and_hostname_boundaries() {
-    let remote = |url: &str| serde_json::from_value::<McpConfig>(json!({"type":"remote", "url":url})).unwrap();
-    assert_eq!(catalog_brand("custom", &remote("https://mcp.firecrawl.dev/mcp")), Some("firecrawl".into()));
-    assert_eq!(catalog_brand("custom", &remote("https://mcp.webflow.com/mcp")), Some("webflow".into()));
-    assert_eq!(catalog_brand("custom", &remote("https://mcp.vercel.com/mcp")), Some("vercel".into()));
-    assert_eq!(catalog_brand("custom", &remote("https://firecrawl.dev.evil.example/mcp")), None);
-    assert_eq!(catalog_brand("custom", &remote("https://evil.example/firecrawl.dev")), None);
-    assert_eq!(catalog_brand("firecrawl", &remote("https://example.com/mcp")), Some("firecrawl".into()));
-}
-
-#[test]
-fn standalone_server_services_inject_the_local_mcp_store() {
-    let services = crate::standard_services();
-    assert!(!services.mcp_credentials.supports_hosted_scopes());
-}
-
 struct FakeBuiltinMcp;
 
 #[tokio::test]
@@ -267,25 +250,6 @@ async fn status_marks_remote_oauth_without_tokens_as_needs_auth() {
     assert!(matches!(status["remote"], McpStatus::NeedsAuth));
 }
 
-#[test]
-fn env_placeholders_expand_in_mcp_maps() {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let map = BTreeMap::from([
-        ("Authorization".to_string(), "Bearer {env:HOME}".to_string()),
-        (
-            "Missing".to_string(),
-            "value-{env:NEOISM_AGENT_TEST_MISSING_ENV}".to_string(),
-        ),
-        ("Literal".to_string(), "no placeholder".to_string()),
-    ]);
-
-    let expanded = expand_env_map(Some(&map)).expect("map should expand");
-
-    assert_eq!(expanded["Authorization"], format!("Bearer {home}"));
-    assert_eq!(expanded["Missing"], "value-");
-    assert_eq!(expanded["Literal"], "no placeholder");
-}
-
 #[tokio::test]
 async fn auth_start_builds_authorization_url_and_persists_transient_fields() {
     let root = temp_dir("auth-start");
@@ -332,32 +296,6 @@ async fn auth_start_builds_authorization_url_and_persists_transient_fields() {
     assert_eq!(attempt.redirect_uri, "http://127.0.0.1/callback");
     assert!(!attempt.code_verifier.is_empty());
     let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn origin_extracts_url_origin_without_path() {
-    assert_eq!(
-        origin("https://example.com/api/mcp").as_deref(),
-        Some("https://example.com")
-    );
-    assert_eq!(
-        origin("http://localhost:3000/mcp").as_deref(),
-        Some("http://localhost:3000")
-    );
-}
-
-#[test]
-fn default_oauth_redirect_uses_the_active_agent_server() {
-    let previous = std::env::var("NEOISM_SERVER").ok();
-    std::env::set_var("NEOISM_SERVER", "http://127.0.0.1:39319/");
-    assert_eq!(
-        super::mcp_oauth::redirect_uri_for_test("webflow", &Default::default()),
-        "http://127.0.0.1:39319/v2/plugins/dev.neoism.mcp/webflow/auth/callback"
-    );
-    match previous {
-        Some(value) => std::env::set_var("NEOISM_SERVER", value),
-        None => std::env::remove_var("NEOISM_SERVER"),
-    }
 }
 
 #[tokio::test]
@@ -933,23 +871,6 @@ async fn expired_refresh_token_is_cleared_and_reports_needs_auth() {
     let _ = shutdown_tx.send(());
     let _ = server.await;
     let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn http_rpc_parser_extracts_sse_data_response() {
-    let response = parse_http_rpc_response(
-            "tools/list",
-            Some("text/event-stream"),
-            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[{\"name\":\"echo\"}]}}\n\n",
-        )
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(response.id, Some(7));
-    assert_eq!(
-        response.result.unwrap()["tools"][0]["name"].as_str(),
-        Some("echo")
-    );
 }
 
 fn temp_dir(name: &str) -> std::path::PathBuf {

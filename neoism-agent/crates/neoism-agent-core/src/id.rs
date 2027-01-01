@@ -179,24 +179,3 @@ pub type SessionId = Id;
 pub type ToolId = Id;
 pub type UserId = Id;
 pub type WorkspaceId = String;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn creates_expected_prefixed_shape() {
-        let timestamp = 1_700_000_000_000;
-        let id = create("ses", IdDirection::Ascending, Some(timestamp));
-        assert!(id.starts_with("ses_"));
-        assert_eq!(id.len(), "ses_".len() + 26);
-        let encoded = (timestamp * 0x1000 + 1) & 0x0000_ffff_ffff_ffff;
-        assert_eq!(crate::id::timestamp(&id), Some(encoded / 0x1000));
-    }
-
-    #[test]
-    fn validates_prefix() {
-        let err = Id::parse(IdKind::Session, "msg_abc").unwrap_err();
-        assert!(err.to_string().contains("ses"));
-    }
-}

@@ -82,12 +82,6 @@ mod tests {
     use std::os::windows::process::ExitStatusExt;
 
     #[test]
-    fn helper_uses_hidden_console_and_a_separate_process_group_without_detaching() {
-        assert_eq!(helper_creation_flags(), 0x0800_0200);
-        assert_eq!(helper_creation_flags() & 0x0000_0008, 0);
-    }
-
-    #[test]
     fn production_spawn_runs_a_real_powershell_host_when_available() {
         let Some(host) = std::env::var_os("NEOISM_TEST_PWSH") else {
             return; // Set to the absolute path of powershell.exe or portable pwsh.exe.
@@ -144,32 +138,6 @@ try {
             r#"{"state":"handed_off","spawner_exited":true}"#
         );
         std::fs::remove_dir_all(&directory).unwrap();
-    }
-
-    #[test]
-    fn only_verified_completion_can_replace_a_missed_handoff() {
-        let expected = "v0.7.110-nightly.20260921.3";
-        let success = serde_json::json!({"state":"succeeded", "installation_verified":true, "expected_version":"0.7.110-nightly.20260921.3"});
-        assert!(verified_success(&success, expected));
-        assert!(!verified_success(
-            &serde_json::json!({"state":"handed_off", "installation_verified":false, "expected_version":"0.7.110-nightly.20260921.3"}),
-            expected
-        ));
-        assert!(!verified_success(
-            &serde_json::json!({"state":"succeeded", "installation_verified":false, "expected_version":"0.7.110-nightly.20260921.3"}),
-            expected
-        ));
-        assert!(!verified_success(&success, "v0.7.111"));
-    }
-
-    #[test]
-    fn retry_only_a_noop_primary_host_before_any_receipt() {
-        let ok = std::process::ExitStatus::from_raw(0);
-        let failed = std::process::ExitStatus::from_raw(1);
-        assert!(should_fallback(ok, false, true));
-        assert!(!should_fallback(ok, true, true));
-        assert!(!should_fallback(ok, false, false));
-        assert!(!should_fallback(failed, false, true));
     }
 }
 

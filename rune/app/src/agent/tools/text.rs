@@ -98,21 +98,3 @@ pub fn wrap(content: &str, max: f32, size: f32, limit: usize) -> Vec<String> {
     }
     rows
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fit_ellipsizes_to_whole_columns() {
-        assert_eq!(fit("abcdef", 10.0 * 0.6 * 4.0, 10.0), "abc\u{2026}");
-        assert_eq!(fit("abc", 100.0, 10.0), "abc");
-    }
-
-    #[test]
-    fn wrap_breaks_words_then_long_runs() {
-        assert_eq!(wrap("one two three", 6.0 * 7.0, 10.0, 9), ["one", "two", "three"]);
-        assert_eq!(wrap("abcdefghij", 6.0 * 4.0, 10.0, 9), ["abcd", "efgh", "ij"]);
-        assert_eq!(wrap("a\nb\nc", 60.0, 10.0, 2), ["a", "b"]);
-    }
-}

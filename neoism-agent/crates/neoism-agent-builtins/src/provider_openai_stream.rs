@@ -229,11 +229,6 @@ pub(super) fn neoism_user_agent() -> String {
     format!("neoism-agent/{}", env!("CARGO_PKG_VERSION"))
 }
 
-#[cfg(test)]
-pub(super) fn openai_key(auth: Option<&AuthInfo>) -> Option<String> {
-    openai_key_with_fallback(auth, true)
-}
-
 pub(super) fn openai_key_with_fallback(
     auth: Option<&AuthInfo>,
     allow_openai_env_fallback: bool,

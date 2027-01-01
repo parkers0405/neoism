@@ -153,17 +153,3 @@ pub(crate) async fn first_id(state: &AppState, session: &Id) -> Option<String> {
         _ => panic!("invalid stored durable wait ID"),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn wait_result_is_derived_from_the_deadline_and_expires() {
-        let current = now().unwrap();
-        let deadline = current - 1_000;
-        assert_eq!(observe("id".into(), deadline, current + 60_000).await.unwrap(),
-            json!({"operationId": "id", "deadlineMs": deadline}));
-        assert_eq!(observe("id".into(), deadline, current).await.unwrap_err(), UNAVAILABLE);
-    }
-}

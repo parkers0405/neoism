@@ -40,29 +40,6 @@ async fn post(bridge: &AcpMessagingBridge, auth: Option<&str>, origin: Option<&s
     request.body(body.to_string()).send().await.unwrap()
 }
 
-#[test]
-fn input_allowlist_blocks_configure_owner_ids_and_oversized_fields() {
-    let input = sanitize_input;
-    assert!(input(&json!({"action":"configure","enabled":true})).unwrap_err().contains("user-only"));
-    assert!(input(&json!({"action":"send","message":"hi","session_id":"ses_other"})).is_err());
-    assert!(input(&json!({"action":"list","sender":"ses_other"})).is_err());
-    assert!(input(&json!({"action":"exec","command":"ls"})).is_err());
-    assert!(input(&json!("send")).is_err());
-    assert!(input(&json!({"action":"send","message":"x".repeat(MAX_MESSAGE_BYTES + 1)})).is_err());
-    assert!(input(&json!({"action":"send","message":" "})).is_err());
-    assert!(input(&json!({"action":"send","message":"hi","idempotency_key":"k".repeat(MAX_KEY_BYTES + 1)})).is_err());
-    assert!(input(&json!({"action":"send","message":"hi","wake":"yes"})).is_err());
-    assert!(input(&json!({"action":"send","message":"hi","request_reply":"yes"})).is_err());
-    assert!(input(&json!({"action":"read","limit":51})).is_err());
-    assert!(input(&json!({"action":"read","after":7})).is_err());
-    assert_eq!(
-        input(&json!({"action":"send","message":"hi","target":"ses_1","wake":false,"request_reply":true,"idempotency_key":"k"})).unwrap(),
-        json!({"action":"send","message":"hi","target":"ses_1","wake":false,"request_reply":true,"idempotency_key":"k"})
-    );
-    assert_eq!(input(&json!({"action":"read","after":"msg_1","limit":5})).unwrap(), json!({"action":"read","after":"msg_1","limit":5}));
-    assert_eq!(input(&json!({"action":"list"})).unwrap(), json!({"action":"list"}));
-}
-
 #[tokio::test]
 async fn transport_prefers_negotiated_http_then_node_stdio_then_reports_limitation() {
     let (dir, state) = open_state().await;

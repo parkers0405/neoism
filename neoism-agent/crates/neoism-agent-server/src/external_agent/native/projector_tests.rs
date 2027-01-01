@@ -170,13 +170,6 @@ async fn spool_reconciles_snapshots_without_duplicates_and_has_bounded_preview()
     let _ = std::fs::remove_file(path);
 }
 
-#[test]
-fn invalid_scopes_cannot_fall_back_to_root() {
-    assert!(scope_key(&json!({"title":"unattributed"})).is_err());
-    assert_eq!(scope_key(&Value::Null).unwrap(), None);
-    assert_eq!(scope_key(&json!({"parentToolCallId":"real-call"})).unwrap(), Some("tool:real-call".into()));
-}
-
 #[tokio::test]
 async fn interactions_use_current_policy_and_questions_are_keyed_and_cancellable() {
     let (state, mut session, projector, directory) = fixture().await;

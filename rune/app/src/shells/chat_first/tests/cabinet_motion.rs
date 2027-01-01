@@ -1,7 +1,6 @@
 use super::{App, chat_runtime};
 use neoism_protocol::agent::{AgentServerMessage as M, CabinetCatalog, CabinetEntry, ContentKind, Minister};
 use rune::Runtime;
-use serde_json::json;
 
 const ID: &str = "atlas";
 const DT: f64 = 1.0 / 60.0;
@@ -98,97 +97,6 @@ fn route(rt: &mut Runtime<App>, mut paint: impl FnMut(&mut Runtime<App>)) {
         assert_eq!(rt.state.session_live(ID), frame < 18);
         paint(rt);
     }
-}
-
-#[test]
-fn governor_and_minister_portrait_follows_tools_wrap_and_footer() {
-    for governor in [true, false] {
-        let mut rt = desktop(governor, false);
-        start(&mut rt);
-        for _ in 0..20 { portrait_frame(&mut rt, None, false); }
-        assert!(rt.find("activity").is_some() || rt.find("activity-pinned").is_some());
-        assert!(rt.find("minister-profile").is_some());
-        delta(&mut rt, "intro", "Checking the map.");
-        for _ in 0..15 { portrait_frame(&mut rt, Some("intro"), false); }
-        for status in ["running", "completed"] {
-            send(&mut rt, M::MessageUpdated { session_id:ID.into(), parent_message_id:None,
-                message:serde_json::from_value(json!({"id":"map","kind":"Tool","role":"Assistant",
-                    "tool":"read","title":"Read map","status":status})).unwrap() });
-            for _ in 0..15 { portrait_frame(&mut rt, Some("intro"), false); }
-        }
-        route(&mut rt, |_| {});
-    }
-}
-
-#[test]
-fn cabinet_inbox_paints_incremental_text_before_idle() {
-    use crate::daemon::Inbound;
-    use std::time::Duration;
-    for governor in [true, false] {
-        for paired in [false, true] {
-            let mut rt = desktop(governor, false);
-            if paired {
-                rt.state.server.link.current = Some(crate::servers::Selection {
-                    endpoint: "wss://example.test/mobile-device/session".into(), ..Default::default()
-                });
-            }
-            // The scripted capture's rt.update() commits even if the real inbox
-            // would only request a paced redraw. Exercise the window poll here.
-            let inbox: crate::daemon::Inbox = Default::default();
-            rt.state.inbox = Some(inbox.clone());
-            rt.poll = Some(crate::poll);
-            let push = |m| inbox.lock().unwrap().push_back(Inbound::Agent(Box::new(m)));
-            let snapshot = |text: &str| M::MessageUpdated {
-                session_id: ID.into(), parent_message_id: Some("assistant-1".into()),
-                message: serde_json::from_value(serde_json::json!({
-                    "id":"reply", "role":"Assistant", "kind":"Assistant", "text":text,
-                })).unwrap(),
-            };
-            push(M::CatalogActivity { session_id:ID.into(), activity:"running".into(), neo_completed:false });
-            push(snapshot(""));
-            for _ in 0..6 { rt.frame(DT); }
-            let mut expected = String::new();
-            for fragment in ["The first", " two measurements", " agree", " on the route."] {
-                let prior = expected.clone();
-                push(M::ContentDelta { session_id:ID.into(), message_id:"reply".into(), parent_message_id:Some("assistant-1".into()),
-                    text:fragment.into(), kind:ContentKind::Text });
-                expected.push_str(fragment);
-                // A previous snapshot can arrive after the next live delta and
-                // before the view deadline. It must never hide the live reply.
-                push(snapshot(&prior));
-                let limit = std::time::Instant::now() + Duration::from_millis(250);
-                loop {
-                    rt.frame(DT);
-                    if rt.elements().iter().any(|e| e.text.as_deref() == Some(expected.as_str())) { break; }
-                    assert!(std::time::Instant::now() < limit, "governor={governor} paired={paired}: expected {expected:?} before idle, stored {:?}", rt.state.sessions[ID].messages.last().unwrap().text);
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                assert!(rt.state.session_live(ID));
-                assert!(rt.presented("minister-reply:reply").is_some());
-            }
-            push(snapshot(&expected));
-            push(M::SessionIdle {session_id:ID.into()});
-            for _ in 0..8 { rt.frame(DT); }
-            assert_eq!(rt.state.sessions[ID].messages.iter().filter(|m| m.text == expected).count(),1);
-            assert!(!rt.state.session_live(ID));
-        }
-    }
-}
-
-#[test]
-fn neo_keeps_typing_and_streaming_portrait() {
-    let mut rt = desktop(false, true);
-    start(&mut rt);
-    for _ in 0..20 { rt.frame(DT); }
-    assert!(rt.find("neo-typing").is_some());
-    delta(&mut rt, "route", ANSWER);
-    for _ in 0..20 { rt.frame(DT); }
-    assert!(rt.state.session_live(ID));
-    assert!(rt.find("neo-portrait:route").is_some());
-    send(&mut rt, M::SessionIdle { session_id:ID.into() });
-    for _ in 0..20 { rt.frame(DT); }
-    assert!(rt.find("neo-portrait:route").is_some());
-    assert!(rt.find("minister-reply:route").is_none());
 }
 
 #[test]

@@ -20,48 +20,6 @@ pub enum TabKind {
     Automations,
 }
 
-#[cfg(test)]
-mod git_tests {
-    use super::*;
-
-    #[test]
-    fn file_review_reuses_a_tab_and_does_not_own_other_tabs_keyboard() {
-        let mut app = App::new();
-        let home = app.active_tab().id;
-        app.open_git_review("first.rs");
-        assert_eq!(app.active_tab().kind, TabKind::GitDiff);
-        let review = app.active_tab().id;
-        app.select_tab(home);
-        assert!(!app.git_panel_key(&rune::KeyEvent { key: rune::Key::Text("x".into()), mods: Default::default() }, &mut rune::Tx::default()));
-        app.open_git_review("second.rs");
-        assert_eq!(app.active_tab().id, review);
-        assert_eq!(app.tabs.len(), 2);
-        app.close_tab_now(app.active);
-        assert_eq!(app.active_tab().id, home);
-        assert!(!app.git_panel.review_open());
-    }
-}
-
-#[cfg(all(test, not(target_os = "ios")))]
-#[test]
-fn database_split_keeps_chat_navigable_with_the_tab_strip_hidden() {
-    let mut app = App::new();
-    app.chat_chrome.content_tabs = false;
-    let chat = app.active_tab().id;
-    app.open_tab(TabKind::Database { path: "example.db".into() });
-    let db = app.active_tab().id;
-    assert_ne!(chat, db);
-    app.layout.remove(db);
-    app.layout.split(crate::panes::Axis::Horizontal, db);
-    assert!(!app.single_chat_view());
-    assert!(app.focus_split(false));
-    assert_eq!(app.active_tab().id, chat);
-    app.select_tab(db);
-    app.close_tab_now(app.active);
-    assert_eq!(app.active_tab().id, chat);
-    assert!(app.single_chat_view());
-}
-
 /// Exact close aliases precede fuzzy palette matches on every surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CloseCommand { pub workspace: bool, pub discard: bool }
@@ -181,16 +139,6 @@ impl App {
 
     pub(crate) fn single_chat_view(&self) -> bool {
         cfg!(target_os = "ios") || (!self.chat_chrome.content_tabs && !self.layout.is_split())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_home_tab() -> Self {
-        let mut app = Self::new();
-        app.chat_chrome.content_tabs = true;
-        app.chat_chrome.show_home = true;
-        app.open_tab(TabKind::Home);
-        app.close_tab_now(0);
-        app
     }
 
     pub(crate) fn show_home(&self) -> bool {

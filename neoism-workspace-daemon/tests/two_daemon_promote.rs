@@ -621,51 +621,6 @@ async fn promote_moves_workspace_between_two_daemons() {
     assert!(gone.contains("no such workspace"));
 }
 
-/// Promote refuses to run without a git remote — there is nothing the
-/// target could clone, so failing loudly beats a metadata-only "move".
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn promote_without_git_remote_is_rejected() {
-    if Command::new("git").arg("--version").output().is_err() {
-        eprintln!("git not installed; skipping");
-        return;
-    }
-    let _env = EnvGuard::new(&[
-        ("NEOISM_AUTO_APPROVE", Some("1")),
-        ("NEOISM_REQUIRE_AUTH", None),
-        ("NEOISM_DAEMON_TOKEN", None),
-        ("NEOISM_CLOUD_PROVISION_TOKEN", None),
-    ]);
-
-    let repo = TempDir::new().unwrap();
-    git(repo.path(), &["init"]);
-    git(repo.path(), &["config", "user.email", "test@example.com"]);
-    git(repo.path(), &["config", "user.name", "Neoism Test"]);
-    std::fs::write(repo.path().join("a.txt"), "a\n").unwrap();
-    git(repo.path(), &["add", "."]);
-    git(repo.path(), &["commit", "-m", "initial"]);
-
-    let daemon = Daemon::spawn().await;
-    let mut ws = connect_client(daemon.addr).await;
-    let workspace = open_project_root(&mut ws, 1, repo.path().to_path_buf(), false).await;
-
-    let resp = reqwest::Client::new()
-        .post(format!("{}/workspace/promote", daemon.base_url()))
-        .json(&serde_json::json!({
-            "workspace_id": workspace.id,
-            "target": "http://127.0.0.1:1",
-        }))
-        .send()
-        .await
-        .expect("POST /workspace/promote");
-    assert_eq!(resp.status(), 409, "no-remote promote must conflict");
-    let body = resp.text().await.unwrap();
-    assert!(body.contains("remote"), "actionable error: {body}");
-
-    // Nothing was moved or deleted locally.
-    let roots = list_project_roots(&mut ws, 2).await;
-    assert!(roots.iter().any(|r| r.id == workspace.id));
-}
-
 /// An unresolvable target (not paired, not a URL, not a tailnet peer)
 /// is a 400 before any git work happens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -572,8 +572,6 @@ fn runtime_error(error: impl Into<anyhow::Error>) -> PluginRuntimeError {
 
 #[cfg(test)]
 mod tests {
-    use super::{runtime_error, ProviderAuthorizeRequest, ProviderCallbackRequest};
-    use crate::provider_error::ProviderError;
     use serde_json::json;
 
     #[tokio::test]
@@ -863,61 +861,5 @@ mod tests {
         hosted.hosted = true;
         assert!(platform.execute_route(hosted).await.is_err());
         let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn oauth_route_requests_accept_public_camel_case_field_names() {
-        let authorize: ProviderAuthorizeRequest = serde_json::from_value(json!({
-            "method": 0,
-            "inputs": {},
-            "connectionId": "conn_123",
-            "label": "Work"
-        }))
-        .unwrap();
-        assert_eq!(authorize.connection_id.as_deref(), Some("conn_123"));
-        assert_eq!(authorize.label.as_deref(), Some("Work"));
-
-        let callback: ProviderCallbackRequest = serde_json::from_value(json!({
-            "method": 0,
-            "attemptId": "attempt_123"
-        }))
-        .unwrap();
-        assert_eq!(callback.attempt_id.as_deref(), Some("attempt_123"));
-    }
-
-    #[test]
-    fn runtime_error_preserves_provider_retry_metadata() {
-        let error = ProviderError {
-            provider: "OpenAI".to_string(),
-            status: Some(429),
-            message: "rate limit".to_string(),
-            body: None,
-            retryable: true,
-            retry_after_ms: Some(4_200),
-            context_overflow: false,
-        };
-
-        let error = runtime_error(anyhow::Error::new(error));
-
-        assert_eq!(error.retryable, Some(true));
-        assert_eq!(error.retry_after_ms, Some(4_200));
-    }
-
-    #[test]
-    fn runtime_error_preserves_explicit_terminal_provider_errors() {
-        let error = ProviderError {
-            provider: "OpenAI".to_string(),
-            status: Some(400),
-            message: "context window exceeded".to_string(),
-            body: None,
-            retryable: false,
-            retry_after_ms: None,
-            context_overflow: true,
-        };
-
-        assert_eq!(
-            runtime_error(anyhow::Error::new(error)).retryable,
-            Some(false)
-        );
     }
 }

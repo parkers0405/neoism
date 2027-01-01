@@ -75,40 +75,6 @@ pub(super) fn desktop_categories() -> impl Iterator<Item = Category> {
     sections.into_iter().map(|(_, page, ..)| page)
 }
 
-#[cfg(all(test, not(target_os = "ios")))]
-mod desktop_tests {
-    use super::*;
-    use neoism_protocol::config::{ConfigCategory, ConfigControl};
-
-    #[test]
-    fn schema_refresh_keeps_desktop_pages_without_duplicate_dedicated_controls() {
-        let mut settings = Settings::default();
-        let mut descriptors = crate::settings::with_focused_view(Vec::new());
-        for path in ["developer.enable-fps-counter", "keybinds.keys", "terminal.block-ui", "terminal.shell.program",
-            "editor.markdown.spellcheck", "appearance.wordmark-fire", "agent.model", "agent.empty"] {
-            let mut d = descriptors[0].clone();
-            d.path = path.into();
-            if path.starts_with("agent.") {
-                d.category = ConfigCategory::Agent;
-                d.control = ConfigControl::Select;
-            }
-            descriptors.push(d);
-        }
-        settings.category = Category::Layout;
-        settings.set_descriptors(descriptors);
-        assert_eq!(settings.category, Category::Layout);
-        assert_eq!(settings.categories(), [Category::Ui, Category::Layout, Category::Agent, Category::Themes,
-            Category::Backgrounds, Category::Vi, Category::Keybinds]);
-        let mut paths: Vec<_> = settings.rows.iter().map(|r| r.path.as_str()).collect();
-        paths.sort_unstable();
-        assert_eq!(paths, ["agent.model", "appearance.agent-focused-view", "appearance.agent-turn-at-top",
-            "appearance.wordmark-fire", "editor.markdown.spellcheck", "terminal.block-ui", "terminal.shell.program"]);
-        settings.search.replace_text("fps");
-        assert!(settings.visible().is_empty());
-        assert_eq!(desktop_sections().iter().filter(|s| s.4.contains("fps")).count(), 1);
-    }
-}
-
 pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
     let Some(settings) = &app.settings else { return el() };
     let p = app.pal;

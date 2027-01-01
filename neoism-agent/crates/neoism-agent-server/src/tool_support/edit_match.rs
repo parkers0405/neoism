@@ -211,66 +211,6 @@ fn levenshtein(left: &str, right: &str) -> usize {
     previous[right_chars.len()]
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finds_indentation_flexible_match() {
-        let content = "fn main() {\n    println!(\"hi\");\n}\n";
-        let found = find(content, "fn main() {\nprintln!(\"hi\");\n}").unwrap();
-        assert_eq!(found.span, "fn main() {\n    println!(\"hi\");\n}");
-    }
-
-    #[test]
-    fn finds_escape_normalized_match() {
-        let content = "first\nsecond\n";
-        let found = find(content, "first\\nsecond").unwrap();
-        assert_eq!(found.span, "first\nsecond");
-    }
-
-    #[test]
-    fn replace_rejects_ambiguous_single_edit() {
-        let error = replace("a\na\n", "a", "b", false).unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("multiple"));
-        assert!(message.contains("Candidate locations"));
-        assert!(message.contains("1: a"));
-        assert!(message.contains("2: a"));
-    }
-
-    #[test]
-    fn replace_all_uses_fuzzy_matches_repeatedly() {
-        let (updated, count, remaining) = replace("  a\n  a\n", "a", "b", true).unwrap();
-        assert_eq!(updated, "  b\n  b\n");
-        assert_eq!(count, 2);
-        assert_eq!(remaining, 0);
-    }
-
-    #[test]
-    fn replace_all_terminates_when_new_contains_old() {
-        // Regression: `new` contains `old`, so re-scanning from 0 would re-find
-        // the just-inserted text forever (100% CPU hang). Must terminate once.
-        let (updated, count, _) = replace("foo\n", "foo", "foo_bar", true).unwrap();
-        assert_eq!(updated, "foo_bar\n");
-        assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn replace_all_terminates_on_multi_occurrence_superset() {
-        // The real freeze: an identical block appears 3× and the replacement is
-        // a superset that still contains the original lines (replaceAll edit).
-        let content = "let x = a\nlet x = a\nlet x = a\n";
-        let (updated, count, _) =
-            replace(content, "let x = a", "let x = a\n    .b()", true).unwrap();
-        assert_eq!(count, 3);
-        assert_eq!(
-            updated,
-            "let x = a\n    .b()\nlet x = a\n    .b()\nlet x = a\n    .b()\n"
-        );
-    }
-}
-
 pub(crate) fn replace(
     content: &str,
     old: &str,

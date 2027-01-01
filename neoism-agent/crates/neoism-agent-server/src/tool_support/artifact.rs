@@ -392,29 +392,3 @@ fn usize_arg(arguments: &Value, key: &str) -> Option<usize> {
         .and_then(Value::as_u64)
         .and_then(|value| usize::try_from(value).ok())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn summary_extracts_notable_lines() {
-        let summary = summarize("ok\nerror: bad thing in src/main.rs\nwarning: careful");
-
-        assert!(summary.contains("3 lines"));
-        assert!(summary.contains("error: bad thing"));
-        assert!(summary.contains("warning: careful"));
-        assert!(summary.contains("src/main.rs"));
-    }
-
-    #[test]
-    fn artifact_path_metadata_round_trips() {
-        let value = metadata(Some("session"), "bash", "Build", "/tmp/output", "hello");
-        let artifact = artifact_from_metadata(&value).unwrap();
-
-        assert_eq!(artifact.path, "/tmp/output");
-        assert_eq!(artifact.tool, "bash");
-        assert_eq!(artifact.byte_count, 5);
-        assert!(artifact.uri.starts_with("artifact://tool-output/"));
-    }
-}

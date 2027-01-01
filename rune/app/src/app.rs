@@ -42,27 +42,6 @@ impl Connection {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn reconnects_stay_quiet_until_a_continuous_outage_lasts_ten_seconds() {
-    use std::time::{Duration, Instant};
-    let now = Instant::now();
-    let mut connection = Connection::Connected;
-    connection.disconnected("Connection reset by peer".into(), now);
-    assert_eq!(connection.reconnect_notice(now), (Some(Duration::from_secs(10)), false));
-    connection.disconnected("Retry failed".into(), now + Duration::from_secs(8));
-    assert_eq!(connection.reconnect_notice(now + Duration::from_secs(9)), (Some(Duration::from_secs(1)), false));
-    assert_eq!(connection.reconnect_notice(now + Duration::from_secs(10)), (None, true));
-    assert_eq!(connection.reconnect_notice(now + Duration::from_secs(11)), (None, false));
-    connection = Connection::Connected;
-    assert_eq!(connection.reconnect_notice(now + Duration::from_secs(12)), (None, false));
-    connection.disconnected("Another interruption".into(), now + Duration::from_secs(13));
-    assert_eq!(connection.reconnect_notice(now + Duration::from_secs(13)), (Some(Duration::from_secs(10)), false));
-    let mut initial = Connection::Connecting;
-    initial.disconnected("Authentication failed".into(), now);
-    assert_eq!(initial, Connection::Disconnected("Authentication failed".into()));
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sidebar {
     Conversations,
@@ -621,22 +600,6 @@ impl App {
             }
             event => { self.apply(event); true }
         }
-    }
-
-    /// Event-handler tests consume their fixture synchronously; native polling uses `drain_budgeted`.
-    #[cfg(test)]
-    pub fn drain_current(&mut self) -> bool {
-        let Some(inbox) = &self.inbox else { return false };
-        let events: Vec<Inbound> = inbox.lock().unwrap().drain(..).collect();
-        let mut changed = false;
-        let owner = self.workspace_id.clone();
-        for event in events {
-            changed |= self.apply_inbound(event);
-            // Close acknowledgement may dispose this workspace and select its neighbour.
-            // The remaining old-socket events must never be applied to that neighbour.
-            if self.workspace_id != owner { break; }
-        }
-        changed
     }
 
     pub(crate) fn apply(&mut self, event: Inbound) {

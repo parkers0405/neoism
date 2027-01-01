@@ -9,8 +9,6 @@ mod drawing;
 pub mod input;
 mod mouse;
 mod rename;
-#[cfg(test)]
-mod native_input_tests;
 mod completion;
 pub mod lsp;
 pub mod diag_popup;
@@ -788,120 +786,6 @@ impl App {
             } else { b.doc.key(Key::Char('p'), &mut b.prompt, Some(text)); }
             self.editor_follow = true;
         } else { self.terminal_paste(text); }
-    }
-}
-
-#[cfg(test)]
-mod save_tests {
-    use super::*;
-    fn pending() -> (App, u64) {
-        let mut app = App::new();
-        app.open_file("save-check.rs", None);
-        app.apply_opened_file("save-check.rs", b"old\n");
-        let id = app.active_tab().id;
-        let b = app.active_buffer_mut().unwrap();
-        b.doc.insert_str_at_cursor("new "); b.doc.mark_edited();
-        b.saving = Some(b.doc.lines.clone()); b.saving_request = Some(42); b.close_after_save = Some(id);
-        (app, id)
-    }
-    #[test]
-    fn save_closes_only_after_matching_acknowledgement() {
-        let (mut app, id) = pending();
-        app.apply_file_written("save-check.rs", 41);
-        assert!(app.tabs.iter().any(|t| t.id == id));
-        assert!(app.active_buffer().unwrap().dirty());
-        app.apply_file_written("save-check.rs", 42);
-        assert!(!app.tabs.iter().any(|t| t.id == id));
-    }
-    #[test]
-    fn typing_during_write_keeps_the_new_changes_open() {
-        let (mut app, id) = pending();
-        let b = app.active_buffer_mut().unwrap();
-        b.doc.insert_str_at_cursor("later "); b.doc.mark_edited();
-        app.apply_file_written("save-check.rs", 42);
-        assert!(app.tabs.iter().any(|t| t.id == id));
-        assert!(app.active_buffer().unwrap().dirty());
-    }
-    #[test]
-    fn failed_save_preserves_buffer_and_clears_close_request() {
-        let (mut app, id) = pending();
-        app.editor_save_error(Some(42), "Permission denied");
-        let b = app.active_buffer().unwrap();
-        assert!(b.dirty()); assert!(b.saving.is_none()); assert!(b.close_after_save.is_none());
-        assert!(app.tabs.iter().any(|t| t.id == id));
-    }
-    #[test]
-    fn closing_a_dirty_tab_requires_a_choice() {
-        let (mut app, id) = pending();
-        app.close_tab(app.active);
-        assert!(app.modal.is_some()); assert!(app.tabs.iter().any(|t| t.id == id));
-        app.run_modal_action(crate::ui::modal::Action::Close);
-        assert!(app.tabs.iter().any(|t| t.id == id));
-        app.run_modal_action(crate::ui::modal::Action::DiscardTab(id));
-        assert!(!app.tabs.iter().any(|t| t.id == id));
-    }
-}
-
-#[cfg(test)]
-mod leader_tests {
-    use super::*;
-    fn event(key: rune::Key) -> rune::KeyEvent { rune::KeyEvent { key, mods: Default::default() } }
-    fn text(value: &str) -> rune::KeyEvent { event(rune::Key::Text(value.into())) }
-    fn editor() -> App {
-        let mut app = App::with_home_tab();
-        app.open_file("leader.rs", None);
-        app.apply_opened_file("leader.rs", b"fn main() {}\n");
-        app
-    }
-    #[test]
-    fn space_x_closes_only_the_current_clean_buffer() {
-        let mut app = editor();
-        assert!(app.editor_leader_key(&text(" ")));
-        assert!(app.editor_leader_key(&text("x")));
-        assert_eq!(app.tabs.len(), 1);
-        assert_eq!(app.active_tab().kind, TabKind::Home);
-    }
-    #[test]
-    fn space_h_opens_a_plain_terminal_below_the_current_editor() {
-        let mut app = editor();
-        let original = app.active_tab().id;
-        assert!(app.editor_leader_key(&text(" ")));
-        assert!(app.editor_leader_key(&text("h")));
-        assert_eq!(app.active_tab().kind, TabKind::Terminal);
-        assert!(app.tabs[app.active].draft.focused);
-        let crate::panes::Node::Split { axis, children, .. } = &app.layout.root else { panic!("expected split") };
-        assert_eq!(*axis, crate::panes::Axis::Vertical);
-        let crate::panes::Node::Pane(top) = &children[0] else { panic!("expected editor pane") };
-        let crate::panes::Node::Pane(bottom) = &children[1] else { panic!("expected terminal pane") };
-        assert_eq!(top.active_tab(), Some(original));
-        assert_eq!(bottom.active_tab(), Some(app.active_tab().id));
-        assert_eq!(app.layout.focus, bottom.id);
-    }
-    #[test]
-    fn space_x_preserves_unsaved_text_and_escape_cancels_the_chord() {
-        let mut app = editor();
-        let b = app.active_buffer_mut().unwrap();
-        b.doc.insert_str_at_cursor("unsaved "); b.doc.mark_edited();
-        app.editor_leader_key(&text(" "));
-        app.editor_leader_key(&text("x"));
-        assert!(app.modal.is_some());
-        assert!(app.active_buffer().unwrap().doc.text_for_disk().contains("unsaved"));
-        app.modal = None;
-        app.editor_leader_key(&text(" "));
-        app.editor_leader_key(&event(rune::Key::Escape));
-        assert!(!app.editor_leader_key(&text("x")));
-    }
-    #[test]
-    fn insert_text_and_find_space_are_not_window_commands() {
-        let mut app = editor();
-        app.active_buffer_mut().unwrap().doc.mode = Mode::Insert;
-        assert!(!app.editor_leader_key(&text(" ")));
-        assert!(!app.editor_leader_key(&text("x")));
-        let b = app.active_buffer_mut().unwrap();
-        b.doc.mode = Mode::Normal;
-        b.doc.vim.feed('f', false);
-        assert!(!app.editor_leader_key(&text(" ")));
-        assert_eq!(app.tabs.len(), 2);
     }
 }
 

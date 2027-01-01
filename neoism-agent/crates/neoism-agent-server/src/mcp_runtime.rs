@@ -19,10 +19,6 @@ use super::mcp_transport::{
 };
 use super::mcp_wire::{parse_prompts, parse_resources, parse_tools};
 
-#[cfg(test)]
-#[path = "mcp_runtime_tests.rs"]
-mod tests;
-
 pub(crate) const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 #[derive(Default)]

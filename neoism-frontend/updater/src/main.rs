@@ -1,5 +1,5 @@
 //! Standalone updater shared by the GPUIX CLI and the legacy migration payload.
-use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
+use std::{path::PathBuf, time::{Duration, Instant}};
 mod download;
 #[cfg(target_os="linux")]
 mod linux_restart;
@@ -130,55 +130,3 @@ async fn download(options:&Options)->Result<(String,PathBuf,Option<PathBuf>),Err
 fn process_is_alive(pid:u32)->bool {(unsafe{libc::kill(pid as i32,0)==0}) || std::io::Error::last_os_error().raw_os_error()==Some(libc::EPERM)}
 #[cfg(unix)]
 fn wait_for_process_exit(pid:u32,timeout:Duration)->Result<(),Error>{let end=Instant::now()+timeout;while process_is_alive(pid){if Instant::now()>=end{return Err(format!("Timed out waiting for process {pid}").into());}std::thread::sleep(Duration::from_millis(100));}Ok(())}
-
-#[cfg(test)] mod tests {
-    use super::*;
-    #[test] fn update_relaunches_by_default_on_every_platform_and_can_be_disabled() {
-        for args in [vec!["update", "--nightly"], vec!["--update", "nightly"], vec!["upgrade"]] {
-            let mut args = args.into_iter().map(String::from).collect::<Vec<_>>();
-            assert!(parse_options(&args).unwrap().relaunch);
-            args.push("--no-relaunch".into());
-            assert!(!parse_options(&args).unwrap().relaunch);
-            args.push("--relaunch".into());
-            assert!(parse_options(&args).unwrap().relaunch);
-        }
-    }
-    #[test]
-    #[cfg(all(unix, not(target_os="macos")))]
-    fn legacy_installer_keeps_native_runtime() {
-        let Some(payload)=std::env::var_os("NEOISM_TEST_UPDATE_PAYLOAD") else { return; };
-        // Keep the deployed .2 validator's contract even when the current
-        // installer stops requiring the retired browser UI. Only a marker is needed.
-        for required in ["web/index.html", "web/agent-gui/index.html"] {
-            assert!(Path::new(&payload).join(required).is_file(), "deployed updater requires {required}");
-        }
-        let target=tempfile::tempdir().unwrap();
-        let executable=target.path().join("neoism");
-        std::fs::write(&executable,"old installation").unwrap();
-        std::fs::write(target.path().join("unrelated-note"),"keep me").unwrap();
-        macos_update::install_unix_loose(&executable,Path::new(&payload)).unwrap();
-        // The owned-stack transaction copies web and shared docs, but deliberately
-        // does not copy root-level libraries: the app finds its terminal engine under
-        // web/native, where the transaction puts it.
-        assert!(!target.path().join("libghostty-vt.so").exists());
-        assert!(target.path().join("web/native/libghostty-vt.so").is_file());
-        for required in ["resources/docs/api/docs/index.html", "resources/docs/api/docs/reference/index.html", "resources/docs/content.json"] {
-            assert!(target.path().join(required).is_file(), "portable update must transport {required}");
-        }
-        for args in [vec!["--neoism-verify-runtime"],vec!["update","--help"],vec!["--update","nightly","--help"]] {
-            let output=std::process::Command::new(&executable).args(args).output().unwrap();
-            assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
-        }
-        assert_eq!(std::fs::read_to_string(target.path().join("unrelated-note")).unwrap(),"keep me");
-    }
-    #[test] fn selects_nightly_by_version_and_excludes_drafts_and_stable(){
-        let releases=serde_json::json!([
-            {"tag_name":"v0.7.143-nightly.20261030.2","draft":false,"prerelease":true},
-            {"tag_name":"v0.7.143-nightly.20261030.10","draft":false,"prerelease":true},
-            {"tag_name":"v0.7.144-nightly.1","draft":true,"prerelease":true},
-            {"tag_name":"v0.7.143","draft":false,"prerelease":false}]);
-        assert_eq!(select_release(&releases,true,None).unwrap()["tag_name"],"v0.7.143-nightly.20261030.10");
-        assert_eq!(select_release(&releases,false,None).unwrap()["tag_name"],"v0.7.143");
-        assert!(select_release(&releases,true,Some("../bad")).is_err());
-    }
-}

@@ -846,34 +846,6 @@ fn resolve_acp_terminal_command(
     )
 }
 
-#[cfg(test)]
-mod executable_tests {
-    use super::*;
-    use crate::executable::test_support::FakeExecutableService;
-
-    #[test]
-    fn acp_terminal_honors_injected_path_and_reports_missing_executable() {
-        let injected = PathBuf::from("/injected/acp-command");
-        let mut services = crate::standard_services();
-        services.executables =
-            Arc::new(FakeExecutableService::with("acp-command", &injected));
-        assert_eq!(
-            resolve_acp_terminal_command(&services, "acp-command", Path::new("."))
-                .unwrap(),
-            injected
-        );
-
-        services.executables = Arc::new(FakeExecutableService::default());
-        let error =
-            resolve_acp_terminal_command(&services, "acp-command", Path::new("."))
-                .unwrap_err()
-                .to_string();
-        assert!(error
-            .contains("ACP terminal command executable `acp-command` is unavailable"));
-        assert!(error.contains("install it"));
-    }
-}
-
 struct AcpTerminal {
     output: Mutex<String>,
     truncated: Mutex<bool>,

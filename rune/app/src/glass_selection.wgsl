@@ -17,15 +17,16 @@ fn sample_at(p: vec2f) -> vec3f {
     let center = u.rect.xy + u.rect.zw * 0.5;
     let p = (pos.xy - center) / scale;
     if u.style.z > 0.5 {
-        // The stationary circular case of GlassOptics.swift. Refract the live header,
-        // never the icon, which Rune draws after the slot.
-        let d = length(p) - min(u.rect.z, u.rect.w) * 0.5 / scale;
+        // Distance to the pill axis. The circular toolbar buttons have zero span.
+        let span = max(0.0, u.rect.z - u.rect.w) * 0.5 / scale;
+        let radial = p - vec2f(clamp(p.x, -span, span), 0.0);
+        let d = length(radial) - min(u.rect.z, u.rect.w) * 0.5 / scale;
         let coverage = 1.0 - smoothstep(-0.6, 0.6, d * scale);
         if coverage <= 0.0 { discard; }
-        let normal = p / max(length(p), 0.0001);
+        let normal = radial / max(length(radial), 0.0001);
         let edge = exp(min(d, 0.0) / 2.2);
         let prism = normal * edge * 0.65 * scale;
-        let source = center + p * scale * 0.82 - prism;
+        let source = center + (p - radial * 0.18) * scale - prism;
         var color = vec3f(sample_at(source + prism).r, sample_at(source).g, sample_at(source - prism).b);
         let light = dot(normal, normalize(vec2f(-0.65, -0.85)));
         let specular = pow(max(light, 0.0), 8.0) * edge;

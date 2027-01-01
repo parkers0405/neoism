@@ -11,7 +11,6 @@ Generate/check geometry and Rust constants:
 ```sh
 node scripts/generate-wordmark.mjs
 node scripts/generate-wordmark.mjs --check
-npx vitest run src/components/Wordmark.test.tsx
 npx tsc --noEmit
 ```
 

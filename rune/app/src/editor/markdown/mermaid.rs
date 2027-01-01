@@ -129,111 +129,16 @@ pub(super) fn view(app: &App, buffer: &Buffer, diagram: &Diagram, width: f32, ma
 mod tests {
     use super::*;
 
-    fn found(raw: &str) -> Vec<Fence> {
-        let raw: Vec<_> = raw.lines().map(str::to_owned).collect();
-        fences(&raw, &parse::project(&raw, usize::MAX..=usize::MAX))
-    }
-
-    #[test]
-    fn only_closed_real_mermaid_fences_are_discovered() {
-        for raw in ["```mermaid\ngraph TD; A-->B\n```", "~~~mermaid\ngraph TD; A-->B\n~~~~", "```MERMAID title=chart\ngraph TD; A-->B\n```"] {
-            let found = found(raw);
-            assert_eq!(found.len(), 1);
-            assert_eq!(found[0].range, 0..3);
-            assert_eq!(&*found[0].source, "graph TD; A-->B");
-        }
-        for raw in [
-            "```mermaid\ngraph TD; A-->B",
-            "```rust\nlet s = \"```mermaid\";\n```",
-            "````text\n```mermaid\ngraph TD; A-->B\n```\n````",
-            "~~~text\n```mermaid\ngraph TD; A-->B\n```\n~~~",
-            "    ```mermaid\n    graph TD; A-->B\n    ```",
-            "` ```mermaid `\ntext",
-            "---\n```mermaid\ngraph TD; A-->B\n```\n---",
-            "```mermaid\ngraph TD; A-->B\n~~~",
-            "<pre>\n```mermaid\ngraph TD; A-->B\n```\n</pre>",
-            "<!--\n```mermaid\ngraph TD; A-->B\n```\n-->",
-        ] { assert!(found(raw).is_empty(), "not a diagram: {raw}"); }
-    }
-
-    #[test]
-    fn projection_is_cached_and_every_hidden_source_position_can_reveal_and_undo() {
-        let raw = "before\n```mermaid\ngraph TD\n  A[hé😀] --> B[世界]\n```\nafter\n";
-        let mut app = super::super::tests::app(raw);
-        let b = app.active_buffer().unwrap();
-        let laid = layout(&app, b);
-        assert_eq!(laid.diagrams.len(), 1);
-        assert!(Rc::ptr_eq(&laid, &layout(&app, b)), "unchanged frames reuse layout and requests");
-        assert!(laid.rows.iter().all(|e| !(2..4).contains(&e.line)));
-        let row = &laid.rows[laid.diagrams[0].row];
-        assert_eq!(hit(&app, b, laid.left + 10.0, row.y + 50.0), Some((2, 0)));
-        for line in 1..5 {
-            let source = app.active_buffer().unwrap().doc.lines[line].clone();
-            for col in source.char_indices().map(|(col, _)| col).chain(std::iter::once(source.len())) {
-                let b = app.active_buffer_mut().unwrap();
-                b.doc.cursor_line = line; b.doc.cursor_col = col; b.doc.mode = Mode::Normal;
-                assert!(cursor_entry(&layout(&app, app.active_buffer().unwrap()), app.active_buffer().unwrap()).is_some());
-                app.active_buffer_mut().unwrap().doc.mode = Mode::Insert;
-                let b = app.active_buffer().unwrap();
-                let revealed = layout(&app, b);
-                assert!(revealed.diagrams.is_empty(), "active Insert never submits partial diagrams");
-                for source_line in 1..5 {
-                    let displayed: String = revealed.rows.iter().filter(|e| e.line == source_line)
-                        .flat_map(|e| e.row.pieces.iter().map(|p| p.text.as_str())).collect();
-                    assert_eq!(displayed, b.doc.lines[source_line]);
-                }
-            }
-        }
-        let b = app.active_buffer_mut().unwrap();
-        b.doc.cursor_line = 3; b.doc.cursor_col = b.doc.lines[3].find('世').unwrap();
-        b.doc.type_text("!");
-        b.doc.key(Key::Esc, &mut b.prompt, None);
-        assert!(b.dirty()); assert!(b.doc.undo());
-        assert_eq!(b.doc.text_for_disk(), raw); assert!(!b.dirty());
-        let b = app.active_buffer().unwrap();
-        assert_eq!(layout(&app, b).diagrams.len(), 1);
-    }
-
-    #[test]
-    fn huge_chart_projects_one_virtual_row_and_survives_wrap_and_scroll_changes() {
-        let raw = format!("```mermaid\ngraph TD\n{}A --> B\n```\n\n| h | v |\n| --- | --- |\n| a | b |\n", "%% note\n".repeat(3_000));
-        let mut app = super::super::tests::app(&raw);
-        for width in [620.0, 280.0, 900.0] {
-            let b = app.active_buffer_mut().unwrap();
-            b.view_rect = Some([0.0, 0.0, width, 400.0]);
-            b.scroll.set((100.0, 2000.0, 400.0));
-            let b = app.active_buffer().unwrap();
-            // Initial native font fallback registration may change font_epoch once.
-            let _ = layout(&app, b);
-            let laid = layout(&app, b);
-            assert_eq!(laid.diagrams.len(), 1);
-            assert!(laid.rows.len() < 20, "source lines do not become mounted diagram rows");
-            assert_eq!(laid.tables.len(), 1);
-            assert!(laid.tables[0].top > laid.rows[0].y + laid.rows[0].row.height);
-            assert!(Rc::ptr_eq(&laid, &layout(&app, b)));
-            assert_eq!(b.doc.text_for_disk(), raw);
-        }
-    }
-
     fn runtime(raw: &str) -> rune::Runtime<App> {
-        let mut app = super::super::tests::app(raw);
-        app.active_buffer_mut().unwrap().view_rect = None;
+        let mut app = App::new();
+        app.open_file("chart.md", None);
+        app.apply_opened_file("chart.md", raw.as_bytes());
         let mut rt = rune::Runtime::new(app, |a: &App, _: &mut rune::Cx<App>| {
             super::super::super::view::view(a)
         }, (620.0, 380.0), rune::Env::new(true, 1.0));
         rt.on_key = Some(crate::on_key);
         for _ in 0..4 { rt.frame(1.0 / 60.0); }
         rt
-    }
-
-    #[test]
-    fn opening_many_charts_does_not_schedule_offscreen_diagrams() {
-        let source: String = (0..48).map(|i| format!("```mermaid\nflowchart TD\nA{i}-->B{i}\n```\n\n")).collect();
-        let rt = runtime(&source);
-        let b = rt.state.active_buffer().unwrap();
-        assert_eq!(layout(&rt.state, b).diagrams.len(), 48);
-        assert!(rt.state.mermaid_cache.cached("flowchart TD\nA47-->B47", rt.state.pal).is_none(), "offscreen source never enters the worker queue");
-        assert_eq!(b.doc.text_for_disk(), source);
     }
 
     fn finish(rt: &mut rune::Runtime<App>) {

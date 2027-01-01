@@ -315,38 +315,3 @@ impl App {
         b.follow.apply(view::LIST_KEY, selected, row_h, count as f32 * row_h, crate::ui::follow::Reveal::Margin(2), tx);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pictures_by_extension() {
-        assert!(is_image("a.PNG"));
-        assert!(is_image("b.jpeg"));
-        assert!(!is_image("c.rs"));
-    }
-
-    #[test]
-    fn lists_folders_first_and_navigates_up() {
-        let root = std::env::temp_dir().join(format!("neoism-browser-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("zeta")).unwrap();
-        std::fs::create_dir_all(root.join("Alpha")).unwrap();
-        std::fs::write(root.join("pic.png"), b"x").unwrap();
-        std::fs::write(root.join("notes.txt"), b"x").unwrap();
-        let root_s = root.canonicalize().unwrap().display().to_string();
-        let mut b = Browser::new(Mode::AttachImage, &root_s, &root_s);
-        let names: Vec<_> = b.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["Alpha", "zeta", "pic.png"]);
-        b.mode = Mode::ChooseDirectory;
-        b.load(&root_s);
-        assert_eq!(b.entries.len(), 2);
-        assert!(b.navigate(std::path::Path::new(&root_s).join("zeta").to_str().unwrap()));
-        b.go_up();
-        assert_eq!(b.current, root_s);
-        b.go_back();
-        assert!(b.current.ends_with("zeta"));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}

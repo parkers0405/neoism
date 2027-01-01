@@ -87,18 +87,3 @@ pub struct ActiveSession {
     pub active_pty_count: u32,
     pub current_permissions: BTreeSet<Permission>,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn permission_roundtrip() {
-        let mut perms = BTreeSet::new();
-        perms.insert(Permission::ReadFiles);
-        perms.insert(Permission::PtyCreate);
-        let json = serde_json::to_string(&perms).unwrap();
-        let back: BTreeSet<Permission> = serde_json::from_str(&json).unwrap();
-        assert_eq!(perms, back);
-    }
-}

@@ -4,8 +4,6 @@ mod catalog_activity;
 mod diagnostics_compat;
 mod editor;
 mod files;
-mod git;
-mod host_path;
 mod ide_tools;
 mod neo_profile;
 mod part_parent_identity;

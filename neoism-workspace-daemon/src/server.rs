@@ -109,123 +109,6 @@ async fn resolve_files_workspace_root(
     }
 }
 
-#[cfg(test)]
-mod notes_root_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn uncreated_notes_root_first_file_and_folder() {
-        for is_dir in [false, true] {
-            let temporary = tempfile::tempdir().unwrap();
-            let notes = temporary.path().join("Vaults").join("Default");
-            let advertised = vec![notes.clone()];
-            let list = FilesClientMessage::ListDir { path: String::new() };
-            assert!(resolve_files_workspace_root(notes.to_str(), &list, advertised.clone()).await.is_err());
-            assert!(matches!(files_handler::uncreated_notes_listing(notes.to_str(), &list, advertised.clone()),
-                Some(FilesServerMessage::DirListing { entries, .. }) if entries.is_empty()));
-            assert!(!notes.exists(), "browse must not create the vault");
-            let name = if is_dir { "New folder" } else { "Untitled.md" };
-            let create = if is_dir {
-                FilesClientMessage::CreateDir { dir: String::new(), name: name.into() }
-            } else {
-                FilesClientMessage::CreateFile { dir: String::new(), name: name.into() }
-            };
-            let root = resolve_files_workspace_root(notes.to_str(), &create, advertised).await.unwrap();
-            assert_eq!(root, crate::path::canonicalize(&notes).unwrap());
-            let replies = files_handler::handle_with_root(&root, create).await;
-            assert!(matches!(replies.as_slice(), [FilesServerMessage::FileCreated { path, is_dir: actual }] if path == name && *actual == is_dir));
-            assert!(notes.join(name).exists());
-            // Once materialized, the ordinary resolver/handlers own all I/O;
-            // no advertised-root exception is required any more.
-            let root = resolve_files_workspace_root(notes.to_str(), &list, []).await.unwrap();
-            let replies = files_handler::handle_with_root(&root, list).await;
-            assert!(matches!(replies.as_slice(), [FilesServerMessage::DirListing { entries, .. }] if entries.len() == 1));
-            if !is_dir {
-                let replies = files_handler::handle_with_root(&root, FilesClientMessage::WriteFile {
-                    path: name.into(), bytes: b"hello".to_vec(),
-                }).await;
-                assert!(matches!(replies.as_slice(), [FilesServerMessage::FileWritten { bytes_written: 5, .. }]));
-                assert_eq!(std::fs::read(notes.join(name)).unwrap(), b"hello");
-            } else {
-                let create = FilesClientMessage::CreateFile { dir: name.into(), name: "nested.md".into() };
-                let root = resolve_files_workspace_root(notes.to_str(), &create, []).await.unwrap();
-                let replies = files_handler::handle_with_root(&root, create).await;
-                assert!(matches!(replies.as_slice(), [FilesServerMessage::FileCreated { is_dir: false, .. }]));
-                assert!(notes.join(name).join("nested.md").is_file());
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn uncreated_notes_root_rejects_other_io_and_escapes() {
-        let temporary = tempfile::tempdir().unwrap();
-        let notes = temporary.path().join("Default");
-        let advertised = vec![notes.clone()];
-        let create = FilesClientMessage::CreateFile { dir: String::new(), name: "Untitled.md".into() };
-        let unknown = temporary.path().join("unknown");
-        assert!(resolve_files_workspace_root(unknown.to_str(), &create, advertised.clone()).await.is_err());
-        assert!(!unknown.exists());
-        assert!(resolve_files_workspace_root(notes.join("child").to_str(), &create, advertised.clone()).await.is_err());
-        assert!(resolve_files_workspace_root(notes.to_str(), &create, []).await.is_err());
-        let mut denied = vec![
-            FilesClientMessage::ListDir { path: "child".into() },
-            FilesClientMessage::ReadFile { path: "Untitled.md".into() },
-            FilesClientMessage::Stat { path: String::new() },
-            FilesClientMessage::WriteFile { path: "Untitled.md".into(), bytes: vec![] },
-            FilesClientMessage::Delete { path: String::new() },
-            FilesClientMessage::Rename { from: "a".into(), to: "b".into() },
-            FilesClientMessage::CreateFile { dir: "child".into(), name: "Untitled.md".into() },
-            FilesClientMessage::CreateDir { dir: "../outside".into(), name: "folder".into() },
-        ];
-        for name in ["", ".", "..", "../escape", "child/note.md", "child\\note.md"] {
-            denied.push(FilesClientMessage::CreateFile { dir: String::new(), name: name.into() });
-            denied.push(FilesClientMessage::CreateDir { dir: String::new(), name: name.into() });
-        }
-        denied.push(FilesClientMessage::CreateFile {
-            dir: String::new(), name: temporary.path().join("escape").to_string_lossy().into_owned(),
-        });
-        for message in denied {
-            assert!(resolve_files_workspace_root(notes.to_str(), &message, advertised.clone()).await.is_err(), "{message:?}");
-            assert!(!notes.exists(), "invalid I/O must not materialize the vault");
-        }
-        std::fs::write(&notes, "not a directory").unwrap();
-        assert!(resolve_files_workspace_root(notes.to_str(), &create, advertised).await.is_err());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn uncreated_notes_root_rejects_dangling_symlinks() {
-        let temporary = tempfile::tempdir().unwrap();
-        let outside = temporary.path().join("outside");
-        let link = temporary.path().join("link");
-        std::os::unix::fs::symlink(&outside, &link).unwrap();
-        for notes in [link.clone(), link.join("Default")] {
-            let create = FilesClientMessage::CreateFile { dir: String::new(), name: "Untitled.md".into() };
-            assert!(resolve_files_workspace_root(notes.to_str(), &create, [notes.clone()]).await.is_err());
-            assert!(!outside.exists());
-        }
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn uncreated_notes_root_matches_windows_wire_separators() {
-        let temporary = tempfile::tempdir().unwrap();
-        let notes = temporary.path().join("Vaults").join("Default");
-        let wire_root = notes.to_str().unwrap().replace('\\', "/");
-        let create = FilesClientMessage::CreateFile {
-            dir: String::new(),
-            name: "Untitled.md".into(),
-        };
-        let root = resolve_files_workspace_root(Some(&wire_root), &create, [notes.clone()])
-            .await
-            .unwrap();
-        assert_eq!(root, crate::path::canonicalize(&notes).unwrap());
-        let replies = files_handler::handle_with_root(&root, create).await;
-        assert!(matches!(replies.as_slice(), [FilesServerMessage::FileCreated { is_dir: false, .. }]));
-        assert!(notes.join("Untitled.md").is_file());
-    }
-}
-
 /// Bundle of state passed into every handler. Cheap to clone.
 ///
 #[derive(Clone)]
@@ -558,23 +441,6 @@ fn workflow_project(headers: &HeaderMap, body: &[u8]) -> Option<std::path::PathB
             || !relative.next()?.to_str()?.ends_with(".md") || relative.next().is_some() { return None; }
     }
     Some(root.to_owned())
-}
-
-#[test]
-fn workflow_project_binds_only_direct_definition_edits() {
-    let mut headers = HeaderMap::new();
-    let key = "x-neoism-workflow-project";
-    assert!(workflow_project(&headers, b"").is_none());
-    headers.insert(key, "/work/team".parse().unwrap());
-    let edit = br#"{"operation":"delete","source":"/work/team/.agent/workflow/other-name.md"}"#;
-    assert_eq!(workflow_project(&headers, edit).unwrap(), std::path::Path::new("/work/team"));
-    for source in ["/work/team2/.agent/workflow/a.md", "/work/team/.agent/workflow/../a.md", "/work/team/notes/a.md"] {
-        let body = serde_json::json!({"source":source,"operation":"update"});
-        assert!(workflow_project(&headers, body.to_string().as_bytes()).is_none());
-    }
-    assert!(workflow_project(&headers, br#"{"operation":"run","source":"/work/team/.agent/workflow/a.md"}"#).is_none());
-    headers.append(key, "/work/a".parse().unwrap());
-    assert!(workflow_project(&headers, edit).is_none());
 }
 
 async fn local_workflow_catalog_proxy(
@@ -915,56 +781,6 @@ fn agent_proxy_failure(
         "Agent is starting or temporarily unavailable; retry shortly",
     )
         .into_response()
-}
-
-#[cfg(test)]
-mod agent_proxy_failure_tests {
-    use super::*;
-
-    #[test]
-    fn only_provider_oauth_callbacks_get_the_interactive_response_budget() {
-        let callback = "v2/providers/openai/oauth/callback";
-        assert_eq!(agent_proxy_response_timeout(&reqwest::Method::POST, callback).as_secs(), 345);
-        for (method, path) in [
-            (reqwest::Method::GET, callback),
-            (reqwest::Method::POST, "v2/providers/openai/oauth/authorize"),
-            (reqwest::Method::POST, "v2/providers//oauth/callback"),
-            (reqwest::Method::POST, "v2/providers/openai/oauth/callback/extra"),
-            (reqwest::Method::GET, "v2/events"),
-        ] {
-            assert_eq!(agent_proxy_response_timeout(&method, path).as_secs(), 120);
-        }
-    }
-
-    #[test]
-    fn ambiguous_mutations_never_advertise_safe_replay() {
-        for method in [
-            reqwest::Method::POST,
-            reqwest::Method::PATCH,
-            reqwest::Method::DELETE,
-        ] {
-            for timed_out in [false, true] {
-                let response = agent_proxy_failure(&method, true, timed_out);
-                assert_eq!(
-                    response.status(),
-                    if timed_out {
-                        StatusCode::GATEWAY_TIMEOUT
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    }
-                );
-                assert!(response.headers().get(header::RETRY_AFTER).is_none());
-            }
-            let not_delivered = agent_proxy_failure(&method, false, false);
-            assert_eq!(not_delivered.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(not_delivered.headers()[header::RETRY_AFTER], "1");
-        }
-        for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
-            let response = agent_proxy_failure(&method, true, true);
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
-        }
-    }
 }
 
 async fn proxy_mcp_oauth_callback(
@@ -1475,30 +1291,6 @@ mod agent_proxy_auth_tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    #[test]
-    fn only_state_bearing_mcp_browser_callbacks_can_reach_agent_without_bearer() {
-        let path = "v2/plugins/dev.neoism.mcp/github/auth/callback";
-        assert_eq!(mcp_oauth_callback_name(path), Some("github"));
-        assert_eq!(
-            mcp_oauth_callback_target(
-                path,
-                Some("code=a%2Bb&state=nonce&directory=%2Fprivate")
-            ),
-            Some(format!("/{path}?code=a%2Bb&state=nonce")),
-        );
-        assert!(mcp_oauth_callback_target(path, Some("code=abc")).is_none());
-        assert!(mcp_oauth_callback_target(path, Some("code=abc&state=")).is_none());
-        assert!(mcp_oauth_callback_target(
-            "v2/plugins/dev.neoism.mcp/github/auth",
-            Some("code=abc&state=nonce")
-        )
-        .is_none());
-        assert!(mcp_oauth_callback_name(
-            "v2/plugins/dev.neoism.mcp/github/tools/auth/callback"
-        )
-        .is_none());
-    }
-
     struct AuthPolicyGuard {
         require_auth: Option<std::ffi::OsString>,
         provision_token: Option<std::ffi::OsString>,
@@ -1565,63 +1357,6 @@ mod agent_proxy_auth_tests {
             crdt: CrdtSyncHub::default(),
             paired_hosts: PairedHostStore::in_memory(),
         }
-    }
-
-    #[test]
-    fn proxy_forwards_upload_metadata_only_for_artifact_posts() {
-        let client = reqwest::Client::new();
-        let mut headers = HeaderMap::new();
-        headers.insert("x-neoism-filename", "scan.pdf".parse().unwrap());
-        headers.insert("x-neoism-session-id", "session-123".parse().unwrap());
-        headers.insert("x-neoism-directory", "/private".parse().unwrap());
-        headers.insert(header::AUTHORIZATION, "Bearer phone".parse().unwrap());
-        for (path, method, expected) in [
-            ("v2/artifacts", reqwest::Method::POST, true),
-            ("v2/artifacts", reqwest::Method::GET, false),
-            ("v2/sessions", reqwest::Method::POST, false),
-        ] {
-            let request = forward_agent_upload_headers(
-                client.request(method.clone(), "http://127.0.0.1/v2/artifacts"),
-                path,
-                &method,
-                &headers,
-            )
-            .build()
-            .unwrap();
-            assert_eq!(
-                request.headers().contains_key("x-neoism-filename"),
-                expected
-            );
-            assert_eq!(
-                request.headers().contains_key("x-neoism-session-id"),
-                expected
-            );
-            assert!(!request.headers().contains_key("x-neoism-directory"));
-            assert!(!request.headers().contains_key(header::AUTHORIZATION));
-        }
-    }
-
-    #[test]
-    fn internal_daemon_token_does_not_require_password_for_joined_agent() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let _policy = AuthPolicyGuard::set(false);
-        let _token = DaemonTokenGuard::set("internal-signing-key");
-        let temp = tempfile::tempdir().unwrap();
-        let auth = AuthService::bootstrap(temp.path()).unwrap();
-        let headers = HeaderMap::new();
-        assert_eq!(
-            agent_proxy_principal(&auth, &headers, Some(("joined-workspace", false)))
-                .unwrap(),
-            "trust-local"
-        );
-        let mut invalid = HeaderMap::new();
-        invalid.insert(header::AUTHORIZATION, "Bearer invalid".parse().unwrap());
-        assert!(agent_proxy_principal(
-            &auth,
-            &invalid,
-            Some(("joined-workspace", false))
-        )
-        .is_err());
     }
 
     #[tokio::test]

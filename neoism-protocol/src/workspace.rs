@@ -37,6 +37,3 @@ pub use pane_layout::*;
 pub use server_message::*;
 pub use summary::*;
 pub use tasks::*;
-
-#[cfg(test)]
-mod tests;

@@ -46,27 +46,3 @@ pub(crate) fn rgba(fire: &PixelFire, time: f32, colors: [u32; 5]) -> Vec<u8> {
     });
     rgba
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn flames_touch_each_glyph_outline_without_burning_empty_columns() {
-        for state in [super::super::State::Compacting, super::super::State::Thinking, super::super::State::Working,
-            super::super::State::Generating, super::super::State::WaitingSubagents, super::super::State::Background] {
-            for character in state.label().chars().chain(super::super::SCRAMBLE.iter().map(|&c| c as char)) {
-                if character == ' ' { assert!(glyph(character).is_none()); continue; }
-                let edge = EDGES.iter().find(|(c, _)| *c == character).unwrap().1;
-                for frame in 0..32 {
-                    let mut roots = [None; 8];
-                    glyph(character).unwrap().cells(frame as f32 / 16.0, crate::ui::fire::CLASSIC, |x, y, _| {
-                        let root = &mut roots[x as usize];
-                        *root = Some(root.map_or(y as i32, |previous: i32| previous.max(y as i32)));
-                    });
-                    assert_eq!(roots, edge.map(|row| (row != b'9').then_some((row - b'0') as i32 - 1)), "{character}, frame {frame}");
-                }
-            }
-        }
-    }
-}

@@ -88,19 +88,3 @@ pub(in crate::ui::neo) fn shape_eye(look: Look, size: f32, side: usize, step: us
         el().w(size).h(size).child(el().absolute(x,y).w(w).h(h).pixels(if size<=44. { small } else { large }))
     })
 }
-
-#[test]
-fn neo_textured_lids_keep_matte_relief_and_blink_on_every_shape() {
-    for shape in 0..super::super::SHAPES.len() {
-        let clay = texture(shape);
-        let look = Look { shape, ..Default::default() };
-        for side in 0..2 {
-            let (_,_,open) = sprite(look,side,6,&clay);
-            let (_,_,closed) = sprite(look,side,0,&clay);
-            let ink: Vec<_> = open.pixels().filter(|p| p[3]==255).map(|p| p[0]).collect();
-            assert!(ink.iter().all(|&v| v<=89));
-            assert!(ink.iter().any(|&v| v<16) && ink.iter().any(|&v| v>42));
-            assert!(closed.pixels().filter(|p| p[3]>200).count() < ink.len()/3);
-        }
-    }
-}

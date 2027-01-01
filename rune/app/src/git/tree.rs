@@ -86,36 +86,3 @@ pub(super) fn label(app: &App, node: &Node, name: &str, ink: u32) -> El {
         .child(el().w(16.0 * s).center().child(text(glyph).font(rune::TextStyle::new(13.0 * s, 400.0).family(NERD)).color(rgb(color))))
         .child(text(name.to_owned()).font(app.ty.sans(12.5, if matches!(node, Node::Dir { .. }) { 500.0 } else { 400.0 })).color(rgb(ink)).ml(7.0 * s).truncate().grow(1.0).shrink())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn names(rows: &[Node], paths: &[&str]) -> Vec<String> {
-        rows.iter().map(|n| match n {
-            Node::Dir { name, depth, open, .. } => format!("{}{name}/{}", "  ".repeat(*depth), if *open { "" } else { " (closed)" }),
-            Node::File { index, depth } => format!("{}{}", "  ".repeat(*depth), paths[*index].rsplit('/').next().unwrap()),
-        }).collect()
-    }
-
-    #[test]
-    fn files_nest_under_folders_and_single_folder_chains_merge() {
-        let paths = ["README.md", "rune/app/src/git.rs", "rune/app/src/git/tree.rs", "rune/app/src/main.rs", "docs/a.md"];
-        let rows = rows(paths.iter().copied(), &HashSet::new());
-        assert_eq!(names(&rows, &paths), [
-            "docs/", "  a.md",
-            "rune/app/src/", "  git/", "    tree.rs", "  git.rs", "  main.rs",
-            "README.md",
-        ]);
-    }
-
-    #[test]
-    fn a_closed_folder_hides_what_is_in_it() {
-        let paths = ["src/a.rs", "src/git/b.rs", "z.txt"];
-        let closed: HashSet<String> = ["src".to_owned()].into();
-        let rows = rows(paths.iter().copied(), &closed);
-        assert_eq!(names(&rows, &paths), ["src/ (closed)", "z.txt"]);
-        let closed: HashSet<String> = ["src/git".to_owned()].into();
-        assert_eq!(names(&super::rows(paths.iter().copied(), &closed), &paths), ["src/", "  git/ (closed)", "  a.rs", "z.txt"]);
-    }
-}

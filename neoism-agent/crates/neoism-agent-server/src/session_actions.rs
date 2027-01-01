@@ -1780,22 +1780,6 @@ mod tests {
         cleanup_test_database(&path);
     }
 
-    #[test]
-    fn startup_recovery_ignores_delivered_completion_history() {
-        let mut child = test_child_session();
-        child.extra.insert(
-            SUBTASK_COMPLETIONS_EXTRA_KEY.to_string(),
-            json!([{ "pending": false }]),
-        );
-        assert!(!has_pending_subtask_completion(&child));
-
-        child.extra.insert(
-            SUBTASK_COMPLETIONS_EXTRA_KEY.to_string(),
-            json!([{ "pending": false }, { "pending": true }]),
-        );
-        assert!(has_pending_subtask_completion(&child));
-    }
-
     async fn owe_completion(state: &AppState, child_id: &str) -> MessageId {
         let generation = Id::ascending(IdKind::Message);
         mark_subtask_notify_on_idle(state, child_id, &generation)
@@ -3322,82 +3306,6 @@ mod tests {
         assert!(stored_child.extra.get(SUBTASK_NOTIFY_ON_IDLE_KEY).is_none());
         assert_eq!(completion_pending(&stored_child, 0), Some(true));
     }
-
-    #[test]
-    fn parent_completion_request_is_runtime_system_notification() {
-        let child = test_child_session();
-        let message_id = Id::ascending(IdKind::Message);
-        let request = parent_subtask_completions_request(&[PendingSubtaskCompletion {
-            child: child.clone(),
-            message_id,
-            status: "completed".to_string(),
-            text: "final notes".to_string(),
-            completed_at: child.time.updated,
-        }]);
-
-        assert!(request.message_id.is_some());
-        let system = request.system.as_deref().expect("system notification");
-        assert!(system.contains(SUBTASK_COMPLETION_SYSTEM_MARKER));
-        assert!(system.contains("runtime, not by the user"));
-        assert!(system.contains("task_result"));
-
-        let PromptPart::Text { text } = &request.parts[0] else {
-            panic!("expected text notification");
-        };
-        assert!(text.contains("Subagent finished."));
-        assert!(text.contains(&format!("task_id: {}", child.id)));
-        assert!(text.contains("result is included below"));
-        assert!(text.contains("<task_result>"));
-        assert!(text.contains("final notes"));
-    }
-
-    #[test]
-    fn parent_completion_inline_result_is_truncated_at_safety_cap() {
-        let child = test_child_session();
-        let long_result = "x".repeat(SUBTASK_RESULT_INLINE_CHARS + 32);
-        let prompt = parent_subtask_completion_prompt(&child, "completed", &long_result);
-
-        assert!(prompt.contains("result truncated"));
-        assert!(!prompt.contains(&long_result));
-        assert!(prompt.contains("call task_result for the full output"));
-    }
-
-    #[test]
-    fn parent_completion_request_can_include_multiple_deferred_subtasks() {
-        let first = test_child_session();
-        let mut second = test_child_session();
-        second.parent_id = first.parent_id.clone();
-        second.title = "Inspect styles (@general subagent)".to_string();
-
-        let request = parent_subtask_completions_request(&[
-            PendingSubtaskCompletion {
-                child: first.clone(),
-                message_id: Id::ascending(IdKind::Message),
-                status: "completed".to_string(),
-                text: "first result".to_string(),
-                completed_at: 10,
-            },
-            PendingSubtaskCompletion {
-                child: second.clone(),
-                message_id: Id::ascending(IdKind::Message),
-                status: "error".to_string(),
-                text: "second error".to_string(),
-                completed_at: 20,
-            },
-        ]);
-
-        let PromptPart::Text { text } = &request.parts[0] else {
-            panic!("expected text notification");
-        };
-        assert!(text.contains("Subagents finished."));
-        assert!(text.contains("count: 2"));
-        assert!(text.contains(&format!("task_id: {}", first.id)));
-        assert!(text.contains(&format!("task_id: {}", second.id)));
-        assert!(text.contains("<task_result>"));
-        assert!(text.contains("<task_error>"));
-        assert!(text.contains("first result"));
-        assert!(text.contains("second error"));
-    }
 }
 
 pub(crate) async fn session_command(
@@ -3498,19 +3406,6 @@ fn command_fallback_text(command: &str, arguments: &str) -> String {
     format!("/{} {}", command.trim().trim_start_matches('/'), arguments)
         .trim()
         .to_string()
-}
-
-#[cfg(test)]
-mod command_fallback_tests {
-    use super::command_fallback_text;
-
-    #[test]
-    fn command_echo_has_exactly_one_slash() {
-        assert_eq!(command_fallback_text("goal", "ship it"), "/goal ship it");
-        assert_eq!(command_fallback_text("/goal ship it", ""), "/goal ship it");
-        assert_eq!(command_fallback_text(" /goal ", "ship it"), "/goal ship it");
-        assert_eq!(command_fallback_text("//goal", ""), "/goal");
-    }
 }
 
 pub(crate) async fn session_shell(

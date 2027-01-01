@@ -212,33 +212,3 @@ fn short_path(path: &str) -> String {
 }
 
 fn collapse_whitespace(text: &str) -> String { text.split_whitespace().collect::<Vec<_>>().join(" ") }
-
-#[cfg(test)]
-mod compact_keyboard_tests {
-    use super::*;
-    #[test]
-    fn compact_finder_empty_enter_arrows_accept_escape() {
-        let mut app = App::new();
-        app.open_finder(Mode::Files);
-        app.accept_finder(None);
-        assert!(app.finder.is_some());
-        let mut tx = Tx::default();
-        let key = |key| KeyEvent { key, mods: Default::default() };
-        let f = app.finder.as_mut().unwrap();
-        f.query.replace_text("?");
-        assert_eq!(f.query.text, "?");
-        assert_eq!(f.search_query(), "");
-        f.due = None;
-        f.hits = vec![Hit::File { path: "one.rs".into() }, Hit::File { path: "two.rs".into() }];
-        keys(&mut app, &key(Key::Down), &mut tx);
-        assert_eq!(app.finder.as_ref().unwrap().selected, 1);
-        keys(&mut app, &key(Key::Up), &mut tx);
-        assert_eq!(app.finder.as_ref().unwrap().selected, 0);
-        app.accept_finder(None);
-        assert!(app.finder.is_none());
-        assert!(app.buffers.keys().any(|p| p.ends_with("one.rs")));
-        app.open_finder(Mode::Files);
-        keys(&mut app, &key(Key::Escape), &mut tx);
-        assert!(app.finder.is_none());
-    }
-}

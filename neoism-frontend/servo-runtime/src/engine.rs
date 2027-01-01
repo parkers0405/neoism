@@ -1,7 +1,4 @@
 //! Real Servo 0.5 embedding. Native, thread-affine, intentionally not OS-sandboxed.
-#[cfg(test)]
-#[path = "engine_tests.rs"]
-mod tests;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;

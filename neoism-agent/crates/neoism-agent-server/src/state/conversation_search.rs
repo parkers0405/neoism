@@ -1244,24 +1244,6 @@ mod tests {
 
     include!("../../tests/helpers/conversation_search_fts_migration.rs");
 
-    #[test]
-    fn idle_maintenance_requires_changes_after_first_merge_and_backs_off_errors() {
-        let now = std::time::Instant::now();
-        let mut maintenance = IdleMaintenance::new();
-        assert!(!maintenance.due(now, OPTIMIZE_IDLE - Duration::from_secs(1)));
-        assert!(maintenance.due(now, OPTIMIZE_IDLE));
-        maintenance.attempted(now, true);
-        let later = now + OPTIMIZE_INTERVAL * 4;
-        assert!(!maintenance.due(later, OPTIMIZE_IDLE * 100));
-        maintenance.pending = true;
-        assert!(!maintenance.due(now + Duration::from_secs(1), OPTIMIZE_IDLE));
-        assert!(maintenance.due(later, OPTIMIZE_IDLE));
-        maintenance.attempted(later, false);
-        assert!(maintenance.pending);
-        assert!(!maintenance.due(later + Duration::from_secs(1), OPTIMIZE_IDLE));
-        assert!(maintenance.due(later + OPTIMIZE_INTERVAL, OPTIMIZE_IDLE));
-    }
-
     // Separate databases still share the production process-global admission
     // slots. Coordinate whole test lifetimes (including reopen/after-drop reads)
     // so unrelated tests cannot consume slots or race the saturation assertion.
@@ -2535,19 +2517,5 @@ mod tests {
         assert!(find(&reopened.db, "originalrollbackword", false, 10)
             .await
             .is_empty());
-    }
-
-    #[test]
-    fn syntax_and_excerpt_unicode_offsets_are_safe() {
-        assert_eq!(
-            terms("Rust::borrow_checker /src/main.rs"),
-            vec!["Rust", "borrow", "checker", "src", "main", "rs"]
-        );
-        assert_eq!(
-            plain_query(&terms("OR NOT body:query"), false),
-            "\"OR\" AND \"NOT\" AND \"body\" AND \"query\""
-        );
-        assert_eq!(excerpt("αβ CAFÉ done", &terms("café")), "αβ >>CAFÉ<< done");
-        assert!(truncate_body("界".repeat(BODY_BYTES)).len() <= BODY_BYTES);
     }
 }

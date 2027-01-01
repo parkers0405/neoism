@@ -865,26 +865,3 @@ fn symbol_kind_name(kind: u64) -> &'static str {
         _ => "unknown",
     }
 }
-
-#[cfg(test)]
-mod signature_label_tests {
-    use super::*;
-
-    #[test]
-    fn parameter_labels_normalize_strings_and_utf16_offsets() {
-        let signature = "fn greet(name: &str, wave: 😀) -> ()";
-        assert_eq!(
-            parameter_label_text(signature, &json!("name: &str")).as_deref(),
-            Some("name: &str")
-        );
-        // "wave: 😀" spans UTF-16 units 21..29 (the emoji is a surrogate pair).
-        assert_eq!(
-            parameter_label_text(signature, &json!([21, 29])).as_deref(),
-            Some("wave: 😀")
-        );
-        // Mid-surrogate and reversed offsets are rejected, not mis-sliced.
-        assert_eq!(parameter_label_text(signature, &json!([21, 28])), None);
-        assert_eq!(parameter_label_text(signature, &json!([9, 3])), None);
-        assert_eq!(parameter_label_text(signature, &json!([0, 999])), None);
-    }
-}

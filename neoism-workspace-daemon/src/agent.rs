@@ -406,47 +406,6 @@ mod startup_recovery_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[test]
-    fn discovery_accepts_only_concrete_loopback_endpoints() {
-        assert_eq!(
-            published_agent_url("127.0.0.1:43210".parse().unwrap()).as_deref(),
-            Some("http://127.0.0.1:43210")
-        );
-        assert_eq!(
-            published_agent_url("[::1]:43210".parse().unwrap()).as_deref(),
-            Some("http://[::1]:43210")
-        );
-        for address in [
-            "127.0.0.1:0",
-            "0.0.0.0:4096",
-            "192.0.2.1:4096",
-            "[::]:4096",
-        ] {
-            assert!(published_agent_url(address.parse().unwrap()).is_none());
-        }
-    }
-
-    #[test]
-    fn health_deadline_distinguishes_cold_start_and_sustained_failure() {
-        let now = tokio::time::Instant::now();
-        let mut health = AgentHealthDeadline::new(now);
-        let cold_deadline = now + AGENT_SERVER_READY_TIMEOUT;
-        let epsilon = Duration::from_millis(1);
-        assert!(!health.expired(cold_deadline - epsilon, false));
-        assert!(health.expired(cold_deadline, false));
-        let ready_at = cold_deadline + epsilon;
-        assert!(!health.expired(ready_at, true));
-        let recovered_at = ready_at + AGENT_UNHEALTHY_TIMEOUT - epsilon;
-        assert!(!health.expired(recovered_at, false));
-        // A transient failure must not trigger restart after health recovers.
-        assert!(!health.expired(recovered_at, true));
-        let recovery_deadline = recovered_at + AGENT_UNHEALTHY_TIMEOUT;
-        assert!(!health.expired(recovery_deadline - epsilon, false));
-        assert!(health.expired(recovery_deadline, false));
-        // Healthy servers can run indefinitely, even beyond the cold budget.
-        assert!(!health.expired(recovery_deadline + AGENT_SERVER_READY_TIMEOUT, true));
-    }
-
     #[tokio::test]
     async fn readiness_retries_fast_failures_past_thirty_attempts() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1092,52 +1051,6 @@ mod readiness_tests {
         }
     }
 
-    #[test]
-    fn server_exit_preserves_database_error_chain() {
-        let error = anyhow::anyhow!("File is locked by another process")
-            .context("failed to open turso database /state/agent.turso.db");
-        let detail = agent_server_exit_detail(Ok(Err(error)));
-        assert!(detail.contains("failed to open turso database"));
-        assert!(detail.contains("File is locked by another process"));
-    }
-
-    #[tokio::test]
-    async fn server_exit_reports_panics_and_cancellation() {
-        let panic = tokio::spawn(async { panic!("listen startup panic") })
-            .await
-            .unwrap_err();
-        assert!(agent_server_exit_detail(Err(panic)).contains("listen startup panic"));
-        let task = tokio::spawn(std::future::pending::<()>());
-        task.abort();
-        let cancelled = task.await.unwrap_err();
-        assert!(agent_server_exit_detail(Err(cancelled)).contains("cancelled"));
-    }
-
-    #[test]
-    fn server_exit_reports_normal_return() {
-        let detail = agent_server_exit_detail(Ok(Ok("127.0.0.1:4096".parse().unwrap())));
-        assert!(detail.contains("returned normally (127.0.0.1:4096)"));
-    }
-
-    #[test]
-    fn only_root_local_agent_urls_are_owned() {
-        assert_eq!(
-            local_bind_target("http://127.0.0.1:4096"),
-            Some(("127.0.0.1".into(), 4096))
-        );
-        assert_eq!(
-            local_bind_target("http://[::1]:4096"),
-            Some(("::1".into(), 4096))
-        );
-        let (host, _) = local_bind_target("http://[::1]:4096").unwrap();
-        let ip: std::net::IpAddr = host.parse().expect("listener requires a bare IP");
-        assert_eq!(ip, std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
-        assert!(local_bind_target("http://127.0.0.1:7878/agent").is_none());
-        assert!(local_bind_target("https://host.example/agent").is_none());
-        assert!(local_bind_target("http://secret@localhost:4096").is_none());
-        assert!(local_bind_target("http://localhost:4096?token=secret").is_none());
-    }
-
     #[tokio::test]
     async fn existing_healthy_agent_is_reusable() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1183,9 +1096,6 @@ mod readiness_tests {
         server.await.unwrap();
     }
 }
-
-#[cfg(test)]
-mod tests;
 
 #[cfg(test)]
 mod status_hydration_tests;

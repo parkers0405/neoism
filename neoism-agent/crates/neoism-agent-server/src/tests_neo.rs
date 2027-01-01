@@ -1,28 +1,6 @@
 use super::*;
 use axum::extract::{Query, State};
 
-#[test]
-fn neo_openapi_matches_persisted_contract() {
-    let saved: Value = serde_json::from_str(include_str!("../../../openapi/v2.json")).unwrap();
-    assert_eq!(crate::openapi::canonical_openapi(), saved);
-    use sha2::Digest;
-    let fingerprint = format!("{:x}", sha2::Sha256::digest(serde_json::to_vec(&crate::openapi::canonical_openapi()).unwrap()));
-    assert_eq!(fingerprint, include_str!("../../../openapi/v2.sha256").trim());
-}
-
-#[test]
-fn neo_tool_surface_is_session_specific() {
-    let mut session = store_test_session(&neoism_agent_core::new_session_id(), 1);
-    assert!(!crate::tool_selection::tool_allowed_for_session("neo_task", &session));
-    assert!(crate::tool_selection::tool_allowed_for_session("task", &session));
-    assert!(crate::tool_selection::tool_allowed_for_session("bash", &session));
-    session.extra.insert("sessionRole".into(), json!("neo"));
-    for tool in ["neo_task", "task_result", "stop_task", "question", "memory", "execute", "compose", "websearch", "bash", "apply_patch", "read", "edit", "write"] {
-        assert!(crate::tool_selection::tool_allowed_for_session(tool, &session));
-    }
-    assert!(!crate::tool_selection::tool_allowed_for_session("task", &session));
-}
-
 #[tokio::test]
 async fn neo_root_ignores_directories_and_rejects_workspace_and_peer_capabilities() {
     let root = std::env::temp_dir().join(format!("neo-scope-{}", Id::ascending(IdKind::Event)));

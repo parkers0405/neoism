@@ -63,14 +63,3 @@ fn auto_approve_enabled() -> bool {
 pub fn pending_queue_path(data_dir: &std::path::Path) -> PathBuf {
     data_dir.join("pair-approval.json")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pending_queue_path_under_data_dir() {
-        let p = pending_queue_path(std::path::Path::new("/tmp/foo"));
-        assert_eq!(p, PathBuf::from("/tmp/foo/pair-approval.json"));
-    }
-}

@@ -486,17 +486,4 @@ mod tests {
         );
         assert_eq!(db.fetch_scalar_i64("SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'recovery_events_%'", vec![]).await.unwrap(), 1);
     }
-
-    #[test]
-    fn bookkeeping_recovery_does_not_reset_for_operational_errors() {
-        for message in [
-            "database is locked",
-            "database busy",
-            "disk full",
-            "permission denied",
-            "I/O error",
-        ] {
-            assert!(!corrupt(&anyhow::anyhow!(message)));
-        }
-    }
 }

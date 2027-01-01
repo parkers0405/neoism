@@ -17,10 +17,6 @@ use tokio::{
     sync::{oneshot, Semaphore},
     task::JoinHandle,
 };
-
-#[cfg(test)]
-#[path = "runtime_tests.rs"]
-mod tests;
 mod array_callbacks;
 mod sparse;
 mod console;

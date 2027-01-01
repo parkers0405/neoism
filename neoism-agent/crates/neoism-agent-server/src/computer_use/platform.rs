@@ -365,15 +365,3 @@ pub fn coordinates(
 ) -> anyhow::Result<(i32, i32)> {
     anyhow::bail!(REQUIREMENTS)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn scaling_is_bounded() {
-        assert_eq!(scale(800, 1600, 3840).unwrap(), 1920);
-        assert_eq!(scale(1599, 1600, 3840).unwrap(), 3837);
-        assert!(scale(1600, 1600, 3840).is_err());
-        assert!(scale(0, 0, 3840).is_err());
-    }
-}

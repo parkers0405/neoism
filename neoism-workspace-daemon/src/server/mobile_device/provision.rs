@@ -554,28 +554,6 @@ mod tests {
         OffsetDateTime::from_unix_timestamp(700 * EPOCH + 100).unwrap()
     }
 
-    #[test]
-    fn selects_only_running_self_tailnet_ip() {
-        let status = |state, ips| {
-            format!(
-                r#"{{"BackendState":"{state}","TailscaleIPs":{ips},"Peer":{{"other":{{"TailscaleIPs":["100.64.0.99"]}}}},"Self":{{"TailscaleIPs":{ips}}}}}"#
-            )
-        };
-        let pick = |state, ips| self_ip(status(state, ips).as_bytes());
-        let both = r#"["fd7a:115c:a1e0::4","100.127.255.254"]"#;
-        assert_eq!(
-            pick("Running", both).unwrap().to_string(),
-            "100.127.255.254"
-        );
-        assert!(pick("NeedsLogin", both).is_err());
-        assert!(pick("Running", r#"["0.0.0.0","127.0.0.1","192.168.1.2","100.63.255.255","100.128.0.0","fd7a:115c:a1e1::1","::"]"#).is_err());
-        assert!(pick("Running", r#"["fd7a:115c:a1e0::7"]"#)
-            .unwrap()
-            .is_ipv6());
-        assert!(pick("Running", "[]").is_err());
-        assert!(self_ip(br#"{"BackendState":"Running","TailscaleIPs":["100.64.0.99"],"Self":{"TailscaleIPs":["100.64.0.1"]}}"#).is_err());
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn bounded_cli_fallback_and_private_errors() {

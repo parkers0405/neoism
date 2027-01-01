@@ -314,42 +314,6 @@ fn resolve_xai_auth(
     }
 }
 
-#[cfg(test)]
-mod xai_credentials {
-    use super::*;
-
-    #[test]
-    fn xai_env_is_local_nonblank_and_respects_replacement_keys() {
-        let local = CredentialScope::local();
-        let lookup = |key: &str| match key {
-            "XAI_API_KEY" => Some(" default ".into()),
-            "CUSTOM" => Some(" replacement ".into()),
-            _ => Some("  ".into()),
-        };
-        assert_eq!(xai_env_key(&local, None, &[], lookup).as_deref(), Some("default"));
-        assert!(xai_env_key(&local, None, &["EMPTY".into()], lookup).is_none());
-        let keys = ["EMPTY".into(), "CUSTOM".into()];
-        let auth = resolve_xai_auth(None, &local, None, &keys, lookup).unwrap();
-        assert!(matches!(auth, Some(AuthInfo::Api { key, .. }) if key == "replacement"));
-        assert!(resolve_xai_auth(None, &local, Some("missing"), &keys, lookup).is_err());
-        let hosted = CredentialScope { tenant_id: "tenant".into(), workspace_id: None };
-        assert!(xai_env_key(&hosted, None, &[], |_| panic!("host lookup")).is_none());
-    }
-
-    #[test]
-    fn xai_stored_api_and_oauth_win_without_environment_lookup() {
-        let local = CredentialScope::local();
-        let api = AuthInfo::Api { key: " stored ".into(), metadata: None };
-        let oauth = AuthInfo::OAuth {
-            access: "synthetic".into(), refresh: String::new(), expires: 0,
-            account_id: None, enterprise_url: None, client_id: None,
-        };
-        let resolve = |auth| resolve_xai_auth(Some(auth), &local, None, &[], |_| panic!("env lookup")).unwrap();
-        assert!(matches!(resolve(api), Some(AuthInfo::Api { key, .. }) if key == "stored"));
-        assert!(matches!(resolve(oauth), Some(AuthInfo::OAuth { .. })));
-    }
-}
-
 fn generation_credential_scope(
     tenant_id: Option<&str>,
     workspace_id: Option<&str>,
@@ -424,7 +388,3 @@ fn is_openai_compatible_npm(npm: &str) -> bool {
 fn is_anthropic_npm(npm: &str) -> bool {
     matches!(npm, "@ai-sdk/anthropic")
 }
-
-#[cfg(test)]
-#[path = "provider_tests.rs"]
-mod tests;

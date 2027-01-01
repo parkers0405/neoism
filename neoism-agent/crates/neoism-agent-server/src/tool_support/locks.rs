@@ -71,14 +71,6 @@ impl FileLockRegistry {
             }
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn entry_count(&self) -> usize {
-        self.inner
-            .lock()
-            .expect("file lock registry poisoned")
-            .len()
-    }
 }
 
 fn lock_key(path: PathBuf) -> PathBuf {
@@ -94,37 +86,5 @@ fn lock_key(path: PathBuf) -> PathBuf {
     match path.file_name() {
         Some(name) => parent.join(name),
         None => parent,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn unused_file_lock_entries_are_removed() {
-        let registry = FileLockRegistry::default();
-        for index in 0..128 {
-            let guard = registry
-                .lock_file(&PathBuf::from(format!("unused-{index}")))
-                .await;
-            drop(guard);
-        }
-        assert_eq!(registry.entry_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn cancelled_waiters_do_not_leave_registry_entries() {
-        let registry = FileLockRegistry::default();
-        let path = PathBuf::from("cancelled-waiter");
-        let held = registry.lock_file(&path).await;
-        let waiting = registry.lock_file(&path);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(10), waiting)
-                .await
-                .is_err()
-        );
-        drop(held);
-        assert_eq!(registry.entry_count(), 0);
     }
 }

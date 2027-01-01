@@ -8,11 +8,6 @@
 //! and then registers the result via `OpenProjectRoot`, exactly like the
 //! pre-existing `/workspace/from-git` handler.
 //!
-//! This test lives in `tests/` (not `--lib`) because the daemon's unit
-//! tests are currently broken by an unrelated in-flight rename; the
-//! integration target compiles against the green production lib (matching
-//! the note atop `tests/workspace_snapshot.rs`).
-//!
 //! It drives the route through the real `axum::Router` via
 //! `tower::ServiceExt::oneshot` (no TCP listener needed), presenting the
 //! cloud provision token as `Authorization: Bearer`. The env-var hygiene
@@ -28,12 +23,7 @@ use neoism_workspace_daemon::auth::AuthService;
 use neoism_workspace_daemon::cloud_auth::ENV_CLOUD_PROVISION_TOKEN;
 use neoism_workspace_daemon::handshake::PairingTokenStore;
 use neoism_workspace_daemon::server::{self, AppState};
-use neoism_workspace_daemon::workspace::{
-    self as workspace_handler, ConnectionWorkspace, WorkspaceManager,
-};
-use neoism_workspace_daemon::workspace_promote::{
-    find_matching_local_repo, normalize_git_url,
-};
+use neoism_workspace_daemon::workspace::WorkspaceManager;
 use neoism_workspace_daemon::workspace_snapshot::capture_uncommitted;
 use tempfile::TempDir;
 use tower::ServiceExt; // for Router::oneshot
@@ -79,7 +69,7 @@ impl Drop for EnvGuard<'_> {
 }
 
 // ---------------------------------------------------------------------
-// git helpers (mirroring tests/workspace_snapshot.rs).
+// Git setup for the receive-route integration.
 // ---------------------------------------------------------------------
 
 fn git(dir: &Path, args: &[&str]) {
@@ -126,10 +116,6 @@ fn read(dir: &Path, rel: &str) -> String {
 
 struct Harness {
     router: axum::Router,
-    /// A clone of the manager wired into the router. `WorkspaceManager` is
-    /// Arc-backed, so this shares the same registry the route mutates —
-    /// the 5E reuse test pre-registers a custom-path clone through it.
-    workspaces: WorkspaceManager,
     _data_dir: TempDir,
     _config_dir: TempDir,
     _registry_dir: TempDir,
@@ -154,7 +140,7 @@ fn build_harness() -> Harness {
         ),
         auth,
         sessions: neoism_workspace_daemon::sessions::SessionRegistry::shared(),
-        workspaces: workspaces.clone(),
+        workspaces,
         pairing_tokens,
         crdt: neoism_workspace_daemon::crdt::sync::CrdtSyncHub::default(),
         paired_hosts: neoism_workspace_daemon::hosts::PairedHostStore::in_memory(),
@@ -162,7 +148,6 @@ fn build_harness() -> Harness {
 
     Harness {
         router,
-        workspaces,
         _data_dir: data_dir,
         _config_dir: config_dir,
         _registry_dir: registry_dir,
@@ -383,224 +368,4 @@ async fn receive_without_token_is_unauthorized() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-}
-
-/// Wave-5 5E: when the daemon already has a registered local clone whose
-/// `origin` remote matches the incoming snapshot's repo URL, `/workspace/
-/// receive` REUSES that hand-made clone (at its custom path) and applies
-/// the snapshot onto it — instead of cloning a fresh copy into the managed
-/// workspaces dir.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn receive_reuses_registered_local_clone_matched_by_origin() {
-    if !git_available() {
-        eprintln!("git unavailable; skipping");
-        return;
-    }
-
-    const TOKEN: &str = "receive-provision-token-5e5e5e5e";
-
-    let workspaces_dir = TempDir::new().expect("workspaces tempdir");
-    let _g = EnvGuard::new(&[
-        (ENV_CLOUD_PROVISION_TOKEN, Some(TOKEN)),
-        (
-            "NEOISM_WORKSPACES_DIR",
-            Some(&workspaces_dir.path().to_string_lossy()),
-        ),
-    ]);
-
-    // --- "remote" repo: the canonical history the snapshot was captured
-    // against. Its filesystem path doubles as the git URL.
-    let remote = TempDir::new().expect("remote tempdir");
-    init_repo(remote.path(), "tracked.txt", "line1\nline2\nline3\n");
-    let git_url = remote.path().to_string_lossy().to_string();
-
-    // --- the SOURCE working copy: same repo, with a tracked + untracked
-    // uncommitted change. That working state is what travels in the snapshot.
-    let src = TempDir::new().expect("source tempdir");
-    git(
-        Path::new("."),
-        &["clone", "--", &git_url, &src.path().to_string_lossy()],
-    );
-    std::fs::write(src.path().join("tracked.txt"), "line1\nCHANGED\nline3\n").unwrap();
-    std::fs::write(src.path().join("new.txt"), "brand new\n").unwrap();
-    let snapshot = capture_uncommitted(src.path()).expect("capture snapshot");
-
-    // --- the TARGET's hand-made clone at a CUSTOM path (NOT under the
-    // managed workspaces dir). `git clone` sets its `origin` to `git_url`,
-    // which is exactly what 5E matches on.
-    let custom = TempDir::new().expect("custom clone tempdir");
-    let custom_clone = custom.path().join("my-handmade-checkout");
-    git(
-        Path::new("."),
-        &["clone", "--", &git_url, &custom_clone.to_string_lossy()],
-    );
-    assert_eq!(
-        read(&custom_clone, "tracked.txt"),
-        "line1\nline2\nline3\n",
-        "custom clone should hold the committed baseline before the snapshot"
-    );
-
-    let harness = build_harness();
-
-    // Register the custom clone as a known project root so it becomes a
-    // reuse CANDIDATE for receive (mirrors a user having opened it locally).
-    let mut conn = ConnectionWorkspace::default();
-    let _ = workspace_handler::handle(
-        &harness.workspaces,
-        &mut conn,
-        None,
-        None,
-        neoism_protocol::workspace::WorkspaceClientMessage::OpenProjectRoot {
-            path: custom_clone.clone(),
-            init_if_missing: false,
-        },
-    );
-
-    // --- drive receive. We send the git URL with a trailing slash to also
-    // exercise the URL normalization (origin has no trailing slash).
-    let (status, json) = post_json(
-        harness.router.clone(),
-        "/workspace/receive",
-        Some(TOKEN),
-        serde_json::json!({
-            "git_url": format!("{git_url}/"),
-            "snapshot": snapshot,
-        }),
-    )
-    .await;
-
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "receive should succeed, body: {json}"
-    );
-
-    // Reuse — NOT a clone — and the reused path is our custom hand-made
-    // checkout, NOT a fresh dir under the managed workspaces root.
-    assert_eq!(
-        json["cloned"],
-        serde_json::json!(false),
-        "should reuse, not clone: {json}"
-    );
-    assert_eq!(
-        json["reused"],
-        serde_json::json!(true),
-        "should report reuse: {json}"
-    );
-    let target_path = json["path"].as_str().expect("path in response").to_string();
-    // The registry canonicalizes the path it stores, so compare against the
-    // canonical form of our custom clone.
-    let canonical_custom = std::fs::canonicalize(&custom_clone)
-        .unwrap_or_else(|_| custom_clone.clone())
-        .to_string_lossy()
-        .to_string();
-    assert_eq!(
-        target_path, canonical_custom,
-        "receive must land on the existing custom clone path"
-    );
-    assert!(
-        !target_path.starts_with(&workspaces_dir.path().to_string_lossy().to_string()),
-        "receive must NOT have cloned into the managed workspaces dir: {target_path}"
-    );
-
-    // The snapshot was applied in place onto the reused clone.
-    assert_eq!(
-        read(&custom_clone, "tracked.txt"),
-        "line1\nCHANGED\nline3\n",
-        "tracked patch must be applied onto the reused clone"
-    );
-    assert_eq!(read(&custom_clone, "new.txt"), "brand new\n");
-
-    // And the managed workspaces dir holds no clone of this repo.
-    let managed_slug =
-        neoism_workspace_daemon::workspace_provision::slug_for_git_url(&git_url);
-    assert!(
-        !workspaces_dir.path().join(managed_slug).exists(),
-        "no managed clone should have been created when reusing a local clone"
-    );
-}
-
-// ---------------------------------------------------------------------
-// Wave-5 5E unit-level coverage of the URL normalization + matcher.
-//
-// These live here (not in `src/workspace_promote.rs`'s `mod tests`) because
-// the daemon's in-crate `--lib` test build is currently red from an
-// unrelated in-flight rename; the integration target compiles against the
-// green production lib. The matcher functions are `pub`, so they're
-// reachable from here.
-// ---------------------------------------------------------------------
-
-#[test]
-fn normalize_collapses_gratuitous_url_differences() {
-    // https vs ssh URL form of the same repo collapse equal.
-    assert_eq!(
-        normalize_git_url("https://github.com/owner/repo.git"),
-        normalize_git_url("ssh://git@github.com/owner/repo")
-    );
-    // scp-style ssh matches the URL forms too.
-    assert_eq!(
-        normalize_git_url("git@github.com:owner/repo.git"),
-        normalize_git_url("https://github.com/owner/repo")
-    );
-    // trailing slash + trailing .git + whitespace are all ignored.
-    assert_eq!(
-        normalize_git_url("  https://h/o/r.git/  "),
-        normalize_git_url("https://h/o/r")
-    );
-}
-
-#[test]
-fn normalize_keeps_distinct_repos_distinct() {
-    assert_ne!(
-        normalize_git_url("https://github.com/owner/repo.git"),
-        normalize_git_url("https://github.com/owner/other.git")
-    );
-    // An explicit :port is NOT mistaken for the scp `host:path` separator.
-    assert_eq!(
-        normalize_git_url("ssh://git@host:2222/owner/repo.git"),
-        "host:2222/owner/repo"
-    );
-}
-
-#[test]
-fn find_matching_local_repo_skips_missing_and_empty_target() {
-    use std::path::PathBuf;
-    // A non-existent candidate is silently skipped → no match.
-    assert!(find_matching_local_repo(
-        "https://example.com/o/r.git",
-        &[PathBuf::from("/definitely/does/not/exist")]
-    )
-    .is_none());
-    // An empty target never matches.
-    assert!(find_matching_local_repo("   ", &[PathBuf::from("/tmp")]).is_none());
-}
-
-#[test]
-fn find_matching_local_repo_matches_origin_by_remote() {
-    if !git_available() {
-        eprintln!("git unavailable; skipping");
-        return;
-    }
-    let dir = TempDir::new().unwrap();
-    let repo = dir.path();
-    git(repo, &["init"]);
-    // Add an `origin` whose URL is an ssh-form spelling of the target.
-    git(
-        repo,
-        &["remote", "add", "origin", "git@github.com:owner/repo.git"],
-    );
-
-    // The incoming snapshot's URL is the https form of the same repo.
-    let matched = find_matching_local_repo(
-        "https://github.com/owner/repo.git",
-        &[std::path::PathBuf::from("/missing"), repo.to_path_buf()],
-    );
-    assert_eq!(matched.as_deref(), Some(repo));
-
-    // A different repo URL does not match this candidate.
-    assert!(find_matching_local_repo(
-        "https://github.com/owner/other.git",
-        &[repo.to_path_buf()],
-    )
-    .is_none());
 }

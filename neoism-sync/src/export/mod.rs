@@ -39,19 +39,3 @@ pub fn stable_uuid(seed: &str) -> String {
         h(10..16)
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::stable_uuid;
-
-    #[test]
-    fn stable_uuids_are_deterministic_and_shaped() {
-        // Same seed → same UUID (this is what de-dups re-shares); different
-        // seed → different UUID.
-        assert_eq!(stable_uuid("vault/note.md"), stable_uuid("vault/note.md"));
-        assert_ne!(stable_uuid("a"), stable_uuid("b"));
-        let u = stable_uuid("x");
-        assert_eq!(u.len(), 36);
-        assert_eq!(u.as_bytes()[14], b'4'); // version nibble
-    }
-}

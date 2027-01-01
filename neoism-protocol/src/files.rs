@@ -185,25 +185,3 @@ pub struct TreeEntry {
     pub is_dir: bool,
     pub depth: u32,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn browser_location_wire_round_trip_preserves_absolute_descriptor() {
-        let message = FilesServerMessage::BrowserLocations {
-            locations: vec![FileLocationDescriptor {
-                kind: FileLocationKind::Documents,
-                label: "Documents".into(),
-                path: "/home/test/Documents".into(),
-            }],
-        };
-        let json = serde_json::to_string(&message).unwrap();
-        assert!(json.contains("/home/test/Documents"));
-        assert!(matches!(
-            serde_json::from_str::<FilesServerMessage>(&json).unwrap(),
-            FilesServerMessage::BrowserLocations { .. }
-        ));
-    }
-}

@@ -77,26 +77,3 @@ fn dispatch(root: &Path, request: IssueRequest) -> Result<IssueReply> {
 pub fn handle_at(root: &Path, request: IssueRequest) -> IssueReply {
     dispatch(root, request).unwrap_or_else(|(kind, message)| IssueReply::Error { kind, message })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn summaries_read_the_host_shape() {
-        let v = json!({"number": 12, "title": "Crash on open", "url": "https://example.test/12", "author": {"login": "ada"},
-            "state": "OPEN", "labels": [{"name": "bug"}], "assignees": [{"login": "lin"}], "comments": [{}, {}], "updatedAt": "2026-11-20T10:00:00Z"});
-        let s = summary(&v);
-        assert_eq!((s.number, s.author.as_str(), s.comments), (12, "ada", 2));
-        assert_eq!((s.labels, s.assignees), (vec!["bug".to_owned()], vec!["lin".to_owned()]));
-    }
-
-    #[test]
-    fn empty_and_oversized_text_is_refused_before_any_host_call() {
-        let root = std::env::temp_dir();
-        for body in [String::new(), "  ".into(), "x".repeat(70_000)] {
-            assert!(matches!(handle_at(&root, IssueRequest::Comment { number: 1, body }), IssueReply::Error { kind: PullRequestErrorKind::Invalid, .. }));
-        }
-        assert!(matches!(handle_at(&root, IssueRequest::List { query: "q".repeat(600), filter: IssueFilter::Open, mine: false }), IssueReply::Error { kind: PullRequestErrorKind::Invalid, .. }));
-    }
-}

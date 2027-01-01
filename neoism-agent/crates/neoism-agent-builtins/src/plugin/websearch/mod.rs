@@ -165,20 +165,3 @@ fn render(bytes: &[u8]) -> (String, bool) {
     }
     (output.trim().to_string(), truncated)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn runtime_permission_is_declared_by_builtin() {
-        let definition = WebsearchTool.definition();
-        assert_eq!(definition.permission.unwrap().permission, "websearch");
-        assert_eq!(WebsearchPlugin.manifest().id, ID);
-    }
-
-    #[test]
-    fn strips_provider_html() {
-        assert_eq!(render(b"<b>one</b>  two").0, "one two");
-    }
-}

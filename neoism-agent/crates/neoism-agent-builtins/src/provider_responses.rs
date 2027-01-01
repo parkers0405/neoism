@@ -45,16 +45,6 @@ struct ResponsesToolCallState {
     input_started: bool,
 }
 
-#[cfg(test)]
-pub(crate) fn responses_request_body(
-    model: impl Into<String>,
-    variant: Option<&str>,
-    messages: &[ProviderMessage],
-    tools: &[ToolListItem],
-) -> Value {
-    responses_request_body_with_text_verbosity(model, variant, messages, tools, None)
-}
-
 pub(crate) fn responses_request_body_with_text_verbosity(
     model: impl Into<String>,
     variant: Option<&str>,
@@ -132,14 +122,6 @@ fn variant_is_ultra(variant: Option<&str>) -> bool {
 /// ultra rides on; older models reject it.
 fn model_is_gpt_5_6(model_id: &str) -> bool {
     model_id.to_ascii_lowercase().contains("gpt-5.6")
-}
-
-#[cfg(test)]
-pub(crate) fn parse_responses_sse_line(
-    line: &str,
-) -> anyhow::Result<Vec<ProviderStreamEvent>> {
-    let mut parser = ResponsesSseParser::default();
-    parser.push_line(line)
 }
 
 impl ResponsesSseParser {
@@ -1031,7 +1013,3 @@ fn error_message(value: &Value) -> String {
     string_field(value, &["message"])
         .unwrap_or_else(|| "Responses API stream failed".to_string())
 }
-
-#[cfg(test)]
-#[path = "provider_responses_tests.rs"]
-mod tests;

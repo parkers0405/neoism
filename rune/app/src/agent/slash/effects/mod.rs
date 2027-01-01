@@ -146,34 +146,3 @@ pub fn draw(effect: Effect, rect: [f32; 4], elapsed: f32, scale: f32, theme: &Th
     }
     frame
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ui::theme::palette;
-
-    #[test]
-    fn every_skit_draws_through_its_run() {
-        let theme = Theme::new(palette("pastel_dark"));
-        let rect = [0.0, 0.0, 900.0, 400.0];
-        for effect in [Effect::Piss, Effect::Cuss, Effect::Glitch, Effect::Disco, Effect::GangFight, Effect::Praise] {
-            assert!(prompt_at(effect) < total_seconds(effect));
-            for step in 0..=20 {
-                let t = total_seconds(effect) * step as f32 / 20.0;
-                let frame = draw(effect, rect, t, 1.0, &theme);
-                assert!(!frame.ops.is_empty(), "{effect:?} at {t}");
-            }
-        }
-    }
-
-    #[test]
-    fn short_panes_draw_nothing() {
-        let theme = Theme::new(palette("pastel_dark"));
-        assert!(draw(Effect::Piss, [0.0, 0.0, 900.0, 60.0], 1.0, 1.0, &theme).ops.is_empty());
-    }
-
-    #[test]
-    fn scene_stops_above_the_composer() {
-        assert_eq!(scene_rect([10.0, 40.0, 800.0, 600.0], 500.0, 1.0), [10.0, 40.0, 800.0, 452.0]);
-    }
-}

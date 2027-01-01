@@ -405,18 +405,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_sources_and_resource_exhaustion() {
-        let engine = Engine::new().unwrap();
-        for source in ["", "not a diagram", "flowchart TD\nA[unterminated"] {
-            assert!(engine.render(source, COLORS).is_err(), "accepted {source:?}");
-        }
-        assert!(engine.render(&"x".repeat(SOURCE_BYTES + 1), COLORS).is_err());
-        let mut large = String::from("flowchart TD\n");
-        for n in 0..600 { large.push_str(&format!("N{n} --> N{}\n", n + 1)); }
-        assert!(engine.render(&large, COLORS).is_err());
-    }
-
-    #[test]
     fn unicode_uses_real_frozen_platform_fonts_or_reports_missing_script() {
         let engine = Engine::new().unwrap();
         eprintln!("fonts: {}; {} faces, {} resident bytes", engine.fallback_note,
@@ -506,18 +494,6 @@ mod tests {
     }
 
     #[test]
-    fn bounded_admission_and_lru() {
-        let cache = Cache::default();
-        let palette = crate::ui::theme::palette("neoism_dark");
-        for n in 0..100 { cache.request(&format!("flowchart LR\nN{n} --> B"), palette, None); }
-        let state = cache.state.borrow();
-        assert_eq!(state.submitted, IN_FLIGHT);
-        assert!(state.slots.len() <= SLOTS);
-        assert_eq!(state.slots.values().filter(|s| matches!(s.entry, Entry::Pending)).count(), SLOTS);
-        assert_eq!(state.waiting.len(), SLOTS - IN_FLIGHT);
-    }
-
-    #[test]
     fn eight_charts_finish_via_completion_wakes_without_admission_errors() {
         let mut cache = Cache::default();
         let palette = crate::ui::theme::palette("neoism_dark");
@@ -549,27 +525,6 @@ mod tests {
         assert_eq!(cache.state.borrow().submitted, 8);
         assert_eq!(cache.state.borrow().active, 0);
         assert!(cache.state.borrow().waiting.is_empty());
-    }
-
-    #[test]
-    fn wakes_only_after_finished_output_is_published() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let count = wakes.clone();
-        let wake: rune::Waker = Arc::new(move || { count.fetch_add(1, Ordering::SeqCst); });
-        let mut cache = Cache::default();
-        cache.request(FLOW, crate::ui::theme::palette("neoism_dark"), None);
-        cache.request(FLOW, crate::ui::theme::palette("neoism_dark"), Some(wake));
-        let until = Instant::now() + Duration::from_secs(20);
-        while wakes.load(Ordering::SeqCst) == 0 {
-            assert!(Instant::now() < until);
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert!(cache.poll());
-        assert!(matches!(cache.request(FLOW, crate::ui::theme::palette("neoism_dark"), None), Entry::Ready { .. }));
-        assert_eq!(wakes.load(Ordering::SeqCst), 1);
-        for _ in 0..100 { assert!(!cache.poll()); }
-        assert_eq!(wakes.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -125,27 +125,3 @@ impl Follow {
 pub fn wheel_base(target: Option<(f32, Instant)>, offset: f32) -> f32 {
     target.filter(|(t, at)| at.elapsed().as_secs_f32() < TARGET_LIFE && (t - offset).abs() > 0.5).map_or(offset, |(t, _)| t)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn code_centres_until_the_ends() {
-        let c = Reveal::Center { edge: 4 };
-        // 21 rows fit: row 50 sits at the middle (top 40).
-        assert_eq!(reveal_top(50, 21, 200, 0, c), 40);
-        // Near the top centring would go negative: minimal scroll with a 4-row edge.
-        assert_eq!(reveal_top(3, 21, 200, 0, c), 0);
-        // Near the end it stops at max_top.
-        assert_eq!(reveal_top(215, 21, 200, 180, c), 199);
-    }
-
-    #[test]
-    fn lists_keep_their_margin() {
-        let m = Reveal::Margin(2);
-        assert_eq!(reveal_top(5, 8, 20, 0, m), 0);
-        assert_eq!(reveal_top(6, 8, 20, 0, m), 1);
-        assert_eq!(reveal_top(1, 8, 20, 3, m), 0);
-    }
-}

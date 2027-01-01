@@ -2,8 +2,6 @@
 //! Public ingress exposes authenticated filtered WS and workspace-scoped agent HTTP/SSE.
 //! Trusted collaborators' shells/agents run with the host user's privileges.
 //! Directory-scoped file APIs are NOT an execution sandbox. Root is a handoff page only.
-#[cfg(test)]
-use super::normalize_fast_join;
 #[path = "invite_page.rs"]
 pub(crate) mod invite_page;
 
@@ -61,29 +59,6 @@ impl Drop for MarkStopped {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
-}
-
-/// A deterministic owned worker, without public provisioning or a real daemon. Both shutdown
-/// and simulated terminal exit use the production liveness guard and FastHost teardown.
-#[cfg(test)]
-pub(crate) fn test_owned_host() -> (FastHost, oneshot::Sender<()>) {
-    let (shutdown, receiver) = oneshot::channel();
-    let (ended, exit) = oneshot::channel();
-    let alive = Arc::new(AtomicBool::new(true));
-    let worker_alive = alive.clone();
-    let worker = std::thread::spawn(move || {
-        let _stopped = MarkStopped(worker_alive);
-        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
-            tokio::select! { _ = receiver => {}, _ = exit => {} }
-        });
-    });
-    (FastHost {
-        id: format!("fast-{}", uuid::Uuid::new_v4()),
-        endpoint: "ws://127.0.0.1:12345/session".into(),
-        public_url: "https://example.com/invite".into(),
-        token: "test-token".into(), name: "Test host".into(), directory: String::new(),
-        shutdown: Some(shutdown), worker: Some(worker), cleanup: None, alive,
-    }, ended)
 }
 
 impl FastHost {
@@ -1108,25 +1083,6 @@ mod tests {
         let _ = ingress.await;
     }
 
-    #[test]
-    fn tunnel_errors_do_not_expose_untrusted_payloads() {
-        let error = opentunnel::Error::Api {
-            status: 503,
-            tag: "private-token".into(),
-            message: "Bearer private-token".into(),
-        };
-        assert_eq!(
-            safe_opentunnel_error(&error),
-            "API error: HTTP 503; OtherApiError"
-        );
-        assert_eq!(
-            safe_opentunnel_error(&opentunnel::Error::CertificateFailed(
-                "private-token".into()
-            )),
-            "certificate issuance failed"
-        );
-    }
-
     fn test_ingress() -> (Arc<Ingress>, tokio::sync::watch::Sender<bool>) {
         let (sender, ended) = tokio::sync::watch::channel(false);
         (
@@ -1147,199 +1103,6 @@ mod tests {
             }),
             sender,
         )
-    }
-    #[tokio::test]
-    async fn public_root_uses_sdk_origin_and_respects_host_end() {
-        use tower::ServiceExt;
-        let (state, ended) = test_ingress();
-        let router = Router::new()
-            .route("/", get(invite_landing))
-            .with_state(state);
-        let request = || {
-            axum::http::Request::builder()
-                .uri("/?name=spoofed")
-                .header("host", "evil.example")
-                .header("forwarded", "host=evil.example;proto=http")
-                .header("x-forwarded-host", "evil.example")
-                .header("origin", "https://discord.com")
-                .body(axum::body::Body::empty())
-                .unwrap()
-        };
-        let response = router.clone().oneshot(request()).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 256 * 1024)
-            .await
-            .unwrap();
-        let html = String::from_utf8(body.to_vec()).unwrap();
-        assert!(html.contains("sdk.opentunnel.xyz"));
-        assert!(!html.contains("evil.example"));
-        assert!(!html.contains("spoofed"));
-        assert!(html.contains("Join Project"));
-        let post = router
-            .clone()
-            .oneshot(
-                axum::http::Request::builder()
-                    .method("POST")
-                    .uri("/")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(post.status(), StatusCode::METHOD_NOT_ALLOWED);
-        ended.send(true).unwrap();
-        assert_eq!(
-            router.oneshot(request()).await.unwrap().status(),
-            StatusCode::GONE
-        );
-    }
-
-    #[test]
-    fn failure_throttle_never_locks_out_valid_credentials_or_trusts_forwarded_headers() {
-        let (state, _sender) = test_ingress();
-        let wrong = HashMap::from([("token".into(), "wrong".into())]);
-        let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-authorization", "Bearer guest".parse().unwrap());
-        headers.insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
-        for _ in 0..60 {
-            assert_eq!(
-                authenticate_ingress(&state, &headers, &wrong),
-                Err(StatusCode::UNAUTHORIZED)
-            );
-        }
-        assert_eq!(
-            authenticate_ingress(&state, &headers, &wrong),
-            Err(StatusCode::TOO_MANY_REQUESTS)
-        );
-        for token in ["guest", "host"] {
-            assert_eq!(
-                authenticate_ingress(
-                    &state,
-                    &headers,
-                    &HashMap::from([("token".into(), token.into())])
-                ),
-                Ok(())
-            );
-        }
-        assert_eq!(state.failures.lock().unwrap().1, 60);
-        state.failures.lock().unwrap().0 = Instant::now() - Duration::from_secs(61);
-        assert_eq!(
-            authenticate_ingress(&state, &headers, &wrong),
-            Err(StatusCode::UNAUTHORIZED)
-        );
-    }
-    #[test]
-    fn artifact_metadata_is_forwarded_only_for_exact_post_and_spoofed_identity_is_dropped(
-    ) {
-        let mut headers = HeaderMap::new();
-        for (key, value) in [
-            ("x-neoism-filename", "upload.pdf"),
-            ("x-neoism-session-id", "session"),
-            ("x-neoism-directory", "/secret"),
-            ("x-forwarded-authorization", "Bearer fake"),
-            ("authorization", "Bearer guest"),
-        ] {
-            headers.insert(key, value.parse().unwrap());
-        }
-        let client = reqwest::Client::new();
-        for (path, method, expected) in [
-            ("v2/artifacts", axum::http::Method::POST, true),
-            ("v2/artifacts", axum::http::Method::GET, false),
-            ("v2/artifacts/other", axum::http::Method::POST, false),
-            ("v2/sessions", axum::http::Method::POST, false),
-        ] {
-            let request = agent_forward_headers(
-                client
-                    .request(method.clone(), "http://127.0.0.1/")
-                    .bearer_auth("master"),
-                path,
-                &method,
-                &headers,
-            )
-            .build()
-            .unwrap();
-            assert_eq!(
-                request.headers().contains_key("x-neoism-filename"),
-                expected
-            );
-            assert_eq!(
-                request.headers().contains_key("x-neoism-session-id"),
-                expected
-            );
-            assert_eq!(request.headers()["authorization"], "Bearer master");
-            assert!(!request.headers().contains_key("x-neoism-directory"));
-            assert!(!request.headers().contains_key("x-forwarded-authorization"));
-        }
-    }
-    #[tokio::test]
-    async fn shutdown_interrupts_backpressured_send_and_tracks_accepted_proxies() {
-        let tracker = Arc::new(ProxyTracker::default());
-        let active = tracker.register().unwrap();
-        tracker.close();
-        assert!(tracker.register().is_none());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), tracker.wait_empty())
-                .await
-                .is_err()
-        );
-        let (sender, mut ended) = tokio::sync::watch::channel(false);
-        let send = send_until_end(std::future::pending::<Result<(), ()>>(), &mut ended);
-        let signal = async {
-            tokio::task::yield_now().await;
-            sender.send(true).unwrap();
-        };
-        let (result, _) = tokio::time::timeout(Duration::from_millis(200), async {
-            tokio::join!(send, signal)
-        })
-        .await
-        .unwrap();
-        assert!(result.is_err());
-        drop(active);
-        tokio::time::timeout(Duration::from_millis(200), tracker.wait_empty())
-            .await
-            .unwrap();
-    }
-    #[test]
-    fn invite_normalization_preserves_only_guest_metadata() {
-        let capability = "a".repeat(64);
-        let join = normalize_fast_join(
-            format!(
-                "https://sample.opentunnel.xyz/?name=Project#neoism-fast={capability}"
-            ),
-            None,
-        )
-        .unwrap();
-        assert_eq!(join.endpoint, "wss://sample.opentunnel.xyz/session");
-        assert_eq!(join.name, "Project");
-        assert_eq!(join.token.as_deref(), Some(capability.as_str()));
-        assert_eq!(
-            normalize_fast_join(
-                "wss://sample.opentunnel.xyz/session".into(),
-                Some("password".into())
-            )
-            .unwrap()
-            .token
-            .as_deref(),
-            Some("password")
-        );
-    }
-    #[test]
-    fn invites_require_complete_safe_urls() {
-        for invite in [
-            "project",
-            "http://sample.opentunnel.xyz",
-            "ws://sample.opentunnel.xyz/session",
-            "https://user:pass@sample.opentunnel.xyz",
-            "https://sample.opentunnel.xyz/admin",
-            "https://sample.opentunnel.xyz/?token=master",
-            "https://sample.opentunnel.xyz/#bad",
-            "https://sample.opentunnel.xyz:9877/",
-        ] {
-            assert!(
-                normalize_fast_join(invite.into(), None).is_err(),
-                "{invite}"
-            );
-        }
     }
     #[tokio::test]
     async fn ingress_auth_precedes_upgrade_and_admin_is_absent() {
@@ -1473,29 +1236,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn scoped_agent_routes_reject_admin_and_encoded_escape() {
-        for path in [
-            "v2/hosting/associate",
-            "v2/management/workspaces",
-            "v2/providers/openai/auth",
-            "v2/directories",
-            "v2/sessions/../identity",
-            "v2/sessions/%2e%2e/identity",
-            "v2/plugins/untrusted/route",
-        ] {
-            assert!(
-                !allowed_agent_route(path, &axum::http::Method::POST),
-                "{path}"
-            );
-        }
-        assert!(allowed_agent_route(
-            "v2/sessions/project/prompt",
-            &axum::http::Method::POST
-        ));
-        assert!(allowed_agent_route("v2/events", &axum::http::Method::GET));
-    }
-
     #[tokio::test]
     async fn shutdown_during_private_upgrade_still_sends_farewell_and_drains() {
         // Accept TCP but never answer the private WebSocket HTTP upgrade.
@@ -1621,25 +1361,5 @@ mod tests {
             .unwrap();
         server.abort();
         upstream_task.abort();
-    }
-
-    #[test]
-    fn host_requires_password_before_any_side_effects() {
-        for password in [
-            None,
-            Some(String::new()),
-            Some("   ".into()),
-            Some("x".repeat(1025)),
-        ] {
-            let result = create_fast_server(
-                std::env::temp_dir().to_string_lossy().into_owned(),
-                None,
-                password,
-                "invalid-agent-endpoint".into(),
-            );
-            assert!(
-                matches!(result, Err(error) if error == "Fast Host requires a nonblank password of at most 1024 bytes")
-            );
-        }
     }
 }

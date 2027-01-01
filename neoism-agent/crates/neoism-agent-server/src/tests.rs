@@ -60,48 +60,6 @@ mod session_undo_tests;
 #[path = "tests_tool_parts.rs"]
 mod tool_part_tests;
 
-#[test]
-fn gpt_models_get_apply_patch_toolset() {
-    assert!(use_apply_patch_for_model("gpt-5.5", None));
-    assert!(use_apply_patch_for_model("openai/gpt-5.4-codex", None));
-    assert!(use_apply_patch_for_model("codex-mini-latest", None));
-    assert!(tool_allowed_for_model("apply_patch", "gpt-5.5", None));
-    assert!(!tool_allowed_for_model("edit", "gpt-5.5", None));
-    assert!(!tool_allowed_for_model("write", "gpt-5.5", None));
-
-    assert!(!use_apply_patch_for_model("gpt-4.1", None));
-    assert!(!tool_allowed_for_model("apply_patch", "gpt-4.1", None));
-    assert!(tool_allowed_for_model("edit", "gpt-4.1", None));
-    assert!(tool_allowed_for_model("write", "gpt-4.1", None));
-
-    let available = provider_tool_map(
-        &tool::workspace_tool_items()
-            .into_iter()
-            .filter(|tool| tool.id == "apply_patch")
-            .collect::<Vec<_>>(),
-    );
-    assert_eq!(
-        normalize_provider_tool_name("apply_patch", &json!({}), &available).as_deref(),
-        Some("apply_patch")
-    );
-    // Provider calls must use the exact advertised name. Silent aliases make
-    // stale prompts and mismatched schemas much harder to detect.
-    assert_eq!(
-        normalize_provider_tool_name("patch", &json!({}), &available).as_deref(),
-        None
-    );
-    assert_eq!(
-        normalize_provider_tool_name(
-            "edit",
-            &json!({ "patchText": "*** Begin Patch\n*** End Patch" }),
-            &available,
-        )
-        .as_deref(),
-        None
-    );
-    assert!(normalize_provider_tool_name("edit", &json!({}), &available).is_none());
-}
-
 #[tokio::test]
 async fn diagnostic_tool_results_publish_lsp_updated_event() {
     let root = std::env::temp_dir().join(format!(
@@ -131,256 +89,6 @@ async fn diagnostic_tool_results_publish_lsp_updated_event() {
 
     cleanup_sqlite_files(&db_path);
     let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn compacted_summary_is_added_to_provider_context() {
-    let session_id = neoism_agent_core::new_session_id();
-    let message_id = Id::ascending(IdKind::Message);
-    let info = SessionInfo {
-        id: session_id.clone(),
-        slug: "summary-test".to_string(),
-        project_id: "global".to_string(),
-        workspace_id: None,
-        directory: "/tmp".to_string(),
-        path: None,
-        parent_id: None,
-        title: "Summary Test".to_string(),
-        agent: None,
-        model: None,
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        time: TimeInfo {
-            created: 1,
-            updated: 1,
-            compacting: None,
-            archived: None,
-        },
-        permission: None,
-        extra: BTreeMap::new(),
-    };
-    let mut messages = vec![MessageWithParts {
-        info: MessageInfo::User(UserMessage {
-            id: message_id.clone(),
-            session_id: session_id.clone(),
-            time: CreatedTime { created: 1 },
-            agent: "build".to_string(),
-            model: UserModel {
-                provider_id: "neoism".to_string(),
-                model_id: "stub".to_string(),
-                connection_id: None,
-                variant: None,
-            },
-            system: None,
-            tools: None,
-            author: None,
-            sender: None,
-        }),
-        parts: vec![Part::Text(TextPart {
-            id: Id::ascending(IdKind::Part),
-            session_id: session_id.clone(),
-            message_id,
-            text: "summarize this context".to_string(),
-            synthetic: None,
-            time: None,
-        })],
-    }];
-    let summary = build_session_summary(&messages);
-    messages.extend(test_compaction_pair(&session_id, None, &summary));
-
-    let provider_messages =
-        provider_messages_for_session(&info, &messages, "stub", None, true);
-
-    assert!(matches!(provider_messages[0].role, ProviderRole::System));
-    assert!(provider_messages[0]
-        .content
-        .contains("interactive coding agent running in a real workspace"));
-    assert!(provider_messages
-        .iter()
-        .any(|message| message.content.contains("summarize this context")));
-    let history: Vec<_> = provider_messages.iter()
-        .filter(|message| !matches!(message.role, ProviderRole::System))
-        .collect();
-    assert_eq!(history.len(), 1);
-    assert!(matches!(history[0].role, ProviderRole::User));
-    assert!(history[0].content.contains("Conversation summary from prior compacted context"));
-}
-
-#[test]
-fn provider_context_includes_active_run_system_once() {
-    let session_id = neoism_agent_core::new_session_id();
-    let message_id = Id::ascending(IdKind::Message);
-    let info = SessionInfo {
-        id: session_id.clone(),
-        slug: "run-system-test".to_string(),
-        project_id: "global".to_string(),
-        workspace_id: None,
-        directory: "/tmp".to_string(),
-        path: None,
-        parent_id: None,
-        title: "Run System Test".to_string(),
-        agent: None,
-        model: None,
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        time: TimeInfo {
-            created: 1,
-            updated: 1,
-            compacting: None,
-            archived: None,
-        },
-        permission: None,
-        extra: BTreeMap::new(),
-    };
-    let messages = vec![MessageWithParts {
-        info: MessageInfo::User(UserMessage {
-            id: message_id.clone(),
-            session_id: session_id.clone(),
-            time: CreatedTime { created: 1 },
-            agent: "build".to_string(),
-            model: UserModel {
-                provider_id: "neoism".to_string(),
-                model_id: "stub".to_string(),
-                connection_id: None,
-                variant: None,
-            },
-            system: Some("legacy duplicated prompt".to_string()),
-            tools: None,
-            author: None,
-            sender: None,
-        }),
-        parts: vec![Part::Text(TextPart {
-            id: Id::ascending(IdKind::Part),
-            session_id,
-            message_id,
-            text: "real user request".to_string(),
-            synthetic: None,
-            time: None,
-        })],
-    }];
-
-    let provider_messages = provider_messages_for_session(
-        &info,
-        &messages,
-        "stub",
-        Some("active run prompt"),
-        true,
-    );
-
-    assert_eq!(
-        provider_messages
-            .iter()
-            .filter(|message| message.content.contains("active run prompt"))
-            .count(),
-        1
-    );
-    assert!(!provider_messages
-        .iter()
-        .any(|message| message.content.contains("legacy duplicated prompt")));
-    assert!(provider_messages
-        .iter()
-        .any(|message| message.content.contains("real user request")));
-}
-
-#[test]
-fn compacted_summary_trims_messages_already_covered_by_summary() {
-    let session_id = neoism_agent_core::new_session_id();
-    let first_id = Id::ascending(IdKind::Message);
-    let second_id = Id::ascending(IdKind::Message);
-    let info = SessionInfo {
-        id: session_id.clone(),
-        slug: "summary-tail-test".to_string(),
-        project_id: "global".to_string(),
-        workspace_id: None,
-        directory: "/tmp".to_string(),
-        path: None,
-        parent_id: None,
-        title: "Summary Tail Test".to_string(),
-        agent: None,
-        model: None,
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        time: TimeInfo {
-            created: 1,
-            updated: 1,
-            compacting: None,
-            archived: None,
-        },
-        permission: None,
-        extra: BTreeMap::new(),
-    };
-    let old_message = MessageWithParts {
-        info: MessageInfo::User(UserMessage {
-            id: first_id.clone(),
-            session_id: session_id.clone(),
-            time: CreatedTime { created: 1 },
-            agent: "build".to_string(),
-            model: UserModel {
-                provider_id: "neoism".to_string(),
-                model_id: "stub".to_string(),
-                connection_id: None,
-                variant: None,
-            },
-            system: None,
-            tools: None,
-            author: None,
-            sender: None,
-        }),
-        parts: vec![Part::Text(TextPart {
-            id: Id::ascending(IdKind::Part),
-            session_id: session_id.clone(),
-            message_id: first_id,
-            text: "old compacted request".to_string(),
-            synthetic: None,
-            time: None,
-        })],
-    };
-    let tail_message = MessageWithParts {
-        info: MessageInfo::User(UserMessage {
-            id: second_id.clone(),
-            session_id: session_id.clone(),
-            time: CreatedTime { created: 2 },
-            agent: "build".to_string(),
-            model: UserModel {
-                provider_id: "neoism".to_string(),
-                model_id: "stub".to_string(),
-                connection_id: None,
-                variant: None,
-            },
-            system: None,
-            tools: None,
-            author: None,
-            sender: None,
-        }),
-        parts: vec![Part::Text(TextPart {
-            id: Id::ascending(IdKind::Part),
-            session_id: session_id.clone(),
-            message_id: second_id.clone(),
-            text: "new tail request".to_string(),
-            synthetic: None,
-            time: None,
-        })],
-    };
-    let mut messages = vec![old_message];
-    messages.extend(test_compaction_pair(
-        &session_id,
-        Some(second_id.clone()),
-        "Summary covers old compacted request.",
-    ));
-    messages.push(tail_message);
-
-    let provider_messages =
-        provider_messages_for_session(&info, &messages, "stub", None, true);
-
-    assert!(provider_messages.iter().any(|message| message
-        .content
-        .contains("Summary covers old compacted request")));
-    assert!(provider_messages
-        .iter()
-        .any(|message| message.content.contains("new tail request")));
-    let summary_index = provider_messages.iter().position(|message|
-        message.content.contains("Summary covers old compacted request")).unwrap();
-    assert!(matches!(provider_messages[summary_index].role, ProviderRole::User));
-    let tail = &provider_messages[summary_index + 1..];
-    assert_eq!(tail.len(), 1);
-    assert_eq!(tail[0].content, "new tail request");
 }
 
 fn test_compaction_pair(
@@ -1368,16 +1076,6 @@ async fn session_projects_discovery_has_no_recent_cutoff_and_filters_before_acti
     assert_eq!(response["items"][0], json!({"directory":older.to_string_lossy(), "updatedMs":9000}));
     assert!(response["items"].as_array().unwrap().contains(&json!({"directory":"", "updatedMs":1})));
     cleanup_sqlite_files(&path);
-}
-
-#[test]
-fn hosted_control_plane_configuration_fails_closed() {
-    let error = crate::standard_services()
-        .for_hosted_control_plane()
-        .validate()
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("tenant resolver"));
 }
 
 #[tokio::test]
@@ -5406,49 +5104,6 @@ Audit the current worktree for correctness.
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[test]
-fn config_validation_reports_real_setup_problems() {
-    let mut config = AgentConfigDocument {
-        default_agent: Some("missing".to_string()),
-        enabled_providers: Some(vec!["openai".to_string()]),
-        disabled_providers: vec!["openai".to_string()],
-        model: Some("gpt-5.5".to_string()),
-        ..AgentConfigDocument::default()
-    };
-    config.command.insert(
-        "audit".to_string(),
-        neoism_agent_core::CommandInfo {
-            name: "audit".to_string(),
-            description: None,
-            template: None,
-            agent: Some("missing".to_string()),
-            model: None,
-            subtask: None,
-        },
-    );
-
-    let validation = config::validate_loaded(&config);
-
-    assert!(!validation.ok);
-    let messages = validation
-        .diagnostics
-        .iter()
-        .map(|item| item.message.as_str())
-        .collect::<Vec<_>>();
-    assert!(messages
-        .iter()
-        .any(|message| message.contains("both enabled and disabled")));
-    assert!(messages
-        .iter()
-        .any(|message| message.contains("default agent `missing`")));
-    assert!(messages
-        .iter()
-        .any(|message| message.contains("has no provider prefix")));
-    assert!(messages
-        .iter()
-        .any(|message| message.contains("command `audit` has no template")));
-}
-
 #[tokio::test]
 async fn sessions_import_route_round_trips_a_transferred_session() {
     // Source host: persist a session, its transcript and one queued prompt,
@@ -6127,16 +5782,59 @@ async fn session_artifacts_reach_provider_as_media_bytes() {
     assert_eq!(resized.filename.as_deref(), Some("large.jpg"));
     let jpeg = base64::engine::general_purpose::STANDARD
         .decode(resized.url.strip_prefix("data:image/jpeg;base64,").unwrap()).unwrap();
-    assert!(jpeg.len() <= 1024 * 1024);
+    assert!(jpeg.len().div_ceil(3) * 4 <= 5 * 1024 * 1024);
     let decoded = image_rs::load_from_memory(&jpeg).unwrap();
-    assert_eq!((decoded.width(), decoded.height()), (2048, 512));
+    assert_eq!((decoded.width(), decoded.height()), (2000, 500));
+
+    // Generate a compressible RGBA screen without allocating a 225 MiB fixture.
+    let mut screen = Vec::new();
+    {
+        use std::io::Write;
+        let mut encoder = png::Encoder::new(&mut screen, 7680, 7680);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_compression(png::Compression::Balanced);
+        let mut writer = encoder.write_header().unwrap();
+        let mut stream = writer.stream_writer().unwrap();
+        let dark = [28, 30, 34, 255].repeat(7680);
+        let light = [245, 245, 245, 255].repeat(7680);
+        for y in 0..7680 {
+            stream.write_all(if y % 96 < 8 { &dark } else { &light }).unwrap();
+        }
+        stream.finish().unwrap();
+    }
+    assert!(screen.len() < 1024 * 1024);
+    let mut noise = image_rs::RgbImage::new(2000, 2000);
+    use rand::{RngCore, SeedableRng};
+    rand::rngs::StdRng::seed_from_u64(42).fill_bytes(noise.as_mut());
+    let mut noisy = std::io::Cursor::new(Vec::new());
+    noise.write_to(&mut noisy, image_rs::ImageFormat::Png).unwrap();
+    assert!(noisy.get_ref().len() > 5 * 1024 * 1024);
+    let mut small = std::io::Cursor::new(Vec::new());
+    image_rs::RgbaImage::new(64, 32).write_to(&mut small, image_rs::ImageFormat::Png).unwrap();
+    let engine = base64::engine::general_purpose::STANDARD;
+    let mut tool = ProviderMessage::text(ProviderRole::Tool, "read");
+    for bytes in [&screen, noisy.get_ref(), small.get_ref()] {
+        tool.attachments.push(ProviderAttachment {
+            mime: "image/png".into(),
+            filename: Some("read.png".into()),
+            url: format!("data:image/png;base64,{}", engine.encode(bytes)),
+        });
+    }
+    crate::artifact_routes::hydrate_provider_attachments(&state, session.id.as_str(), std::slice::from_mut(&mut tool)).await.unwrap();
+    assert_eq!(tool.attachments.len(), 3);
+    for image in &tool.attachments[..2] {
+        let data = image.url.strip_prefix("data:image/jpeg;base64,").unwrap();
+        assert!(data.len() <= 5 * 1024 * 1024);
+        let decoded = image_rs::load_from_memory(&engine.decode(data).unwrap()).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2000, 2000));
+    }
+    assert_eq!(tool.attachments[2].url, format!("data:image/png;base64,{}", engine.encode(small.get_ref())));
+    let mut padded = small.into_inner();
+    padded.resize(3 * 1024 * 1024, 0);
 
     for (mime, filename, bytes) in [
-        (
-            "image/png",
-            "phone.png",
-            [b"\x89PNG\r\n\x1a\n".as_slice(), &vec![7; 3 * 1024 * 1024]].concat(),
-        ),
+        ("image/png", "screen.png", screen),
+        ("image/png", "phone.png", padded),
         (
             "application/pdf",
             "scan.pdf",
@@ -6181,6 +5879,17 @@ async fn session_artifacts_reach_provider_as_media_bytes() {
         )
         .await
         .unwrap();
+        if filename == "screen.png" {
+            let image = &messages[0].attachments[0];
+            assert_eq!(image.filename.as_deref(), Some("screen.jpg"));
+            assert_eq!(image.url, tool.attachments[0].url);
+            let original = router.clone().oneshot(
+                Request::get(&artifact.download_url).body(Body::empty()).unwrap(),
+            ).await.unwrap();
+            assert_eq!(original.status(), StatusCode::OK);
+            assert_eq!(axum::body::to_bytes(original.into_body(), usize::MAX).await.unwrap(), bytes);
+            continue;
+        }
         let encoded = messages[0].attachments[0]
             .url
             .strip_prefix(&format!("data:{mime};base64,"))

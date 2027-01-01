@@ -279,30 +279,6 @@ fn argument_env(arguments: &Value) -> BTreeMap<String, String> {
     env
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::executable::test_support::FakeExecutableService;
-
-    #[test]
-    fn custom_tool_honors_injected_path_and_reports_missing_executable() {
-        let injected = PathBuf::from("/injected/custom-tool");
-        let mut services = crate::standard_services();
-        services.executables =
-            Arc::new(FakeExecutableService::with("custom-tool", &injected));
-        let command =
-            custom_tool_command(&services, Path::new("."), "custom-tool", &[]).unwrap();
-        assert_eq!(command.as_std().get_program(), injected.as_os_str());
-
-        services.executables = Arc::new(FakeExecutableService::default());
-        let error = custom_tool_command(&services, Path::new("."), "custom-tool", &[])
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("custom tool executable `custom-tool` is unavailable"));
-        assert!(error.contains("install it"));
-    }
-}
-
 fn scalar_env_value(value: &Value) -> Option<String> {
     match value {
         Value::String(value) => Some(value.clone()),

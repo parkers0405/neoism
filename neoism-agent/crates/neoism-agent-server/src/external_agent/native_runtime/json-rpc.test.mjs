@@ -42,6 +42,3 @@ test('malformed protocol fails pending requests rather than hanging', async t =>
   const rpc = transport(); t.after(() => rpc.close());
   await assert.rejects(rpc.request('malformed'), /Invalid JSON/);
 });
-test('relative executables are rejected; no shell or npm resolution', () => {
-  assert.throws(() => spawnJsonRpc({ executable: 'codex', cwd: process.cwd() }), /absolute/);
-});

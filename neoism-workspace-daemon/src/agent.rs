@@ -598,19 +598,17 @@ pub(crate) fn agent_http_client(base: &str) -> Result<&'static reqwest::Client, 
     // proxy, while configured remote upstreams retain environment proxy support.
     static LOCAL: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
     static REMOTE: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
-    let local = std::env::var("NEOISM_FAST_SERVER").as_deref() == Ok("1")
-        || reqwest::Url::parse(base).ok().is_some_and(|url| {
-            matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-        });
+    let local = std::env::var("NEOISM_FAST_SERVER").as_deref() == Ok("1") || loopback_agent(base);
     let pool = if local { &LOCAL } else { &REMOTE };
     pool.get_or_init(|| {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .pool_idle_timeout(Duration::from_secs(60));
+            .retry(reqwest::retry::never());
         if local {
-            builder = builder.no_proxy();
+            builder = builder.no_proxy().pool_max_idle_per_host(4).pool_idle_timeout(Duration::from_secs(5));
+        } else {
+            builder = builder.pool_idle_timeout(Duration::from_secs(60));
         }
         builder.build()
     })
@@ -785,6 +783,16 @@ enum AgentAuthority {
 }
 
 impl AgentInner {
+    async fn event_response(&self, url: &str) -> reqwest::Result<reqwest::Response> {
+        let request = self.authorize_agent_request(self.agent_http.get(url)).build()?;
+        if let Some(response) = neoism_agent_server::local_event_response(&request).await {
+            return Ok(response);
+        }
+        // Only the TCP handshake and response headers need an attach slot.
+        let _slot = local_request_slot(&self.agent_server, "v2/events", true).await;
+        self.agent_http.execute(request).await
+    }
+
     fn permits_cabinet(&self, editing: bool) -> bool {
         local_bind_target(&self.agent_server).is_some() && match &*self.host.authority.lock() {
             AgentAuthority::Operator => true,
@@ -828,6 +836,8 @@ impl AgentInner {
 }
 
 mod preferences;
+mod admission;
+pub(crate) use admission::{local_request_slot, loopback_agent};
 mod readiness;
 mod error;
 use preferences::*;

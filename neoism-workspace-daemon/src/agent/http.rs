@@ -1,10 +1,11 @@
 use super::*;
+use super::admission::JsonResponse;
 
 pub(crate) async fn http_get_json(
     inner: &AgentInner,
     path: &str,
 ) -> Result<Value, String> {
-    let resp = get_json_response(inner, path).await?;
+    let JsonResponse { response: resp, slot: _slot } = get_json_response(inner, path).await?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.bytes().await.unwrap_or_default();
@@ -20,7 +21,8 @@ pub(crate) async fn http_get_json(
         .map_err(|err| format!("agent-server GET {path}: invalid JSON: {err}"))
 }
 
-pub(super) async fn get_json_response(inner: &AgentInner, path: &str) -> Result<reqwest::Response, String> {
+pub(super) async fn get_json_response(inner: &AgentInner, path: &str) -> Result<JsonResponse, String> {
+    let slot = local_request_slot(&inner.agent_server, path, true).await;
     wait_for_local_agent_server(inner).await?;
     let url = format!("{}{}", inner.agent_server, path);
     let deadline = tokio::time::Instant::now() + AGENT_READ_TIMEOUT;
@@ -42,7 +44,8 @@ pub(super) async fn get_json_response(inner: &AgentInner, path: &str) -> Result<
             tokio::time::sleep(Duration::from_millis(100 * (1 << attempt))).await;
             continue;
         }
-        return response.map_err(|err| format!("agent-server GET {path}: {}", err.without_url()));
+        return response.map(|response| JsonResponse { response, slot })
+            .map_err(|err| format!("agent-server GET {path}: {}", err.without_url()));
     }
     Err(format!(
         "agent-server GET {path}: response deadline exceeded"
@@ -75,7 +78,7 @@ pub(crate) async fn http_post_json(
     path: &str,
     body: &Value,
 ) -> Result<Value, String> {
-    let resp = post_json_response(inner, path, body).await?;
+    let JsonResponse { response: resp, slot: _slot } = post_json_response(inner, path, body).await?;
     decode_post_response(path, resp).await
 }
 
@@ -83,7 +86,8 @@ pub(super) async fn post_json_response(
     inner: &AgentInner,
     path: &str,
     body: &Value,
-) -> Result<reqwest::Response, String> {
+) -> Result<JsonResponse, String> {
+    let slot = local_request_slot(&inner.agent_server, path, false).await;
     wait_for_local_agent_server(inner).await?;
     let url = format!("{}{}", inner.agent_server, path);
     inner
@@ -96,6 +100,7 @@ pub(super) async fn post_json_response(
         )
         .send()
         .await
+        .map(|response| JsonResponse { response, slot })
         .map_err(|err| format!("agent-server POST {path}: {err}"))
 }
 
@@ -121,6 +126,7 @@ pub(crate) async fn http_patch_json(
     path: &str,
     body: &Value,
 ) -> Result<Value, String> {
+    let _slot = local_request_slot(&inner.agent_server, path, false).await;
     wait_for_local_agent_server(inner).await?;
     let url = format!("{}{}", inner.agent_server, path);
     let resp = inner
@@ -157,6 +163,7 @@ pub(crate) async fn http_put_json(
     path: &str,
     body: &Value,
 ) -> Result<Value, String> {
+    let _slot = local_request_slot(&inner.agent_server, path, false).await;
     wait_for_local_agent_server(inner).await?;
     let url = format!("{}{}", inner.agent_server, path);
     let resp = inner
@@ -187,6 +194,7 @@ pub(crate) async fn http_put_json(
 }
 
 pub(crate) async fn http_delete(inner: &AgentInner, path: &str) -> Result<(), String> {
+    let _slot = local_request_slot(&inner.agent_server, path, false).await;
     wait_for_local_agent_server(inner).await?;
     let url = format!("{}{}", inner.agent_server, path);
     let resp = inner

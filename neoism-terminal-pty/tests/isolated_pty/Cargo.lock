@@ -34,7 +34,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "corcovado"
-version = "0.7.226"
+version = "0.7.227"
 dependencies = [
  "cfg-if 0.1.10",
  "fuchsia-zircon",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-terminal-pty"
-version = "0.7.226"
+version = "0.7.227"
 dependencies = [
  "base64",
  "corcovado",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "teletypewriter"
-version = "0.7.226"
+version = "0.7.227"
 dependencies = [
  "corcovado",
  "dirs",

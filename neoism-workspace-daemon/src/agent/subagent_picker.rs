@@ -51,6 +51,7 @@ pub(crate) async fn run(
 }
 
 async fn picker_get(inner: &AgentInner, path: &str) -> Result<Value, String> {
+    let _slot = super::local_request_slot(&inner.agent_server, path, true).await;
     wait_for_local_agent_server(inner).await?;
     let response = inner.authorize_agent_request(
         inner.agent_http.get(format!("{}{path}", inner.agent_server)).timeout(AGENT_MUTATION_TIMEOUT),

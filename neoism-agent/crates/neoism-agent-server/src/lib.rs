@@ -135,6 +135,8 @@ use anyhow::Context;
 pub use app_router::app;
 mod embedded;
 pub use embedded::{EmbeddedAgent, EmbeddedOptions};
+mod local_events;
+pub use local_events::local_event_response;
 #[cfg(test)]
 use command_routes::{command_arguments, expand_command_template};
 pub use management::ManagementPolicy;
@@ -481,6 +483,7 @@ async fn serve_agent(
     state: AppState,
     shutdown: impl std::future::Future<Output = ()> + Send,
 ) -> anyhow::Result<()> {
+    let shared_events = local_events::register(listener.local_addr()?, &app);
     // Keep small streamed updates responsive on direct remote TCP connections.
     let (stop_server, server_stopping) = tokio::sync::oneshot::channel();
     let server = std::future::IntoFuture::into_future(
@@ -506,6 +509,7 @@ async fn serve_agent(
         result = worker_stopping => (result, false),
         _ = shutdown => (Ok(()), false),
     };
+    drop(shared_events);
     let _ = stop_server.send(());
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         state.shutdown().await?;

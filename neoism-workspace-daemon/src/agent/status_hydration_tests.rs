@@ -419,8 +419,7 @@ async fn reconnect_recovers_family_questions_empty_snapshots_and_permissions() {
     let inner = Arc::get_mut(&mut session.inner).unwrap();
     inner.agent_server = format!("http://{address}");
     inner.agent_http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let inner = session.inner.clone();
-    let stream = tokio::spawn(async move { events::run_event_stream(inner, "root".into()).await });
+    events::start_event_stream(&session.inner, "root");
     tokio::time::timeout(Duration::from_secs(10), async {
         let (mut root, mut initial_child, mut recovered_child, mut permission, mut empty_permissions, mut child_permissions) = (false, false, false, false, false, false);
         let mut resumed = false;
@@ -460,7 +459,7 @@ async fn reconnect_recovers_family_questions_empty_snapshots_and_permissions() {
         }
     }).await.unwrap();
     assert!(connections.load(Ordering::SeqCst) >= 2, "must exercise automatic reconnect, not ResumeStream");
-    stream.abort();
+    events::stop_event_stream(&session.inner, "root");
     server.abort();
 }
 

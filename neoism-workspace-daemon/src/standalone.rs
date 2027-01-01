@@ -173,7 +173,10 @@ where
     };
     // Process environment must be finalized before watch_parent or Tokio starts threads.
     #[cfg(target_os = "macos")]
-    crate::shell_environment::initialize_tool_path();
+    {
+        crate::shell_environment::initialize_tool_path();
+        reserve_daemon_descriptors();
+    }
 
     if let Some(parent) = cli.temporary_parent_pid {
         crate::temporary::watch_parent(parent)?;
@@ -209,6 +212,24 @@ where
     // so this dedicated process can exit and release its file locks.
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
     result
+}
+
+#[cfg(target_os = "macos")]
+fn reserve_daemon_descriptors() {
+    // LaunchServices may supply just 256. Leave headroom for long-lived
+    // sessions and PTYs without changing the hard limit or desktop process.
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        eprintln!("daemon: getrlimit(NOFILE): {}", std::io::Error::last_os_error());
+        return;
+    }
+    let target = limit.rlim_max.min(4096);
+    if limit.rlim_cur < target {
+        limit.rlim_cur = target;
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            eprintln!("daemon: setrlimit(NOFILE): {}", std::io::Error::last_os_error());
+        }
+    }
 }
 
 fn owns_agent_server(readiness_nonce: Option<&str>) -> bool {

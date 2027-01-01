@@ -125,12 +125,18 @@ pub(crate) async fn handle_create_thread(
     }
 }
 
-pub(crate) async fn handle_switch_thread(inner: Arc<AgentInner>, session_id: String, bind_stream: bool) {
-    // Verify the session exists; if it does, bind the SSE stream and
-    // ack with `ThreadSwitched`.
-    match http_get_json(&inner, &format!("/v2/sessions/{session_id}")).await {
+pub(crate) async fn handle_switch_thread(inner: Arc<AgentInner>, session_id: String, ticket: Option<Arc<()>>) {
+    let result = http_get_json(&inner, &format!("/v2/sessions/{session_id}")).await;
+    if let Some(ticket) = ticket {
+        // StopStream may have closed (and even reopened) this tab during the
+        // read. Validate its generation and bind under the same lock as Stop.
+        let mut pending = inner.pending_switches.lock();
+        if !pending.get(&session_id).is_some_and(|p| Arc::ptr_eq(p, &ticket)) { return; }
+        pending.remove(&session_id);
+        if result.is_ok() { start_event_stream(&inner, &session_id); }
+    }
+    match result {
         Ok(value) => {
-            if bind_stream { start_event_stream(&inner, &session_id); }
             let _ = inner.tx.send(AgentServerMessage::ThreadSwitched {
                 session_id: session_id.clone(),
             });
@@ -383,19 +389,6 @@ pub(crate) async fn handle_project_sessions(
         },
     };
     inner.activity_evidence.publish_page(&inner.tx, activity_generation, message);
-}
-
-pub(crate) async fn handle_list_threads(
-    inner: Arc<AgentInner>,
-    directory: Option<String>,
-    limit: Option<u32>,
-    cursor: Option<String>,
-) {
-    let filtered_dir = directory.as_deref().filter(|d| !d.is_empty());
-    // Subscribe before listing: an unfiltered catalog must discover roots in
-    // projects that have never appeared on any fetched page.
-    super::events::start_catalog_event_stream(&inner, filtered_dir);
-    fetch_thread_page(inner, directory, limit, cursor).await;
 }
 
 /// Catalog read without starting a stream (also used to recover after SSE reconnect).
@@ -1787,6 +1780,7 @@ pub(crate) async fn handle_mcp_callback(inner: Arc<AgentInner>, name: String, co
         || code.is_empty() || state.is_empty() || code.len() + state.len() > 16384 {
         false
     } else {
+        let _slot = super::local_request_slot(&inner.agent_server, "auth/callback", false).await;
         let url = format!("{}/v2/plugins/dev.neoism.mcp/{}/auth/callback", inner.agent_server, percent_encode(&name));
         inner.authorize_agent_request(inner.agent_http.get(url).query(&[("code", code), ("state", state)]))
             .timeout(std::time::Duration::from_secs(30)).send().await.is_ok_and(|r| r.status().is_success())
@@ -1976,54 +1970,32 @@ pub(crate) async fn push_todo_snapshot(inner: Arc<AgentInner>, session_id: Strin
     });
 }
 
-pub(crate) async fn push_runtime_snapshot(inner: Arc<AgentInner>, session_id: String) {
+/// Resolve the family once per attach. The runtime display, questions and
+/// permissions all need the same snapshot; don't issue three identical GETs.
+pub(crate) async fn push_runtime_and_interactions(inner: Arc<AgentInner>, session_id: String) {
+    let mut sessions = std::collections::BTreeSet::from([session_id.clone()]);
     let path = format!("/v2/sessions/{}/runtime", percent_encode(&session_id));
-    let Ok(value) = http_get_json(&inner, &path).await else {
-        return;
-    };
-    let Ok(mut snapshot) =
-        serde_json::from_value::<neoism_protocol::agent::AgentRuntimeSnapshot>(value)
-    else {
-        return;
-    };
-    snapshot.branches_authoritative = true;
-    let _ = inner.tx.send(AgentServerMessage::RuntimeSnapshot {
-        session_id,
-        snapshot,
-    });
-}
-
-pub(crate) async fn push_pending_questions(inner: Arc<AgentInner>, session_id: String) {
-    for session_id in interaction_family(&inner, session_id).await {
+    if let Ok(value) = http_get_json(&inner, &path).await {
+        if let Ok(mut snapshot) = serde_json::from_value::<neoism_protocol::agent::AgentRuntimeSnapshot>(value) {
+            // A child attach must not pull its siblings into this subscription.
+            if snapshot.root_session_id == session_id {
+                sessions.extend(snapshot.branches.iter().map(|branch| branch.session_id.clone()));
+            }
+            snapshot.branches_authoritative = true;
+            let _ = inner.tx.send(AgentServerMessage::RuntimeSnapshot { session_id, snapshot });
+        }
+    }
+    // A missing or invalid runtime response must not suppress root interactions.
+    for session_id in &sessions {
         let path = format!(
             "/v2/interactions/questions?sessionId={}",
             percent_encode(&session_id)
         );
         let Ok(value) = http_get_json(&inner, &path).await else { continue; };
         let Some(requests) = value.as_array() else { continue; };
-        let _ = inner.tx.send(AgentServerMessage::QuestionsUpdated { session_id, requests: requests.clone() });
+        let _ = inner.tx.send(AgentServerMessage::QuestionsUpdated { session_id: session_id.clone(), requests: requests.clone() });
     }
-}
-
-async fn interaction_family(inner: &AgentInner, session_id: String) -> std::collections::BTreeSet<String> {
-    let mut sessions = std::collections::BTreeSet::from([session_id.clone()]);
-    // Runtime already exposes the current execution family. Only expand a root attach;
-    // attaching a child must not hydrate its siblings into the child's scope.
-    let runtime_path = format!("/v2/sessions/{}/runtime", percent_encode(&session_id));
-    if let Ok(value) = http_get_json(&inner, &runtime_path).await {
-        if let Ok(snapshot) =
-            serde_json::from_value::<neoism_protocol::agent::AgentRuntimeSnapshot>(value)
-        {
-            if snapshot.root_session_id == session_id {
-                sessions.extend(snapshot.branches.into_iter().map(|branch| branch.session_id));
-            }
-        }
-    }
-    sessions
-}
-
-pub(crate) async fn push_pending_permissions(inner: Arc<AgentInner>, session_id: String) {
-    for session_id in interaction_family(&inner, session_id).await {
+    for session_id in sessions {
         let path = format!(
             "/v2/interactions/permissions?sessionId={}",
             percent_encode(&session_id)

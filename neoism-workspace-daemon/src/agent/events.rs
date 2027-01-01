@@ -152,21 +152,57 @@ fn event_source_session<'a>(event: &'a Value, bound_session_id: &'a str) -> &'a 
 /// attach or a disconnect, so clients can reconcile what the live tail missed.
 pub(crate) const STREAM_RESUMED: &str = "stream.resumed";
 
-pub(crate) fn start_event_stream(inner: &Arc<AgentInner>, session_id: &str) -> bool {
-    // Idempotent: re-binding while a stream is already running is a
-    // no-op (the existing handle keeps draining).
+pub(super) struct Subscription {
+    task: JoinHandle<()>,
+    refresh: tokio::sync::watch::Sender<()>,
+    catalog: bool,
+}
+
+impl Subscription {
+    pub(super) fn abort(&self) { self.task.abort(); }
+}
+
+fn subscribe(inner: &Arc<AgentInner>, key: String, directory: Option<String>, catalog: bool, resume: bool) {
     let mut handles = inner.stream_handles.lock();
-    if handles.contains_key(session_id) {
-        return false;
+    if inner.tx.is_closed() { return; }
+    if let Some(active) = handles.get(&key).filter(|entry| !entry.task.is_finished()) {
+        if resume && !active.catalog { active.refresh.send_replace(()); }
+        return;
     }
-    let inner_clone = inner.clone();
-    let key = session_id.to_string();
-    let handle = tokio::spawn(async move {
-        run_event_stream(inner_clone.clone(), key.clone()).await;
-        inner_clone.stream_handles.lock().remove(&key);
+    if catalog {
+        // One sidebar scope per workspace socket. A different workspace has
+        // its own AgentInner, even when it talks to the same local server.
+        handles.retain(|_, entry| {
+            if entry.catalog { entry.abort(); }
+            !entry.catalog
+        });
+    }
+    let (refresh, rx) = tokio::sync::watch::channel(());
+    let owner = inner.clone();
+    let session_id = if catalog { String::new() } else { key.clone() };
+    let stream_key = key.clone();
+    let task = tokio::spawn(async move {
+        // Do not wait for an SSE heartbeat, a reconnect timer or a slow
+        // hydration request to notice that the workspace has closed.
+        tokio::select! {
+            biased;
+            _ = owner.tx.closed() => (),
+            _ = run_event_stream_inner(owner.clone(), session_id, directory, rx) => (),
+        }
+        let mut active = owner.stream_handles.lock();
+        if active.get(&stream_key).is_some_and(|s| s.task.id() == tokio::task::id()) {
+            active.remove(&stream_key);
+        }
     });
-    handles.insert(session_id.to_string(), handle);
-    true
+    handles.insert(key, Subscription { task, refresh, catalog });
+}
+
+pub(crate) fn start_event_stream(inner: &Arc<AgentInner>, session_id: &str) {
+    subscribe(inner, session_id.into(), None, false, false);
+}
+
+pub(super) fn resume_event_stream(inner: &Arc<AgentInner>, session_id: String) {
+    subscribe(inner, session_id, None, false, true);
 }
 
 pub(crate) fn start_catalog_event_stream(
@@ -177,18 +213,7 @@ pub(crate) fn start_catalog_event_stream(
         Some(directory) => format!("catalog:directory:{directory}"),
         None => "catalog:all".to_owned(),
     };
-    let mut handles = inner.stream_handles.lock();
-    if handles.contains_key(&key) {
-        return;
-    }
-    let inner = inner.clone();
-    let task_key = key.clone();
-    let directory = directory.map(str::to_owned);
-    let handle = tokio::spawn(async move {
-        run_event_stream_inner(inner.clone(), String::new(), directory).await;
-        inner.stream_handles.lock().remove(&task_key);
-    });
-    handles.insert(key, handle);
+    subscribe(inner, key, directory.map(str::to_owned), true, false);
 }
 
 pub(crate) fn catalog_events_path(directory: Option<&str>) -> String {
@@ -202,19 +227,17 @@ pub(crate) fn catalog_events_path(directory: Option<&str>) -> String {
 }
 
 pub(crate) fn stop_event_stream(inner: &Arc<AgentInner>, session_id: &str) {
+    inner.pending_switches.lock().remove(session_id);
     if let Some(handle) = inner.stream_handles.lock().remove(session_id) {
         handle.abort();
     }
-}
-
-pub(crate) async fn run_event_stream(inner: Arc<AgentInner>, session_id: String) {
-    run_event_stream_inner(inner, session_id, None).await;
 }
 
 async fn run_event_stream_inner(
     inner: Arc<AgentInner>,
     session_id: String,
     directory: Option<String>,
+    mut refresh: tokio::sync::watch::Receiver<()>,
 ) {
     use futures::StreamExt;
     // Catalog identity is independent of its optional directory filter.
@@ -240,11 +263,7 @@ async fn run_event_stream_inner(
             return;
         }
         let retrying = std::mem::replace(&mut attempted, true);
-        let resp = match inner
-            .authorize_agent_request(inner.agent_http.get(&url))
-            .send()
-            .await
-        {
+        let resp = match inner.event_response(&url).await {
             Ok(resp) if resp.status().is_success() => resp,
             Ok(resp) => {
                 report_stream_error(
@@ -304,27 +323,30 @@ async fn run_event_stream_inner(
         // Every successful subscription needs a baseline, including the first
         // connection after failed attempts (and SwitchThread without ResumeStream).
         // Poll it alongside live output, independently of interaction hydration:
-        // slow status/runtime/todo reads must not delay buffered questions.
-        let runtime_hydration = async {
+        // slow status/todo reads must not delay buffered questions.
+        // One refresh request per active subscription, even if multiple
+        // foreground, restore and reconnect events arrive together.
+        refresh.borrow_and_update();
+        let runtime_snapshot = || async {
             if !catalog {
                 tokio::join!(
                     push_session_running_state(inner.clone(), session_id.clone()),
-                    push_runtime_snapshot(inner.clone(), session_id.clone()),
                     push_todo_snapshot(inner.clone(), session_id.clone()),
                 );
             }
         };
+        let runtime_hydration = runtime_snapshot();
         tokio::pin!(runtime_hydration);
         let mut runtime_hydrated = catalog;
         // Subscribe before hydrating, but do not hold live output behind REST.
         // Only interaction edges wait for their baseline so a delayed empty
         // snapshot cannot erase a question/permission received during attach.
-        let hydration = async {
+        let interactions = || async {
             if !catalog {
-                push_pending_questions(inner.clone(), session_id.clone()).await;
-                push_pending_permissions(inner.clone(), session_id.clone()).await;
+                push_runtime_and_interactions(inner.clone(), session_id.clone()).await;
             }
         };
+        let hydration = interactions();
         tokio::pin!(hydration);
         let mut hydrated = catalog;
         let mut pending_interactions = Vec::new();
@@ -350,6 +372,15 @@ async fn run_event_stream_inner(
                             }
                             _ = &mut runtime_hydration, if !runtime_hydrated => {
                                 runtime_hydrated = true;
+                            }
+                            signal = refresh.changed(), if !catalog => {
+                                if signal.is_err() { return None; }
+                                if runtime_hydrated && hydrated {
+                                    runtime_hydrated = false;
+                                    hydrated = false;
+                                    runtime_hydration.as_mut().set(runtime_snapshot());
+                                    hydration.as_mut().set(interactions());
+                                }
                             }
                             chunk = stream.next() => return chunk,
                         }

@@ -99,6 +99,13 @@ impl AgentReplySender {
         self.shared.state.lock().closed || self.tx.is_closed()
     }
 
+    pub(super) async fn closed(&self) {
+        let notified = self.shared.closed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.is_closed() { notified.await; }
+    }
+
     pub fn send(
         &self,
         message: AgentServerMessage,

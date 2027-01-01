@@ -218,7 +218,7 @@ def component_files(component):
     if component == 'services':
         files = [SERVICE_DIR / (name + SUFFIX) for name in [*SERVICES, 'neoism-update-helper']]
         if SYSTEM == 'linux':
-            files.append(SERVICE_DIR / 'updater-tests')
+            files.append(SERVICE_DIR / 'verify_linux_payload')
         return files
     raise ValueError(component)
 
@@ -297,11 +297,8 @@ def main():
         run(*updater)
         if services_only:
             if SYSTEM == 'linux':
-                # Cargo reports the exact harness even if old hashed binaries are cached.
-                output = subprocess.check_output([*updater, '--no-run', '--message-format=json'], cwd=ROOT, env=ENV, text=True)
-                harness, = [row['executable'] for row in map(json.loads, output.splitlines())
-                            if row.get('executable') and row['profile']['test'] and row['target']['name'] == 'neoism-update-helper']
-                shutil.copy2(harness, SERVICE_DIR / 'updater-tests')
+                run('cargo', 'build', '--locked', '--release', '-p', 'neoism-update-helper', '--example', 'verify_linux_payload')
+                shutil.copy2(SERVICE_DIR / 'examples/verify_linux_payload', SERVICE_DIR / 'verify_linux_payload')
             transfer('services')
             return
     # The app has its own workspace and toolchain (`rune/app/rust-toolchain.toml`).

@@ -79,8 +79,9 @@ fn multipart_minister_reply() {
                 assert!(profile[1] >= left[1]+left[3]-1. && profile[0] >= pane[0] && profile[0]+profile[2] <= pane[0]+pane[2],
                     "{w}: {left:?} {profile:?} {pane:?}");
                 near(profile[0] + profile[2] / 2.0, pane[0] + pane[2] / 2.0);
-                near(title[0], profile[0] + 34.0 + 7.0);
-                near(title[0] + title[2], profile[0] + profile[2]);
+                near(title[0], profile[0] + 12.0);
+                near(title[0] + title[2], profile[0] + profile[2] - 12.0);
+                assert!(title[1] >= profile[1] + 44.0, "{w}: name overlaps portrait: {title:?} {profile:?}");
                 assert!(title[2] >= 32.0, "name must have room for more than an ellipsis: {title:?}");
                 for button in [rect("mobile-history"), right, rect("mobile-new-chat")] {
                     near(button[2], 44.0);

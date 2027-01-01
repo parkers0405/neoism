@@ -5782,16 +5782,59 @@ async fn session_artifacts_reach_provider_as_media_bytes() {
     assert_eq!(resized.filename.as_deref(), Some("large.jpg"));
     let jpeg = base64::engine::general_purpose::STANDARD
         .decode(resized.url.strip_prefix("data:image/jpeg;base64,").unwrap()).unwrap();
-    assert!(jpeg.len() <= 1024 * 1024);
+    assert!(jpeg.len().div_ceil(3) * 4 <= 5 * 1024 * 1024);
     let decoded = image_rs::load_from_memory(&jpeg).unwrap();
-    assert_eq!((decoded.width(), decoded.height()), (2048, 512));
+    assert_eq!((decoded.width(), decoded.height()), (2000, 500));
+
+    // Generate a compressible RGBA screen without allocating a 225 MiB fixture.
+    let mut screen = Vec::new();
+    {
+        use std::io::Write;
+        let mut encoder = png::Encoder::new(&mut screen, 7680, 7680);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_compression(png::Compression::Balanced);
+        let mut writer = encoder.write_header().unwrap();
+        let mut stream = writer.stream_writer().unwrap();
+        let dark = [28, 30, 34, 255].repeat(7680);
+        let light = [245, 245, 245, 255].repeat(7680);
+        for y in 0..7680 {
+            stream.write_all(if y % 96 < 8 { &dark } else { &light }).unwrap();
+        }
+        stream.finish().unwrap();
+    }
+    assert!(screen.len() < 1024 * 1024);
+    let mut noise = image_rs::RgbImage::new(2000, 2000);
+    use rand::{RngCore, SeedableRng};
+    rand::rngs::StdRng::seed_from_u64(42).fill_bytes(noise.as_mut());
+    let mut noisy = std::io::Cursor::new(Vec::new());
+    noise.write_to(&mut noisy, image_rs::ImageFormat::Png).unwrap();
+    assert!(noisy.get_ref().len() > 5 * 1024 * 1024);
+    let mut small = std::io::Cursor::new(Vec::new());
+    image_rs::RgbaImage::new(64, 32).write_to(&mut small, image_rs::ImageFormat::Png).unwrap();
+    let engine = base64::engine::general_purpose::STANDARD;
+    let mut tool = ProviderMessage::text(ProviderRole::Tool, "read");
+    for bytes in [&screen, noisy.get_ref(), small.get_ref()] {
+        tool.attachments.push(ProviderAttachment {
+            mime: "image/png".into(),
+            filename: Some("read.png".into()),
+            url: format!("data:image/png;base64,{}", engine.encode(bytes)),
+        });
+    }
+    crate::artifact_routes::hydrate_provider_attachments(&state, session.id.as_str(), std::slice::from_mut(&mut tool)).await.unwrap();
+    assert_eq!(tool.attachments.len(), 3);
+    for image in &tool.attachments[..2] {
+        let data = image.url.strip_prefix("data:image/jpeg;base64,").unwrap();
+        assert!(data.len() <= 5 * 1024 * 1024);
+        let decoded = image_rs::load_from_memory(&engine.decode(data).unwrap()).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2000, 2000));
+    }
+    assert_eq!(tool.attachments[2].url, format!("data:image/png;base64,{}", engine.encode(small.get_ref())));
+    let mut padded = small.into_inner();
+    padded.resize(3 * 1024 * 1024, 0);
 
     for (mime, filename, bytes) in [
-        (
-            "image/png",
-            "phone.png",
-            [b"\x89PNG\r\n\x1a\n".as_slice(), &vec![7; 3 * 1024 * 1024]].concat(),
-        ),
+        ("image/png", "screen.png", screen),
+        ("image/png", "phone.png", padded),
         (
             "application/pdf",
             "scan.pdf",
@@ -5836,6 +5879,17 @@ async fn session_artifacts_reach_provider_as_media_bytes() {
         )
         .await
         .unwrap();
+        if filename == "screen.png" {
+            let image = &messages[0].attachments[0];
+            assert_eq!(image.filename.as_deref(), Some("screen.jpg"));
+            assert_eq!(image.url, tool.attachments[0].url);
+            let original = router.clone().oneshot(
+                Request::get(&artifact.download_url).body(Body::empty()).unwrap(),
+            ).await.unwrap();
+            assert_eq!(original.status(), StatusCode::OK);
+            assert_eq!(axum::body::to_bytes(original.into_body(), usize::MAX).await.unwrap(), bytes);
+            continue;
+        }
         let encoded = messages[0].attachments[0]
             .url
             .strip_prefix(&format!("data:{mime};base64,"))

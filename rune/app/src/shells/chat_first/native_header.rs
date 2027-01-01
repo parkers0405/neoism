@@ -8,7 +8,8 @@ use std::{cell::{Cell, RefCell}, ffi::c_void};
 
 unsafe extern "C" {
     fn neoism_mobile_header_attach(view: *mut c_void, press: extern "C" fn(bool), size: f32, inset: f32, top: f32);
-    fn neoism_mobile_header_update(visible: bool, history_open: bool, dark: bool) -> bool;
+    fn neoism_mobile_header_update(visible: bool, history_open: bool, dark: bool, profile: bool) -> bool;
+    fn neoism_mobile_profile_frame(x: f32, y: f32, width: f32, height: f32);
 }
 
 thread_local! {
@@ -28,10 +29,15 @@ pub(super) fn attach(window: &rune::WindowHandle) {
     });
 }
 
-pub(super) fn update(app: &App, history_open: bool) -> bool {
+pub(super) fn place_profile([x, y, w, h]: [f32; 4]) {
+    // SAFETY: layout callbacks run on the UI thread, in the host view's points.
+    unsafe { neoism_mobile_profile_frame(x, y, w, h); }
+}
+
+pub(super) fn update(app: &App, history_open: bool, profile: bool) -> bool {
     // SAFETY: iOS views are committed on the main thread, as are the UIKit actions.
     let active = unsafe { neoism_mobile_header_update(native_header_visible(app), history_open,
-        crate::ui::theme::is_dark(app.pal.bg)) };
+        crate::ui::theme::is_dark(app.pal.bg), profile) };
     if active { WAKE.with(|wake| *wake.borrow_mut() = app.waker.clone()); }
     active
 }

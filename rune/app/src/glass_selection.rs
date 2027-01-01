@@ -5,12 +5,16 @@ use rune::{El, el};
 
 const MARK: u32 = 0x4e475301;
 const HEADER: u32 = MARK + 1;
+pub const PROFILE_SLOT: u32 = 4;
 
 pub fn header_button(base: El, slot: u32, p: &crate::ui::theme::Palette) -> El {
     use crate::ui::theme::rgb;
     // A subtle wash also keeps the controls visible on surfaces without COPY_SRC.
+    let base = if slot == PROFILE_SLOT {
+        // Moving prose needs a frosted base below the optical pass and the glyphs.
+        base.backdrop_blur(8.0).fill(rgb(p.bg).mix(rgb(p.fg), 0.045).alpha(0.78)).hover(rgb(p.hover))
+    } else { base.fill(rgb(p.fg).alpha(0.045)).hover(rgb(p.fg).alpha(0.13)) };
     base.shadow(2.0, 7.0, rune::Color::BLACK.alpha(0.14))
-        .fill(rgb(p.fg).alpha(0.045)).hover(rgb(p.fg).alpha(0.13))
         .effect(HEADER + slot).effect_local_backdrop().effect_bleed(1.0)
 }
 
@@ -102,7 +106,7 @@ impl rune::compose::Compositor<App> for Compositor {
         let key = f.device_key();
         let mut seen = false;
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
-            let button = (HEADER..HEADER + 4).contains(&site.mark);
+            let button = (HEADER..=HEADER + PROFILE_SLOT).contains(&site.mark);
             if !button && site.mark != MARK { return; }
             let Some(backdrop) = site.backdrop else { return; };
             if self.gpu.as_ref().is_none_or(|(k, format, _)| *k != key || *format != site.format) {
@@ -145,7 +149,7 @@ struct Material {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     // Queue writes precede submission, so each visible lens needs distinct storage.
-    uniforms: [wgpu::Buffer; 5],
+    uniforms: [wgpu::Buffer; 2 + PROFILE_SLOT as usize],
 }
 
 impl Material {

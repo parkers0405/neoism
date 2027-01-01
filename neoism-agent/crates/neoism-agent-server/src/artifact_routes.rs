@@ -4,8 +4,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use base64::Engine;
-use image_rs as image;
-use neoism_agent_core::{ArtifactInfo, Id, IdKind, ProviderAttachment, ProviderMessage, ProviderRole};
+use neoism_agent_core::{ArtifactInfo, Id, IdKind, ProviderMessage, ProviderRole};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -227,6 +226,7 @@ fn media_extension(mime: &str) -> &'static str {
         "image/jpeg" => "jpg",
         "image/gif" => "gif",
         "image/webp" => "webp",
+        "image/bmp" => "bmp",
         "application/pdf" => "pdf",
         _ => "bin",
     }
@@ -291,70 +291,14 @@ async fn store_artifact(
     Ok(artifact)
 }
 
-const LARGE_IMAGE_BYTES: usize = 1024 * 1024;
+mod provider_image;
 
-fn compressed_image(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(192 * 1024 * 1024);
-    limits.max_image_width = Some(16384);
-    limits.max_image_height = Some(16384);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder().ok()?;
-    let orientation = image::ImageDecoder::orientation(&mut decoder).ok()?;
-    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
-    image.apply_orientation(orientation);
-    for edge in [2048, 1536, 1024] {
-        if image.width().max(image.height()) > edge {
-            image = image.thumbnail(edge, edge);
-        }
-        let mut jpeg = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
-            .encode_image(&image.to_rgb8())
-            .ok()?;
-        if jpeg.len() <= LARGE_IMAGE_BYTES {
-            return Some(jpeg);
-        }
-    }
-    None
-}
-
-async fn prepare_large_image(
-    attachment: &mut ProviderAttachment,
-    source: Option<Vec<u8>>,
-) -> Result<(), ApiError> {
-    let url = std::mem::take(&mut attachment.url);
-    let mime = attachment.mime.clone();
-    let (url, compressed) = tokio::task::spawn_blocking(move || {
-        let engine = base64::engine::general_purpose::STANDARD;
-        let decoded = source.is_none().then(|| engine.decode(url.split_once(',')?.1).ok()).flatten();
-        if let Some(jpeg) = source.as_deref().or(decoded.as_deref()).and_then(compressed_image) {
-            return (format!("data:image/jpeg;base64,{}", engine.encode(jpeg)), true);
-        }
-        // Preserve the original on unsupported or malformed input.
-        match source {
-            Some(bytes) => (format!("data:{mime};base64,{}", engine.encode(bytes)), false),
-            None => (url, false),
-        }
-    })
-    .await
-    .map_err(|error| ApiError::internal(error.to_string()))?;
-    attachment.url = url;
-    if compressed {
-        attachment.mime = "image/jpeg".into();
-        if let Some(name) = &mut attachment.filename {
-            let stem = name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem);
-            *name = format!("{stem}.jpg");
-        }
-    }
-    Ok(())
-}
+const HISTORY_IMAGE_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn matches_media(mime: &str, bytes: &[u8]) -> bool {
     match mime {
         "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/bmp" => bytes.starts_with(b"BM"),
         "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
         "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
         "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
@@ -381,15 +325,13 @@ pub(crate) async fn hydrate_provider_attachments(
                 attachment.url.clear();
                 continue;
             }
-            if image && attachment.url.starts_with("data:image/")
-                && attachment.url.split_once(";base64,").is_some_and(|(_, data)| {
-                    data.len() > LARGE_IMAGE_BYTES.div_ceil(3) * 4
-                })
-            {
-                if index < history_end {
+            if image && attachment.url.starts_with("data:") {
+                if index < history_end && attachment.url.split_once(',').is_some_and(|(_, data)| {
+                    data.len() > HISTORY_IMAGE_BYTES.div_ceil(3) * 4
+                }) {
                     attachment.url.clear();
                 } else {
-                    prepare_large_image(attachment, None).await?;
+                    provider_image::prepare(attachment, None).await?;
                 }
                 continue;
             }
@@ -428,7 +370,7 @@ pub(crate) async fn hydrate_provider_attachments(
                     "Attached artifact does not match this session",
                 ));
             }
-            if image && index < history_end && artifact.size > LARGE_IMAGE_BYTES as u64 {
+            if image && index < history_end && artifact.size > HISTORY_IMAGE_BYTES as u64 {
                 attachment.url.clear();
                 continue;
             }
@@ -453,8 +395,8 @@ pub(crate) async fn hydrate_provider_attachments(
                 ));
             }
             attachment.filename = Some(artifact.filename);
-            if image && bytes.len() > LARGE_IMAGE_BYTES {
-                prepare_large_image(attachment, Some(bytes)).await?;
+            if image {
+                provider_image::prepare(attachment, Some(bytes)).await?;
                 continue;
             }
             attachment.url = format!(

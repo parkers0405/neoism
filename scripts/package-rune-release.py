@@ -112,10 +112,10 @@ with tempfile.TemporaryDirectory(prefix='neoism-package-') as temporary:
         if actual != f'{name} {VERSION}':
             sys.exit(f'Expected {name} {VERSION}, got {actual!r}; refusing a mixed-version bundle')
     if SYSTEM == 'linux' and '--reuse-services' not in sys.argv[1:]:
-        command = [ROOT / 'target/release/updater-tests'] if '--assembled' in sys.argv else ['cargo', 'test', '--locked', '--release', '-p', 'neoism-update-helper', '--bin', 'neoism-update-helper']
-        result = subprocess.check_output([*command, 'legacy_installer_keeps_native_runtime'], cwd=ROOT / 'neoism-frontend/updater', env={**os.environ, 'NEOISM_TEST_UPDATE_PAYLOAD': str(bundle)}, text=True)
+        command = [ROOT / 'target/release/verify_linux_payload'] if '--assembled' in sys.argv else ['cargo', 'run', '--locked', '--release', '-p', 'neoism-update-helper', '--example', 'verify_linux_payload', '--']
+        result = subprocess.check_output([*command, bundle], cwd=ROOT / 'neoism-frontend/updater', text=True)
         print(result)
-        if 'test result: ok. 1 passed;' not in result:
+        if 'Linux installer payload verified' not in result.splitlines():
             sys.exit('Linux installer payload test did not run')
     commit = run('git', 'rev-parse', 'HEAD')
     metadata = json.dumps({'version': VERSION, 'commit': commit,

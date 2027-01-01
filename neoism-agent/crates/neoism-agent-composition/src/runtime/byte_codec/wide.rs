@@ -105,7 +105,7 @@ impl Engine {
         let len = values.len().saturating_mul(k.size());
         Self::codec_size(len)?;
         self.reserve(len)?;
-        let mut data = vec![0; len];
+        let mut data = zeroed(len)?;
         for (slot, v) in data.chunks_exact_mut(k.size()).zip(values) {
             k.write(slot, self.builtin_number(v, depth)?);
         }
@@ -174,7 +174,7 @@ impl Engine {
                 k,
                 len,
                 depth,
-                |_| Ok(vec![0; len]),
+                |_| zeroed(len),
             );
         }
         self.wide_values(k, &self.wide_source(v, depth)?, depth)
@@ -190,10 +190,12 @@ impl Engine {
         let mut out = String::new();
         for (i, v) in values.iter().enumerate() {
             if i > 0 {
+                out.try_reserve(sep.len()).map_err(|_| allocation_error())?;
                 out.push_str(&sep);
             }
             let text = self.text(v)?;
             self.reserve(text.len())?;
+            out.try_reserve(text.len()).map_err(|_| allocation_error())?;
             out.push_str(&text);
         }
         self.string(out)
@@ -248,7 +250,7 @@ impl Engine {
                 let mut s = self.state.lock().unwrap();
                 if name == "slice" {
                     self.wide_owned(&mut s, k, b - a, depth, |s| {
-                        Ok(s.byte_codecs.raw(id).unwrap()[a..b].to_vec())
+                        copy_bytes(&s.byte_codecs.raw(id).unwrap()[a..b])
                     })
                 } else {
                     self.codec_store(&mut s, 0, depth, |_| {
@@ -296,7 +298,7 @@ impl Engine {
                 }
                 let n = values.len() * size;
                 self.reserve(n)?;
-                let mut data = vec![0; n];
+                let mut data = zeroed(n)?;
                 for (slot, v) in data.chunks_exact_mut(size).zip(values) {
                     k.write(slot, self.builtin_number(&v, depth)?);
                 }

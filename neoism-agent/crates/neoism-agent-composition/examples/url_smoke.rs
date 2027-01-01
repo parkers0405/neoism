@@ -127,9 +127,6 @@ async fn main() {
         ("return new URL('https://example.org').unknownMember;", "unsupported"),
         ("const key = 'unknownMember'; return new URL('https://example.org')[key];", "unsupported"),
         ("return URL.canParse({ toString: () => 'https://example.org' });", "type"),
-        ("return URL.canParse('https://example.org/' + 'x'.repeat(16400));", "limit"),
-        ("return URL.parse('https://example.org/' + 'é'.repeat(3000));", "limit"),
-        ("return new URL('blob:'.repeat(9) + 'https://example.org').origin;", "limit"),
     ] {
         for result in both(script, &limits).await {
             assert!(!result.ok, "{script}");
@@ -137,6 +134,8 @@ async fn main() {
             assert!(result.tool_calls.is_empty(), "{script}");
         }
     }
+    let wide = "return [URL.canParse('https://example.org/' + 'x'.repeat(16400)), URL.parse('https://example.org/' + 'é'.repeat(3000)).pathname.length, new URL('blob:'.repeat(9) + 'https://example.org').origin];";
+    for result in both(wide, &limits).await { expect(result, &json!([true, 18001, "https://example.org"])); }
     let budget_script = "return URL.canParse('https://example.org/' + 'xxxxxxxx'.repeat(300));";
     for result in both(budget_script, &limits).await { expect(result, &json!(true)); }
     for restricted in [

@@ -75,20 +75,22 @@ async fn regex_rejects_syntax_outside_the_slice_and_enforces_resource_limits() {
         ("return RegExp('(a)+').exec('a');", "unsupported"),
         ("return RegExp({});", "type"),
         (r"return RegExp('^x$', 'm').test('a\rx\rb');", "unsupported"),
-        ("return RegExp('a{65}');", "limit"),
-        ("return RegExp('(?:a{64}){64}');", "limit"),
-        ("return RegExp('a'.repeat(513));", "limit"),
-        ("return RegExp('a').test('a'.repeat(16385));", "limit"),
-        ("return RegExp('(?:[ab]){64}').exec('a'.repeat(16000));", "limit"),
     ] {
         let outcome = run(code, Limits::default()).await;
         assert_eq!(outcome.error.as_ref().map(|e| e.kind.as_str()), Some(kind), "{code}: {:?}", outcome.error);
     }
+    let large = r#"const text = 'a'.repeat(16385);
+        return [RegExp('a{65}').test(text), RegExp('(?:a{64}){64}').test(text),
+            RegExp('a'.repeat(513)).test(text), RegExp('a').test(text),
+            RegExp('(?:[ab]){64}').exec(text)[0].length];"#;
+    let outcome = run(large, Limits::default()).await;
+    assert!(outcome.ok, "{:?}", outcome.error);
+    assert_eq!(outcome.value, json!([true, true, true, true, 64]));
     for limits in [
         Limits { max_steps: Some(400), ..Limits::default() },
         Limits { max_data_bytes: Some(128 * 1024), ..Limits::default() },
     ] {
-        let outcome = run("return RegExp('a').test('a');", limits).await;
+        let outcome = run("return RegExp('a').test('a'.repeat(150000));", limits).await;
         assert_eq!(outcome.error.unwrap().kind, "limit");
     }
     let outcome = run("return RegExp('^(a+)+b$').test('a'.repeat(200));", Limits::default()).await;

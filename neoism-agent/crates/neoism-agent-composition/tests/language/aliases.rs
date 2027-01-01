@@ -169,17 +169,17 @@ async fn aliases_reject_prototypes_conflicts_duplicates_cycles_and_bad_roots() {
     assert_eq!(result.error.unwrap().kind, "type");
 }
 #[tokio::test]
-async fn alias_count_depth_and_data_limits_are_enforced() {
-    static TOO_MANY: [ResultAlias; 33] = [ResultAlias {
-        name: "a",
-        path: &["canonical"],
-    }; 33];
-    static DEEP_PATH: [&str; 64] = ["nested"; 64];
+async fn alias_paths_obey_host_depth_and_data_limits() {
+    static DEEP_PATH: [&str; 256] = ["nested"; 256];
     static DEEP: &[ResultAlias] = &[ResultAlias {
         name: "data",
         path: &DEEP_PATH,
     }];
-    for aliases in [&TOO_MANY[..], DEEP] {
+    for (depth, rejected) in [(64, false), (256, true)] {
+        let aliases = if rejected { DEEP } else {
+            static PRIOR_DEPTH: &[ResultAlias] = &[ResultAlias { name: "data", path: &["nested"; 64] }];
+            PRIOR_DEPTH
+        };
         let result = run(
             "return await tools.test.result({});",
             json!({"canonical":{"payload":1}}),
@@ -187,8 +187,8 @@ async fn alias_count_depth_and_data_limits_are_enforced() {
             Limits::default(),
         )
         .await;
-        assert!(!result.ok);
-        assert_eq!(result.error.unwrap().kind, "limit");
+        assert_eq!(result.ok, !rejected, "alias path depth {depth}");
+        if rejected { assert_eq!(result.error.unwrap().kind, "limit"); }
     }
     let result = run(
         "return await tools.test.result({});",

@@ -710,7 +710,7 @@ fn restore_operands<'a>(
     let mut sites = Vec::with_capacity(stack.len());
     for (level, frame) in stack.iter().enumerate() {
         let next_child = stack.get(level + 1).and_then(|next| next.path.get(level)).copied();
-        if depth >= max_depth.min(64) || frame.path.len() != level
+        if depth >= max_depth.min(crate::VALUE_DEPTH) || frame.path.len() != level
             || (level != 0 && !frame.path.starts_with(&stack[level - 1].path))
             || (matches!(expr.kind, E::Template { .. })
                 && (next_child != Some(frame.values.len()) || !frame.values.iter().all(|v| matches!(v, V::Str(_)))))
@@ -963,7 +963,7 @@ pub(super) async fn resume_function(
         let Some(Frame::Parameters { env, depth, index, args, pending }) = frames.pop() else { unreachable!() };
         let invalid = || fault("checkpoint", "Invalid SillyScript parameter continuation", 0, true);
         let parameters = function.parameter_patterns.as_ref().ok_or_else(invalid)?;
-        let max_depth = engine.limits.max_depth.min(64);
+        let max_depth = engine.limits.value_depth();
         if !function.params.is_empty() || depth != expected_depth || depth >= max_depth {
             return Err(invalid());
         }
@@ -2302,7 +2302,7 @@ fn drive_statements<'a>(
                                 && phase.as_ref().is_some_and(|phase| valid_async_pull(cursor, index, phase, depth + 1, &PullHeap {
                                      slots: &state.generators, arrays: state.arrays.len(), promises: state.promises.len(),
                                      iterators: &state.collection_iterators,
-                                     allocated: state.allocated, steps: state.steps, max_depth: engine.limits.max_depth.min(64),
+                                     allocated: state.allocated, steps: state.steps, max_depth: engine.limits.value_depth(),
                                  })) && closing.as_ref().is_none_or(|close| close.valid(cursor, index, &program, &frames[..position - 1],
                                     state.arrays.len(), state.objects.len(), &|value| valid_saved_value(value, &state, engine.limits.max_depth))))
                 }

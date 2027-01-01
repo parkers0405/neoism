@@ -30,6 +30,7 @@ pub(crate) fn provider_messages(messages: &[MessageWithParts]) -> Vec<ProviderMe
         messages,
         MessageModelOptions {
             include_attachments: true,
+            nested_instructions: true,
             tool_output_max_chars: Some(NORMAL_TOOL_OUTPUT_MAX_CHARS),
             current_model: None,
         },
@@ -46,6 +47,7 @@ pub(crate) fn provider_messages_for_model(
         messages,
         MessageModelOptions {
             include_attachments: true,
+            nested_instructions: true,
             tool_output_max_chars: Some(NORMAL_TOOL_OUTPUT_MAX_CHARS),
             current_model: Some((provider_id.to_string(), model_id.to_string())),
         },
@@ -60,6 +62,7 @@ pub(crate) fn compaction_provider_messages(
         messages,
         MessageModelOptions {
             include_attachments: false,
+            nested_instructions: true,
             tool_output_max_chars: Some(COMPACTION_TOOL_OUTPUT_MAX_CHARS),
             current_model: None,
         },
@@ -71,11 +74,13 @@ pub(crate) fn compaction_provider_messages_for_model(
     messages: &[MessageWithParts],
     provider_id: &str,
     model_id: &str,
+    nested_instructions: bool,
 ) -> Vec<ProviderMessage> {
     provider_messages_with_options(
         messages,
         MessageModelOptions {
             include_attachments: false,
+            nested_instructions,
             tool_output_max_chars: Some(COMPACTION_TOOL_OUTPUT_MAX_CHARS),
             current_model: Some((provider_id.to_string(), model_id.to_string())),
         },
@@ -91,11 +96,13 @@ pub(crate) fn provider_messages_with_updates(
     messages: &[MessageWithParts],
     current_model: Option<(&str, &str)>,
     updates: &[(Option<String>, String)],
+    nested_instructions: bool,
 ) -> Vec<ProviderMessage> {
     provider_messages_with_options(
         messages,
         MessageModelOptions {
             include_attachments: true,
+            nested_instructions,
             tool_output_max_chars: Some(NORMAL_TOOL_OUTPUT_MAX_CHARS),
             current_model: current_model
                 .map(|(provider, model)| (provider.into(), model.into())),
@@ -120,6 +127,7 @@ fn instruction_reminder(content: &str) -> ProviderMessage {
 
 struct MessageModelOptions {
     include_attachments: bool,
+    nested_instructions: bool,
     /// Normal provider turns replay the centrally-bounded result verbatim.
     /// Only the already-near-limit compaction request applies a second bound.
     tool_output_max_chars: Option<usize>,
@@ -483,6 +491,9 @@ fn assistant_provider_messages(
         }
     }
     messages.extend(media);
+    // Old read/compose metadata may predate the session's discovery policy.
+    // Keep the tool results themselves, including explicit AGENTS.md reads.
+    if !options.nested_instructions { return messages; }
     // Like runtime notifications, trusted instruction reminders must use a
     // chronological User turn: System is hoisted by Anthropic/Responses. Keep
     // all results together before reminders so parallel tool exchanges remain

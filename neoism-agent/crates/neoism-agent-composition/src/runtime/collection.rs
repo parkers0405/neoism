@@ -423,7 +423,7 @@ impl Heap {
             }
         }
         let mut graph = Graph {
-            collections: self, iterators, arrays, objects, limit: if max_depth < 64 { max_depth } else { 256 },
+            collections: self, iterators, arrays, objects, limit: max_depth.min(crate::VALUE_DEPTH),
             errors, heights: [vec![0; arrays.len()], vec![0; objects.len()], vec![0; self.0.len()], vec![0; errors.len()]],
         };
         (0..arrays.len()).all(|id| graph.visit(&V::Array(id), 0).is_some())

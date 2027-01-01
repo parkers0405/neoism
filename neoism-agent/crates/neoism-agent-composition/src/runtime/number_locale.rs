@@ -107,7 +107,7 @@ impl Engine {
         let method = match input { V::Num(_) => "Number.prototype.toLocaleString", _ => "BigInt.prototype.toLocaleString" };
         let request = Request { method, locale, options, engine: self, depth };
         // Bound decimal scratch and localized glyphs before formatting. Binary64
-        // needs at most 324 leading zeroes, and BigInt is capped at 4096 bits.
+        // needs at most 324 leading zeroes; use the actual bit length for BigInt.
         let digits = match input { V::BigInt(big) => (big.bits() / 3 + 2) as usize, _ => 326 } + 101;
         self.reserve(digits * 12)?;
         self.charge_steps(&mut self.state.lock().unwrap(), 0, depth, digits as u64)?;

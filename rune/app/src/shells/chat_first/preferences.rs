@@ -15,6 +15,7 @@ pub(crate) struct DesktopChrome {
     pub show_automations: bool,
     pub show_skills: bool,
     pub hide_chat_title: bool,
+    pub single_line_profile: bool,
     pub input_bar_style: InputBarStyle,
     pub neo_placement: NeoPlacement,
     #[serde(skip_serializing)]
@@ -34,6 +35,7 @@ impl Default for DesktopChrome {
             show_automations: true,
             show_skills: true,
             hide_chat_title: false,
+            single_line_profile: false,
             input_bar_style: InputBarStyle::default(),
             neo_placement: NeoPlacement::default(),
             hide_composer_footer: false,
@@ -64,6 +66,7 @@ const FIELDS: &[(&str, &str)] = &[
     ("content_tabs", "ui.content-tabs"), ("workspace_tabs", "ui.workspace-tabs"),
     ("status_bar", "ui.status-bar"), ("show_automations", "ui.automations"),
     ("show_skills", "ui.skills"), ("hide_chat_title", "chat.show-title"),
+    ("single_line_profile", "chat.single-line-profile"),
     ("input_bar_style", "chat.input-bar"), ("neo_placement", "chat.neo-placement"),
     ("chat_width_percent", "chat.width"), ("header", "chat.header"),
 ];

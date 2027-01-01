@@ -31,6 +31,8 @@ struct CacheKey {
     global_dirs: Vec<PathBuf>,
     home: Option<PathBuf>,
     disabled: bool,
+    #[serde(default)]
+    personal_neo: bool,
     instructions: Vec<String>,
 }
 
@@ -53,6 +55,7 @@ impl InstructionState {
 pub(crate) async fn load(
     services: &AgentServices,
     directory: &str,
+    personal_neo: bool,
     project_root: &Path,
     config: &AgentConfigDocument,
     generation: u64,
@@ -74,6 +77,7 @@ pub(crate) async fn load(
         global_dirs,
         home: dirs::home_dir().map(|path| normalize(&path)),
         disabled: project_disabled(),
+        personal_neo,
         instructions: config.instructions.clone(),
     }, previous).await
 }
@@ -112,6 +116,7 @@ fn ancestors(directory: &Path, boundary: &Path) -> Vec<PathBuf> {
 }
 
 fn default_paths(key: &CacheKey) -> Vec<PathBuf> {
+    if key.personal_neo { return Vec::new(); }
     let mut paths: Vec<_> = key.global_dirs.iter().take(1).map(|dir| dir.join("AGENTS.md")).collect();
     if !key.disabled && key.workspace.starts_with(&key.project_root) {
         let boundary = key.home.as_ref().filter(|home| key.workspace.starts_with(home))
@@ -119,6 +124,10 @@ fn default_paths(key: &CacheKey) -> Vec<PathBuf> {
         paths.extend(ancestors(&key.workspace, boundary).into_iter().map(|dir| dir.join("AGENTS.md")));
     }
     paths
+}
+
+fn agents_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("AGENTS.md"))
 }
 
 fn expand_configured(key: &CacheKey) -> Vec<Source> {
@@ -133,6 +142,7 @@ fn expand_configured(key: &CacheKey) -> Vec<Source> {
         let raw = raw.trim();
         if raw.is_empty() { continue; }
         if raw.starts_with("https://") || raw.starts_with("http://") {
+            if key.personal_neo && agents_file(Path::new(raw.split(['?', '#']).next().unwrap_or(raw))) { continue; }
             if seen.insert(raw.to_owned()) { sources.push(Source::Remote(raw.to_owned())); }
             continue;
         }
@@ -147,6 +157,7 @@ fn expand_configured(key: &CacheKey) -> Vec<Source> {
                 relative_dirs.iter().map(|dir| dir.join(raw)).collect()
             };
             for path in paths {
+                if key.personal_neo && agents_file(&path) { continue; }
                 let path = normalize(&path);
                 if seen.insert(path.to_string_lossy().into_owned()) {
                     sources.push(Source::Local(path));
@@ -166,7 +177,7 @@ fn expand_configured(key: &CacheKey) -> Vec<Source> {
             // user pattern. glob returns sorted results within each pattern.
             if let Ok(matches) = glob::glob(&pattern) {
                 for path in matches.flatten() {
-                    if path.is_file() {
+                    if path.is_file() && !(key.personal_neo && agents_file(&path)) {
                         let path = normalize(&path);
                         if seen.insert(path.to_string_lossy().into_owned()) {
                             sources.push(Source::Local(path));
@@ -211,7 +222,9 @@ async fn reconcile(key: CacheKey, previous: &InstructionState) -> InstructionSta
                 (url, content)
             },
             Source::Local(path) => {
-                let name = normalize(&path).to_string_lossy().into_owned();
+                let resolved = normalize(&path);
+                if key.personal_neo && agents_file(&resolved) { continue; }
+                let name = resolved.to_string_lossy().into_owned();
                 let content = match std::fs::read_to_string(&path) {
                     Ok(content) => Some(content),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -288,6 +301,7 @@ mod tests {
                 global_dirs: vec![self.0.join("global")],
                 home: Some(self.0.join("home")),
                 disabled: false,
+                personal_neo: false,
                 instructions: instructions.iter().map(|value| value.to_string()).collect(),
             }
         }
@@ -333,7 +347,7 @@ mod tests {
         }).collect();
         let services = crate::standard_services().with_config(Arc::new(ConfigSource(roots)));
         let key = f.key(&[]);
-        let state = load(&services, key.workspace.to_str().unwrap(), &key.project_root,
+        let state = load(&services, key.workspace.to_str().unwrap(), false, &key.project_root,
             &AgentConfigDocument::default(), 1, &InstructionState::default()).await;
         assert_eq!(state.source_names(), vec![f.0.join("global/AGENTS.md").display().to_string()]);
         assert!(state.contents()[0].ends_with("installation"));

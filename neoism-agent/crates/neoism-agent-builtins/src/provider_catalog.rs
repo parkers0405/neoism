@@ -197,7 +197,7 @@ impl ProviderCatalog {
                         providers[index]
                             .models
                             .values()
-                            .next()
+                            .find(|model| !xai || model.api.id != GROK_5)
                             .map(|model| model.api.url.clone())
                     })
                 })
@@ -268,7 +268,9 @@ impl ProviderCatalog {
                         )
                     });
                 // A limit/name override must not change an existing xAI model's route.
-                let model_url = if xai && configured_url.is_none() {
+                let model_url = if xai && configured_url.is_none() && wire_id == GROK_5 && model_id != GROK_5 {
+                    grok_5_base_url()
+                } else if xai && configured_url.is_none() && (model.api.id != GROK_5 || wire_id == GROK_5) {
                     model.api.url.clone()
                 } else {
                     base_url.clone()
@@ -299,7 +301,9 @@ impl ProviderCatalog {
                 }
                 model.api.auth = auth;
                 model.api.stream_usage = Some(config.compatibility.stream_usage);
-                model.api.reasoning_effort = Some(config.compatibility.reasoning_effort);
+                // Grok 5 uses Responses effort, not the opt-in Chat compatibility field.
+                model.api.reasoning_effort = Some((xai && model.api.id == GROK_5)
+                    || config.compatibility.reasoning_effort);
             }
             providers.push(provider);
         }
@@ -614,8 +618,35 @@ async fn parse_models_async(raw: String) -> anyhow::Result<Vec<ProviderInfo>> {
 }
 
 pub(crate) fn parse_models(raw: &str) -> anyhow::Result<Vec<ProviderInfo>> {
-    let providers: BTreeMap<String, ModelsDevProvider> =
+    let mut providers: BTreeMap<String, ModelsDevProvider> =
         serde_json::from_str(raw).context("failed to parse models.dev catalog")?;
+    // All snapshots (including the embedded fallback) pass here before user overrides.
+    // This is catalog metadata, not a claim about the connected team's entitlement.
+    if let Some(xai) = providers.values_mut().find(|provider| provider.id == "xai") {
+        let mut found = xai.models.contains_key(GROK_5);
+        xai.models.retain(|key, model| {
+            if key == GROK_5 || model.id != GROK_5 {
+                return true;
+            }
+            // Some snapshots key the same wire ID under an alias.
+            let keep = !found;
+            found = true;
+            keep
+        });
+        if !found {
+            // https://docs.x.ai/developers/grok-5-beta. Base promotional rates only:
+            // the catalog's 200k tier cannot express the 256k prompt threshold.
+            xai.models.insert(GROK_5.into(), serde_json::from_value(serde_json::json!({
+                "id": GROK_5, "name": "Grok 5 Beta",
+                "family": "grok-5", "release_date": "",
+                "attachment": true, "reasoning": true, "tool_call": true,
+                "modalities": {"input": ["text", "image"], "output": ["text"]},
+                "limit": {"context": 576000, "output": 128000},
+                "cost": {"input": 1.0, "cache_read": 0.1, "output": 3.0},
+                "provider": {"npm": "@ai-sdk/xai"}
+            }))?);
+        }
+    }
     let mut providers = providers
         .into_values()
         .map(from_models_dev_provider)
@@ -814,7 +845,15 @@ fn provider_base_url_env_key(provider_id: &str) -> String {
     format!("NEOISM_AGENT_BASE_URL_{suffix}")
 }
 
-const XAI_BASE_URL: &str = "https://api.x.ai/v1";
+pub(crate) const XAI_BASE_URL: &str = "https://api.x.ai/v1";
+pub(crate) const GROK_5: &str = "grok-5-beta";
+pub(crate) const GROK_5_BASE_URL: &str = "https://api.grok.com/v1";
+
+fn grok_5_base_url() -> String {
+    std::env::var(provider_base_url_env_key("xai"))
+        .ok().map(|url| url.trim().to_owned()).filter(|url| !url.is_empty())
+        .unwrap_or_else(|| GROK_5_BASE_URL.into())
+}
 
 fn xai_base_url() -> String {
     std::env::var(provider_base_url_env_key("xai"))
@@ -855,6 +894,8 @@ fn from_models_dev_model(
         .provider
         .as_ref()
         .and_then(|provider| provider.api.clone())
+        .filter(|url| provider.id != "xai" || model.id != GROK_5 || !url.trim().is_empty())
+        .or_else(|| (provider.id == "xai" && model.id == GROK_5).then(|| GROK_5_BASE_URL.into()))
         .or(provider.api.clone())
         .unwrap_or_default();
     // models.dev omits a base URL for native-SDK providers (e.g. xAI, Groq,
@@ -1454,6 +1495,9 @@ fn sorted_models(provider: &ProviderInfo) -> Vec<&ModelInfo> {
 }
 
 fn model_rank(model: &ModelInfo) -> i32 {
+    if model.provider_id == "xai" && model.api.id == GROK_5 {
+        return -1;
+    }
     // Prefer xAI's recommended chat/code model only when the catalog offers it.
     if model.provider_id == "xai" && model.api.id == "grok-4.7" {
         return if model.id == model.api.id { 102 } else { 101 };

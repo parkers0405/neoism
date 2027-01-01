@@ -13,16 +13,10 @@ impl Engine {
         static ROOT: LazyLock<Option<CollatorBorrowed<'static>>> =
             LazyLock::new(|| Collator::try_new(Default::default(), CollatorOptions::default()).ok());
         let invalid = |kind, message| fault(kind, message, usize::MAX, false);
-        const MAX_TEXT: usize = 16 * 1024;
-        let other = args.first().unwrap_or(&V::Undefined);
-        if text.len() > MAX_TEXT || matches!(other, V::Str(s) if s.len() > MAX_TEXT) {
-            return Err(fault("limit", "localeCompare input exceeds 16 KiB", usize::MAX, true));
-        }
-        let other = self.text(other)?;
-        if other.len() > MAX_TEXT {
-            return Err(fault("limit", "localeCompare input exceeds 16 KiB", usize::MAX, true));
-        }
-        self.charge_steps(&mut self.state.lock().unwrap(), 0, depth, (text.len() + other.len()) as u64)?;
+        let other = self.text(args.first().unwrap_or(&V::Undefined))?;
+        let bytes = text.len().saturating_add(other.len());
+        self.charge_steps(&mut self.state.lock().unwrap(), 0, depth, bytes as u64)?;
+        self.reserve(bytes)?;
         let (locales, settings) = (args.get(1).unwrap_or(&V::Undefined), args.get(2).unwrap_or(&V::Undefined));
         let order = if matches!((locales, settings), (V::Undefined, V::Undefined)) {
             ROOT.as_ref().map_or_else(|| text.encode_utf16().cmp(other.encode_utf16()), |c| c.compare(text, &other))
@@ -30,19 +24,18 @@ impl Engine {
             let mut locale = None;
             let parse = |value: &V| -> R<Locale> {
                 let V::Str(tag) = value else { return Err(invalid("type", "localeCompare language tags must be strings")); };
-                if tag.len() > 256 || tag.contains('_') {
+                self.step(0, depth)?;
+                self.charge_steps(&mut self.state.lock().unwrap(), 0, depth, tag.len() as u64)?;
+                self.reserve(tag.len().saturating_mul(4))?;
+                if tag.contains('_') {
                     return Err(invalid("range", "Invalid localeCompare language tag"));
                 }
-                self.charge_steps(&mut self.state.lock().unwrap(), 0, depth, tag.len() as u64 + 1)?;
                 Locale::try_from_str(tag).map_err(|_| invalid("range", "Invalid localeCompare language tag"))
             };
             match locales {
                 V::Undefined => {},
                 V::Str(_) => locale = Some(parse(locales)?),
                 V::Array(id) => {
-                    if self.state.lock().unwrap().arrays[*id].len() > 32 {
-                        return Err(fault("limit", "localeCompare accepts at most 32 language tags", usize::MAX, true));
-                    }
                     for tag in self.array_snapshot(*id)? { locale.get_or_insert(parse(&tag)?); }
                 }
                 _ => return Err(invalid("type", "localeCompare locales must be a string or native array")),
@@ -63,11 +56,8 @@ impl Engine {
                 match &values[index] {
                     V::Undefined => Ok(None),
                     value => {
-                        if matches!(value, V::Str(s) if s.len() > 256) {
-                            return Err(fault("range", format!("Invalid localeCompare {} option", KEYS[index]), usize::MAX, false));
-                        }
-                        let value = value.text()?;
-                        if value.len() > 256 || (!allowed.is_empty() && !allowed.contains(&value.as_str())) {
+                        let value = self.locale_text(value, depth)?;
+                        if !allowed.is_empty() && !allowed.contains(&value.as_str()) {
                             Err(fault("range", format!("Invalid localeCompare {} option", KEYS[index]), usize::MAX, false))
                         } else { Ok(Some(value)) }
                     }
@@ -81,6 +71,7 @@ impl Engine {
                     return Err(invalid("range", "Invalid localeCompare collation option"));
                 }
                 if !matches!(name.as_str(), "search" | "standard") {
+                    self.reserve(name.len().saturating_mul(4).saturating_add(9))?;
                     let named = format!("und-u-co-{name}");
                     if let Some(collation) = Locale::try_from_str(&named).ok().and_then(|locale| CollatorPreferences::from(&locale).collation_type) {
                         prefs.collation_type = Some(collation);
@@ -110,6 +101,7 @@ impl Engine {
                 || text.encode_utf16().cmp(other.encode_utf16()), |c| c.compare(text, &other),
             )
         };
+        self.step(0, depth)?;
         Ok(V::Num(match order { Ordering::Less => -1.0, Ordering::Equal => 0.0, Ordering::Greater => 1.0 }))
     }
 }

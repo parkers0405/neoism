@@ -309,19 +309,14 @@ async fn call_record_input_retention_is_bounded() {
     assert_eq!(r.tool_calls[0].status, "interrupted");
 }
 #[tokio::test]
-async fn expression_target_and_coercive_equality_rejected_before_effects() {
-    for code in [
-        "tools.test.wait({}); let a={}; a['x'+'y']=1;return 1;",
-        "tools.test.wait({});return 1=='1';",
-        "tools.test.wait({});return 1!='1';",
-    ] {
-        let host = Arc::new(PendingHost::default());
-        let r = execute(code, host.clone(), Limits::default(), cancel()).await;
-        assert!(!r.ok);
-        assert!(r.tool_calls.is_empty());
-        assert!(host.cancellation.lock().unwrap().is_none());
-    }
-    let result = execute("function eq(x) { return x == 1; } return [eq(1n), 2n != 1, 1 == 1n];",
+async fn expression_target_rejected_before_effects_and_equality_supported() {
+    let code = "tools.test.wait({}); let a={}; a['x'+'y']=1;return 1;";
+    let host = Arc::new(PendingHost::default());
+    let r = execute(code, host.clone(), Limits::default(), cancel()).await;
+    assert!(!r.ok);
+    assert!(r.tool_calls.is_empty());
+    assert!(host.cancellation.lock().unwrap().is_none());
+    let result = execute("function eq(x) { return x == 1; } return [eq(1n), 2n != 1, 1 == 1n, 1 == '1', 1 != '1', eq('1'), '01' == '1', null == undefined];",
         Arc::new(PendingHost::default()), Limits::default(), cancel()).await;
-    assert_eq!(result.value, json!([true, true, true]));
+    assert_eq!(result.value, json!([true, true, true, true, false, true, false, true]));
 }

@@ -1,15 +1,9 @@
 //! Captured diagnostics only. The timer clock is VM fuel, never host time.
 use super::*;
 
-const LABELS: usize = 64;
-const LABEL_BYTES: usize = 128;
-const GROUPS: u8 = 32;
-const ROWS: usize = 128;
-const COLUMNS: usize = 32;
-
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct Local {
-    groups: u8,
+    groups: u64,
     counts: BTreeMap<String, u64>,
     timers: BTreeMap<String, u64>,
 }
@@ -19,26 +13,42 @@ impl Local {
         self.groups == 0 && self.counts.is_empty() && self.timers.is_empty()
     }
     pub(super) fn valid(&self, steps: u64, allocated: usize) -> bool {
-        self.groups <= GROUPS && [&self.counts, &self.timers].iter().all(|m| {
-            m.len() <= LABELS && m.iter().all(|(k, v)| k.len() <= LABEL_BYTES && *v <= steps)
-        }) && self.counts.keys().chain(self.timers.keys()).map(|k| 96 + k.len()).sum::<usize>() <= allocated
+        let mut remaining = allocated;
+        self.groups <= steps && self.counts.iter().chain(&self.timers).all(|(k, v)| {
+            let Some(rest) = remaining.checked_sub(96usize.saturating_add(k.len())) else { return false; };
+            remaining = rest;
+            *v <= steps
+        })
     }
 }
 
-fn limit() -> Fault { fault("limit", "Console state or table limit exceeded", usize::MAX, false) }
+fn limit() -> Fault { fault("limit", "Console allocation or counter overflow", usize::MAX, true) }
 
 // Stream indentation as well as payload into the same UTF-8 byte budget.
-struct Line { text: String, indent: String, cap: usize, clipped: bool }
-impl Line {
+struct Line<'a> { engine: &'a Engine, text: String, indent: usize, cap: usize, clipped: bool, error: Option<Fault> }
+impl Line<'_> {
+    fn grow(&mut self, n: usize) -> bool {
+        if self.clipped { return false; }
+        let needed = self.text.len() + n;
+        if needed <= self.text.capacity() { return true; }
+        let target = needed.max(self.text.capacity().saturating_mul(2)).min(self.cap);
+        let result = self.engine.reserve(target - self.text.capacity()).and_then(|_| {
+            self.text.try_reserve_exact(target - self.text.len()).map_err(|_| limit())
+        });
+        if let Err(e) = result { self.error = Some(e); self.clipped = true; return false; }
+        true
+    }
     fn raw(&mut self, s: &str) {
         if self.clipped { return; }
         let mut n = s.len().min(self.cap - self.text.len());
         while !s.is_char_boundary(n) { n -= 1; }
+        if !self.grow(n) { return; }
         self.text.push_str(&s[..n]);
         self.clipped |= n < s.len();
     }
     fn put(&mut self, s: &str) {
-        if self.indent.is_empty() { self.raw(s); return; }
+        if self.clipped { return; }
+        if self.indent == 0 { self.raw(s); return; }
         for part in s.split_inclusive(['\r','\n','\u{2028}','\u{2029}']) {
             self.raw(part);
             if self.clipped { break; }
@@ -46,8 +56,9 @@ impl Line {
         }
     }
     fn pad(&mut self) {
-        let n = self.indent.len().min(self.cap - self.text.len());
-        self.text.push_str(&self.indent[..n]); self.clipped |= n < self.indent.len();
+        let n = self.indent.min(self.cap - self.text.len());
+        if !self.grow(n) { return; }
+        self.text.extend(std::iter::repeat_n(' ', n)); self.clipped |= n < self.indent;
     }
     fn json(&mut self, v: &Value) {
         if let Value::String(s) = v { self.put(s); } else {
@@ -80,21 +91,19 @@ impl Engine {
             "groupEnd" => { let mut s = self.state.lock().unwrap(); s.console.groups = s.console.groups.saturating_sub(1); return Ok(V::Undefined); }
             "group" | "groupCollapsed" => {
                 let mut s = self.state.lock().unwrap();
-                if s.console.groups == GROUPS { return Err(limit()); }
-                s.console.groups += 1;
+                s.console.groups = s.console.groups.checked_add(1).ok_or_else(limit)?;
                 if args.is_empty() { return Ok(V::Undefined); }
             }
             "count" | "countReset" | "time" | "timeLog" | "timeEnd" => {
-                if matches!(first, V::Str(v) if v.len() > LABEL_BYTES) { return Err(limit()); }
-                let label = if matches!(first,V::Undefined) { "default".into() } else { first.text()? };
-                if label.len() > LABEL_BYTES { return Err(limit()); }
+                let label = if matches!(first,V::Undefined) { "default".into() } else { self.text(first)? };
+                self.reserve(label.len().saturating_add(64))?;
                 let tail = args.get(1..).unwrap_or_default(); args = &[];
                 let mut s = self.state.lock().unwrap(); let now = s.steps;
-                let new_label = match method { "count" => !s.console.counts.contains_key(&label) && s.console.counts.len() < LABELS, "time" => !s.console.timers.contains_key(&label) && s.console.timers.len() < LABELS, _ => false };
+                self.charge_steps(&mut s, 0, depth, label.len() as u64)?;
+                let new_label = match method { "count" => !s.console.counts.contains_key(&label), "time" => !s.console.timers.contains_key(&label), _ => false };
                 if new_label { self.admit(&mut s, 96 + label.len())?; }
                 let map = if method.starts_with("count") { &mut s.console.counts } else { &mut s.console.timers };
                 match (method, map.get(&label).copied()) {
-                    ("count" | "time", None) if map.len() == LABELS => return Err(limit()),
                     ("count", n) => { let n = n.unwrap_or(0).checked_add(1).ok_or_else(limit)?; message = format!("{label}: {n}"); map.insert(label,n); }
                     ("countReset", Some(_)) => { map.insert(label,0); return Ok(V::Undefined); }
                     ("countReset", None) => { prefix = "[warn] "; message = format!("Count for '{label}' does not exist"); }
@@ -108,8 +117,9 @@ impl Engine {
             _ => return Err(fault("type", "Unknown console method", usize::MAX, false)),
         }
         if cap == 0 { self.state.lock().unwrap().truncated = true; return Ok(V::Undefined); }
-        self.reserve(cap.saturating_mul(3))?;
-        let mut line = Line { text: String::new(), cap, indent: "  ".repeat(groups.into()), clipped: false };
+        let cap = cap.min(self.limits.allocation_limit());
+        let indent = usize::try_from(groups).unwrap_or(usize::MAX).saturating_mul(2);
+        let mut line = Line { engine: self, text: String::new(), cap, indent, clipped: false, error: None };
         line.raw(prefix); line.pad(); line.put(&message);
         if method == "table" && !matches!(first,V::Undefined) {
             self.console_table(&mut line, first, args.get(1), depth)?;
@@ -121,39 +131,65 @@ impl Engine {
                 match v { V::Undefined => line.put("undefined"), V::Str(s) => line.put(s), _ => line.json(&self.json(v,depth+1)?) }
             }
         }
+        if let Some(error) = line.error { return Err(error); }
         let mut s = self.state.lock().unwrap();
         s.truncated |= line.clipped | clip(&mut line.text,self.limits.max_log_bytes.saturating_sub(s.log_bytes));
         if !line.text.is_empty() { s.log_bytes += line.text.len(); s.logs.push(line.text); }
         Ok(V::Undefined)
     }
 
-    fn console_table(&self, line: &mut Line, value: &V, columns: Option<&V>, depth: usize) -> R<()> {
+    fn console_table(&self, line: &mut Line<'_>, value: &V, columns: Option<&V>, depth: usize) -> R<()> {
         let data = self.json(value, depth+1)?;
-        let rows: Vec<(_,_)> = match &data {
-            Value::Array(a) if a.len() <= ROWS => a.iter().enumerate().map(|(i,v)|(i.to_string(),v)).collect(),
-            Value::Object(o) if o.len() <= ROWS => o.iter().map(|(k,v)|(k.clone(),v)).collect(),
-            Value::Array(_) | Value::Object(_) => return Err(limit()),
-            v => vec![("0".into(),v)],
-        };
-        let mut keys = Vec::new();
+        let mut keys: Vec<String> = Vec::new();
+        line.put("(index)");
         if let Some(V::Array(id)) = columns {
-            let s = self.state.lock().unwrap(); let a = &s.arrays[*id];
-            if a.len() > COLUMNS { return Err(limit()); }
-            for v in a {
-                if matches!(v,V::Str(s) if s.len() > LABEL_BYTES) { return Err(limit()); }
-                keys.push(v.text()?);
+            for v in self.array_snapshot(*id)? {
+                self.step(0, depth)?;
+                let key = self.text(&v)?;
+                line.put("\t"); line.put(&key);
+                if line.clipped { return Ok(()); }
+                self.reserve(std::mem::size_of::<String>())?;
+                keys.try_reserve(1).map_err(|_| limit())?;
+                keys.push(key);
             }
         } else {
-            let mut add = |k: &str| -> R<()> {
-                if k.len() > LABEL_BYTES { return Err(limit()); }
-                if !keys.iter().any(|s| s == k) { if keys.len() == COLUMNS { return Err(limit()); } keys.push(k.to_owned()); } Ok(())
+            let mut seen = std::collections::HashSet::new();
+            let mut add = |k: &str| -> R<bool> {
+                self.step(0, depth)?;
+                if !line.clipped && !seen.contains(k) {
+                    line.put("\t"); line.put(k);
+                    if line.clipped { return Ok(false); }
+                    self.reserve(96usize.saturating_add(k.len().saturating_mul(2)))?;
+                    keys.try_reserve(1).map_err(|_| limit())?;
+                    seen.try_reserve(1).map_err(|_| limit())?;
+                    seen.insert(k.to_owned()); keys.push(k.to_owned());
+                }
+                Ok(!line.clipped)
             };
-            for (_,v) in &rows { if let Value::Object(o) = v { for k in o.keys() { add(k)?; } } else { add("Value")?; } }
+            let values: Box<dyn Iterator<Item=&Value> + '_> = match &data {
+                Value::Array(a) => Box::new(a.iter()), Value::Object(o) => Box::new(o.values()),
+                v => Box::new(std::iter::once(v)),
+            };
+            for v in values {
+                if let Value::Object(o) = v {
+                    for k in o.keys() { if !add(k)? { return Ok(()); } }
+                } else if !add("Value")? { return Ok(()); }
+            }
         }
-        line.put("(index)"); for k in &keys { line.put("\t"); line.put(k); }
-        for (index,v) in rows {
-            if line.clipped { break; } line.put("\n"); line.put(&index);
-            for k in &keys { line.put("\t"); if let Some(cell) = if v.is_object() { v.get(k) } else { (k == "Value").then_some(v) } { line.json(cell); } }
+        let mut row = |index: &str, v: &Value| -> R<bool> {
+            self.step(0, depth)?;
+            line.put("\n"); line.put(index);
+            for k in &keys {
+                self.step(0, depth)?;
+                line.put("\t"); if line.clipped { break; }
+                if let Some(cell) = if v.is_object() { v.get(k) } else { (k == "Value").then_some(v) } { line.json(cell); }
+            }
+            Ok(!line.clipped)
+        };
+        match &data {
+            Value::Array(a) => for (i,v) in a.iter().enumerate() { if !row(&i.to_string(),v)? { break; } },
+            Value::Object(o) => for (k,v) in o { if !row(k,v)? { break; } },
+            v => { row("0", v)?; }
         }
         Ok(())
     }

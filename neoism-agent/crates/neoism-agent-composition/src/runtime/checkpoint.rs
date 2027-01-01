@@ -179,6 +179,18 @@ impl Snapshot {
         if matches!(self.base_format(), REGEX_FORMAT | COLLECTION_FORMAT | COLLECTION_ITERATOR_FORMAT | GENERATOR_PULL_FORMAT | ARRAY_FROM_ASYNC_FORMAT | GENERATOR_REQUEST_FORMAT) { QUEUED_FORMAT } else { self.base_format() }
     }
 
+    // Resume an old default-policy run under its original, narrower ceilings.
+    // Never infer policy from an arbitrary snapshot or override custom limits.
+    pub(super) fn retain_legacy_policy(&self, host: &mut Limits) {
+        let defaults = Limits::default();
+        let old = Limits {
+            max_calls: 64, max_depth: 64, max_source_bytes: 64 * 1024,
+            max_output_bytes: 64 * 1024, max_log_bytes: 16 * 1024,
+            ..defaults.clone()
+        };
+        if *host == defaults && self.limits == old { *host = old; }
+    }
+
     pub(super) fn compatible(&self, catalog: &[ToolDescriptor], limits: &Limits, body: &[Stmt], getter_defs: &[(String, Arc<Function>)], methods: &lower::MethodDefs, class_defs: &lower::ClassDefs) -> bool {
         let mut expected = limits.clone();
         expected.wall_clock = self.limits.wall_clock;
@@ -247,7 +259,7 @@ impl Snapshot {
                       && generator::valid_slots(slots, &self.heap.envs, &self.heap.arrays, self.heap.objects.len(),
                           self.heap.collection_iterators.as_deref().unwrap_or_default(), self.heap.allocated, self.heap.steps,
                           &methods.callbacks, self.heap.function_ids,
-                         |value| self.valid_job_value(value, self.limits.max_depth.min(64)))
+                         |value| self.valid_job_value(value, self.limits.value_depth()))
             })
             && self.valid_urls()
             && self.format.contains("+errors") == !self.heap.script_errors.is_empty()
@@ -441,7 +453,7 @@ impl Snapshot {
             budget = left;
             crate::members::error_constructor(&e.name) && (e.name == "AggregateError") == e.errors.is_some()
                 && e.errors.is_none_or(|id| id < self.heap.arrays.len())
-                && e.cause.as_ref().is_none_or(|v| !matches!(v, V::SetterSlot { .. }) && self.valid_job_value(v, self.limits.max_depth.min(64)))
+                && e.cause.as_ref().is_none_or(|v| !matches!(v, V::SetterSlot { .. }) && self.valid_job_value(v, self.limits.value_depth()))
         })
     }
 
@@ -466,13 +478,13 @@ impl Snapshot {
             && heap.arrays.iter().flatten().all(valid)
             && heap.objects.iter().flat_map(|object| object.values()).all(valid)
             && heap.promises.iter().all(|promise| !matches!(promise, SavedPromise::Ok(value) if !valid(value)))
-            && heap.collections.as_ref().is_none_or(|collections| collections.valid_entries(|v| valid(v) && self.valid_job_value(v, self.limits.max_depth.min(64))))
+            && heap.collections.as_ref().is_none_or(|collections| collections.valid_entries(|v| valid(v) && self.valid_job_value(v, self.limits.value_depth())))
     }
 
     fn valid_promises(&self, catalog: &[ToolDescriptor], body: &[Stmt], methods: &lower::MethodDefs) -> bool {
         let format = self.feature_format();
         let mut pending = std::collections::BTreeSet::new();
-        let mut native = 0;
+        let mut native = 0usize;
         let mut owners = 0;
         let mut from_async = false;
         let mut explicit_request = false;
@@ -485,13 +497,13 @@ impl Snapshot {
             async_iterator_methods: &self.heap.async_iterator_methods,
             heap: continuation::PullHeap { slots, arrays, promises: self.heap.promises.len(),
                 iterators: self.heap.collection_iterators.as_deref().unwrap_or_default(),
-                allocated: self.heap.allocated, steps: self.heap.steps, max_depth: self.limits.max_depth.min(64) },
+                allocated: self.heap.allocated, steps: self.heap.steps, max_depth: self.limits.max_depth.min(NATIVE_DEPTH) },
             envs: self.heap.envs.len(), function_ids: self.heap.function_ids,
              arrays: &self.heap.arrays, objects: &self.heap.objects, claimed: Default::default(), async_pulls: Default::default(), collection_waits: Default::default(),
             regex: self.heap.regex.as_ref(),
             getter_keys: &self.heap.getters, scopes: &self.heap.envs,
             prototypes: &self.heap.prototypes,
-            valid_value: &|value| self.valid_job_value(value, self.limits.max_depth.min(64)),
+            valid_value: &|value| self.valid_job_value(value, self.limits.value_depth()),
         };
         if !self.frames.as_ref().is_none_or(|frames| pull_owners.frames(body, frames)) {
             return false;
@@ -534,7 +546,7 @@ impl Snapshot {
                 if !matches!(format, JOB_FORMAT | REPLAY_FORMAT | REACTION_FORMAT | SELECTION_FORMAT | QUEUED_FORMAT) {
                     return false;
                 }
-                let max_depth = self.limits.max_depth.min(64);
+                let max_depth = self.limits.max_depth.min(NATIVE_DEPTH);
                 let valid = match work {
                      scheduler::Work::Reaction { depth, phase } => {
                         matches!(format, REACTION_FORMAT | SELECTION_FORMAT | QUEUED_FORMAT)
@@ -695,7 +707,7 @@ impl Snapshot {
                             else { matches!(request, generator::Request::Next | generator::Request::NextValue(_) | generator::Request::Throw(_)) },
                     Some(SavedPromise::Ok(V::Object(object))) => self.heap.objects.get(*object)
                         .and_then(array_from_async::pull_record).is_some_and(|(value, _)| !matches!(value, V::Promise(_))
-                            && self.valid_job_value(value, self.limits.max_depth.min(64))),
+                            && self.valid_job_value(value, self.limits.value_depth())),
                     Some(SavedPromise::Err(_)) => true,
                     _ => false,
                 }
@@ -710,7 +722,8 @@ impl Snapshot {
             && (!matches!(format, PENDING_FORMAT | JOB_FORMAT | REPLAY_FORMAT | REACTION_FORMAT | SELECTION_FORMAT | QUEUED_FORMAT)
             || ((format != JOB_FORMAT || native > 0)
             && (format != PENDING_FORMAT || !pending.is_empty())
-            && self.heap.promises.len() <= 4096
+            && self.heap.promises.len() <= self.heap.allocated / PROMISE_BYTES
+            && native.saturating_add(pending.len()) <= MAX_PENDING_PROMISES
             && self.heap.records.len() <= self.limits.max_calls
             && self.heap.records.iter().enumerate().all(|(id, record)| {
                 (record.status == "running") == pending.contains(&id)
@@ -1061,6 +1074,9 @@ pub(crate) fn validate_checkpoint(
     limits: &Limits,
 ) -> Result<(), &'static str> {
     let saved = decode(bytes).map_err(|_| "Invalid SillyScript checkpoint")?;
+    let mut policy = limits.clone();
+    saved.retain_legacy_policy(&mut policy);
+    let limits = &policy;
     let program = lower::parse(&saved.code, limits)
         .map_err(|_| "Checkpoint source cannot be loaded by this SillyScript runtime")?;
     program.preflight(limits).map_err(|_| "Checkpoint source failed preflight")?;

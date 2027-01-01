@@ -17,17 +17,16 @@ impl Engine {
     }
 
     fn buffer_encode(&self, s: &str, enc: &str, depth: usize) -> R<Vec<u8>> {
-        Self::codec_size(s.len())?;
         self.charge_steps(&mut self.state.lock().unwrap(), usize::MAX, depth, s.len() as u64 + 1)?;
         let cap = match enc {
             "ucs2" | "ucs-2" | "utf16le" | "utf-16le" => s.encode_utf16().count() * 2,
             "ascii" | "latin1" | "binary" => s.encode_utf16().count(),
             "hex" => s.len() / 2,
-            "base64" | "base64url" => s.len() * 3 / 4,
+            "base64" | "base64url" => decoded_len(s.len()),
             _ => s.len(),
         };
         self.buffer_scratch(cap, depth)?;
-        let mut out = Vec::with_capacity(cap);
+        let mut out = scratch(cap)?;
         match enc {
             "hex" => for pair in s.as_bytes().chunks_exact(2) {
                 let (Some(a), Some(b)) = ((pair[0] as char).to_digit(16), (pair[1] as char).to_digit(16)) else { break };
@@ -56,14 +55,16 @@ impl Engine {
         let first = args.first().unwrap_or(&V::Undefined);
         let values = |items: &[V]| -> R<Vec<u8>> {
             self.buffer_scratch(items.len(), depth)?;
-            items.iter().map(|v| Ok(wrap_byte(self.builtin_number(v, depth)?))).collect()
+            let mut out = scratch(items.len())?;
+            for v in items { out.push(wrap_byte(self.builtin_number(v, depth)?)); }
+            Ok(out)
         };
         let copy = |id: usize| -> R<Vec<u8>> {
             let mut state = self.state.lock().unwrap();
             let len = state.byte_codecs.bytes(id).ok_or_else(|| type_error("Expected Buffer or Uint8Array"))?.len();
             self.admit(&mut state, len)?;
             self.charge_steps(&mut state, usize::MAX, depth, len as u64 + 1)?;
-            Ok(state.byte_codecs.bytes(id).ok_or_else(invalid_handle)?.to_vec())
+            copy_bytes(state.byte_codecs.bytes(id).ok_or_else(invalid_handle)?)
         };
         let data = match name {
             "Buffer.of" => values(args)?,
@@ -84,7 +85,7 @@ impl Engine {
                         let Some(V::Num(n)) = fields.get("length") else { return Err(type_error("Expected Buffer data or numeric length")) };
                         let len = *n as usize;
                         self.buffer_scratch(len,depth)?;
-                        let mut data = Vec::with_capacity(len);
+                        let mut data = scratch(len)?;
                         for i in 0..len { data.push(wrap_byte(self.builtin_number(fields.get(&i.to_string()).unwrap_or(&V::Undefined),depth)?)); }
                         data
                     }
@@ -96,7 +97,7 @@ impl Engine {
                 if !n.is_finite() || n < 0.0 || n.fract() != 0.0 { return Err(fault("range", "Invalid Buffer size", usize::MAX, false)); }
                 let len = n as usize;
                 self.buffer_scratch(len, depth)?;
-                let mut out = vec![0; len];
+                let mut out = zeroed(len)?;
                 if name == "Buffer.alloc" {
                     match args.get(1) {
                         None | Some(V::Undefined) => (),
@@ -136,15 +137,15 @@ impl Engine {
         let len = state.byte_codecs.bytes(id).ok_or_else(invalid_handle)?.len();
         let start = start.min(len);
         let end = end.min(len).max(start);
-        let cap = (end - start) * 3;
+        let cap = (end - start).checked_mul(3).ok_or_else(allocation_error)?;
         self.admit(&mut state, cap + 32)?;
         self.charge_steps(&mut state, usize::MAX, depth, cap as u64 + 1)?;
         let data = &state.byte_codecs.bytes(id).ok_or_else(invalid_handle)?[start..end];
         let out = match enc {
-            "base64" => base64::engine::general_purpose::STANDARD.encode(data),
-            "base64url" => base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data),
+            "base64" => encode_base64(&base64::engine::general_purpose::STANDARD, data)?,
+            "base64url" => encode_base64(&base64::engine::general_purpose::URL_SAFE_NO_PAD, data)?,
             _ => {
-                let mut text = String::with_capacity(cap);
+                let mut text = scratch_text(cap)?;
                 match enc {
                     "hex" => for b in data { write!(text, "{b:02x}").unwrap(); },
                     "ascii" => text.extend(data.iter().map(|b| (b & 0x7f) as char)),

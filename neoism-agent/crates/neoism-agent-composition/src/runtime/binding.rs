@@ -101,7 +101,7 @@ impl<'a> Walk<'a> {
         root: &'a Pattern, depth: usize, path: &[Parent], state: &State, max_depth: usize, root_member_value: Option<V>,
     ) -> Option<(Self, &'a Expr, usize)> {
         let mut eval_depth = depth.checked_add(path.len())?;
-        if eval_depth >= max_depth.min(64) {
+        if eval_depth >= max_depth.min(crate::VALUE_DEPTH) {
             return None;
         }
         let mut walk = Self::new(root, depth);
@@ -165,7 +165,7 @@ impl<'a> Walk<'a> {
                     });
                     if !matches!(phase, MemberPhase::Default(_)) && init.is_some() {
                         eval_depth = eval_depth.checked_add(1)?;
-                        if eval_depth >= max_depth.min(64) { return None; }
+                        if eval_depth >= max_depth.min(crate::VALUE_DEPTH) { return None; }
                     }
                     pattern
                 }

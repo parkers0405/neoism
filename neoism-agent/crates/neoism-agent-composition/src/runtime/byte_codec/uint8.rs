@@ -11,7 +11,7 @@ impl Engine {
             let mut s = self.state.lock().unwrap();
             let len = s.byte_codecs.bytes(id).ok_or_else(invalid_handle)?.len();
             let passes = if name == "sort" { usize::BITS - len.leading_zeros() } else { 1 };
-            self.charge_steps(&mut s, 0, depth, len as u64 * u64::from(passes) + 1)?;
+            self.charge_steps(&mut s, 0, depth, (len as u64).saturating_mul(u64::from(passes)).saturating_add(1))?;
             len
         };
         let relative = |i, default| -> R<usize> {
@@ -24,7 +24,8 @@ impl Engine {
                 let offset = integer(self.builtin_number(arg(1), depth)?);
                 let values = self.wide_source(arg(0), depth)?;
                 self.reserve(values.len())?;
-                let data = values.iter().map(|v| self.builtin_number(v, depth).map(wrap_byte)).collect::<R<Vec<_>>>()?;
+                let mut data = scratch(values.len())?;
+                for v in values.iter() { data.push(wrap_byte(self.builtin_number(v, depth)?)); }
                 if offset < 0.0 || offset + data.len() as f64 > len as f64 { return Err(fault("range", "Source does not fit Uint8Array", usize::MAX, false)); }
                 let start = offset as usize;
                 self.state.lock().unwrap().byte_codecs.bytes_mut(id).ok_or_else(invalid_handle)?[start..start+data.len()].copy_from_slice(&data);
@@ -46,7 +47,6 @@ impl Engine {
             "sort" => self.state.lock().unwrap().byte_codecs.bytes_mut(id).ok_or_else(invalid_handle)?.sort_unstable(),
             "setFromHex" | "setFromBase64" => {
                 let V::Str(text) = arg(0) else { return Err(type_error("Expected encoded text")); };
-                if text.len() > MAX_ENCODED_BYTES { return Err(fault("limit", "Encoded byte input exceeds limit", usize::MAX, true)); }
                 let mut s = self.state.lock().unwrap();
                 self.charge_steps(&mut s, 0, depth, text.len() as u64)?;
                 let counts = if name == "setFromHex" {

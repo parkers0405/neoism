@@ -48,6 +48,12 @@ pub(crate) fn provider_reasoning_effort(provider_id: &str, model_id: &str, effor
     if provider == "xai" || provider == "x-ai" || model.contains("grok") {
         let model = model.rsplit('/').next()?;
         return match model.strip_suffix("-latest").unwrap_or(model) {
+            "grok-5-beta" => Some(match effort {
+                "none" | "minimal" | "low" => "low",
+                "high" => "high",
+                "xhigh" | "max" => "max",
+                _ => "medium",
+            }),
             "grok-4.3" => Some(match effort {
                 "none" => "none",
                 "minimal" | "low" => "low",

@@ -41,7 +41,7 @@ pub(super) fn definitions(owner: ToolOwner) -> Vec<BuiltinTool> {
                     "backgroundSession": {"type": "boolean", "const": true, "description": "Explicit durable background mode with only tools.neoism.durable_wait_until and tools.neoism.read_session_title({}). The latter returns the owning session's title (up to 1024 UTF-8 bytes) as output. Requires the same grants as backgroundWait plus an exact read_session_title / owned_session allow in both the base turn and stored session. Use on user request in a fresh local interactive root turn. Set to true on both start and resume; omit other modes."},
                     "resume": {"type": "string", "description": "Single-use checkpoint ID from this conversation. For detached resume set only the checkpoint's original restart mode (backgroundWait or backgroundSession); omit the mode for foreground resume. Omit code, durable, background and input."},
                     "resumeValue": {"description": "Optional JSON data returned by the suspended suspend() call. Defaults to null."},
-                    "input": {"description": "Optional JSON (up to 64 KiB), exposed as the const binding input. Supply only with code, never with resume."}
+                    "input": {"description": "Optional JSON (up to 16 MiB, subject to the script memory budget), exposed as the const binding input. Supply only with code, never with resume."}
                 },
                 "oneOf": [
                     {"required": ["code"], "not": {"anyOf": [{"required": ["resume"]}, {"required": ["resumeValue"]}]}},

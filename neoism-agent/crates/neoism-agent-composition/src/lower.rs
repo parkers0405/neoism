@@ -645,11 +645,9 @@ struct Lexical {
     quote: Option<char>,
     line_comment: bool,
     block_comment: bool,
-    // An actual JS punctuator ending in `=` cannot terminate an expression or
-    // complete a statement. In mjs, a slash directly after it (ignoring trivia)
-    // cannot be consumed as division. Do not infer goals from words, braces,
-    // newlines, or whether a token looks like an expression end.
-    needs_operand_after_equals: bool,
+    // Only punctuators after which Oxc cannot consume division, ignoring
+    // trivia. Never infer the lexical goal from a word, brace or newline.
+    needs_operand: bool,
 }
 
 #[derive(Clone, Default)]
@@ -662,7 +660,7 @@ struct LexicalPath {
 fn guard_lexical(code: &str, limits: &Limits) -> Result<usize, Diagnostic> {
     const MAX_PATHS: usize = 16;
     let backticks = code.contains('`');
-    let max_depth = limits.max_depth.min(64);
+    let max_depth = limits.max_depth.min(crate::NATIVE_DEPTH);
     let mut required_depth = 0;
     let mut regexp_work = code.len().saturating_mul(32);
     let mut endpoints = std::collections::BTreeMap::new();
@@ -694,7 +692,8 @@ fn guard_lexical(code: &str, limits: &Limits) -> Result<usize, Diagnostic> {
             }
             continue;
         };
-        if c == '/' && !backticks && path.lexical.quote.is_none()
+        if c == '/' && (!backticks || path.lexical.needs_operand)
+            && path.lexical.delimiters.last() != Some(&Delimiter::Template) && path.lexical.quote.is_none()
             && !path.lexical.line_comment && !path.lexical.block_comment
             && !matches!(chars.next(), Some('/' | '*'))
         {
@@ -707,11 +706,11 @@ fn guard_lexical(code: &str, limits: &Limits) -> Result<usize, Diagnostic> {
                 let mut regexp = path.clone();
                 regexp.lexical.previous_identifier = false;
                 regexp.lexical.member_key = false;
-                regexp.lexical.needs_operand_after_equals = false;
+                regexp.lexical.needs_operand = false;
                 regexp.run += 1;
                 if regexp.run > 512 { return Err(parser_complexity(code, at)); }
                 enqueue(&mut active, end, regexp)?;
-                if path.lexical.needs_operand_after_equals { continue; }
+                if path.lexical.needs_operand { continue; }
             }
         }
         let next = path.advance(code, at, c, max_depth, backticks)?;
@@ -724,7 +723,7 @@ fn guard_lexical(code: &str, limits: &Limits) -> Result<usize, Diagnostic> {
 impl LexicalPath {
     fn advance(&mut self, code: &str, at: usize, c: char, max_depth: usize, backticks: bool) -> Result<usize, Diagnostic> {
         let LexicalPath { lexical, run, recursive_tokens } = self;
-        let Lexical { delimiters, previous_identifier, member_key, quote, line_comment, block_comment, needs_operand_after_equals } = lexical;
+        let Lexical { delimiters, previous_identifier, member_key, quote, line_comment, block_comment, needs_operand } = lexical;
         let mut chars = code[at + c.len_utf8()..].char_indices();
         let peek = |chars: &std::str::CharIndices<'_>| chars.as_str().chars().next();
         let offset = |chars: &std::str::CharIndices<'_>| code.len() - chars.as_str().len();
@@ -809,7 +808,7 @@ impl LexicalPath {
             ));
         }
         if !c.is_whitespace() && c != '\u{feff}' {
-            *needs_operand_after_equals = c == '=';
+            *needs_operand = matches!(c, '=' | '?' | ':' | '(' | '[' | ',' | '!' | '&' | '|' | '>');
         }
         if matches!(c, '\'' | '"') {
             *quote = Some(c);
@@ -884,10 +883,13 @@ impl LexicalPath {
                 }
             }
         }
-        *previous_identifier = c.is_alphanumeric() || c == '_' || c == '$';
-        if !c.is_whitespace() {
-            *run += c.len_utf8();
+        // A contiguous numeric literal (including 0x...n) or identifier
+        // consumes one parser site, not one frame per byte of spelling.
+        let word_char = c.is_alphanumeric() || c == '_' || c == '$';
+        if !c.is_whitespace() && !(word_char && *previous_identifier) {
+            *run += 1;
         }
+        *previous_identifier = word_char;
         match c {
             '(' => {
                 delimiters.push(Delimiter::Paren);
@@ -967,7 +969,7 @@ fn source_limits(code: &str, limits: &Limits) -> Result<(), Diagnostic> {
             "Source/AST allocation budget exceeded",
         ));
     }
-    if code.len() > limits.max_source_bytes.min(64 * 1024) {
+    if code.len() > limits.max_source_bytes.min(crate::SOURCE_BYTES) {
         return Err(diagnostic(code, 0, "limit", "Source length limit exceeded"));
     }
     Ok(())
@@ -996,7 +998,7 @@ pub(crate) fn parse(code: &str, limits: &Limits) -> Result<CompiledProgram, Diag
     }
     let mut lower = Lower {
         code,
-        max_depth: limits.max_depth.min(64),
+        max_depth: limits.value_depth(),
         required_depth,
         nodes: 0,
         max_nodes: limits.max_steps,
@@ -1072,16 +1074,16 @@ pub(crate) fn parse(code: &str, limits: &Limits) -> Result<CompiledProgram, Diag
         required_depth: lower.required_depth, nodes: lower.nodes })
 }
 
-// Private program sites never overlap user source (capped at 64 KiB). Keeping
+// Private program sites never overlap user source. Keeping
 // their IDs stable lets script-iterator validation recover saved symbol slots.
 pub(crate) fn iterator_library() -> &'static (Arc<Function>, MethodDefs) {
     static LIB: std::sync::OnceLock<(Arc<Function>, MethodDefs)> = std::sync::OnceLock::new();
-    LIB.get_or_init(|| lower_helper(65537, include_str!("runtime/iterator_helpers.js")))
+    LIB.get_or_init(|| lower_helper(crate::SOURCE_BYTES + 1, include_str!("runtime/iterator_helpers.js")))
 }
 
 pub(crate) fn set_like_library() -> &'static Arc<Function> {
     static LIB: std::sync::OnceLock<Arc<Function>> = std::sync::OnceLock::new();
-    LIB.get_or_init(|| lower_helper(131073, include_str!("runtime/set_like.js")).0)
+    LIB.get_or_init(|| lower_helper(crate::SOURCE_BYTES + 65537, include_str!("runtime/set_like.js")).0)
 }
 
 fn lower_helper(base: usize, source: &str) -> (Arc<Function>, MethodDefs) {

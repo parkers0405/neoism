@@ -24,7 +24,9 @@ const PROFILE_PILL: f32 = 28.0;
 const PROFILE_PILL_WITH_LINK: f32 = 46.0;
 const PROFILE_TOP: f32 = (HEADER_HEIGHT - HEADER_BUTTON) / 2.0;
 // Leave room for a connection change without moving the transcript's scroll anchor.
-const PROFILE_INSET: f32 = HEADER_BUTTON + PROFILE_PILL_WITH_LINK;
+fn profile_inset(app: &App) -> f32 {
+    if app.chat_chrome.single_line_profile { HEADER_BUTTON } else { HEADER_BUTTON + PROFILE_PILL_WITH_LINK }
+}
 
 #[cfg(test)]
 #[path = "tests/floating_header.rs"]
@@ -101,11 +103,12 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let has_title = chat_visible && (session.is_some() || opening_neo) && (!history || docked) && (opening_neo || app.is_neo() || minister.is_some() || !(desktop_chrome && app.chat_chrome.hide_chat_title));
     let show_link = !link.is_empty();
     let profile = !pairing && !split && has_title && (opening_neo || app.is_neo() || minister.is_some());
+    let inline_profile = profile && app.chat_chrome.single_line_profile;
     let phone_profile = !desktop_chrome && profile;
     let phone_overlay = phone_profile && !side_open && !studio;
     let floating = profile && (desktop_chrome || phone_overlay);
     #[cfg(target_os = "ios")]
-    let glass = native_header::update(app, history, profile);
+    let glass = native_header::update(app, history, profile && !inline_profile);
     #[cfg(not(target_os = "ios"))]
     let glass = false;
     let title_colors = if floating { p } else { header_colors };
@@ -125,11 +128,14 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let mut title_type = app.ty;
     if profile { title_type.size = title_type.size.min(16.0); }
     let pill_height = if show_link { PROFILE_PILL_WITH_LINK } else { PROFILE_PILL };
+    let status = || text(link).font(title_type.sans(11.0, 550.0)).color(rgb(p.fg).alpha(0.85)).truncate();
     let profile_control = |key: &'static str, portrait: El, title: El| {
-        if !profile {
-            // Split panes retain the existing inline title in the shared navigation row.
+        if !profile || inline_profile {
+            let title = if inline_profile && show_link {
+                col().min_w(0.0).shrink().child(title).child(status())
+            } else { title };
             return row().key(key).min_w(0.0).shrink().gap(7.0).center_y()
-                .h(if compact && !show_link { HEADER_BUTTON } else { 34.0 }).child(portrait).child(title);
+                .h(if inline_profile || (compact && !show_link) { HEADER_BUTTON } else { 34.0 }).child(portrait).child(title);
         }
         let pill = col().min_w(0.0).px(12.0).h(pill_height).radius(pill_height / 2.0).center();
         let pill = if glass {
@@ -140,8 +146,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
         let pill = pill.on_layout(|_: &mut App, rect| native_header::place_profile(rect));
         col().key(key).min_w(0.0).shrink().items_center()
             .child(el().w(HEADER_BUTTON).h(HEADER_BUTTON).center().child(portrait))
-            .child(pill.child(title).child_if(show_link, || text(link).font(title_type.sans(11.0, 550.0))
-                .color(rgb(p.fg).alpha(0.85)).truncate()))
+            .child(pill.child(title).child_if(show_link, status))
     };
     let heading = || col().min_w(0.0).px(title_gap).items_center().gap(2.0)
         .child_if(has_title, || {
@@ -217,7 +222,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
                 let height = app.window[1] - top - bottom - titlebar_height;
                 pairing_view(app, chat_width, height)
             } else if let Some(loading) = resolving {
-                if floating { col().pt(PROFILE_INSET).child(loading.h(0.0).grow(1.0)) } else { loading }
+                if floating { col().pt(profile_inset(app)).child(loading.h(0.0).grow(1.0)) } else { loading }
             } else if split || content_tabs {
                 crate::panes::view(app, chat_width, render)
             } else {
@@ -261,7 +266,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
                 .children(crate::collab::view::titlebar_peers(app))
                 .child(crate::ui::phone_share::button(app, titlebar_height))))
         .children(if phone_overlay { None } else { nav.take() })
-        .child_if(phone_profile && !phone_overlay, || el().h(pill_height))
+        .child_if(phone_profile && !phone_overlay && !inline_profile, || el().h(pill_height))
         .child(chat)
         .children(nav.map(|bar| bar.pin(Some(left), Some(top), Some(right), None).w(available)))
         .child_if(phone_profile, || {
@@ -376,7 +381,7 @@ pub(crate) fn composer_footer(app: &App, plus: Option<El>, send: Option<El>) -> 
 
 fn floating_chat(app: &App, width: f32) -> El {
     let TabKind::Agent { session } = &app.active_tab().kind else { return tab_content(app, width); };
-    crate::agent::timeline::pane_at_width(app, session.as_deref(), Some(width), PROFILE_INSET)
+    crate::agent::timeline::pane_at_width(app, session.as_deref(), Some(width), profile_inset(app))
 }
 
 fn tab_content(app: &App, width: f32) -> El {

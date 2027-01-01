@@ -927,13 +927,16 @@ fn merge_effects(root: &mut Value, child: Option<&Value>) {
 
 // No recursive string joins: one bounded writer and one global node budget
 // limit reference/union expansion before it allocates exponentially.
+// Match the schema budget. Bound expanded references separately, including
+// schemas that render little or no text per visit.
+const SCHEMA_BYTES: usize = 256 * 1024;
 struct SignatureWriter {
     bytes: Vec<u8>,
     nodes: usize,
 }
 impl std::io::Write for SignatureWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > 8192usize.saturating_sub(self.bytes.len()) {
+        if bytes.len() > SCHEMA_BYTES.saturating_sub(self.bytes.len()) {
             return Err(std::io::Error::other(
                 "composition signature byte limit exceeded",
             ));
@@ -959,7 +962,7 @@ impl SignatureWriter {
         depth: usize,
     ) -> Result<(), String> {
         self.nodes += 1;
-        if self.nodes > 512 {
+        if self.nodes > SCHEMA_BYTES / std::mem::size_of::<Value>() {
             return Err("composition signature complexity limit exceeded".into());
         }
         if depth > 12 {
@@ -1004,15 +1007,14 @@ impl SignatureWriter {
                     return self.text("Record<string, unknown>");
                 };
                 self.text("{ ")?;
-                let required = schema["required"].as_array();
+                let required: std::collections::BTreeSet<_> = schema["required"].as_array()
+                    .into_iter().flatten().filter_map(Value::as_str).collect();
                 for (index, (key, value)) in properties.iter().enumerate() {
                     if index != 0 {
                         self.text("; ")?;
                     }
                     self.literal(key)?;
-                    if !required.is_some_and(|r| {
-                        r.iter().any(|v| v.as_str() == Some(key.as_str()))
-                    }) {
+                    if !required.contains(key.as_str()) {
                         self.text("?")?;
                     }
                     self.text(": ")?;
@@ -1052,7 +1054,7 @@ fn entry(item: ToolListItem) -> Result<(String, Entry, Option<String>), String> 
     if path.len() > 256 || item.description.len() > 8192 {
         return Err("composition descriptor text limit exceeded".into());
     }
-    serialized_size(&item.parameters, 256 * 1024)?;
+    serialized_size(&item.parameters, SCHEMA_BYTES)?;
     let (input_type, warning) = match schema_type(&item.parameters, &item.parameters, 0) {
         Ok(signature) => (signature, None),
         Err(error) => ("unknown".into(), Some(format!("Bounded discovery signature for {path}: {error}; full input schema remains enforced."))),
@@ -1105,7 +1107,7 @@ fn bounded_catalog(items: Vec<ToolListItem>) -> Result<BoundedCatalog, String> {
     {
         let mcp = item.id.starts_with("mcp__");
         let id = item.id.chars().take(128).collect::<String>();
-        let schema_bytes = match serialized_size(&item.parameters, 256 * 1024) {
+        let schema_bytes = match serialized_size(&item.parameters, SCHEMA_BYTES) {
             Ok(bytes) => bytes,
             Err(error) if mcp => {
                 warn(format!(
@@ -1126,7 +1128,7 @@ fn bounded_catalog(items: Vec<ToolListItem>) -> Result<BoundedCatalog, String> {
             }
             Err(error) => return Err(error),
         };
-        let descriptor_bytes = match serialized_size(&entry.descriptor, 32 * 1024) {
+        let descriptor_bytes = match serialized_size(&entry.descriptor, 2 * SCHEMA_BYTES) {
             Ok(bytes) => bytes,
             Err(error) if mcp => {
                 warn(format!(

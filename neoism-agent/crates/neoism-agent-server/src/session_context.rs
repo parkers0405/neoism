@@ -770,6 +770,7 @@ async fn generate_model_compaction_summary(
                     std::slice::from_ref(message),
                     &model.provider_id,
                     &model.model_id,
+                    !info.is_neo(),
                 ),
             )
         })
@@ -783,6 +784,7 @@ async fn generate_model_compaction_summary(
         &head,
         &model.provider_id,
         &model.model_id,
+        !info.is_neo(),
     );
     provider_messages.push(ProviderMessage::text(ProviderRole::User, prompt));
     let metadata = provider.model_metadata(&model).await.unwrap_or_default();
@@ -1832,6 +1834,7 @@ pub(crate) fn provider_messages_for_session_with_plugins(
         &conversation,
         current_provider.map(|provider_id| (provider_id, model_id)),
         &crate::context_epoch::instruction_updates(info),
+        !info.is_neo(),
     ));
     provider_messages
 }

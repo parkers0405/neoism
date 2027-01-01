@@ -21,6 +21,9 @@ mod events;
 mod goals;
 #[path = "../../neoism-workspace-daemon/src/agent/handlers.rs"]
 mod handlers;
+#[path = "../../neoism-workspace-daemon/src/agent/admission.rs"]
+mod admission;
+use admission::{local_request_slot, loopback_agent};
 #[path = "../../neoism-workspace-daemon/src/agent/http.rs"]
 mod http;
 #[path = "../../neoism-workspace-daemon/src/agent/reply_queue.rs"]
@@ -73,6 +76,11 @@ fn apply_preferences(inner: &AgentInner, directory: &Option<String>, value: &mut
 }
 
 impl AgentInner {
+    async fn event_response(&self, url: &str) -> reqwest::Result<reqwest::Response> {
+        let _slot = local_request_slot(&self.agent_server, "v2/events", true).await;
+        self.authorize_agent_request(self.agent_http.get(url)).send().await
+    }
+
     fn authorize_agent_path(
         &self,
         _: &str,
@@ -223,11 +231,14 @@ pub async fn run(
         });
         return;
     };
-    let Ok(client) = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()
+        .no_proxy();
+    if loopback_agent(&base) {
+        builder = builder.pool_max_idle_per_host(4).pool_idle_timeout(Duration::from_secs(5));
+    }
+    let Ok(client) = builder.build()
     else {
         reply(AgentServerMessage::Error {
             message: "Could not initialize agent HTTP client".into(),

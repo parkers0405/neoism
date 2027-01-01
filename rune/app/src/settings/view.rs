@@ -58,7 +58,7 @@ type DesktopSection = (&'static str, Category, &'static str, &'static str, &'sta
 
 fn desktop_sections() -> [DesktopSection; 7] {
     [
-        ("Chat", Category::Layout, "Layout", "mobile-settings-top-chrome", "header style show chat title single-line profile single line avatar name liquid glass transparent governor minister chat width input bar neo activity delegated sessions bubble footer window show content tabs show workspace tabs show status bar show skills show automations"),
+        ("Chat", Category::Layout, "Layout", "mobile-settings-top-chrome", "header style show chat title chat width input bar neo activity delegated sessions bubble footer window show content tabs show workspace tabs show status bar show skills show automations"),
         ("Chat", Category::Agent, Category::Agent.label(), "mobile-settings-models", "models default model providers connect manage accounts"),
         ("Appearance", Category::Themes, "Themes", "mobile-settings-themes", "colors light dark"),
         ("Appearance", Category::Backgrounds, "Backgrounds", "mobile-settings-backgrounds", "wallpaper image"),
@@ -106,6 +106,7 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
             .child(mobile_toggle(app, s, "show-home", "Show Home", app.show_home())
                 .on_press(|a: &mut App| { a.set_show_home(!a.show_home()); a.chat_chrome.save(); }))
             .child(text("Start new windows and workspaces on the Home command screen instead of chat.").font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap())
+            .child(profile_header_toggle(app, s))
             .child(mobile_toggle(app, s, "show-fps", "Show FPS", app.chat_chrome.show_fps)
                 .on_press(|a: &mut App| { a.chat_chrome.show_fps = !a.chat_chrome.show_fps; a.chat_chrome.save(); }))
             .child(text("Display the frame rate at the bottom of the window.").font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap()))
@@ -163,6 +164,7 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
             .child_if(settings.phone_sender.is_some(), || super::phone_sender::view(app, settings.phone_sender.as_ref().unwrap()))
             .child_if(settings.phone_sender.is_none(), || item("mobile-settings-models", Category::Agent))
             .child(text("Appearance").font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
+            .child(profile_header_toggle(app, s))
             .child(item("mobile-settings-themes", Category::Themes))
             .child(item("mobile-settings-backgrounds", Category::Backgrounds))
             .child(item("mobile-settings-top-chrome", Category::Layout))
@@ -181,7 +183,9 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
         for (group, page, label, key, keywords) in desktop_sections() {
             let active = page == category;
             if active { title = label; }
-            if !query.is_empty() && !format!("{group} {label} {keywords}").to_lowercase().contains(&query) { continue; }
+            let profile_match = matches!(page, Category::Ui | Category::Layout)
+                && "single-line profile header single line avatar name liquid glass transparent neo governor minister gui".contains(&query);
+            if !query.is_empty() && !profile_match && !format!("{group} {label} {keywords}").to_lowercase().contains(&query) { continue; }
             if last != group {
                 last = group;
                 nav = nav.child(text(group).font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)).mt(22.0).mb(6.0).px(12.0));
@@ -245,6 +249,22 @@ fn mobile_toggle(app: &App, s: f32, key: &'static str, label: &'static str, enab
         .child(switch(app, enabled, s))
 }
 
+fn profile_header_toggle(app: &App, s: f32) -> El {
+    let p = app.pal;
+    let label = "Single-line profile header";
+    row().key("single-line-profile").label(label).w_full().px(12.0).py(12.0).gap(12.0).center_y()
+        .hover(rgb(p.fg).alpha(0.04)).cursor(rune::Cursor::Pointer)
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(4.0)
+            .child(text(label).font(app.ty.sans(14.0, 550.0)).color(rgb(p.fg)).wrap())
+            .child(text("Show the avatar beside the name without glass for Neo, Governors and Ministers.")
+                .font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap()))
+        .child(switch(app, app.chat_chrome.single_line_profile, s))
+        .on_press(|a: &mut App| {
+            a.chat_chrome.single_line_profile = !a.chat_chrome.single_line_profile;
+            a.chat_chrome.save();
+        })
+}
+
 fn layout_preferences(app: &App, settings: &Settings, s: f32, wide: bool) -> El {
     let p = app.pal;
     let value = CHROME_OPTIONS.iter().find(|(_, _, style)| *style == app.chat_chrome.header).map_or("Match theme", |(_, label, _)| *label);
@@ -265,7 +285,7 @@ fn layout_preferences(app: &App, settings: &Settings, s: f32, wide: bool) -> El 
     let section = |title: &'static str, rows| col().w_full().gap(10.0)
         .child(text(title).px(16.0).font(app.ty.sans(16.0, 600.0)).color(rgb(p.fg)))
         .child(card(app, rows, 1.0));
-    let mut conversation = Vec::new();
+    let mut conversation = vec![profile_header_toggle(app, s)];
     if !cfg!(target_os = "ios") {
         conversation.push(preference("Header style", "Choose the background behind the chat header.",
             layout_trigger(app, settings, LayoutDropdown::Header, "top-chrome-style", "Header style", value)));
@@ -274,8 +294,6 @@ fn layout_preferences(app: &App, settings: &Settings, s: f32, wide: bool) -> El 
         conversation.push(preference("Chat width", "Set how much of the window messages can use.",
             layout_trigger(app, settings, LayoutDropdown::ChatWidth, "chat-width-trigger", "Chat width", width)).key("chat-width-setting"));
     }
-    conversation.push(toggle("single-line-profile", "Single-line profile", "Show the avatar beside the name without glass for Neo, Governors and Ministers.", app.chat_chrome.single_line_profile)
-        .on_press(|a: &mut App| { a.chat_chrome.single_line_profile = !a.chat_chrome.single_line_profile; a.chat_chrome.save(); }));
     conversation.push(preference("Input bar", "Choose how the message field and send button are arranged.",
         layout_trigger(app, settings, LayoutDropdown::InputBar, "input-bar-style-trigger", "Input bar style", input_style)));
     conversation.push(preference("Neo activity", "Choose where activity from delegated sessions appears relative to Neo’s message.",

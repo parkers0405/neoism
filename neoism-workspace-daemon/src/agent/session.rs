@@ -16,7 +16,9 @@ pub(crate) struct AgentInner {
     /// Per-agent-server-session SSE forwarder handles. Inserted by
     /// `start_event_stream`, dropped on `stop_event_stream` /
     /// session-shutdown.
-    stream_handles: Mutex<HashMap<String, JoinHandle<()>>>,
+    stream_handles: Mutex<HashMap<String, events::Subscription>>,
+    /// SwitchThread must not rebind a closed tab after a slow session lookup.
+    pending_switches: Mutex<HashMap<String, Arc<()>>>,
     /// Orders status hydration against live evidence and overlapping polls.
     status_evidence: events::SessionStatusEvidence,
     /// Fences catalog list activity against events received during the read.
@@ -44,6 +46,7 @@ impl AgentSession {
                 agent_server_token,
                 cabinet_sync: Default::default(),
                 stream_handles: Mutex::new(HashMap::new()),
+                pending_switches: Default::default(),
                 status_evidence: events::SessionStatusEvidence::default(),
                 activity_evidence: events::CatalogActivityEvidence::default(),
                 inflight: Mutex::new(HashMap::new()),

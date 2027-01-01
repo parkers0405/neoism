@@ -262,6 +262,9 @@ impl MobileAgent {
         }
         match &message {
             Request::ListSessionProjects { .. } => events::start_catalog_event_stream(&inner, None),
+            Request::ListThreads { directory, cursor: None, .. } => {
+                events::start_catalog_event_stream(&inner, directory.as_deref().filter(|d| !d.is_empty()));
+            }
             Request::SwitchThread { session_id } => {
                 let handles = inner.stream_handles.lock();
                 if handles.len() >= 17 && !handles.contains_key(session_id) { return Err(BUSY); }
@@ -282,12 +285,12 @@ impl MobileAgent {
                     Request::ListProjectSessions { catalog_identity, directory, cursor, generation } =>
                         handle_project_sessions(inner, catalog_identity, directory, cursor, generation).await,
                     Request::ListThreads { directory, limit, cursor } =>
-                        handle_list_threads(inner, directory, limit, cursor).await,
+                        fetch_thread_page(inner, directory, limit, cursor).await,
                     Request::SearchThreads { query, generation, directory } =>
                         handle_search_threads(inner, query, generation, directory).await,
                     Request::GetHistory { session_id, cursor, limit } =>
                         handle_get_history(inner, session_id, cursor, limit).await,
-                    Request::SwitchThread { session_id } => handle_switch_thread(inner, session_id, false).await,
+                    Request::SwitchThread { session_id } => handle_switch_thread(inner, session_id, None).await,
                     Request::SetPinned { session_id, pinned } => handle_set_pinned(inner, session_id, pinned).await,
                     Request::CancelInflight { session_id } => {
                         // Stop the active reply, not the event subscription or queued prompts.

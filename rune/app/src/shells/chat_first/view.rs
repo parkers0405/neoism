@@ -23,9 +23,20 @@ const TITLE_HEIGHT: f32 = 40.0;
 const PROFILE_PILL: f32 = 28.0;
 const PROFILE_PILL_WITH_LINK: f32 = 46.0;
 const PROFILE_TOP: f32 = (HEADER_HEIGHT - HEADER_BUTTON) / 2.0;
+
+// Match the sidebar and reply rig at the user's scale, without reducing the original header.
+fn profile_avatar(app: &App) -> f32 {
+    (crate::ui::neo::REPLY_AVATAR * app.ty.scale()).max(34.0)
+}
+
+// Keep the original clearance for the moving portrait, independent of the toolbar buttons.
+fn profile_slot(app: &App) -> f32 {
+    profile_avatar(app) + 10.0
+}
+
 // Leave room for a connection change without moving the transcript's scroll anchor.
 fn profile_inset(app: &App) -> f32 {
-    if app.chat_chrome.single_line_profile { HEADER_BUTTON } else { HEADER_BUTTON + PROFILE_PILL_WITH_LINK }
+    profile_slot(app) + if app.chat_chrome.single_line_profile { 0.0 } else { PROFILE_PILL_WITH_LINK }
 }
 
 #[cfg(test)]
@@ -128,6 +139,8 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let mut title_type = app.ty;
     if profile { title_type.size = title_type.size.min(16.0); }
     let pill_height = if show_link { PROFILE_PILL_WITH_LINK } else { PROFILE_PILL };
+    let avatar_size = if profile { profile_avatar(app) } else { 34.0 };
+    let slot = profile_slot(app);
     let status = || text(link).font(title_type.sans(11.0, 550.0)).color(rgb(p.fg).alpha(0.85)).truncate();
     let profile_control = |key: &'static str, portrait: El, title: El| {
         if !profile || inline_profile {
@@ -135,7 +148,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
                 col().min_w(0.0).shrink().child(title).child(status())
             } else { title };
             return row().key(key).min_w(0.0).shrink().gap(7.0).center_y()
-                .h(if inline_profile || (compact && !show_link) { HEADER_BUTTON } else { 34.0 }).child(portrait).child(title);
+                .h(if inline_profile { slot } else if compact && !show_link { HEADER_BUTTON } else { 34.0 }).child(portrait).child(title);
         }
         let pill = col().min_w(0.0).px(12.0).h(pill_height).radius(pill_height / 2.0).center();
         let pill = if glass {
@@ -145,14 +158,14 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
         #[cfg(target_os = "ios")]
         let pill = pill.on_layout(|_: &mut App, rect| native_header::place_profile(rect));
         col().key(key).min_w(0.0).shrink().items_center()
-            .child(el().w(HEADER_BUTTON).h(HEADER_BUTTON).center().child(portrait))
+            .child(el().w(slot).h(slot).center().child(portrait))
             .child(pill.child(title).child_if(show_link, status))
     };
     let heading = || col().min_w(0.0).px(title_gap).items_center().gap(2.0)
         .child_if(has_title, || {
             if let Some((id, role, profile)) = minister {
                 let control = profile_control("minister-profile",
-                    crate::ui::neo::chat_portrait(app, profile.avatar, 34.0, id, "header", None),
+                    crate::ui::neo::chat_portrait(app, profile.avatar, avatar_size, id, "header", None),
                     text(profile.name.clone()).key("mobile-chat-title").font(title_type.sans(15.0, 600.0))
                         .color(rgb(title_colors.fg)).truncate().min_w(0.0).shrink());
                 // Center within the padded space left by the controls, not the intrinsic title width.
@@ -167,7 +180,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
                 .max_w(f32::INFINITY).font(title_type.sans(15.0, 600.0)).color(rgb(title_colors.fg)).truncate();
             if opening_neo || app.is_neo() {
                 let header = profile_control("neo-customize",
-                    crate::ui::neo::navigation_avatar(app, 34.0, app.neo_typing(), "neo-avatar").key("neo-avatar"),
+                    crate::ui::neo::navigation_avatar(app, avatar_size, app.neo_typing(), "neo-avatar").key("neo-avatar"),
                     title.shrink())
                     .label(format!("Customize {}", app.neo_lights.name)).cursor(rune::Cursor::Pointer)
                     .on_press(|a: &mut App| {
@@ -266,7 +279,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
                 .children(crate::collab::view::titlebar_peers(app))
                 .child(crate::ui::phone_share::button(app, titlebar_height))))
         .children(if phone_overlay { None } else { nav.take() })
-        .child_if(phone_profile && !phone_overlay && !inline_profile, || el().h(pill_height))
+        .child_if(phone_profile && !phone_overlay, || el().h(slot - HEADER_BUTTON + if inline_profile { 0.0 } else { pill_height }))
         .child(chat)
         .children(nav.map(|bar| bar.pin(Some(left), Some(top), Some(right), None).w(available)))
         .child_if(phone_profile, || {

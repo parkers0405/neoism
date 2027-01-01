@@ -57,8 +57,18 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             });
         }
         AgentClientMessage::SwitchThread { session_id } => {
+            let ticket = Arc::new(());
+            {
+                let mut pending = inner.pending_switches.lock();
+                if pending.contains_key(&session_id) { return; }
+                pending.insert(session_id.clone(), ticket.clone());
+            }
             session.spawn_request(async move {
-                handle_switch_thread(inner, session_id, true).await;
+                tokio::select! {
+                    biased;
+                    _ = inner.tx.closed() => (),
+                    _ = handle_switch_thread(inner.clone(), session_id, Some(ticket)) => (),
+                }
             });
         }
         AgentClientMessage::DeleteThread { session_id } => {
@@ -79,8 +89,8 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             catalog_identity,
             generation,
         } => {
+            super::events::start_catalog_event_stream(&inner, None);
             session.spawn_request(async move {
-                super::events::start_catalog_event_stream(&inner, None);
                 handle_session_projects(inner, catalog_identity, generation).await;
             });
         }
@@ -106,8 +116,11 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             limit,
             cursor,
         } => {
+            if cursor.is_none() {
+                super::events::start_catalog_event_stream(&inner, directory.as_deref().filter(|d| !d.is_empty()));
+            }
             session.spawn_request(async move {
-                handle_list_threads(inner, directory, limit, cursor).await;
+                fetch_thread_page(inner, directory, limit, cursor).await;
             });
         }
         AgentClientMessage::GetGoal {
@@ -128,21 +141,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
             });
         }
         AgentClientMessage::ResumeStream { session_id } => {
-            let started = start_event_stream(&inner, &session_id);
-            // New streams hydrate after subscribing, including after failed
-            // connection attempts. An idempotent resume still needs an explicit
-            // baseline for the newly attached client of the existing stream.
-            if !started {
-                session.spawn_request(async move {
-                    tokio::join!(
-                        push_session_running_state(inner.clone(), session_id.clone()),
-                        push_runtime_snapshot(inner.clone(), session_id.clone()),
-                        push_todo_snapshot(inner.clone(), session_id.clone()),
-                    );
-                    push_pending_questions(inner.clone(), session_id.clone()).await;
-                    push_pending_permissions(inner, session_id).await;
-                });
-            }
+            super::events::resume_event_stream(&inner, session_id);
         }
         AgentClientMessage::StopStream { session_id } => {
             stop_event_stream(&inner, &session_id);

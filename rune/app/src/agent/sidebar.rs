@@ -602,7 +602,7 @@ pub fn conversations(app: &App) -> El {
             .children(show_neo.then(|| col().w_full().px(8.0 * s).py(4.0 * s).child(
             crate::shells::chat_first::neo_sidebar_entry(
                 app,
-                crate::ui::neo::sidebar_avatar(app, 28.0 * s),
+                crate::ui::neo::sidebar_avatar(app, face),
                 col().min_w(0.0).shrink().gap(2.0 * s)
                     .child(text(app.neo_lights.name.clone()).font(app.ty.sans(15.0, 600.0)).color(rgb(p.fg)).truncate())
                     .children((!app.neo_lights.name.trim().eq_ignore_ascii_case("Supreme Leader")).then(||

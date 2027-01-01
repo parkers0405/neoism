@@ -490,6 +490,7 @@ async fn local_workflow_catalog_proxy(
     let base = base.as_str().trim_end_matches('/');
     crate::agent::ensure_agent_server_started(state.workspaces.clone());
     let Ok(client) = agent_handler::agent_http_client(base) else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+    let slot = agent_handler::local_request_slot(base, LOCAL_WORKFLOW_CATALOG_PATH, !management).await;
     if let Err(error) = agent_handler::wait_for_configured_local_agent(client, base).await {
         return (StatusCode::SERVICE_UNAVAILABLE, error).into_response();
     }
@@ -513,7 +514,7 @@ async fn local_workflow_catalog_proxy(
     };
     let status = reply.status();
     let content_type = reply.headers().get(header::CONTENT_TYPE).cloned();
-    let mut response = (status, axum::body::Body::from_stream(reply.bytes_stream())).into_response();
+    let mut response = (status, proxy_body(reply, slot)).into_response();
     if let Some(value) = content_type { response.headers_mut().insert(header::CONTENT_TYPE, value); }
     response.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
     response
@@ -609,6 +610,7 @@ async fn agent_proxy_inner(
         Ok(client) => client,
         Err(()) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    let slot = agent_handler::local_request_slot(&base, &path, method == axum::http::Method::GET).await;
     // Health probes must stay short; actual work can wait off-thread for a
     // slow cold boot rather than fail just because the socket is not up yet.
     if path != "v2/health" && path != "global/health" {
@@ -743,8 +745,7 @@ async fn agent_proxy_inner(
                     }
                 }
             }
-            let stream = upstream.bytes_stream();
-            let mut response = Response::new(axum::body::Body::from_stream(stream));
+            let mut response = Response::new(proxy_body(upstream, slot));
             *response.status_mut() = status;
             *response.headers_mut() = response_headers;
             response
@@ -752,6 +753,31 @@ async fn agent_proxy_inner(
         Ok(Err(error)) => agent_proxy_failure(&method, !error.is_connect(), false),
         Err(_) => agent_proxy_failure(&method, true, true),
     }
+}
+
+/// Proxy responses are consumed after the handler returns. Keep the slot
+/// until EOF or downstream cancellation, except for live subscriptions.
+fn proxy_body(
+    response: reqwest::Response,
+    slot: Option<tokio::sync::SemaphorePermit<'static>>,
+) -> axum::body::Body {
+    use futures::StreamExt;
+    let events = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("text/event-stream")
+        });
+    let slot = slot.filter(|_| !events);
+    axum::body::Body::from_stream(response.bytes_stream().map(move |chunk| {
+        let _keep_alive = &slot;
+        chunk
+    }))
 }
 
 fn agent_proxy_response_timeout(method: &reqwest::Method, path: &str) -> std::time::Duration {
@@ -796,6 +822,7 @@ async fn proxy_mcp_oauth_callback(
     let Ok(client) = agent_handler::agent_http_client(&base) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    let slot = agent_handler::local_request_slot(&base, path, false).await;
     // Do not forward credentials or caller scope. The saved attempt determines
     // the credential owner, and the existing Agent handler renders the HTML.
     match client
@@ -808,9 +835,7 @@ async fn proxy_mcp_oauth_callback(
             let status = StatusCode::from_u16(upstream.status().as_u16())
                 .unwrap_or(StatusCode::BAD_GATEWAY);
             let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
-            let mut response = Response::new(axum::body::Body::from_stream(
-                upstream.bytes_stream(),
-            ));
+            let mut response = Response::new(proxy_body(upstream, slot));
             *response.status_mut() = status;
             if let Some(content_type) = content_type {
                 response.headers_mut().insert(header::CONTENT_TYPE, content_type);

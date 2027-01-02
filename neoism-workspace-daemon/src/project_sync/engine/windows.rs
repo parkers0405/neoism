@@ -13,10 +13,10 @@ pub(super) fn pin_checkout(
     root: &Path,
     state: &Path,
 ) -> Result<(Dirs, Dirs, nt::Volume)> {
-    let mut dirs = Dirs::absolute(root)?;
-    let volume = nt::Volume::pin(root, &dirs)?;
-    let state = Dirs::absolute(state)?;
-    validate(root, &mut dirs, &state)?;
+    let mut dirs = Dirs::absolute(root).context("Open checkout directory")?;
+    let volume = nt::Volume::pin(root, &dirs).context("Pin checkout volume")?;
+    let state = Dirs::absolute(state).context("Open sync state directory")?;
+    validate(root, &mut dirs, &state).context("Validate checkout and Git metadata")?;
     Ok((dirs, state, volume))
 }
 
@@ -30,9 +30,11 @@ pub(super) fn validate(root: &Path, dirs: &mut Dirs, state: &Dirs) -> Result<()>
     for item in &dirs.0 {
         ensure!(nt::identity(item)? != storage, "Project inside state");
     }
-    dirs.push(".git", false)?;
+    dirs.push(".git", false).context("Open .git directory")?;
     for part in ["HEAD", "config"] {
-        child(dirs.last(), part, Access::Read)?.context("Missing Git file")?;
+        child(dirs.last(), part, Access::Read)
+            .with_context(|| format!("Inspect .git/{part}"))?
+            .with_context(|| format!("Missing .git/{part}"))?;
     }
     // Reject linked Git metadata before libgit2 reads it. There are no
     // checkout, object, index or reference writes via libgit2 on Windows.

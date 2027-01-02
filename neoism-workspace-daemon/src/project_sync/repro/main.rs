@@ -21,6 +21,11 @@ use std::{
 struct Pipe(Sender<Vec<u8>>, Receiver<Vec<u8>>);
 
 impl engine::Wire for Pipe {
+    #[cfg(windows)]
+    fn local_setup_error(&self, error: &anyhow::Error) {
+        eprintln!("NTFS fixture setup failed: {error:#}");
+    }
+
     fn send(&mut self, frame: Vec<u8>) -> Result<()> {
         Ok(self.0.send(frame)?)
     }
@@ -59,8 +64,30 @@ fn fixture(root: &Path, data: &str) -> Result<Oid> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(not(windows))]
     let temp = tempfile::tempdir()?;
+    #[cfg(not(windows))]
     let d = temp.path();
+    // Windows TEMP can use an 8.3 alias. Use the runner's dedicated scratch
+    // directory and pass only the long spelling of our own fresh fixture to
+    // the engine. Never normalize a user-supplied checkout past its guards.
+    #[cfg(windows)]
+    let temp = {
+        let base = std::env::var_os("RUNNER_TEMP")
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        ensure!(base.is_absolute(), "Expected an absolute NTFS temp path");
+        tempfile::Builder::new()
+            .prefix("neo-sync-")
+            .tempdir_in(base)?
+    };
+    #[cfg(windows)]
+    let canonical = dunce::canonicalize(temp.path())?;
+    #[cfg(windows)]
+    let d = canonical.as_path();
+    #[cfg(windows)]
+    println!("NTFS fixture: {:?}; canonical: {d:?}", temp.path());
     for name in [
         "HOME",
         "USERPROFILE",

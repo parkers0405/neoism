@@ -17,6 +17,9 @@ pub(crate) enum Measurement {
 
 pub(crate) trait Wire {
     fn observe(&self, _event: Measurement) {}
+    // Local diagnostics only: never include filesystem details in peer frames.
+    #[cfg(windows)]
+    fn local_setup_error(&self, _error: &anyhow::Error) {}
     fn send(&mut self, frame: Vec<u8>) -> Result<()>;
     fn recv(&mut self) -> Result<Vec<u8>>;
 }

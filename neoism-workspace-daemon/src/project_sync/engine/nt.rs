@@ -430,11 +430,12 @@ impl Dirs {
         })?;
         let handle = match pinned {
             Some(file) => file,
-            None => Self::volume(&raw[..3])?,
+            None => Self::volume(&raw[..3]).context("Open local NTFS volume")?,
         };
         let mut dirs = Self(vec![handle]);
         for name in raw[3..].trim_end_matches('\\').split('\\') {
-            dirs.push(name, false)?;
+            dirs.push(name, false)
+                .with_context(|| format!("Open directory component {name:?}"))?;
         }
         Ok(dirs)
     }

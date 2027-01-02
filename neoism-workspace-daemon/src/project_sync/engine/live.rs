@@ -184,13 +184,15 @@ pub(super) fn run(
     #[cfg(windows)]
     let _pins = match files::pin_checkout(root, state) {
         Ok(pins) => pins,
-        Err(_) => {
+        Err(error) => {
+            link.wire.local_setup_error(&error);
             link.exchange(&false)?;
             return Ok(paused("Windows requires an ordinary local NTFS checkout and protected sync state on the same volume"));
         }
     };
     #[cfg(windows)]
-    if files::check_session(root, _pins.0.last(), _pins.1.last(), key, peer).is_err() {
+    if let Err(error) = files::check_session(root, _pins.0.last(), _pins.1.last(), key, peer) {
+        link.wire.local_setup_error(&error);
         link.exchange(&false)?;
         return Ok(paused("Check HEAD, legacy live-* state and project-sync/undo-*/pending before retrying. The journal maps old-N originals and new-N replacements to paths"));
     }

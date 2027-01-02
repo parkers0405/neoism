@@ -219,6 +219,14 @@ pub(super) fn child(parent: &File, name: &str, mode: Access) -> Result<Option<Fi
     }
     let mut handle = null_mut();
     let mut iosb = [0; 2];
+    // NTFS opens the destination directory for write access during a
+    // handle-relative rename. Allow that open while continuing to deny
+    // deletion/replacement of the pinned ancestors and writes to files.
+    let share = if dir {
+        FILE_SHARE_READ | FILE_SHARE_WRITE
+    } else {
+        FILE_SHARE_READ
+    };
     let status = unsafe {
         NtCreateFile(
             &mut handle,
@@ -227,7 +235,7 @@ pub(super) fn child(parent: &File, name: &str, mode: Access) -> Result<Option<Fi
             &mut iosb,
             null(),
             0,
-            FILE_SHARE_READ,
+            share,
             disposition,
             flags,
             null(),

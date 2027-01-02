@@ -235,17 +235,23 @@ impl SessionStore {
         entries: &mut Vec<Entry>,
     ) -> anyhow::Result<HashSet<String>> {
         let mut synced = HashSet::new();
+        let mut linked_copies = HashSet::new();
         for row in self
             .db
             .fetch_all(
-                "SELECT source FROM neo_history_copies ORDER BY source",
+                "SELECT source, cursor FROM neo_history_copies ORDER BY source",
                 vec![],
             )
             .await?
         {
             let host = row.get_str("source")?;
             synced.insert(host.clone());
-            if !neo::trusted_history_source(&host).await {
+            if let Some(peer) = host.strip_prefix("link:") {
+                if !self.history_links.read().is_ok_and(|set| set.contains(peer))
+                    || !linked_copies.insert(row.get_str("cursor")?) {
+                    continue;
+                }
+            } else if !neo::trusted_history_source(&host).await {
                 continue;
             }
             let Some(copy) = self

@@ -267,13 +267,10 @@ fn strip_json_comments(text: &str) -> String {
     let mut escaped = false;
     while let Some(ch) = chars.next() {
         if in_string {
-            escaped = ch == '\\' && !escaped;
             if ch == '"' && !escaped {
                 in_string = false;
             }
-            if ch != '\\' {
-                escaped = false;
-            }
+            escaped = ch == '\\' && !escaped;
             out.push(ch);
             continue;
         }
@@ -317,13 +314,10 @@ fn strip_trailing_commas(text: &str) -> String {
     let mut escaped = false;
     while let Some(ch) = chars.next() {
         if in_string {
-            escaped = ch == '\\' && !escaped;
             if ch == '"' && !escaped {
                 in_string = false;
             }
-            if ch != '\\' {
-                escaped = false;
-            }
+            escaped = ch == '\\' && !escaped;
             out.push(ch);
             continue;
         }

@@ -66,6 +66,10 @@ pub(crate) fn update_at(root: &std::path::Path, updates: &[(&str, Value)]) -> st
     for (key, value) in updates {
         text = jsonc_edit::set_path(&text, &key.split('.').collect::<Vec<_>>(), value.clone())?;
     }
+    // Use the same parser as sync before saving a policy change. An ambiguous
+    // or malformed document must not show a successful opt-in in Settings.
+    let agent_change = updates.iter().any(|(key, _)| key.starts_with("agent."));
+    let enrolled = agent_change && jsonc_edit::parse_config(&text)?["agent"]["all-devices"] == true;
     // Persist enrollment before committing either enable or pause. Never infer
     // completion from a false switch: the daemon owns removal after restore.
     #[cfg(not(target_os = "ios"))]
@@ -75,10 +79,7 @@ pub(crate) fn update_at(root: &std::path::Path, updates: &[(&str, Value)]) -> st
         return Err(Error::other("Finish Unsync on this computer before enabling All Devices again."));
     }
     #[cfg(not(target_os = "ios"))]
-    if updates.iter().any(|(key, _)| *key == "agent.all-devices")
-        || (updates.iter().any(|(key, _)| key.starts_with("agent."))
-            && serde_json::from_str::<Value>(&strip_trailing_commas(&strip_comments(&text)))
-                .is_ok_and(|v| v["agent"]["all-devices"] == true))
+    if updates.iter().any(|(key, _)| *key == "agent.all-devices") || enrolled
     {
         crate::unsync::mark_pending(root)?;
     }
@@ -139,7 +140,7 @@ pub fn dir() -> std::path::PathBuf {
 
 pub fn read() -> Value {
     std::fs::read_to_string(dir().join("config.json")).ok()
-        .and_then(|s| serde_json::from_str(&strip_trailing_commas(&strip_comments(&s))).ok())
+        .and_then(|s| jsonc_edit::parse_config(&s).ok())
         .unwrap_or(Value::Null)
 }
 
@@ -225,31 +226,6 @@ pub fn strip_comments(source: &str) -> String {
             ('/', Some('/')) => { for n in chars.by_ref() { if n == '\n' { out.push('\n'); break; } } }
             ('/', Some('*')) => { chars.next(); let mut prev = ' '; for n in chars.by_ref() { if prev == '*' && n == '/' { break; } prev = n; } }
             _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// JSONC permits one dangling comma before an array or object closes.
-pub(crate) fn strip_trailing_commas(source: &str) -> String {
-    let mut out = String::with_capacity(source.len());
-    let mut chars = source.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                out.push(ch);
-                while let Some(ch) = chars.next() {
-                    out.push(ch);
-                    if ch == '"' { break; }
-                    if ch == '\\' && let Some(escaped) = chars.next() { out.push(escaped); }
-                }
-            }
-            ',' => {
-                if !matches!(chars.clone().find(|ch| !ch.is_ascii_whitespace()), Some('}' | ']')) {
-                    out.push(ch);
-                }
-            }
-            _ => out.push(ch),
         }
     }
     out

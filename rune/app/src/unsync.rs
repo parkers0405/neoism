@@ -30,7 +30,7 @@ fn enrollment(root: &Path) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => return Ok(false),
         Err(e) => return Err(e),
     };
-    let value: serde_json::Value = serde_json::from_str(&config::strip_trailing_commas(&config::strip_comments(&raw)))?;
+    let value = neoism_protocol::jsonc_edit::parse_config(&raw)?;
     match value["agent"].get("all-devices") {
         None => Ok(false),
         Some(v) => v.as_bool().ok_or_else(|| io::Error::other("Invalid agent.all-devices setting")),

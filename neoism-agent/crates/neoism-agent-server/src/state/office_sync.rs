@@ -508,16 +508,59 @@ impl AppState {
     pub(crate) async fn office_sync(&self, request: Request) -> Result<Reply> {
         let Request { peer, projects, op } = request;
         ensure!(hex(&peer));
-        let db = &self.inner.store.db;
+        let store = &self.inner.store;
+        let db = &store.db;
+        // This operation is internal to the daemon. In particular, no list of
+        // source IDs ever comes from the wire protocol. Revocations take
+        // precedence even if a saved outgoing entry is temporarily stale.
+        if let Operation::NeoSources { peers } = &op {
+            ensure!(projects.is_empty() && peers.len() <= 256 && peers.iter().all(|s| hex(s)));
+            let mut allowed: HashSet<_> = peers.iter().cloned().collect();
+            for row in db.fetch_all("SELECT peer FROM office_revocations", vec![]).await? {
+                allowed.remove(&row.get_str("peer")?);
+            }
+            *store.history_links.write().map_err(|_| anyhow::anyhow!("history links"))? = allowed;
+            return Ok(Reply::Acked);
+        }
         let revoked = || db.fetch_optional("SELECT peer FROM office_revocations WHERE peer=?", vec![text(&peer)]);
         if !matches!(op, Operation::Revoke) && revoked().await?.is_some() {
             ensure!(matches!(op, Operation::Replicas));
             return Ok(Reply::Replicas { entries: vec![] });
         }
         let result = match op {
+            Operation::NeoSources { .. } => unreachable!(),
+            Operation::NeoCursor | Operation::NeoExport { .. } | Operation::NeoApply { .. } => {
+                use neoism_protocol::all_devices::{Feature, Policy};
+                let cfg = neoism_agent_service_api::server_registry::config_directory().join("config.json");
+                let content = tokio::fs::read_to_string(cfg).await?;
+                ensure!(Policy::from_config(&neoism_protocol::jsonc_edit::parse_config(&content)?).allows(Feature::History));
+                // Namespacing prevents a history-only source from ever being
+                // used to authorize a leadership transfer or a checkpoint.
+                let source = format!("link:{peer}");
+                match op {
+                    Operation::NeoCursor => Ok(Reply::NeoCursor { cursor: store.neo_history_cursor(&source).await? }),
+                    Operation::NeoExport { cursor } => {
+                        ensure!(cursor == "initial" || hex(&cursor));
+                        let (key, _owner) = crate::neo::owner_lock(self, None).await
+                            .map_err(|_| anyhow::anyhow!("Personal Neo unavailable"))?;
+                        let body = self.neo_history_export(&key).await?;
+                        ensure!(body.len() <= MAX_NEO_HISTORY);
+                        let current = format!("{:x}", Sha256::digest(body.as_bytes()));
+                        Ok(Reply::NeoExport { body: (current != cursor).then_some(body), cursor: current })
+                    }
+                    Operation::NeoApply { cursor, body } => {
+                        ensure!(body.len() <= MAX_NEO_HISTORY && cursor == format!("{:x}", Sha256::digest(body.as_bytes())));
+                        store.save_neo_history(&source, &cursor, &body).await?;
+                        Ok(Reply::Acked)
+                    }
+                    _ => unreachable!(),
+                }
+            }
             Operation::Revoke => {
                 db.execute("INSERT OR IGNORE INTO office_revocations VALUES(?)", vec![text(&peer)])
                     .await?;
+                store.history_links.write().map_err(|_| anyhow::anyhow!("history links"))?.remove(&peer);
+                db.execute("DELETE FROM neo_history_copies WHERE source=?", vec![text(format!("link:{peer}"))]).await?;
                 return Ok(Reply::Acked);
             }
             Operation::Catalog | Operation::ProjectCatalog => Ok(Reply::Catalog {

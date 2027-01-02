@@ -16,11 +16,13 @@ pub(super) enum Link { Client(pairing::Socket), Host(WebSocket) }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Head { office: Office, cursor: Cursor }
+pub(super) struct Head { office: Office, cursor: Cursor }
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Frame {
+pub(super) enum Frame {
+    Workspace { grant: String, preferences: bool },
+    Timeline(serde_json::Value),
     Reciprocal { challenge: String, proof: Option<String> },
     Settings(Option<String>),
     Projects(Vec<String>),
@@ -32,7 +34,7 @@ enum Frame {
 }
 
 impl Link {
-    async fn send(&mut self, frame: Frame) -> Result<()> {
+    pub(super) async fn send(&mut self, frame: Frame) -> Result<()> {
         let bytes = serde_json::to_vec(&frame)?;
         ensure!(bytes.len() <= LIMIT);
         match self {
@@ -42,7 +44,7 @@ impl Link {
         Ok(())
     }
 
-    async fn recv(&mut self) -> Result<Frame> {
+    pub(super) async fn recv(&mut self) -> Result<Frame> {
         let bytes = match self {
             Self::Client(s) => {
                 let Some(Ok(ClientMessage::Binary(bytes))) = s.next().await else { anyhow::bail!("link closed") };
@@ -94,11 +96,12 @@ fn validate(page: &Page, head: &Head, after: &Cursor) -> Result<()> {
 
 const PAGES: usize = 16;
 
-async fn publish(link: &mut Link, local: &Local, v2: bool) -> Result<()> {
+async fn publish(link: &mut Link, local: &Local, v2: bool, permitted: &impl Fn(&Office) -> bool) -> Result<()> {
     let op = if v2 { Operation::ProjectCatalog } else { Operation::Catalog };
     let Reply::Catalog { entries } = local.call(op).await? else { anyhow::bail!("catalog") };
     let mut catalog = Vec::new();
     for entry in entries {
+        if !permitted(&entry.office) { continue; }
         ensure!(local.directory(&entry.office.git_repo_key)? == entry.directory);
         catalog.push(Head { office: entry.office, cursor: entry.cursor });
     }
@@ -136,10 +139,11 @@ async fn publish(link: &mut Link, local: &Local, v2: bool) -> Result<()> {
     }
 }
 
-async fn receive(link: &mut Link, local: &Local, v2: bool, progress: &Meter<Replicas>) -> Result<bool> {
+async fn receive(link: &mut Link, local: &Local, v2: bool, progress: &Meter<Replicas>, permitted: &impl Fn(&Office) -> bool) -> Result<bool> {
     let Frame::Catalog(entries) = link.recv().await? else { anyhow::bail!("expected catalog") };
     ensure!(v2 || entries.iter().all(|h| h.office.kind != neoism_protocol::office_sync::Kind::Build));
     heads(local, &entries)?;
+    ensure!(entries.iter().all(|h| permitted(&h.office)));
     let Reply::Replicas { entries: saved } = local.call(Operation::Replicas).await? else { anyhow::bail!("replicas") };
     let mut cursors = BTreeMap::new();
     for entry in saved {
@@ -215,7 +219,8 @@ async fn settings(link: &mut Link, local: &Local, ip: IpAddr, progress: &Meter<R
         // Use only the local tailnet's identity data. Still require exactly
         // one matching pairing and the normal reciprocal credential proof.
         let same_desktop = trust::same_desktop_as(ip).await;
-        let mut devices = tokio::task::spawn_blocking(pairing::devices).await?.into_values().filter(|d| same_desktop(d.addr.ip()));
+        let mut devices = tokio::task::spawn_blocking(pairing::devices).await?.into_values()
+            .filter(|d| d.grant.is_none() && same_desktop(d.addr.ip()));
         let key = devices.next().filter(|_| preferences && devices.next().is_none()).map(|d| d.peer);
         let answer = key.as_ref().map(|k| proof("host", k, &nonce));
         link.send(Frame::Reciprocal { challenge: challenge.clone(), proof: answer }).await?;
@@ -232,10 +237,17 @@ async fn settings(link: &mut Link, local: &Local, ip: IpAddr, progress: &Meter<R
         key
     };
     if reverse.is_none() { return Ok(()); }
+    share_settings(link, local, progress).await
+}
+
+async fn share_settings(link: &mut Link, local: &Local, progress: &Meter<Replicas>) -> Result<()> {
     // If paused mid-handshake, still exchange an empty frame.
     let payload = if local.verify(None).await?.allows(Feature::Preferences) {
         progress.update(|r| r.preferences = Preferences::Exchanging);
-        crate::portable_settings::snapshot().await.ok().filter(|b| b.len() <= 65536).map(|b| STANDARD.encode(b))
+        let bytes = crate::portable_settings::snapshot().await.ok();
+        if local.verify(None).await?.allows(Feature::Preferences) {
+            bytes.filter(|b| b.len() <= 65536).map(|b| STANDARD.encode(b))
+        } else { None }
     } else { None };
     link.send(Frame::Settings(payload)).await?;
     let Frame::Settings(data) = link.recv().await? else { anyhow::bail!("settings") };
@@ -254,30 +266,58 @@ async fn settings(link: &mut Link, local: &Local, ip: IpAddr, progress: &Meter<R
     Ok(())
 }
 
-pub(super) async fn exchange(mut link: Link, mut local: Local, v2: bool, ip: IpAddr) -> Result<bool> {
-    local.verify(None).await?;
-    let progress = REPLICAS.start(local.device.as_deref().unwrap_or(&local.peer));
-    if v2 { settings(&mut link, &local, ip, &progress.0).await?; }
+pub(super) async fn exchange(mut link: &mut Link, mut local: Local, v2: bool, ip: IpAddr) -> Result<bool> {
     let choices = local.verify(None).await?;
-    local.projects.retain(|_, key| choices.allows_project(Feature::Cabinet, key)
-        || (v2 && choices.allows_project(Feature::History, key)));
-    let tag = |key: &String| format!("{:x}", Sha256::new().chain_update(&local.peer).chain_update(key).finalize());
+    let progress = REPLICAS.start(local.device.as_deref().unwrap_or(&local.peer));
     let client = matches!(link, Link::Client(_));
-    if !client { link.send(Frame::Projects(local.projects.values().map(tag).collect())).await?; }
+    let workspace = local.grant.is_some();
+    if let Some(grant) = &local.grant {
+        // Only v3, bound to the saved root and the host's validated grant.
+        // Never request a reciprocal credential or disclose a filesystem path.
+        let consent = choices.allows(Feature::Preferences);
+        let hello = || Frame::Workspace { grant: grant.clone(), preferences: consent };
+        if client { link.send(hello()).await?; }
+        let Frame::Workspace { grant: remote, preferences } = link.recv().await? else { anyhow::bail!("workspace binding") };
+        ensure!(grant == &remote && desktop(ip).await);
+        if !client { link.send(hello()).await?; }
+        if preferences && consent { share_settings(link, &local, &progress.0).await?; }
+        super::timeline::exchange(&mut link, &local).await?;
+    } else if v2 {
+        settings(link, &local, ip, &progress.0).await?;
+    }
+    let choices = local.verify(None).await?;
+    // Legacy links have one tag per project. On v3 intersect each feature
+    // separately, before sending even catalog metadata to the other end.
+    let tag = |key: &str, feature: Feature| {
+        let mut digest = Sha256::new().chain_update(&local.peer).chain_update(key);
+        if workspace { digest.update(feature.key()); }
+        format!("{:x}", digest.finalize())
+    };
+    let mut offer = BTreeSet::new();
+    for key in local.projects.values() {
+        for feature in [Feature::Cabinet, Feature::History] {
+            if (v2 || feature == Feature::Cabinet) && choices.allows_project(feature, key) {
+                offer.insert(tag(key, feature));
+            }
+        }
+    }
+    if !client { link.send(Frame::Projects(offer.iter().cloned().collect())).await?; }
     let Frame::Projects(tags) = link.recv().await? else { anyhow::bail!("projects") };
-    ensure!(tags.len() <= 1024);
-    let tags: BTreeSet<_> = tags.into_iter().collect();
-    local.projects.retain(|_,key| tags.contains(&tag(key)));
-    if client { link.send(Frame::Projects(local.projects.values().map(tag).collect())).await?; }
+    ensure!(tags.len() <= if workspace { 2048 } else { 1024 });
+    let common: BTreeSet<_> = tags.into_iter().filter(|t| offer.contains(t)).collect();
+    local.projects.retain(|_,key| common.contains(&tag(key, Feature::Cabinet))
+        || common.contains(&tag(key, Feature::History)));
+    if client { link.send(Frame::Projects(common.iter().cloned().collect())).await?; }
+    let permitted = |office: &Office| !workspace || common.contains(&tag(&office.git_repo_key, Feature::for_office(office.kind)));
     let more = if local.projects.is_empty() {
         false
     } else if client {
-        let more = receive(&mut link, &local, v2, &progress.0).await?;
-        publish(&mut link, &local, v2).await?;
+        let more = receive(link, &local, v2, &progress.0, &permitted).await?;
+        publish(link, &local, v2, &permitted).await?;
         more
     } else {
-        publish(&mut link, &local, v2).await?;
-        receive(&mut link, &local, v2, &progress.0).await?
+        publish(link, &local, v2, &permitted).await?;
+        receive(link, &local, v2, &progress.0, &permitted).await?
     };
     progress.observed();
     Ok(more)

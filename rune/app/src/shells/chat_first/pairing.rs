@@ -2,6 +2,7 @@
 
 mod view;
 mod linked;
+mod incoming;
 #[cfg(test)]
 #[path = "pairing_tests.rs"]
 mod tests;
@@ -50,11 +51,15 @@ pub(crate) struct Pairing {
     pending: Option<Device>,
     claim: Option<PendingClaim>,
     saved: Vec<Device>,
+    incoming: incoming::Links,
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 struct Device {
     name: String,
+    // Display reference for this direction only, never a host identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_id: Option<String>,
     endpoint: String,
     token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,7 +71,7 @@ struct Device {
 }
 
 #[derive(serde::Deserialize)]
-struct ClaimReply { token: String, workspace_root: Option<String> }
+struct ClaimReply { token: String, workspace_root: Option<String>, workspace_id: Option<String> }
 
 struct PendingClaim { reply: crate::device_pair::Reply<ClaimReply>, name: String, endpoint: String, profile: Option<ChatProfile> }
 
@@ -199,6 +204,13 @@ fn restore_devices_at(app: &mut App, path: &std::path::Path) {
     app.mobile_pairing.gate = app.mobile_pairing.local_name.is_none();
     app.mobile_pairing.saved = std::fs::read(path).ok()
         .and_then(|contents| serde_json::from_slice(&contents).ok()).unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    app.mobile_pairing.saved.retain(|d| seen.insert((d.endpoint.clone(), d.token.clone())));
+    for device in &mut app.mobile_pairing.saved {
+        if device.workspace_root.is_some() || crate::device_pair::is_session(&device.endpoint) {
+            device.name = crate::device_pair::display_name(&device.name);
+        }
+    }
     // On desktop the saved list is an address book, not a list of systems to reopen.
     if app.mobile_pairing.local_name.is_some() {
         select_local_device(app);
@@ -271,8 +283,12 @@ fn ask_forget(app: &mut App, endpoint: &str) {
     let Some(device) = app.mobile_pairing.saved.iter().find(|d| d.endpoint == endpoint) else { return };
     app.mobile_pairing.forgetting = Some(endpoint.to_owned());
     app.mobile_pairing.devices = false;
-    app.modal = Some(Modal { title: "Forget system?".into(),
-        body: format!("Remove {} from this device? Its chats stay on the host. You can reconnect later.", device.name),
+    let body = if device.workspace_root.is_some() {
+        format!("Forget the outgoing link to {}? This does not revoke the grant on the host or remove incoming links.", device.name)
+    } else {
+        format!("Remove {} from this device? Its chats stay on the host. You can reconnect later.", device.name)
+    };
+    app.modal = Some(Modal { title: "Forget system?".into(), body,
         buttons: vec![Button { label: "Cancel".into(), key: "Esc".into(), action: Action::Close },
             Button { label: "Forget system".into(), key: String::new(), action: Action::ForgetDevice }], selected: 0 });
 }
@@ -326,8 +342,8 @@ fn remember_device(app: &mut App, device: Device) {
 fn remember_device_at(saved: &mut Vec<Device>, device: Device, path: &std::path::Path) -> std::io::Result<()> {
     if saved.first() == Some(&device) { return Ok(()); }
     let mut updated = saved.clone();
-    let previous_chat = device.workspace_root.as_ref().map(|_| device.endpoint.replacen(crate::device_pair::WORKSPACE, crate::device_pair::SESSION, 1));
-    updated.retain(|entry| entry.endpoint != device.endpoint && previous_chat.as_ref() != Some(&entry.endpoint));
+    // A workspace claim does not supersede a separate personal authorization.
+    updated.retain(|entry| entry.endpoint != device.endpoint);
     updated.insert(0, device);
     save_devices_at(&updated, path)?;
     *saved = updated;
@@ -382,7 +398,7 @@ fn parse_instance(input: &str, password: &str, name: &str) -> Result<Device, &'s
         return Err("Remove credentials, query parameters and fragments from the URL.");
     }
     if password.trim().is_empty() { return Err("Enter the instance password."); }
-    Ok(Device { name: name.into(), endpoint: url.as_str().trim_end_matches('/').into(), token: String::new(),
+    Ok(Device { name: name.into(), workspace_id: None, endpoint: url.as_str().trim_end_matches('/').into(), token: String::new(),
         workspace_root: None, profile: None, neo_look: None })
 }
 
@@ -456,7 +472,10 @@ fn pair_device(app: &mut App) {
 fn claim_body(invite: &crate::device_pair::Invite, password: &str, desktop: bool) -> serde_json::Value {
     let mut body = serde_json::json!({ "code": invite.code, "device_label": "Neoism Mobile" });
     if desktop && invite.scan_only {
-        body["device_label"] = "Neoism Desktop".into();
+        body["device_label"] = match std::env::consts::OS {
+            "macos" => "Neoism Desktop (macOS)", "windows" => "Neoism Desktop (Windows)",
+            "linux" => "Neoism Desktop (Linux)", _ => "Neoism Desktop",
+        }.into();
         body["workspace"] = true.into();
     }
     if !invite.scan_only { body["password"] = password.into(); }
@@ -473,7 +492,7 @@ fn normalize_invite(input: &str, password: &str) -> Result<crate::fast_servers::
 
 fn parse_invite(input: &str, password: &str) -> Result<Device, String> {
     let join = normalize_invite(input, password)?;
-    Ok(Device { name: join.name, endpoint: join.endpoint, token: join.token.ok_or("Enter the host password or use the desktop pairing QR.")?, profile: None, workspace_root: None, neo_look: None })
+    Ok(Device { name: join.name, workspace_id: None, endpoint: join.endpoint, token: join.token.ok_or("Enter the host password or use the desktop pairing QR.")?, profile: None, workspace_root: None, neo_look: None })
 }
 
 pub(crate) fn poll_pairing(app: &mut App) -> bool {
@@ -494,11 +513,16 @@ pub(crate) fn poll_pairing(app: &mut App) -> bool {
         let claim = app.mobile_pairing.claim.take().unwrap();
         match result {
             Ok(reply) if !reply.token.is_empty() => {
-                let workspace_root = reply.workspace_root.filter(|root| !cfg!(target_os = "ios") && crate::startup::absolute(root));
+                let workspace_root = reply.workspace_root;
+                if workspace_root.as_ref().is_some_and(|root| cfg!(target_os = "ios") || !crate::startup::absolute(root))
+                    || (reply.workspace_id.is_some() && workspace_root.is_none()) {
+                    app.modal = Some(crate::ui::modal::Modal::notice("Could not pair device", "Unsupported workspace grant."));
+                    return true;
+                }
                 let endpoint = if workspace_root.is_some() {
                     claim.endpoint.replacen(crate::device_pair::SESSION, crate::device_pair::WORKSPACE, 1)
                 } else { claim.endpoint };
-                let device = Device { name: claim.name, endpoint, token: reply.token, profile: claim.profile, workspace_root, neo_look: None };
+                let device = Device { name: claim.name, workspace_id: reply.workspace_id, endpoint, token: reply.token, profile: claim.profile, workspace_root, neo_look: None };
                 let selection = device.selection();
                 app.mobile_pairing.pending = Some(device);
                 app.connect_server(selection);
@@ -694,7 +718,7 @@ pub(super) fn cabinet_scene(app: &mut App, mode: &'static str) {
     for (i, name) in ["Laptop", "Studio", "Mini", "Build"].iter().enumerate() {
         if i > 0 {
             let path = if i == 3 { crate::device_pair::WORKSPACE } else { crate::device_pair::SESSION };
-            let device = Device { name: name.to_string(), endpoint: format!("wss://{}.invalid{path}", name.to_lowercase()),
+            let device = Device { name: name.to_string(), workspace_id: None, endpoint: format!("wss://{}.invalid{path}", name.to_lowercase()),
                 token: format!("preview-{i}"), workspace_root: (i == 3).then(|| "/src/site".into()), profile: None, neo_look: None };
             app.open_workspace(device_opening(device.selection()));
             app.mobile_pairing.saved.push(device);
@@ -795,6 +819,6 @@ pub(super) fn preview_instance(app: &mut App) {
 }
 
 pub(super) fn preview_system(app: &mut App) {
-    app.mobile_pairing.saved.push(Device { name: "Studio / neoism".into(), endpoint: "wss://example.com/session".into(), token: String::new(), profile: None, workspace_root: None, neo_look: None });
+    app.mobile_pairing.saved.push(Device { name: "Studio / neoism".into(), workspace_id: None, endpoint: "wss://example.com/session".into(), token: String::new(), profile: None, workspace_root: None, neo_look: None });
     open_systems(app, false);
 }

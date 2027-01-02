@@ -80,7 +80,8 @@ impl App {
         if self.mobile_pairing.all { return "conversation-list:all-devices".into(); }
         let entry = &self.workspaces[self.workspace_active];
         match &entry.server {
-            Some(server) => format!("conversation-list:remote:{server}:{}", entry.id),
+            // Paired server IDs contain the transport address and TLS pin.
+            Some(_) => format!("conversation-list:remote:{}", entry.id),
             None => format!("conversation-list:local:{}", entry.id),
         }
     }

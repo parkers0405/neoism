@@ -56,7 +56,7 @@ pub(super) struct Request {
 
 async fn config() -> anyhow::Result<Value> {
     let path = neoism_agent_service_api::server_registry::config_directory().join("config.json");
-    Ok(serde_json::from_slice(&tokio::fs::read(path).await?)?)
+    Ok(neoism_protocol::jsonc_edit::parse_config(&tokio::fs::read_to_string(path).await?)?)
 }
 
 // Ownership transfer necessarily includes the transcript. A history-only

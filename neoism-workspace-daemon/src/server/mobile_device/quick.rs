@@ -78,8 +78,48 @@ async fn quick_invite(State(control): State<Control>, peer: Option<ConnectInfo<S
     }
 }
 
+/// Local projection only. Reading Settings must never provision a listener or
+/// expose a credential, root, address or arbitrary claimant text.
+async fn link_status(State(control): State<Control>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap) -> Result<Response, StatusCode> {
+    if !control.allowed(peer, &headers) { return Err(StatusCode::FORBIDDEN); }
+    let state = match &*control.service.lock().await {
+        Service::Configured(state) => Some(state.clone()),
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        Service::Automatic(_, Some((state, _))) => Some(state.clone()),
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        Service::Automatic(_, None) => {
+            if tokio::fs::try_exists(enabled_file()).await.unwrap_or(true) { return Err(StatusCode::SERVICE_UNAVAILABLE); }
+            None
+        }
+    };
+    let mut incoming = Vec::new();
+    if let Some(state) = state {
+        for device in state.credentials.lock().devices.values() {
+            let Some(alive) = &device.alive else { continue };
+            if !device.workspace { continue; }
+            let platform = match device.info.device_label.as_str() {
+                "Neoism Desktop (macOS)" => Some("macOS"),
+                "Neoism Desktop (Windows)" => Some("Windows"),
+                "Neoism Desktop (Linux)" => Some("Linux"),
+                _ => None,
+            };
+            incoming.push(serde_json::json!({
+                "id": device.info.device_id, "platform": platform, "active": alive.receiver_count() > 0,
+            }));
+        }
+    }
+    // Only the initiating side knows the full intersection. Missing, stale
+    // and interrupted rounds are not evidence of zero matching checkouts.
+    use neoism_protocol::sync_progress::State as Phase;
+    let rounds = crate::sync_progress::PROJECTS.read_at(Instant::now());
+    let no_matches = !rounds.is_empty() && rounds.iter().all(|r|
+        r.state == Phase::Observed && r.progress.matching == Some(0));
+    Ok(private_json(serde_json::json!({"incoming_workspaces": incoming, "no_matches": no_matches})))
+}
+
 fn routes() -> Router<Control> {
-    Router::new().route("/mobile-device/quick-invite", post(quick_invite)).layer(DefaultBodyLimit::max(4096))
+    Router::new().route("/mobile-device/quick-invite", post(quick_invite))
+        .route("/mobile-device/link-status", get(link_status)).layer(DefaultBodyLimit::max(4096))
 }
 
 pub(super) fn configured(state: MobileState) -> anyhow::Result<Router> {

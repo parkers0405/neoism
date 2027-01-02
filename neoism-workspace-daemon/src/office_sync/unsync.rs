@@ -53,10 +53,18 @@ async fn restore_chats() -> Result<()> {
 }
 
 pub(crate) async fn unsync() -> Result<()> {
-    let guard = BRIDGE.try_write().context("Sync is busy. Wait for it to finish and retry Unsync")?;
+    // Pausing prevents new exchanges but a last local catalog read may still be
+    // finishing. Queue behind it rather than making the user press Unsync twice.
+    // Never queue a second restore or block an enabled computer's readers.
+    static RESTORE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let single = RESTORE.try_lock().context("Unsync is already running on this computer")?;
+    crate::portable_settings::require_disabled(&config_directory().join("config.json"))?;
+    let guard = tokio::time::timeout(Duration::from_secs(5), BRIDGE.write()).await
+        .context("Sync is still busy. Wait for it to finish and retry Unsync")?;
     // A socket closing must not drop the locks while project recovery continues
     // on its blocking thread. The marker also survives a daemon restart.
     tokio::spawn(async move {
+        let _single = single;
         let _exclusive = guard;
         let root = config_directory();
         let path = root.join("config.json");

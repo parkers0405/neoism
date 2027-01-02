@@ -158,9 +158,9 @@ pub(in super::super) fn device_picker(app: &App, top: f32, bottom: f32) -> El {
         let selected = !state.all && app.server.link.current.as_ref().is_some_and(|s| s.endpoint == device.endpoint);
         let device = device.clone();
         let endpoint = device.endpoint.clone();
-        let forget = el().key(format!("forget:{endpoint}")).label(format!("Forget {}", device.name)).w(44.0).h(44.0).center().radius(7.0).hover(rgb(p.hover))
+        let forget = el().key(format!("forget:{i}")).label(format!("Forget {}", device.name)).w(44.0).h(44.0).center().radius(7.0).hover(rgb(p.hover))
             .child(crate::ui::feather::view(app, Icon::Trash, 16.0, p.dim)).on_press(move |a: &mut App| ask_forget(a, &endpoint));
-        devices = devices.child(row().w_full().h(44.0).child(row().key(format!("device:{}", device.endpoint)).grow(1.0).shrink().h(44.0).px(10.0).gap(9.0).center_y()
+        devices = devices.child(row().w_full().h(44.0).child(row().key(format!("device:{i}")).grow(1.0).shrink().h(44.0).px(10.0).gap(9.0).center_y()
             .radius(7.0).fill(fill(offset + i + usize::from(state.local_name.is_some()), selected)).hover(rgb(p.hover))
             .child(crate::ui::feather::view(app, Icon::Server, 15.0, if selected { p.blue } else { p.dim }))
             .child(text(device.name.clone()).font(app.ty.sans(13.0, 550.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())

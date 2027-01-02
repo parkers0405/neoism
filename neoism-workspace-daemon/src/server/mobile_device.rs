@@ -319,8 +319,9 @@ impl Credentials {
         let workspace_root = if workspace { file_scope.as_ref().map(|scope| scope.path().to_owned()) } else { None };
         self.persist_change(Some(StoredDevice { token_hash, info: info.clone(), file_scope: file_scope.clone(), workspace }))?;
         self.invites.remove(&key);
+        let workspace_id = workspace.then_some(info.device_id);
         self.devices.insert(token_hash, Device { info, file_scope, workspace, alive: Some(watch::channel(()).0) });
-        Ok(ClaimReply { token, workspace_root })
+        Ok(ClaimReply { token, workspace_root, workspace_id })
     }
 
     fn authenticate(&self, token: &str) -> Option<AuthenticatedDevice> {
@@ -344,6 +345,9 @@ impl Credentials {
         crate::project_sync::revoked(&hash);
         self.persist_change(None)?;
         self.devices.remove(&hash);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(crate::office_sync::revoke(crate::office_sync::peer_digest(&hash)));
+        }
         Ok(true)
     }
 }
@@ -381,6 +385,8 @@ struct InviteReply {
 #[derive(Serialize)]
 struct ClaimReply {
     token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_root: Option<String>,
 }
@@ -452,16 +458,11 @@ async fn upgrade(State(state): State<MobileState>, uri: Uri, headers: HeaderMap,
     if uri.query().is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let (AuthenticatedDevice { label, mut alive, file_scope, .. }, personal_grant) = extract_bearer(&headers)
-        .and_then(|token| {
-            let device = state.credentials.lock().authenticate(&token)?;
-            // A workspace credential can reach this endpoint but must never
-            // inherit the ability to move a personal conversation. Bind the
-            // handoff to the verified pairing, not a client-supplied label.
-            let grant = (!device.workspace).then(|| format!("{:x}", Sha256::digest(token.as_bytes())));
-            Some((device, grant))
-        })
+    let token = extract_bearer(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let AuthenticatedDevice { label, mut alive, file_scope, .. } = state.credentials.lock().authenticate(&token)
+        .filter(|device| !device.workspace)
         .ok_or(StatusCode::UNAUTHORIZED)?;
+    let personal_grant = Some(format!("{:x}", Sha256::digest(token.as_bytes())));
     let permit = state.sessions.clone().try_acquire_owned().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     // Unified pairing policy: old scope-less credentials inherit this host's
     // workspace read-only. Keep explicit grants unchanged, including wider roots.
@@ -703,6 +704,10 @@ async fn workspace_upgrade(
     ws: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
     if uri.query().is_some() { return Err(StatusCode::BAD_REQUEST); }
+    if headers.get_all("sec-websocket-protocol").iter().any(|h| h.as_bytes().split(|b| *b == b',')
+        .any(|p| p.trim_ascii().starts_with(b"neoism.office-sync."))) {
+        return office_upgrade::replication(state, peer.ip(), headers, ws, true).await;
+    }
     let token = extract_bearer(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let AuthenticatedDevice { mut alive, file_scope, label, .. } = state.credentials.lock().authenticate(&token)
         .filter(|device| device.workspace)

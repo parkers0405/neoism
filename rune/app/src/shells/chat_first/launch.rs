@@ -33,7 +33,7 @@ pub(crate) fn window() -> rune::App<App> {
             let header = native_header::poll(app);
             #[cfg(not(target_os = "ios"))]
             let header = false;
-            crate::poll(app, clock, tx) | app.tick_first_sync(tx) | header | fixture
+            crate::poll(app, clock, tx) | app.tick_first_sync(tx) | app.tick_incoming_links(tx) | header | fixture
         }),
         on_key: Some(on_key),
         scenes: &[

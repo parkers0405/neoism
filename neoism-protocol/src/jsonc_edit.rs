@@ -23,6 +23,9 @@ enum Kind {
 #[derive(Clone, Debug)]
 struct Property {
     key: String,
+    key_span: std::ops::Range<usize>,
+    colon: usize,
+    comma: Option<usize>,
     value: Node,
 }
 
@@ -39,10 +42,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn trivia(&mut self) {
+    fn trivia(&mut self) -> Result<()> {
         loop {
             while self.cursor < self.source.len()
-                && self.source[self.cursor].is_ascii_whitespace()
+                && matches!(self.source[self.cursor], b' ' | b'\t' | b'\n' | b'\r')
             {
                 self.cursor += 1;
             }
@@ -59,9 +62,12 @@ impl<'a> Parser<'a> {
                 {
                     self.cursor += 1;
                 }
-                self.cursor = (self.cursor + 2).min(self.source.len());
+                if self.cursor + 1 >= self.source.len() {
+                    return Err(invalid("unterminated block comment"));
+                }
+                self.cursor += 2;
             } else {
-                break;
+                return Ok(());
             }
         }
     }
@@ -86,12 +92,15 @@ impl<'a> Parser<'a> {
         Err(invalid("unterminated JSON string"))
     }
 
-    fn value(&mut self) -> Result<Node> {
-        self.trivia();
+    fn value(&mut self, depth: usize) -> Result<Node> {
+        if depth >= 128 {
+            return Err(invalid("JSON nesting limit exceeded"));
+        }
+        self.trivia()?;
         let start = self.cursor;
         match self.source.get(self.cursor) {
-            Some(b'{') => self.object(start),
-            Some(b'[') => self.array(start),
+            Some(b'{') => self.object(start, depth),
+            Some(b'[') => self.array(start, depth),
             Some(b'"') => {
                 let (_, end) = self.string()?;
                 Ok(Node {
@@ -102,7 +111,7 @@ impl<'a> Parser<'a> {
             }
             Some(_) => {
                 while let Some(byte) = self.source.get(self.cursor) {
-                    if matches!(byte, b',' | b'}' | b']') || byte.is_ascii_whitespace() {
+                    if matches!(byte, b',' | b'}' | b']' | b'/') || byte.is_ascii_whitespace() {
                         break;
                     }
                     self.cursor += 1;
@@ -120,11 +129,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn object(&mut self, start: usize) -> Result<Node> {
+    fn object(&mut self, start: usize, depth: usize) -> Result<Node> {
         self.cursor += 1;
         let mut properties = Vec::new();
         loop {
-            self.trivia();
+            self.trivia()?;
             if self.source.get(self.cursor) == Some(&b'}') {
                 self.cursor += 1;
                 return Ok(Node {
@@ -136,14 +145,16 @@ impl<'a> Parser<'a> {
             let (key_start, key_end) = self.string()?;
             let key: String = serde_json::from_slice(&self.source[key_start..key_end])
                 .map_err(|error| invalid(error.to_string()))?;
-            self.trivia();
+            self.trivia()?;
             if self.source.get(self.cursor) != Some(&b':') {
                 return Err(invalid("expected ':' after object key"));
             }
+            let colon = self.cursor;
             self.cursor += 1;
-            let value = self.value()?;
-            properties.push(Property { key, value });
-            self.trivia();
+            let value = self.value(depth + 1)?;
+            self.trivia()?;
+            let comma = (self.source.get(self.cursor) == Some(&b',')).then_some(self.cursor);
+            properties.push(Property { key, key_span: key_start..key_end, colon, comma, value });
             match self.source.get(self.cursor) {
                 Some(b',') => self.cursor += 1,
                 Some(b'}') => {}
@@ -152,11 +163,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn array(&mut self, start: usize) -> Result<Node> {
+    fn array(&mut self, start: usize, depth: usize) -> Result<Node> {
         self.cursor += 1;
         let mut values = Vec::new();
         loop {
-            self.trivia();
+            self.trivia()?;
             if self.source.get(self.cursor) == Some(&b']') {
                 self.cursor += 1;
                 return Ok(Node {
@@ -165,8 +176,8 @@ impl<'a> Parser<'a> {
                     kind: Kind::Array(values),
                 });
             }
-            values.push(self.value()?);
-            self.trivia();
+            values.push(self.value(depth + 1)?);
+            self.trivia()?;
             match self.source.get(self.cursor) {
                 Some(b',') => self.cursor += 1,
                 Some(b']') => {}
@@ -182,8 +193,8 @@ fn invalid(message: impl Into<String>) -> Error {
 
 fn parse(source: &str) -> Result<Node> {
     let mut parser = Parser::new(source);
-    let root = parser.value()?;
-    parser.trivia();
+    let root = parser.value(0)?;
+    parser.trivia()?;
     if parser.cursor != source.len() {
         return Err(invalid("unexpected content after root JSON value"));
     }
@@ -238,7 +249,7 @@ fn insert_property(
     let child_indent = format!("{base_indent}    ");
     let comma = properties
         .last()
-        .filter(|last| !source[last.value.end..close].contains(','))
+        .filter(|last| last.comma.is_none())
         .map_or("", |_| ",");
     let insertion = format!(
         "{comma}\n{child_indent}{}: {}\n{base_indent}",
@@ -250,15 +261,51 @@ fn insert_property(
     Ok(output)
 }
 
-/// Set a dotted path while retaining all unrelated concrete JSONC syntax.
-pub(crate) fn section(source: &str, key: &str) -> Result<Option<Value>> {
-    fn value(source: &str, node: &Node) -> Result<Value> {
-        match &node.kind {
-            Kind::Scalar => serde_json::from_str(&source[node.start..node.end]).map_err(Error::other),
-            Kind::Array(items) => items.iter().map(|n| value(source, n)).collect::<Result<_>>().map(Value::Array),
-            Kind::Object(props) => props.iter().map(|p| Ok((p.key.clone(), value(source, &p.value)?))).collect::<Result<_>>().map(Value::Object),
+fn value(source: &str, node: &Node) -> Result<Value> {
+    match &node.kind {
+        Kind::Scalar => serde_json::from_str(&source[node.start..node.end]).map_err(Error::other),
+        Kind::Array(items) => items.iter().map(|n| value(source, n)).collect::<Result<_>>().map(Value::Array),
+        Kind::Object(props) => {
+            let mut map = serde_json::Map::new();
+            for p in props {
+                if map.insert(p.key.clone(), value(source, &p.value)?).is_some() {
+                    return Err(invalid("duplicate configuration field"));
+                }
+            }
+            Ok(Value::Object(map))
         }
     }
+}
+
+/// Validate every token, including unselected sections, before using config for consent.
+pub fn parse_config(source: &str) -> Result<Value> {
+    let root = parse(source)?;
+    if !matches!(root.kind, Kind::Object(_)) {
+        return Err(invalid("expected config object"));
+    }
+    value(source, &root)
+}
+
+/// Remove a scalar preference without consuming comments around any of its tokens.
+pub fn remove_preference(source: &str, group: &str, name: &str) -> Result<String> {
+    let root = parse(source)?;
+    let Some(Node { kind: Kind::Object(props), .. }) = find(&root, &[group]) else {
+        return Err(invalid("missing preference group"));
+    };
+    let field = props.iter().find(|p| p.key == name && matches!(p.value.kind, Kind::Scalar))
+        .ok_or_else(|| invalid("missing scalar preference"))?;
+    let mut next = source.to_owned();
+    // A preceding comma may stay as the object's legal trailing comma.
+    if let Some(comma) = field.comma {
+        next.remove(comma);
+    }
+    next.replace_range(field.value.start..field.value.end, "");
+    next.remove(field.colon);
+    next.replace_range(field.key_span.clone(), "");
+    Ok(next)
+}
+
+pub(crate) fn section(source: &str, key: &str) -> Result<Option<Value>> {
     let Kind::Object(properties) = parse(source)?.kind else { return Err(invalid("expected config object")); };
     let mut matches = properties.iter().filter(|p| p.key == key);
     let Some(prop) = matches.next() else { return Ok(None) };

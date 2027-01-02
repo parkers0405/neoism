@@ -12,7 +12,7 @@ pub(crate) static BRIDGE: RwLock<()> = RwLock::const_new(());
 
 pub(crate) async fn master() -> Option<bool> {
     let path = neoism_agent_service_api::server_registry::config_directory().join("config.json");
-    let config: serde_json::Value = serde_json::from_slice(&tokio::fs::read(path).await.ok()?).ok()?;
+    let config = neoism_protocol::jsonc_edit::parse_config(&tokio::fs::read_to_string(path).await.ok()?).ok()?;
     config["agent"]["all-devices"].as_bool()
 }
 

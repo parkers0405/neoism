@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_RECORDS: usize = 128;
 pub const MAX_PAGE_BYTES: usize = 256 * 1024;
+// Same bound as the existing personal-history exporter. The local bridge
+// carries JSON inside JSON; the device transport sends only bounded pages.
+pub const MAX_NEO_HISTORY: usize = 32 * 1024 * 1024;
+pub const MAX_NEO_ENVELOPE: usize = 2 * MAX_NEO_HISTORY + 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,6 +108,11 @@ pub enum Operation {
     Catalog,
     /// Includes independent Build streams. Only for negotiated desktop links.
     ProjectCatalog,
+    /// Local daemon's current paired desktops. Never supplied by a peer.
+    NeoSources { peers: Vec<String> },
+    NeoCursor,
+    NeoExport { cursor: String },
+    NeoApply { cursor: String, body: String },
     Cursor { office: Office },
     Pull { office: Office, after: Cursor },
     Apply { directory: String, page: Page },
@@ -118,6 +127,8 @@ pub enum Operation {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
     Catalog { entries: Vec<Entry> },
+    NeoCursor { cursor: String },
+    NeoExport { cursor: String, body: Option<String> },
     Cursor { cursor: Cursor },
     Page { page: Page },
     Acked,

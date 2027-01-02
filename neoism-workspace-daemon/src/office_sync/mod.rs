@@ -2,11 +2,13 @@
 //! route, appointment mutation or remote choice of a local path.
 mod pairing;
 mod store;
+mod timeline;
 mod trust;
 mod unsync;
 mod wire;
 
 pub(crate) use unsync::unsync;
+pub(crate) use store::revoke;
 
 use anyhow::{Result, ensure};
 use neoism_protocol::office_sync::{Entry, Operation, Record, Reply};
@@ -18,6 +20,7 @@ use tokio::time::{sleep, timeout};
 
 pub(crate) use pairing::{enabled, policy};
 pub(crate) const PROTOCOL: &str = "neoism.office-sync.v1";
+pub(crate) const WORKSPACE_PROTOCOL: &str = "neoism.office-sync.v3";
 pub(crate) const VERSION: &str = "x-neoism-replica-version";
 pub(crate) use trust::desktop;
 pub(crate) const LIMIT: usize = 512 * 1024;
@@ -31,6 +34,14 @@ pub(crate) fn peer(token: &str) -> String {
 
 pub(crate) fn peer_digest(hash: &[u8]) -> String {
     format!("{:x}", Sha256::new().chain_update(b"neoism/office-sync/v1\0").chain_update(hash).finalize())
+}
+
+pub(super) fn workspace_peers() -> Vec<String> {
+    if !policy().allows(Feature::History) { return vec![]; }
+    let saved = pairing::devices().into_values().filter(|d| d.grant.is_some()).map(|d| d.peer);
+    let granted = crate::server::mobile_device::office_upgrade::grants().into_iter()
+        .filter_map(|(id, _, grant)| grant.map(|_| id));
+    saved.chain(granted).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 struct Lease(String);
@@ -55,6 +66,7 @@ pub(crate) fn start() -> Task {
         let mut jobs = BTreeMap::<String, Task>::new();
         loop {
             let devices = tokio::task::spawn_blocking(pairing::devices).await.unwrap_or_default();
+            timeline::refresh_sources().await;
             jobs.retain(|id, task| {
                 if devices.contains_key(id) && !task.0.is_finished() { return true; }
                 crate::sync_progress::REPLICAS.forget(id);
@@ -72,53 +84,78 @@ async fn worker(device: pairing::Device) {
     let mut backoff = 4;
     loop {
         let run = async {
-            let _permit = OUTBOUND.acquire().await?;
             let _lease = Lease::acquire(&device.peer)?;
             ensure!(desktop(device.addr.ip()).await);
-            let projects = store::projects(None).await?;
-            let local = store::Local::new(device.peer.clone(), projects, Some(device.id.clone()))?;
+            let permit = OUTBOUND.acquire().await?;
             let Some((socket, v2)) = timeout(Duration::from_secs(5), device.connect()).await?? else {
                 crate::sync_progress::REPLICAS.forget(&device.id);
-                ensure!(matches!(local.call(Operation::Revoke).await?, Reply::Acked));
+                store::revoke(device.peer.clone()).await?;
                 return Ok(None);
             };
-            wire::exchange(wire::Link::Client(socket), local, v2, device.addr.ip()).await.map(Some)
+            drop(permit);
+            Ok::<_, anyhow::Error>(Some((socket, v2)))
         };
         let delay = match timeout(ROUND, run).await {
             Ok(Ok(None)) => return std::future::pending().await,
-            Ok(Ok(Some(more))) => { backoff = 4; if more { 1 } else { 10 } }
-            _ => { backoff = (backoff * 2).min(30); backoff }
+            Ok(Ok(Some((socket, v2)))) => {
+                let mut link = wire::Link::Client(socket);
+                loop {
+                    let round = async {
+                        let _permit = OUTBOUND.acquire().await?;
+                        let _lease = Lease::acquire(&device.peer)?;
+                        ensure!(desktop(device.addr.ip()).await);
+                        let projects = store::projects(None).await?;
+                        let local = store::Local::new(device.peer.clone(), projects, Some(device.id.clone()), device.grant.clone())?;
+                        wire::exchange(&mut link, local, v2, device.addr.ip()).await
+                    };
+                    let Ok(Ok(more)) = timeout(ROUND, round).await else { break (backoff * 2).min(30) };
+                    backoff = 4;
+                    let delay = if more { 1 } else { 10 };
+                    if device.grant.is_none() { break delay; }
+                    // Workspace rounds are client initiated. A close (including
+                    // grant revocation) must be reauthenticated, not treated as
+                    // an empty catalog or an instruction to delete local data.
+                    if timeout(Duration::from_secs(delay), link.recv()).await.is_ok() { break 1; }
+                }
+            }
+            _ => (backoff * 2).min(30),
         };
+        backoff = delay.max(4);
         sleep(Duration::from_secs(delay)).await;
     }
 }
 
-pub(crate) async fn serve(socket: axum::extract::ws::WebSocket, peer: String, scope: PathBuf, v2: bool, ip: std::net::IpAddr) {
-    let run = async {
-        let _lease = Lease::acquire(&peer)?;
-        let projects = store::projects(Some(&scope)).await?;
-        let local = store::Local::new(peer, projects, None)?;
-        wire::exchange(wire::Link::Host(socket), local, v2, ip).await
-    };
-    let _ = timeout(ROUND, run).await;
+pub(crate) async fn serve(socket: axum::extract::ws::WebSocket, peer: String, scope: PathBuf, v2: bool, workspace: bool, ip: std::net::IpAddr) {
+    let Ok(_lease) = Lease::acquire(&peer) else { return };
+    let mut link = wire::Link::Host(socket);
+    let grant = workspace.then(|| format!("{:x}", Sha256::digest(scope.to_string_lossy().as_bytes())));
+    loop {
+        let round = async {
+            ensure!(desktop(ip).await);
+            let projects = store::projects(Some(&scope)).await?;
+            let local = store::Local::new(peer.clone(), projects, None, grant.clone())?;
+            wire::exchange(&mut link, local, v2, ip).await
+        };
+        if !matches!(timeout(ROUND, round).await, Ok(Ok(_))) || !workspace { break; }
+    }
 }
 
 async fn eligible() -> Result<Vec<store::Local>> {
     let (devices, grants) = tokio::task::spawn_blocking(|| {
         let choices = policy();
         if !choices.allows(Feature::History) && !choices.allows(Feature::Cabinet) { return (BTreeMap::new(), vec![]); }
-        (pairing::devices(), crate::server::mobile_device::office_upgrade::personal())
+        (pairing::devices(), crate::server::mobile_device::office_upgrade::grants())
     }).await?;
     if devices.is_empty() && grants.is_empty() { return Ok(vec![]); }
     let projects = store::projects(None).await?;
     let mut peers = vec![];
     for (id, device) in devices {
-        peers.push(store::Local::new(device.peer, projects.clone(), Some(id))?);
+        peers.push(store::Local::new(device.peer, projects.clone(), Some(id), device.grant)?);
     }
-    for (peer, root) in grants {
+    for (peer, root, grant) in grants {
         let mut allowed = projects.clone();
         allowed.retain(|dir, _| Path::new(dir).starts_with(&root));
-        if !allowed.is_empty() { peers.push(store::Local::new(peer, allowed, None)?); }
+        if !allowed.is_empty() { peers.push(store::Local::new(peer, allowed, None, grant)?); }
     }
     Ok(peers)
 }

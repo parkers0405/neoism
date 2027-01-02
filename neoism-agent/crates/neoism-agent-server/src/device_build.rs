@@ -289,8 +289,8 @@ fn paired(saved: Saved) -> Option<Device> {
 }
 
 fn policy() -> Policy {
-    std::fs::read(config_directory().join("config.json"))
-        .ok().and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+    std::fs::read_to_string(config_directory().join("config.json"))
+        .ok().and_then(|text| neoism_protocol::jsonc_edit::parse_config(&text).ok())
         .map(|c| Policy::from_config(&c)).unwrap_or_default()
 }
 

@@ -3,6 +3,7 @@ use neoism_agent_service_api::{
     CredentialScope, LocalProviderCredentialStore, ProviderCredentialStore,
 };
 use std::io::{Read, Write};
+use neoism_protocol::jsonc_edit;
 
 // Do not let arbitrary model refs (local endpoints, account-specific aliases,
 // paths) or arbitrary font strings turn into an extra data channel.
@@ -112,19 +113,11 @@ fn load(path: &Path) -> Result<Config> {
         "Desktop settings only"
     );
     let text = text(path)?;
-    // Same strict JSON opt-in as office_sync. Never rewrite invalid, commented
-    // or ambiguous documents as a fresh/default configuration.
-    let json: Value = serde_json::from_str(&text)?;
+    let json = jsonc_edit::parse_config(&text)?;
     ensure!(
         json.get("appearance").is_none_or(Value::is_object),
         "Invalid appearance preferences"
     );
-    let root = members(&text)?;
-    for key in ["agent", "appearance"] {
-        if let Some(field) = root.get(key) {
-            members(&text[field.value.clone()])?;
-        }
-    }
     Ok(Config { text, json })
 }
 
@@ -204,14 +197,7 @@ impl Config {
         for (&key, value) in updates {
             let (group, name) = key.path(&self.json);
             if value.is_null() {
-                let section = members(&next)?[group].value.clone();
-                let field = members(&next[section.clone()])?
-                    .remove(name)
-                    .context("Missing preference")?;
-                next.replace_range(
-                    section.start + field.remove.start..section.start + field.remove.end,
-                    "",
-                );
+                next = jsonc_edit::remove_preference(&next, group, name)?;
                 expected[group]
                     .as_object_mut()
                     .context("Invalid section")?
@@ -226,7 +212,7 @@ impl Config {
             }
         }
         ensure!(
-            next.len() <= 4 << 20 && serde_json::from_str::<Value>(&next)? == expected,
+            next.len() <= 4 << 20 && jsonc_edit::parse_config(&next)? == expected,
             "Unexpected preference edit"
         );
         neoism_backend::config::validate_config_document(&next)
@@ -243,53 +229,4 @@ impl Config {
         fs::File::open(parent)?.sync_all()?;
         Ok(())
     }
-}
-
-struct Field {
-    value: std::ops::Range<usize>,
-    remove: std::ops::Range<usize>,
-}
-
-// Locate members in a previously validated JSON object. Using serde's byte
-// offsets keeps untouched sections (including credentials) byte-for-byte intact.
-fn members(s: &str) -> Result<BTreeMap<String, Field>> {
-    let mut fields = BTreeMap::new();
-    let mut pos = s.find('{').context("Missing object")? + 1;
-    let mut comma = None;
-    while !s[pos..].trim_start().starts_with('}') {
-        let start = pos;
-        let mut key = serde_json::Deserializer::from_str(&s[pos..]).into_iter::<String>();
-        let name = key.next().context("Missing field")??;
-        pos += key.byte_offset();
-        pos += s[pos..].find(':').context("Missing separator")? + 1;
-        let mut val = serde_json::Deserializer::from_str(&s[pos..])
-            .into_iter::<serde::de::IgnoredAny>();
-        val.next().context("Missing value")??;
-        let end = pos + val.byte_offset();
-        let delimiter = s.len() - s[end..].trim_start().len();
-        let more = s[delimiter..].starts_with(',');
-        let remove = if more {
-            start..delimiter + 1
-        } else {
-            comma.unwrap_or(start)..end
-        };
-        ensure!(
-            fields
-                .insert(
-                    name,
-                    Field {
-                        value: pos..end,
-                        remove
-                    }
-                )
-                .is_none(),
-            "Duplicate configuration field"
-        );
-        if !more {
-            break;
-        }
-        comma = Some(delimiter);
-        pos = delimiter + 1;
-    }
-    Ok(fields)
 }

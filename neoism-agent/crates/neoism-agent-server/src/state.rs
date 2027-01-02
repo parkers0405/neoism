@@ -205,6 +205,9 @@ mod neo_transfer;
 #[derive(Clone)]
 pub(crate) struct SessionStore {
     db: Db,
+    // Refreshed only by the signed local daemon, never restored from a peer
+    // message or a previous process. This is not an ownership credential.
+    history_links: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
     persistent: bool,
     _search_worker: Option<Arc<conversation_search::SearchWorker>>,
     _event_compactor: Option<Arc<event_storage::Compactor>>,
@@ -2288,6 +2291,7 @@ impl SessionStore {
             _search_worker: None,
             _event_compactor: None,
             _event_retention: None,
+            history_links: Default::default(),
         };
         let migration_started = crate::perf::now();
         store.migrate().await?;

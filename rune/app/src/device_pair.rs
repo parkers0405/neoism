@@ -72,6 +72,16 @@ pub(crate) struct Invite {
 
 pub(crate) fn is_device_link(input: &str) -> bool { input.trim().starts_with("neoism://device") }
 
+// Invitations often carry a qualified hostname. Never fall back to the
+// connection address or render a URL, IP literal or encoded credential.
+pub(crate) fn display_name(input: &str) -> String {
+    let short = input.trim().trim_end_matches(".local");
+    if short.len() <= 48 && short.chars().any(char::is_alphabetic)
+        && short.chars().all(|c| c.is_alphanumeric() || " -'’".contains(c)) {
+        short.to_owned()
+    } else { "Computer".into() }
+}
+
 pub(crate) fn parse(input: &str) -> Result<Invite, String> {
     let invalid = || "Invalid device pairing link".to_owned();
     let input = input.trim();
@@ -99,8 +109,7 @@ pub(crate) fn parse(input: &str) -> Result<Invite, String> {
         || origin.password().is_some() || origin.path() != "/" || origin.query().is_some() || origin.fragment().is_some()
     { return Err("Device pairing requires a trusted HTTPS host".into()); }
     let code = code.filter(|s| !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))).ok_or_else(invalid)?;
-    let name = name.filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
-        .unwrap_or_else(|| origin.host_str().unwrap_or("Computer").to_owned());
+    let name = display_name(name.as_deref().unwrap_or_default());
     if profile.is_some() && !scan_only { return Err(invalid()); }
     Ok(Invite { origin, code, name, ca, scan_only, profile })
 }

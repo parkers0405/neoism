@@ -114,10 +114,10 @@ impl AppState {
         }
         let path = neoism_agent_service_api::server_registry::config_directory()
             .join("config.json");
-        let enabled = tokio::fs::read(path)
+        let enabled = tokio::fs::read_to_string(path)
             .await
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|text| neoism_protocol::jsonc_edit::parse_config(&text).ok())
             .is_some_and(|v| {
                 use neoism_protocol::all_devices::{Feature, Policy};
                 Policy::from_config(&v).allows(Feature::History)

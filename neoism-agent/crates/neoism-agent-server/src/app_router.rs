@@ -115,7 +115,8 @@ pub(crate) fn app_with_cors(state: AppState, allowed_origins: &[String]) -> Rout
         .route("/v2/sessions", get(v2_session_list).post(session_create))
         .route("/v2/neo/session", post(crate::session_routes::neo_session))
         .route("/v2/neo/resolve", post(crate::neo::resolve))
-        .route("/v2/office-sync", post(crate::office_sync::handle))
+        .route("/v2/office-sync", post(crate::office_sync::handle)
+            .layer(axum::extract::DefaultBodyLimit::max(neoism_protocol::office_sync::MAX_NEO_ENVELOPE)))
         .route(crate::office_sync::UNSYNC, post(crate::office_sync::unsync))
         .route("/v2/device-jobs", post(crate::device_build::handle))
         // Private local operator endpoint, not a public SDK operation.

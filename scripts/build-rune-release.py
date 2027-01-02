@@ -292,6 +292,11 @@ def main():
         if SYSTEM != 'windows':
             run('cargo', 'test', '--locked', '--release', '-p', 'teletypewriter', 'macos_exec_tests', '--lib')
             run('cargo', 'test', '--locked', '--release', '-p', 'neoism-terminal-pty', '--test', 'process_lifecycle')
+        else:
+            # Type-checking on a Mac cannot validate NTFS publication and rollback.
+            # Exercise the exact checkout on the native runner before packaging.
+            run('cargo', 'run', '--locked', '--release', '--manifest-path',
+                ROOT / 'neoism-workspace-daemon/src/project_sync/repro/Cargo.toml')
         run('cargo', 'build', '--locked', '--release', '-p', 'neoism-workspace-daemon', '-p', 'neoism-agent', '-p', 'neoism-update-helper')
         updater = ('cargo', 'test', '--locked', '--release', '-p', 'neoism-update-helper', '--bin', 'neoism-update-helper')
         run(*updater)

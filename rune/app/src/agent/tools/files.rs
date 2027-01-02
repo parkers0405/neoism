@@ -8,11 +8,12 @@
 use super::diff::{DiffLine, LineKind, MAX_DIAGNOSTICS, Section};
 // Rows split at Geist Mono's real advance (the painter assumed 0.58 em for its narrower face).
 use super::text::{ADVANCE, width};
-use super::{Cx, icons};
+use super::Cx;
 use crate::app::App;
 use neoism_protocol::agent::HistoryMessage;
 use rune::{El, ScrollSpec, Span, col, el, rich};
-use rune_kit::syntax::{Paint, Syntax, highlight, lang_for_path};
+use crate::syntax::{highlight, lang_for_path};
+use rune_kit::syntax::{Paint, Syntax};
 
 const HEADER_H: f32 = 30.0;
 const LINE_H: f32 = 18.0;
@@ -167,8 +168,8 @@ fn header(cx: &Cx, section: &Section, x: f32, y: f32, w: f32, inline: bool, expa
         let arrow = if expanded { "\u{2304}" } else { "\u{203a}" };
         row = row.child(cx.text(arrow, FONT).color(cx.color(p.muted)).at(w - cx.pt(8.0), text_y));
         let basename = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        let (glyph, color) = icons::file_icon(basename);
-        row = row.child(cx.text(glyph, FONT).color(color).at(hx, text_y));
+        let (glyph, color) = crate::ui::icons::for_file(basename);
+        row = row.child(cx.text(glyph, FONT).color(cx.color(color)).at(hx, text_y));
         hx += cx.pt(20.0);
     }
     let add = (section.additions > 0).then(|| format!("+{}", section.additions));
@@ -301,4 +302,3 @@ fn diagnostics(cx: &Cx, section: &Section, x: f32, y: f32, w: f32) -> (El, f32) 
     let rows = total.min(MAX_DIAGNOSTICS) + usize::from(total > MAX_DIAGNOSTICS);
     (footer, cx.pt(4.0) + rows as f32 * cx.pt(DIAG_LINE_H))
 }
-

@@ -107,6 +107,21 @@ struct Publication {
 
 type LocalAuth = Arc<Mutex<Option<(Publication, Option<String>)>>>;
 
+/// Display metadata follows the socket, never a saved name or credential.
+#[derive(Clone, Default)]
+struct PeerVersion(Arc<Mutex<Option<String>>>);
+
+impl PeerVersion {
+    fn observe(&self, version: Option<&str>) {
+        let version = version.and_then(|v| {
+            let v = v.strip_prefix('v').unwrap_or(v);
+            (v.len() <= 64 && v.starts_with(|c: char| c.is_ascii_digit())
+                && v.bytes().all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c))).then(|| v.to_owned())
+        });
+        *self.0.lock().unwrap() = version;
+    }
+}
+
 /// Cheap, cloneable sender the UI keeps in its state.
 #[derive(Clone)]
 pub struct Daemon {
@@ -117,6 +132,7 @@ pub struct Daemon {
     /// Where the thread dials next (`retarget`); `None` is the published local daemon.
     target: Arc<Mutex<Option<Target>>>,
     local_auth: LocalAuth,
+    peer_version: PeerVersion,
     _lifetime: Arc<()>,
 }
 
@@ -136,7 +152,7 @@ impl Daemon {
     // The offline shortcut fixture also uses this sender; it has no transport thread.
     pub(crate) fn capture_scoped_requests() -> (Self, impl Fn() -> Vec<(u64, Family, Value, Option<String>)>) {
         let (outbound, requests) = channel();
-        let daemon = Self { link_number: 0, target_epoch: Default::default(), outbound: Transport::Workspace(outbound), sequence: Arc::new(1.into()), target: Default::default(), local_auth: Default::default(), _lifetime: Arc::new(()) };
+        let daemon = Self { link_number: 0, target_epoch: Default::default(), outbound: Transport::Workspace(outbound), sequence: Arc::new(1.into()), target: Default::default(), local_auth: Default::default(), peer_version: Default::default(), _lifetime: Arc::new(()) };
         (daemon, move || requests.try_iter().filter_map(|message| match message {
             Outbound::Request(id, family, value, scope) => Some((id, family, value, scope)),
             Outbound::Prompt(id, family, _, prompt, scope) => Some((id, family, serde_json::to_value(prompt).unwrap(), scope.map(|s| s.1))),
@@ -147,6 +163,21 @@ impl Daemon {
     /// Snapshot the same destination this workspace's WebSocket uses; discovery does disk I/O
     /// and must be resolved by the HTTP worker, not by the UI callback.
     pub(crate) fn http_target(&self) -> Option<Target> { self.target.lock().unwrap().clone() }
+
+    pub(crate) fn peer_version(&self) -> Option<String> { self.peer_version.0.lock().unwrap().clone() }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn preview_peer_version(&self, value: Option<&str>) {
+        assert!(self.link_number == 0 && std::env::var_os("NEOISM_RUNE_OFFLINE").is_some());
+        self.peer_version.observe(value);
+    }
+
+    /// Only a connected, token-bearing loopback publication, never a URL override or a pairing.
+    pub(crate) fn local_sync_origin(&self) -> Option<String> {
+        let auth = self.local_auth.lock().unwrap();
+        let (publication, token) = auth.as_ref()?;
+        (!token.as_deref()?.trim().is_empty()).then(|| publication.nonce.clone())
+    }
 
     pub(crate) fn preview_compute_target(&self, target: Target) {
         if self.link_number == 0 && std::env::var_os("NEOISM_RUNE_OFFLINE").is_some() { *self.target.lock().unwrap() = Some(target); }
@@ -167,19 +198,21 @@ impl Daemon {
         let dial = target.clone();
         let local_auth = LocalAuth::default();
         let connected_auth = local_auth.clone();
+        let peer_version = PeerVersion::default();
+        let observed = peer_version.clone();
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let link_number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let outbound = if let Some(instance) = instance {
-            instance::start(instance, thread_inbox, wake)
+            instance::start(instance, thread_inbox, wake, observed)
         } else {
             let (tx, rx) = channel();
             std::thread::Builder::new()
                 .name("neoism-daemon".into())
-                .spawn(move || run(rx, thread_inbox, wake, dial, alive, link_number, connected_auth))
+                .spawn(move || run(rx, thread_inbox, wake, dial, alive, link_number, connected_auth, observed))
                 .expect("spawn daemon thread");
             Transport::Workspace(tx)
         };
-        (Daemon { link_number, target_epoch: Default::default(), outbound, sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)), target, local_auth, _lifetime: lifetime }, inbox)
+        (Daemon { link_number, target_epoch: Default::default(), outbound, sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)), target, local_auth, peer_version, _lifetime: lifetime }, inbox)
     }
 
     /// Opaque cache namespace; never put endpoint credentials into image keys.
@@ -192,6 +225,7 @@ impl Daemon {
     pub fn retarget(&self, target: Target) {
         let mut current = self.target.lock().unwrap();
         if current.as_ref() != Some(&target) {
+            self.peer_version.observe(None);
             self.target_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         *current = Some(target);
@@ -349,6 +383,70 @@ fn token_file() -> PathBuf { neoism_agent_service_api::daemon_credential::canoni
 #[cfg(target_os = "ios")]
 fn token_file() -> PathBuf { crate::config::dir().join("daemon-token") }
 fn endpoint_file() -> PathBuf { token_file().with_file_name("daemon-endpoint.json") }
+
+/// One authenticated socket for one local user action. Do not put a restore
+/// in the regular request queue: that queue can survive reconnect/retarget.
+pub(crate) fn unsync_local() -> Result<(), String> {
+    let local = || -> Result<Endpoint, String> {
+        let endpoint = discover(None)?;
+        if endpoint.publication.is_none() || !url::Url::parse(&endpoint.url).is_ok_and(|u|
+            u.query_pairs().any(|(key, value)| key == "token" && !value.trim().is_empty())) {
+            return Err("Unsync needs an authenticated local daemon. Open Neoism on this computer and retry.".into());
+        }
+        Ok(endpoint)
+    };
+    let endpoint = local()?;
+    let same_daemon = || -> Result<(), String> {
+        let current = local()?;
+        if current.publication != endpoint.publication || current.url != endpoint.url {
+            return Err("Local daemon changed during Unsync. Retry from Settings.".into());
+        }
+        Ok(())
+    };
+    let mut socket = connect(&endpoint).map_err(|_| "Could not connect to the local daemon. Open Neoism and retry.")?;
+    let request_id = uuid::Uuid::new_v4().as_u64_pair().0;
+    let hello = json!({"Workspace":{"request_id":0,"message":{"Hello":{"token":null,"client_name":"neoism-rune"}}}});
+    socket.send(Message::text(hello.to_string())).map_err(|_| "Local daemon handshake failed")?;
+    let mut sent = false;
+    let mut deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if Instant::now() >= deadline { return Err("Local restore timed out. Keep All Devices off and retry Unsync.".into()); }
+        let text = match socket.read() {
+            Ok(Message::Text(text)) => text,
+            Ok(Message::Close(_)) => return Err("Local daemon closed before confirming Unsync".into()),
+            Ok(_) => continue,
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => continue,
+            Err(_) => return Err("Lost the local daemon during Unsync. Keep All Devices off and retry.".into()),
+        };
+        let Ok(frame) = serde_json::from_str::<Value>(&text) else { continue };
+        if !sent {
+            let ack = &frame["WorkspaceReply"];
+            if ack["request_id"] != 0 || ack["message"].get("HelloAck").is_none() { continue; }
+            if ack["message"]["HelloAck"]["accepted"] != true { return Err("Local daemon refused Unsync".into()); }
+            same_daemon()?;
+            let message = AgentClientMessage::UnsyncComputer { request_id };
+            let request = json!({"Agent":{"request_id":request_id,"message":message}});
+            socket.send(Message::text(request.to_string())).map_err(|_| "Could not request local restore")?;
+            sent = true;
+            deadline = Instant::now() + Duration::from_secs(300);
+            continue;
+        }
+        let reply = &frame["AgentReply"];
+        if reply["request_id"] != request_id { continue; }
+        let message = &reply["message"];
+        // Option<String> also decodes an absent error. Require explicit null.
+        let Some(error) = message["UnsyncResult"].get("error") else {
+            return Err("Local daemon did not confirm Unsync. Check its version and retry.".into());
+        };
+        if message["UnsyncResult"]["request_id"] != request_id { return Err("Stale Unsync result".into()); }
+        same_daemon()?;
+        return match error {
+            Value::Null => Ok(()),
+            Value::String(reason) => Err(reason.chars().filter(|c| !c.is_control()).take(1000).collect()),
+            _ => Err("Invalid local restore result".into()),
+        };
+    }
+}
 
 /// Never send a local control credential to a workspace/SSH target or an arbitrary URL override.
 pub(crate) fn quick_invite_target() -> Result<(url::Url, String), String> {
@@ -654,14 +752,14 @@ fn paired_retry(failures: &mut u32, minimum: Duration) -> Duration {
     delay.max(minimum)
 }
 
-fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<Option<Target>>>, alive: std::sync::Weak<()>, link: u32, local_auth: LocalAuth) {
+fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), dial: Arc<Mutex<Option<Target>>>, alive: std::sync::Weak<()>, link: u32, local_auth: LocalAuth, version: PeerVersion) {
     let mut connected_before = false;
     let mut failures = 0;
     let mut held_prompt = None;
     let mut waiting = VecDeque::new();
     while alive.strong_count() > 0 {
         push(&inbox, &wake, Inbound::Connecting);
-        let target = target.lock().unwrap().clone();
+        let target = dial.lock().unwrap().clone();
         let paired = target.as_ref().is_some_and(|t| crate::device_pair::is_session(&t.url));
         let mobile_chat = paired && target.as_ref().is_some_and(|t| {
             url::Url::parse(&t.url).is_ok_and(|url| url.path() == crate::device_pair::SESSION)
@@ -863,6 +961,9 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
                             }
                             trace(if acknowledged { "duplicate-ack" } else { "ack" });
                             if paired && acknowledged { continue; }
+                            if !acknowledged && *dial.lock().unwrap() == target {
+                                version.observe(ack["server_version"].as_str());
+                            }
                             // Resubscribe immediately, but don't advertise recovery on
                             // sockets that only survive the Hello and initial replay.
                             if paired && connected_before {
@@ -971,6 +1072,7 @@ fn run(rx: Receiver<Outbound>, inbox: Inbox, wake: impl Fn(), target: Arc<Mutex<
             };
             pair_trace(link, format_args!("wire={end} age_ms={} quiet_ms={} events={events} pongs={pongs}", greeted.elapsed().as_millis(), live.heard.elapsed().as_millis()));
         }
+        version.observe(None);
         *local_auth.lock().unwrap() = None;
         push(&inbox, &wake, Inbound::Disconnected(reason));
         let delay = Duration::from_millis(500);

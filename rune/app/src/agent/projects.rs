@@ -5,6 +5,8 @@
 //! first), then "Add workspace…" on the dashboard. The current one carries a check badge; the
 //! highlight and the list glide on the navigator's 0.12 s springs. Only the sidebar re-roots the workspace.
 
+mod hidden;
+pub(crate) use hidden::HiddenProjects;
 use crate::app::App;
 use crate::workspace::normalize_root;
 use crate::ui::theme::{glyph, rgb};
@@ -22,6 +24,7 @@ const RADIUS: f32 = 12.0;
 /// `LIST_SCROLL_ANIMATION_SECONDS` (0.12 s): a critically damped spring, ω = 4 / 0.12.
 const MOTION: Spring = Spring::new(0.188, 0.0);
 const LIST_KEY: &str = "project-menu-rows";
+const REMOVE: &str = "Remove from project list";
 pub const ALL_PROJECTS: &str = "all-projects";
 pub const ADD_WORKSPACE: &str = "native:add-conversation-workspace";
 
@@ -33,11 +36,14 @@ pub struct ProjectRow {
     pub footer: String,
     pub current: bool,
     pub disabled: bool,
+    // Snapshot the actual checkout, never recover identity from a label or a repository key.
+    pub(super) removal: Option<(String, String)>,
 }
 
 enum Purpose {
     Devices,
     Workspace,
+    Workflow,
     Draft { tab: u64, host: String },
 }
 
@@ -47,6 +53,8 @@ pub struct ProjectMenu {
     pub query: TextEdit,
     pub selected: usize,
     pub top: usize,
+    remove_focus: bool,
+    keyboard: bool,
 }
 
 impl ProjectMenu {
@@ -59,6 +67,7 @@ impl ProjectMenu {
 
     /// The current row, else the first enabled one (`refilter`).
     fn reset_selection(&mut self) {
+        self.remove_focus = false;
         let rows = self.visible();
         self.selected = rows.iter().position(|r| r.current && !r.disabled).or_else(|| rows.iter().position(|r| !r.disabled)).unwrap_or(0);
         self.top = 0;
@@ -67,6 +76,8 @@ impl ProjectMenu {
 
     /// Step to the next enabled row, wrapping (`step`).
     fn step(&mut self, forward: bool) {
+        self.keyboard = true;
+        self.remove_focus = false;
         let rows = self.visible();
         let n = rows.len();
         if n == 0 { return; }
@@ -97,6 +108,44 @@ fn project_key(path: &str) -> String {
 }
 
 impl App {
+    pub(crate) fn project_hidden(&self, path: &str) -> bool {
+        !self.hidden_projects.is_empty() && self.hidden_projects.contains(&super::task_state::host(self), path)
+    }
+
+    fn set_project_hidden(&mut self, host: &str, path: &str, hidden: bool) -> bool {
+        if let Err(error) = self.hidden_projects.set(host, path, hidden) {
+            self.modal = Some(crate::ui::modal::Modal::notice("Could not save project list", &error.to_string()));
+            return false;
+        }
+        true
+    }
+
+    fn remove_project(&mut self, value: &str) {
+        let Some(menu) = &self.project_menu else { return };
+        let Some((host, path)) = menu.visible().into_iter().find(|r| r.value == value).and_then(|r| r.removal.clone()) else { return };
+        let devices = matches!(menu.purpose, Purpose::Devices);
+        if !devices && host != super::task_state::host(self) { return; }
+        let filtered = self.conversation_directory().is_some();
+        if !self.set_project_hidden(&host, &path, true) { self.close_project_menu(); return; }
+        let device_filter = self.mobile_pairing.project.as_deref() == Some(value);
+        if device_filter { self.mobile_pairing.project = None; }
+        let workspace_filter = filtered && self.conversations_dashboard();
+        if device_filter || workspace_filter {
+            self.conv_selected = 0;
+            self.conv_follow.request();
+        }
+        if workspace_filter { self.refresh_threads(); }
+        self.refresh_project_menu();
+    }
+
+    pub(crate) fn restore_project(&mut self, host: &str, path: &str) {
+        if self.hidden_projects.contains(host, path) && self.set_project_hidden(host, path, false)
+            && host == super::task_state::host(self) {
+            self.remember_project(path);
+            if !self.conv_all && project_key(&self.cwd) == project_key(path) { self.refresh_threads(); }
+        }
+    }
+
     pub(crate) fn remember_project(&mut self, root: &str) {
         let host = self.server.link.current.as_ref().map(|s| s.id.clone());
         let paths = self.added_projects.entry(host).or_default();
@@ -104,7 +153,10 @@ impl App {
         paths.retain(|p| project_key(p) != key);
         paths.insert(0, root.to_owned());
         paths.truncate(100);
+        self.refresh_project_menu();
+    }
 
+    fn refresh_project_menu(&mut self) {
         // The filter may already be open when the host confirms the directory change.
         if let Some(menu) = &self.project_menu {
             let rows = self.rows_for(&menu.purpose);
@@ -171,7 +223,7 @@ impl App {
     /// The project rows (`openProjectPicker`): `~`, then the current root, the window's other
     /// roots and the projects chats live in (newest first), then "Add workspace…" on `~`.
     pub fn project_rows(&self) -> Vec<ProjectRow> {
-        self.rows_for(&Purpose::Workspace)
+        self.rows_for(&Purpose::Workflow)
     }
 
     fn rows_for(&self, purpose: &Purpose) -> Vec<ProjectRow> {
@@ -181,7 +233,7 @@ impl App {
         let current = normalize_root(&self.cwd);
         let mut rows = vec![ProjectRow {
             value: ALL_PROJECTS.into(), title: "All projects".into(),
-            description: String::new(),
+            description: String::new(), removal: None,
             footer: if home.is_empty() { "Unavailable".into() } else { String::new() },
             current: if remote { self.conv_all && self.workspace_ready } else { self.conv_all || (!home.is_empty() && project_key(&current) == project_key(&home)) }, disabled: false,
         }];
@@ -197,14 +249,20 @@ impl App {
         let mut seen = std::collections::HashSet::from([project_key(&home)]);
         let host = self.server.link.current.as_ref().map(|s| s.id.clone());
         let added = self.added_projects.get(&host).filter(|_| !self.paired_chat_device());
+        let sidebar_host = matches!(purpose, Purpose::Workspace).then(|| super::task_state::host(self));
         let paths = std::iter::once(current.clone()).chain(self.window_roots())
             .chain(added.into_iter().flatten().cloned()).chain(discovered.into_iter().map(|(_, d)| d))
             // Projects the catalog knows of whose chats are not loaded yet.
             .chain(self.catalog.directories().iter().cloned());
         for path in paths {
             if path.is_empty() || path == "/" || (self.paired_chat_device() && !crate::startup::absolute(&path)) || !seen.insert(project_key(&path)) { continue; }
+            if sidebar_host.as_ref().is_some_and(|h| self.hidden_projects.contains(h, &path)) {
+                if path == current { rows[0].current = true; }
+                continue;
+            }
             let title = super::sidebar::project_name(&path);
-            rows.push(ProjectRow { value: format!("project:{path}"), title, description: path.clone(), footer: String::new(), current: !self.conv_all && path == current, disabled: false });
+            let removal = sidebar_host.as_ref().filter(|_| crate::startup::absolute(&path)).map(|h| (h.clone(), path.clone()));
+            rows.push(ProjectRow { value: format!("project:{path}"), title, description: path.clone(), footer: String::new(), current: !self.conv_all && path == current, disabled: false, removal });
         }
         if let Purpose::Draft { tab, .. } = purpose {
             let project = self.tabs.iter().position(|t| t.id == *tab).and_then(|i| self.draft_project(i));
@@ -234,7 +292,7 @@ impl App {
     fn open_project_menu_at(&mut self, purpose: Purpose) {
         let mut query = TextEdit::new("");
         query.focused = !cfg!(target_os = "ios");
-        let mut menu = ProjectMenu { rows: self.rows_for(&purpose), purpose, query, selected: 0, top: 0 };
+        let mut menu = ProjectMenu { rows: self.rows_for(&purpose), purpose, query, selected: 0, top: 0, remove_focus: false, keyboard: false };
         menu.reset_selection();
         self.project_menu = Some(menu);
     }
@@ -272,7 +330,7 @@ impl App {
             }
             self.conv_all = true;
         } else if value == ADD_WORKSPACE {
-            self.open_file_browser(crate::browser::Mode::ChooseDirectory);
+            self.open_project_browser();
         } else if let Some(path) = value.strip_prefix("project:") {
             if self.paired_chat_device() {
                 self.conv_all = false;
@@ -293,18 +351,26 @@ impl App {
     }
 
     /// Keys while the dropdown is open; every key stops here.
-    pub fn project_menu_key(&mut self, event: &KeyEvent) -> bool {
+    pub fn project_menu_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         let Some(menu) = self.project_menu.as_mut() else { return false };
         match &event.key {
             Key::Escape => self.close_project_menu(),
             Key::Up => menu.step(false),
+            Key::Tab if event.mods.shift && menu.remove_focus => menu.remove_focus = false,
+            Key::Tab if event.mods.shift => menu.step(false),
+            Key::Tab if !menu.remove_focus && menu.visible().get(menu.selected).is_some_and(|r| r.removal.is_some()) => menu.remove_focus = true,
             Key::Down | Key::Tab => menu.step(true),
             Key::Text(t) if event.mods.ctrl && t == "p" => menu.step(false),
             Key::Text(t) if event.mods.ctrl && t == "n" => menu.step(true),
             Key::Enter => {
-                if let Some(value) = menu.chosen() { self.activate_project(&value); }
+                if let Some(value) = menu.chosen() {
+                    if menu.remove_focus { self.remove_project(&value); } else { self.activate_project(&value); }
+                }
             }
             _ => return false,
+        }
+        if let Some(menu) = &self.project_menu && let Some(value) = menu.chosen() {
+            tx.scroll_into_view(format!("project-row:{value}"));
         }
         true
     }
@@ -316,7 +382,7 @@ impl App {
 /// field over an accent rule, then the projects, the current one badged with a check.
 pub fn view(app: &App) -> El {
     let Some(menu) = &app.project_menu else { return el() };
-    let key = match menu.purpose { Purpose::Workspace | Purpose::Devices => "conv-header:projects", Purpose::Draft { .. } => "mobile-composer-folder" };
+    let key = match menu.purpose { Purpose::Draft { .. } => "mobile-composer-folder", _ => "conv-header:projects" };
     let Some(anchor) = app.rects.get(key).copied() else { return el() };
     let p = app.pal;
     let s = app.ty.scale();
@@ -355,7 +421,7 @@ pub fn view(app: &App) -> El {
         .color(rgb(p.fg)).grow(1.0).shrink()
         .on_edit(|a: &mut App| &mut a.project_menu.as_mut().expect("project menu open").query)
         .on_input_change(|a: &mut App, _: &mut Tx| { if let Some(menu) = a.project_menu.as_mut() { menu.reset_selection(); } })
-        .on_input_key(|a: &mut App, e: &KeyEvent, _: &mut Tx| a.project_menu_key(e));
+        .on_input_key(|a: &mut App, e: &KeyEvent, tx: &mut Tx| a.project_menu_key(e, tx));
 
     // The list: content slides to whole-row tops and the highlight glides, both on the
     // navigator's 0.12 s spring; a new query mounts both at rest.
@@ -393,17 +459,36 @@ pub fn view(app: &App) -> El {
             if !secondary.is_empty() {
                 words = words.child(text(secondary.clone()).key("description").font(app.ty.chat_sized(11.5)).color(rgb(p.muted)).truncate());
             }
-            let line = row().key(format!("project-row:{}", item.value)).w(body_w).h(row_h).absolute(0.0, index as f32 * row_h)
-                .px(10.0 * s).gap(10.0 * s).center_y().instant_changes()
-                .child(mark)
-                .child(words);
             let value = item.value.clone();
             let disabled = item.disabled;
-            content = content.child(line
-                .on_pointer_move(move |a: &mut App, _| {
-                    if let Some(menu) = a.project_menu.as_mut().filter(|m| m.selected != index && !disabled) { menu.selected = index; }
-                })
-                .on_press(move |a: &mut App| if !disabled { a.activate_project(&value) }));
+            let compact = !crate::shells::chat_first::desktop_chat(app);
+            let slot = if item.removal.is_none() { 0.0 } else if compact { 44.0 } else { 34.0 * s };
+            // Sibling targets: a press in the reserved slot cannot also select the folder.
+            let select = row().key(format!("project-row:{}", item.value)).w(body_w - slot).h(row_h)
+                .px(10.0 * s).gap(10.0 * s).center_y().instant_changes().child(mark).child(words)
+                .on_press(move |a: &mut App| if !disabled { a.activate_project(&value) });
+            let mut line = row().key(format!("project-line:{}", item.value)).w(body_w).h(row_h).absolute(0.0, index as f32 * row_h)
+                .center_y().hover_group_focus().on_pointer_move(move |a: &mut App, _| {
+                    if let Some(menu) = a.project_menu.as_mut().filter(|_| !disabled) {
+                        menu.selected = index;
+                        menu.keyboard = false;
+                        menu.remove_focus = false;
+                    }
+                }).child(select);
+            if item.removal.is_some() {
+                let value = item.value.clone();
+                let focused = index == menu.selected && menu.remove_focus;
+                let visible = compact || focused || (menu.keyboard && index == menu.selected);
+                let mut button = el().key(format!("project-remove:{value}")).label(REMOVE).help(REMOVE)
+                    .w(slot).h(if compact { row_h } else { slot }).center().radius(7.0 * s)
+                    .cursor(rune::Cursor::Pointer).hover(rgb(p.hover))
+                    .child(crate::ui::feather::view(app, crate::ui::feather::Icon::Trash, 15.0 * s, p.dim))
+                    .on_press(move |a: &mut App| a.remove_project(&value));
+                if !visible { button = button.group_opacity(0.0, 1.0); }
+                if focused { button = button.border(1.5 * s, rgb(p.blue)); }
+                line = line.child(button);
+            }
+            content = content.child(line);
         }
     }
     let list = col().key(LIST_KEY).w(body_w).h(visible as f32 * row_h).clip_rounded(7.0 * s)

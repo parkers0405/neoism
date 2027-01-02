@@ -35,6 +35,7 @@ pub enum Category {
     Markdown,
     Terminal,
     Agent,
+    Devices,
     Presence,
     Ui,
     Developer,
@@ -42,10 +43,10 @@ pub enum Category {
 
 impl Category {
     /// Sidebar order: the everyday pages, then the grouped ones (`group`).
-    pub const ALL: [Category; 12] = [
+    pub const ALL: [Category; 13] = [
         Category::General, Category::Appearance, Category::Themes, Category::Backgrounds, Category::Keybinds,
         Category::Editor, Category::Markdown, Category::Terminal,
-        Category::Agent, Category::Presence,
+        Category::Agent, Category::Devices, Category::Presence,
         Category::Ui, Category::Developer,
     ];
 
@@ -62,6 +63,7 @@ impl Category {
             Category::Markdown => "Markdown",
             Category::Terminal => "Terminal",
             Category::Agent => "Agents",
+            Category::Devices => "All Devices",
             Category::Presence => "Presence",
             Category::Ui => "System",
             Category::Developer => "Developer",
@@ -73,7 +75,7 @@ impl Category {
         match self {
             Category::General | Category::Appearance | Category::Themes | Category::Backgrounds | Category::Layout | Category::Keybinds => None,
             Category::Vi | Category::Editor | Category::Markdown | Category::Terminal => Some("Code"),
-            Category::Agent | Category::Presence => Some("Agents"),
+            Category::Agent | Category::Devices | Category::Presence => Some("Agents"),
             Category::Ui | Category::Developer => Some("System"),
         }
     }
@@ -91,6 +93,7 @@ impl Category {
             Category::Markdown => "\u{f0354}",
             Category::Terminal => "\u{f018d}",
             Category::Agent => "\u{f167a}",
+            Category::Devices => "\u{f01c4}",
             Category::Presence => "\u{f000f}",
             Category::Ui => "\u{f0379}",
             Category::Developer => "\u{f0a30}",
@@ -338,6 +341,7 @@ pub struct Settings {
     pub category: Category,
     pub search: TextEdit,
     pub category_search: TextEdit,
+    device_project: Option<String>,
     /// The keyboard row among the visible ones.
     pub focused: usize,
     /// The row whose dropdown is open, and its highlighted option.
@@ -367,7 +371,7 @@ impl Default for Settings {
     fn default() -> Settings {
         let mut search = TextEdit::new("");
         search.focused = true;
-        Settings { phone_sender: None, rows: Vec::new(), values: Value::Null, category: Category::General, search, category_search: TextEdit::new(""), focused: 0, dropdown: None, chrome_dropdown: None, editing: None, loading: true, rebinding: None, binding_error: None, scroll: Default::default(), reveal: false, theme_hover: None, theme_search: TextEdit::new(""), backgrounds: Vec::new(), background_hover: None, background_choice: None, background_dragging: false }
+        Settings { device_project: None, phone_sender: None, rows: Vec::new(), values: Value::Null, category: Category::General, search, category_search: TextEdit::new(""), focused: 0, dropdown: None, chrome_dropdown: None, editing: None, loading: true, rebinding: None, binding_error: None, scroll: Default::default(), reveal: false, theme_hover: None, theme_search: TextEdit::new(""), backgrounds: Vec::new(), background_hover: None, background_choice: None, background_dragging: false }
     }
 }
 
@@ -581,6 +585,7 @@ impl App {
         }
         {
             settings.values = crate::config::read();
+            self.configure_devices(&settings.values);
             let path = settings.values["ui"]["window"]["background-image"]["path"].as_str();
             settings.backgrounds = crate::palette::backgrounds::catalog(&crate::config::dir(), path);
             // The compact preview only uses the local galleries, which need no schema to render.

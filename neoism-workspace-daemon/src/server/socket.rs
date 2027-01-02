@@ -1924,7 +1924,8 @@ pub(crate) async fn handle_socket(
                 } => {
                     use neoism_protocol::agent::AgentClientMessage;
                     use crate::agent::subagent_picker;
-                    if matches!(&message, AgentClientMessage::ListOfficeReplicas { .. } | AgentClientMessage::OfficeHistory { .. }) {
+                    if matches!(&message, AgentClientMessage::ListOfficeReplicas { .. } | AgentClientMessage::OfficeHistory { .. }
+                        | AgentClientMessage::GetSyncProgress { .. } | AgentClientMessage::UnsyncComputer { .. }) {
                         use neoism_protocol::agent::AgentServerMessage as Reply;
                         // Replica reads are for a local, authenticated desktop only. Never
                         // convert a host workspace grant into access to other pairings.
@@ -1932,11 +1933,26 @@ pub(crate) async fn handle_socket(
                             && upgrade_auth_reason == Some("valid daemon token")
                             && peer_ip.as_deref().and_then(|ip| ip.parse::<std::net::IpAddr>().ok()).is_some_and(|ip| ip.is_loopback());
                         if !operator || agent_request_jobs.len() >= 4 {
-                            let message = Reply::Error { message: "Office history unavailable on this connection".into() };
+                            let message = match message {
+                                AgentClientMessage::UnsyncComputer { request_id } => Reply::UnsyncResult {
+                                    request_id,
+                                    error: Some(if operator { "Daemon busy. Retry Unsync." } else {
+                                        "Unsync requires the local authenticated desktop."
+                                    }.into()),
+                                },
+                                _ => Reply::Error { message: "Office history unavailable on this connection".into() },
+                            };
                             if send_json(&mut sink, &ServiceServerMessage::AgentReply { request_id, message }).await.is_err() { return; }
                         } else {
                             agent_request_jobs.spawn(async move {
                                 let reply = match message {
+                                    AgentClientMessage::UnsyncComputer { request_id } => Reply::UnsyncResult {
+                                        request_id,
+                                        error: crate::office_sync::unsync().await.err().map(|e| format!("{e:#}")),
+                                    },
+                                    AgentClientMessage::GetSyncProgress { request_id } => Reply::SyncProgress {
+                                        request_id, snapshot: crate::sync_progress::snapshot(),
+                                    },
                                     AgentClientMessage::ListOfficeReplicas { request_id } => Reply::OfficeReplicas {
                                         request_id, entries: crate::office_sync::replicas().await,
                                     },

@@ -79,6 +79,9 @@ impl NeoismLanguageCapabilityService {
                     WorkspaceRootStrategySpec::NearestMarker => {
                         LanguageRootPolicy::NearestMarker
                     }
+                    WorkspaceRootStrategySpec::OrderedMarkersOrGit => {
+                        LanguageRootPolicy::OrderedMarkersOrGit
+                    }
                     WorkspaceRootStrategySpec::CargoMetadata { manifest } => {
                         LanguageRootPolicy::CargoMetadata {
                             manifest: manifest.to_string(),

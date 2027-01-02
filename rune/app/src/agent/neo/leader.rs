@@ -1,6 +1,7 @@
 //! Only explicit personal grants participate. Probe without creating, then
 //! compare-and-open exactly one session on the winning authenticated link.
 use super::{App, Request, Duration, Instant, oneshot};
+use neoism_protocol::all_devices::Feature;
 use crate::workspace::devices::Source;
 use sha2::{Digest, Sha256};
 
@@ -311,6 +312,7 @@ impl App {
     }
 
     fn checkpoint_owner(&mut self, tx: &mut rune::Tx) {
+        if !self.mobile_pairing.policy.selected(Feature::History) { return; }
         if cfg!(target_os = "ios") || self.mobile_pairing.continuity.check || self.mobile_pairing.continuity.moved { return; }
         let Some(owner) = &self.mobile_pairing.leader else { return };
         if owner.identity == "local" || owner.workspace.is_empty() { return; }
@@ -387,6 +389,7 @@ impl App {
             if answer.session_id.as_ref() != Some(&owner.session) || p.identity != "local" { return false; }
             match op {
                 Operation::Save => {
+                    if !self.mobile_pairing.policy.selected(Feature::History) { return false; }
                     let Some(snapshot) = answer.snapshot.as_ref().filter(|s| s["id"].as_str() == Some(&owner.session)) else { return false };
                     if !resolution.navigate || answer.status != "copied" { return false; }
                     return self.show_personal_snapshot(snapshot);
@@ -465,6 +468,7 @@ impl App {
     }
 
     fn personal_operation(&mut self, op: Operation, id: &str) -> bool {
+        if !matches!(op, Operation::Verify(_)) && !self.mobile_pairing.policy.selected(Feature::History) { return false; }
         let Some(o) = &self.mobile_pairing.leader else { return false };
         if cfg!(target_os = "ios") || o.identity == "local" || o.identity.is_empty() || o.session.is_empty() { return false; }
         let handoff = match op {

@@ -18,7 +18,7 @@ mod header;
 mod history;
 mod outcome;
 mod skeleton;
-mod projects;
+pub(crate) mod projects;
 mod devices;
 pub(crate) mod compute;
 pub(crate) mod compute_preview;
@@ -1290,6 +1290,9 @@ impl App {
     /// Conservatively request views, except for events explicitly ignored by this dispatch.
     /// Content deltas are paced separately by the inbox drain.
     pub(crate) fn apply_agent(&mut self, mut message: AgentServerMessage) -> bool {
+        if let AgentServerMessage::SyncProgress { request_id, snapshot } = message {
+            return self.receive_sync_progress(request_id, snapshot);
+        }
         if let AgentServerMessage::ComputeCapabilities { request_id, directory, enabled, desktop, branch, git_repo_key, models, .. } = message {
             return self.received_capabilities(request_id, directory, enabled, desktop, branch, git_repo_key, models);
         }

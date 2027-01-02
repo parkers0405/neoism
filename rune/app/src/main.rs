@@ -7,6 +7,7 @@ mod app;
 mod git;
 mod browser;
 mod cli;
+mod unsync;
 mod collab;
 mod clipboard;
 mod session;
@@ -68,6 +69,7 @@ mod cursor_style {
 mod startup;
 mod tabs;
 mod tree;
+mod syntax;
 mod ui;
 mod workspace;
 mod workflows;
@@ -138,7 +140,7 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     app.git_review_tick(tx);
     app.git_issues_tick(tx);
     let changed = changed | glass_selection::poll(app, tx);
-    let changed = changed | app.poll_system_theme(tx);
+    let changed = changed | app.poll_system_theme(tx) | app.poll_unsync(tx);
     let changed = changed | goal_celebration::poll(app, tx);
     let changed = changed | connection_celebration::poll(app, tx);
     #[cfg(target_os = "ios")]

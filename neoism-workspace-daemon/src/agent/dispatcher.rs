@@ -8,6 +8,7 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
     match msg {
         // Only the hosting socket can authenticate a local desktop operator.
         AgentClientMessage::ListOfficeReplicas { .. } | AgentClientMessage::OfficeHistory { .. }
+        | AgentClientMessage::GetSyncProgress { .. } | AgentClientMessage::UnsyncComputer { .. }
         | AgentClientMessage::ProjectSync { .. } => {
             let _ = inner.tx.send(AgentServerMessage::Error { message: "Project sync requires the local daemon".into() });
         }

@@ -515,6 +515,10 @@ pub struct State {
     collab: crate::collab::Collab,
 }
 impl State {
+    pub(crate) fn unsaved_before_restart(&self) -> bool {
+        crate::unsync::has_edits(&self.tabs, &self.chat_navigation, &self.attach, &self.buffers)
+    }
+
     /// Positive availability evidence without swapping a parked workspace into App.
     pub(crate) fn server_connected(&self) -> bool { matches!(self.connection, Connection::Connected) }
 

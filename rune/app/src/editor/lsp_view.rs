@@ -253,7 +253,7 @@ fn hover_card(app: &App, contents: &str, cell: [f32; 4]) -> El {
     let (x, y) = place(app, cell, w, h);
     // Press, hold and drag selects in the card; letting go copies it.
     // Links open like the transcript's: web links in the browser, file links in the editor.
-    let body = Markdown::new(contents.trim().to_owned()).selectable(true)
+    let body = Markdown::new(contents.trim().to_owned()).highlighter(crate::syntax::highlighter()).selectable(true)
         .on_link_tx(|a: &mut App, url: &str, _: &mut rune::Tx| {
             if let Some(b) = a.active_buffer_mut() { b.lsp.dismiss(); }
             a.open_link(url);

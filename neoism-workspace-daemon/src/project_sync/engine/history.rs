@@ -227,7 +227,7 @@ fn export(
 }
 
 #[cfg(unix)]
-fn check_storage(repo: &Repository) -> Result<()> {
+pub(super) fn check_storage(repo: &Repository) -> Result<()> {
     // No alternates, linked worktrees, external object directories or indirect
     // reflog/ref/object destinations. Never use git checkout, fetch or hooks.
     for name in ["refs", "logs", "objects"] {
@@ -432,22 +432,29 @@ pub(super) fn finish(
     head: Oid,
     next: Oid,
     pending: &Path,
+    restoring: bool,
 ) -> Result<()> {
     let path = repo.path().join("index");
-    fs::copy(&path, pending.join("old-index"))?;
+    let mut old = files::open(&path)?;
+    ensure!(old.metadata()?.nlink() == 1, "Indirect Git index");
+    let mut copy = File::create_new(pending.join("old-index"))?;
+    std::io::copy(&mut old, &mut copy)?;
+    copy.sync_all()?;
     let temp = pending.join("next-index");
     let mut index = Index::open(&temp)?;
     index.read_tree(&repo.find_commit(next)?.tree()?)?;
     index.write()?;
     File::open(&temp)?.sync_all()?;
+    File::open(pending)?.sync_all()?;
     verify(repo, hello, head)?;
     repo.reference_matching(
         &hello.branch,
         next,
         true,
         head,
-        "Neoism: verified peer fast-forward",
+        if restoring { "Neoism: undo verified peer fast-forward" } else { "Neoism: verified peer fast-forward" },
     )?;
     fs::rename(temp, path)?;
+    File::open(repo.path())?.sync_all()?;
     Ok(())
 }

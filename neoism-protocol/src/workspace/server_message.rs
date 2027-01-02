@@ -159,6 +159,9 @@ pub enum WorkspaceServerMessage {
         peer_identity: Option<String>,
         #[serde(default)]
         connected_host_id: Option<String>,
+        /// Version of the accepting daemon, absent on older peers. Display only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_version: Option<String>,
         /// Safe socket-local workspace membership/pruning is supported. Older
         /// daemons omit this field; clients must not send SetWindowWorkspaces
         /// unless this capability is true.

@@ -47,7 +47,9 @@ pub(super) async fn capability(state: &AppState, root: &str) -> Option<Capabilit
         return None;
     }
     let path = root.to_owned();
-    let (git_key, branch) = tokio::task::spawn_blocking(move || identity(&path)).await.ok()??;
+    let (git_key, branch) = tokio::task::spawn_blocking(move || {
+        identity(&path).filter(|(key, _)| policy().allows_project(Feature::Compute, key))
+    }).await.ok()??;
     let snapshot = state.try_plugin_snapshot_for_tenant("local", root).await.ok()?;
     let agents = crate::plugins::agent_catalog(&snapshot, root).ok()?;
     let build = agents.get("build")?;

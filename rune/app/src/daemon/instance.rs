@@ -19,7 +19,21 @@ pub(crate) async fn probe_instance(base: &str, token: &str) -> Result<(), String
     response.json::<Catalog>().await.map(|_| ()).map_err(|_| "Expected a Neoism Agent API, not a web page or daemon.".into())
 }
 
-pub(super) fn start(target: Target, inbox: Inbox, wake: impl Fn() + Send + Sync + 'static) -> Transport {
+// Optional metadata, never used to establish a connection. Run only after
+// authenticated discovery; do not follow redirects or block the SSE bridge.
+async fn version(base: &str, token: &str) -> Option<String> {
+    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(4)).build().ok()?;
+    let mut response = client.get(format!("{base}/v2/health")).bearer_auth(token).send().await.ok()?.error_for_status().ok()?;
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if data.len() + chunk.len() > 65536 { return None; }
+        data.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<serde_json::Value>(&data).ok()?["version"].as_str().map(str::to_owned)
+}
+
+pub(super) fn start(target: Target, inbox: Inbox, wake: impl Fn() + Send + Sync + 'static, observed: super::PeerVersion) -> Transport {
     let (sender, mut requests) = mpsc::unbounded_channel();
     let wake = Arc::new(wake);
     std::thread::Builder::new().name("neoism-instance".into()).spawn(move || {
@@ -45,6 +59,8 @@ pub(super) fn start(target: Target, inbox: Inbox, wake: impl Fn() + Send + Sync 
                 again = true;
                 delay = 1;
                 let monitor = async {
+                    observed.observe(version(base, token).await.as_deref());
+                    wake();
                     loop {
                         tokio::time::sleep(Duration::from_secs(30)).await;
                         if let Err(error) = probe_instance(base, token).await { break error; }
@@ -67,6 +83,7 @@ pub(super) fn start(target: Target, inbox: Inbox, wake: impl Fn() + Send + Sync 
                     tx.send(message).map_err(|_| "Agent connection closed")?;
                 }
             });
+            observed.observe(None);
             let Err(reason) = result else { break };
             drop(runtime);
             push(&inbox, &*wake, Inbound::Disconnected(reason));

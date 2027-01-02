@@ -67,7 +67,7 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if app.focus == Focus::Content && matches!(app.active_tab().kind, TabKind::Editor { .. }) && app.editor_key(event, tx) {
         return true;
     }
-    if app.project_menu.is_some() && app.project_menu_key(event) { return true; }
+    if app.project_menu.is_some() && app.project_menu_key(event, tx) { return true; }
     if app.focus == Focus::Content && app.timeline_jump_key(event, tx) { return true; }
     if app.focus == Focus::Sidebar && app.sidebar == Some(crate::app::Sidebar::Conversations) && app.conversation_key(event, tx.clock()) {
         return true;

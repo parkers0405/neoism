@@ -10,6 +10,8 @@
 //! simplicity and the few cases where it misclassifies a line are
 //! invisible in practice (the surrounding lines look right).
 
+pub mod blood;
+
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
     cell::RefCell,
@@ -399,6 +401,7 @@ impl TreeSitterCache {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
+    Blood,
     Rust,
     Javascript,
     Jsx,
@@ -428,6 +431,7 @@ pub enum Lang {
 
 impl Lang {
     pub fn from_path(path: &str) -> Self {
+        if blood::matches_path(path) { return Lang::Blood; }
         let ext = path
             .rsplit('.')
             .next()
@@ -734,7 +738,8 @@ impl Lang {
                 "or", "true", "false", "null",
             ],
             Lang::Yaml => &["true", "false", "null", "yes", "no"],
-            Lang::Css
+            Lang::Blood
+            | Lang::Css
             | Lang::Html
             | Lang::Toml
             | Lang::Json
@@ -759,6 +764,7 @@ impl Lang {
 
     fn line_comment(self) -> Option<&'static str> {
         match self {
+            Lang::Blood => Some(blood::LINE_COMMENT),
             Lang::Rust
             | Lang::Javascript
             | Lang::Jsx
@@ -810,6 +816,7 @@ pub fn highlight_line<'a>(line: &'a str, lang: Lang) -> Vec<(SynTok, &'a str)> {
 }
 
 pub fn fallback_highlight_line<'a>(line: &'a str, lang: Lang) -> Vec<(SynTok, &'a str)> {
+    if lang == Lang::Blood { return spans_to_slices(line, &blood_spans(line)); }
     let bytes = line.as_bytes();
     let mut out: Vec<(SynTok, &'a str)> = Vec::new();
     let mut i = 0;
@@ -1144,7 +1151,6 @@ impl ParserLang {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn spans_to_slices<'a>(
     line: &'a str,
     spans: &[(SynTok, usize, usize)],
@@ -1596,7 +1602,31 @@ fn make_recipe_bash_overlay(
     })
 }
 
-/// Whole-source tree-sitter highlight: global byte spans over the full
+fn blood_spans(source: &str) -> Vec<(SynTok, usize, usize)> {
+    use blood::Kind;
+    let mut spans = Vec::new();
+    let mut cursor = 0;
+    blood::scan(source, |range, kind| {
+        if cursor < range.start { spans.push((SynTok::Plain, cursor, range.start)); }
+        let token = match kind {
+            Kind::Keyword => SynTok::Keyword,
+            Kind::Type => SynTok::Type,
+            Kind::Function => SynTok::Function,
+            Kind::Property | Kind::Attribute => SynTok::Property,
+            Kind::Number => SynTok::Number,
+            Kind::String => SynTok::String,
+            Kind::Comment => SynTok::Comment,
+            Kind::Operator => SynTok::Special,
+            Kind::Punctuation => SynTok::Punct,
+        };
+        spans.push((token, range.start, range.end));
+        cursor = range.end;
+    });
+    if cursor < source.len() { spans.push((SynTok::Plain, cursor, source.len())); }
+    spans
+}
+
+/// Whole-source highlight: global byte spans over the full
 /// text, correct across multi-line constructs (block comments, raw
 /// strings, triple-quoted strings) that the per-line path mis-colors.
 /// Makefiles additionally get bash injection over recipe lines.
@@ -1604,6 +1634,7 @@ fn make_recipe_bash_overlay(
 /// the per-line highlighter).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn highlight_source(source: &str, lang: Lang) -> Option<Vec<(SynTok, usize, usize)>> {
+    if lang == Lang::Blood { return Some(blood_spans(source)); }
     let parser_lang = ParserLang::from_lang(lang)?;
     let config = shared_configs::blocking(parser_lang)?;
     let spans = tree_sitter_highlight_ranges(source, lang, &config)?;
@@ -1617,10 +1648,10 @@ pub fn highlight_source(source: &str, lang: Lang) -> Option<Vec<(SynTok, usize, 
 
 #[cfg(target_arch = "wasm32")]
 pub fn highlight_source(
-    _source: &str,
-    _lang: Lang,
+    source: &str,
+    lang: Lang,
 ) -> Option<Vec<(SynTok, usize, usize)>> {
-    None
+    (lang == Lang::Blood).then(|| blood_spans(source))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

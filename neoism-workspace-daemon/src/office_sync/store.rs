@@ -1,5 +1,9 @@
 use super::*;
-use neoism_protocol::office_sync::{Operation, Reply, Request};
+use neoism_protocol::office_sync::{Office, Operation, Reply, Request};
+
+pub(super) fn allowed(policy: &Policy, office: &Office) -> bool {
+    policy.allows_project(Feature::for_office(office.kind), &office.git_repo_key)
+}
 
 pub(super) type Projects = BTreeMap<String, String>;
 
@@ -17,6 +21,8 @@ fn identity(dir: &Path) -> Option<String> {
 }
 
 pub(super) async fn projects(scope: Option<&Path>) -> Result<Projects> {
+    let choices = tokio::task::spawn_blocking(policy).await?;
+    if !choices.allows(Feature::History) && !choices.allows(Feature::Cabinet) { return Ok(Projects::new()); }
     let paths = timeout(Duration::from_secs(6), crate::agent::sync_projects()).await?
         .ok_or_else(|| anyhow::anyhow!("catalog unavailable"))?;
     ensure!(paths.len() <= 4096);
@@ -42,26 +48,31 @@ pub(super) async fn projects(scope: Option<&Path>) -> Result<Projects> {
 pub(super) struct Local {
     pub projects: Projects,
     pub peer: String,
-    device: Option<String>,
+    pub(super) device: Option<String>,
     url: reqwest::Url,
     http: reqwest::Client,
 }
 
 impl Local {
     pub fn new(peer: String, projects: Projects, device: Option<String>) -> Result<Self> {
+        let (url, http) = Self::bridge("/v2/office-sync")?;
+        Ok(Self { projects, peer, device, url, http })
+    }
+
+    pub(super) fn bridge(path: &str) -> Result<(reqwest::Url, reqwest::Client)> {
         let mut url = reqwest::Url::parse(&crate::agent::configured_agent_server())?;
         ensure!(url.scheme() == "http" && url.username().is_empty() && url.password().is_none()
             && url.query().is_none() && url.fragment().is_none() && url.path() == "/");
         if url.host_str() == Some("localhost") { url.set_host(Some("127.0.0.1"))?; }
         ensure!(matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
             || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback()));
-        url.set_path("/v2/office-sync");
+        url.set_path(path);
         let http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10)).build()?;
-        Ok(Self { projects, peer, device, url, http })
+        Ok((url, http))
     }
 
-    pub async fn verify(&self, key: Option<&str>) -> Result<()> {
+    pub async fn verify(&self, key: Option<&str>) -> Result<Policy> {
         let device = self.device.clone();
         let peer = self.peer.clone();
         let root = key.map(|k| self.directory(k).map(|p| (p.to_owned(), k.to_owned()))).transpose()?;
@@ -75,7 +86,7 @@ impl Local {
                 }));
             }
             if let Some((path, key)) = root { ensure!(identity(Path::new(&path)).as_ref() == Some(&key)); }
-            Ok(())
+            Ok(policy())
         }).await?
     }
 
@@ -85,16 +96,18 @@ impl Local {
     }
 
     pub async fn call(&self, op: Operation) -> Result<Reply> {
-        let key = match &op {
+        let _participation = super::unsync::BRIDGE.try_read()?;
+        let office = match &op {
             Operation::Catalog | Operation::ProjectCatalog | Operation::Replicas | Operation::Revoke => None,
             Operation::Cursor { office } | Operation::Pull { office, .. } | Operation::Ack { office, .. }
-                | Operation::History { office, .. } => Some(office.git_repo_key.as_str()),
+            | Operation::History { office, .. } => Some(office),
             Operation::Apply { page, directory } => {
                 ensure!(self.directory(&page.office.git_repo_key)? == directory);
-                Some(page.office.git_repo_key.as_str())
+                Some(&page.office)
             }
         };
-        self.verify(key).await?;
+        let choices = self.verify(office.map(|o| o.git_repo_key.as_str())).await?;
+        ensure!(office.is_none_or(|o| allowed(&choices, o)));
         let request = Request { op, peer: self.peer.clone(), projects: self.projects.clone() };
         let auth = crate::server::mint_system_agent_credential().map_err(|_| anyhow::anyhow!("no local agent"))?;
         let mut response = self.http.post(self.url.clone()).bearer_auth(auth).json(&request).send().await?;
@@ -104,6 +117,11 @@ impl Local {
             ensure!(data.len() + chunk.len() <= 2 * LIMIT);
             data.extend_from_slice(&chunk);
         }
-        Ok(serde_json::from_slice(&data)?)
+        let mut reply = serde_json::from_slice(&data)?;
+        if let Reply::Catalog { entries } | Reply::Replicas { entries } = &mut reply {
+            let choices = self.verify(None).await?;
+            entries.retain(|entry| allowed(&choices, &entry.office));
+        }
+        Ok(reply)
     }
 }

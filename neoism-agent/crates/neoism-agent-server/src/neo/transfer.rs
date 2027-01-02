@@ -3,12 +3,14 @@
 //! install. Neither side interprets a timeout as a change of ownership.
 mod link;
 mod history;
+use neoism_protocol::all_devices::{Feature, Policy};
 mod snapshot;
 pub(crate) use snapshot::visible;
 
 use super::*;
 use sha2::{Digest, Sha256};
-use snapshot::Snapshot;
+pub(crate) use snapshot::Snapshot;
+use crate::office_sync::BRIDGE;
 use neoism_agent_core::{Id, IdKind};
 
 const MAX: usize = 512 * 1024;
@@ -16,7 +18,7 @@ const PAGE: usize = 320 * 1024;
 const MAX_COPY: usize = 32 * 1024 * 1024;
 
 pub(crate) async fn trusted_history_source(source: &str) -> bool {
-    hex(source) && config().await.is_ok_and(|v| v["agent"]["all-devices"] == true)
+    hex(source) && permitted(false).await
         && link::saved(source).await.is_ok()
 }
 
@@ -36,7 +38,7 @@ pub(crate) fn resume(state: &AppState) {
             if state.is_retired() { return; }
             let Ok(links) = state.inner.store.pending_neo_links().await else { continue; };
             for (id, source, requested) in links {
-                if !config().await.is_ok_and(|v| v["agent"]["all-devices"] == true) { break; }
+                if !permitted(requested.is_some()).await { continue; }
                 let _ = pull(&state, &id, &source, requested).await;
                 if requested.is_some() { break; }
             }
@@ -55,6 +57,14 @@ pub(super) struct Request {
 async fn config() -> anyhow::Result<Value> {
     let path = neoism_agent_service_api::server_registry::config_directory().join("config.json");
     Ok(serde_json::from_slice(&tokio::fs::read(path).await?)?)
+}
+
+// Ownership transfer necessarily includes the transcript. A history-only
+// checkpoint never needs compute consent, but a release needs both.
+async fn permitted(transfer: bool) -> bool {
+    let Ok(value) = config().await else { return false };
+    let policy = Policy::from_config(&value);
+    policy.allows(Feature::History) && (!transfer || policy.allows(Feature::Compute))
 }
 
 fn hex(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) }
@@ -88,7 +98,7 @@ fn unavailable(_: ApiError) -> anyhow::Error { anyhow::anyhow!("Personal Neo una
 
 pub(super) async fn handle(state: &AppState, id: &str, request: Request) -> Result<Value, ApiError> {
     if Id::parse(IdKind::Session, id.to_owned()).is_err() || request.source.len() > 160
-        || !config().await.is_ok_and(|v| v["agent"]["all-devices"] == true) {
+        || !permitted(matches!(request.op.as_str(), "pull" | "relay" | "release")).await {
         return Ok(status("pending"));
     }
     let result = match request.op.as_str() {
@@ -126,7 +136,7 @@ pub(super) async fn handle(state: &AppState, id: &str, request: Request) -> Resu
     Ok(result.unwrap_or_else(|_| status("pending")))
 }
 
-async fn idle(state: &AppState, root: &SessionInfo) -> anyhow::Result<bool> {
+pub(crate) async fn idle(state: &AppState, root: &SessionInfo) -> anyhow::Result<bool> {
     let id = root.id.as_str();
     let (run, worker, _) = state.inner.session_coordinator.queue_identity(id).await;
     if run.is_some() || worker || state.inner.store.neo_unsettled(id).await? || root.time.compacting.is_some() {
@@ -152,6 +162,7 @@ async fn idle(state: &AppState, root: &SessionInfo) -> anyhow::Result<bool> {
 }
 
 async fn give(state: &AppState, id: &str, request: &Request) -> anyhow::Result<Value> {
+    let _sync = BRIDGE.read().await;
     let (key, _owner) = owner_lock(state, None).await.map_err(unavailable)?;
     let store = &state.inner.store;
     let release = request.op == "release";
@@ -191,7 +202,7 @@ async fn give(state: &AppState, id: &str, request: &Request) -> anyhow::Result<V
     let Some((requested, target)) = request.source.split_once(':') else { return Ok(status("pending")); };
     let Some((participant, expected)) = target.split_once(':') else { return Ok(status("pending")); };
     if requested != epoch.to_string() || !hex(participant) || digest(&raw) != expected { return Ok(status("superseded")); }
-    if !store.fence_neo(id, &successor).await? { return Ok(status("pending")); }
+    if !permitted(true).await || !store.fence_neo(id, &successor).await? { return Ok(status("pending")); }
     Ok(proof())
 }
 
@@ -217,6 +228,8 @@ async fn returning(state: &AppState, key: &str, snapshot: &Snapshot, fence: &str
 }
 
 async fn pull(state: &AppState, id: &str, source: &str, requested: Option<u64>) -> anyhow::Result<Value> {
+    let _sync = BRIDGE.read().await;
+    anyhow::ensure!(!state.is_retired() && permitted(requested.is_some()).await);
     let gate = state.inner.subtask_parent_locks.lock().await.entry("neo:pull".into())
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone();
     let Ok(_pull) = gate.try_lock() else { return Ok(status("busy")); };
@@ -278,10 +291,12 @@ async fn pull(state: &AppState, id: &str, source: &str, requested: Option<u64>) 
             }
             anyhow::ensure!(store.get_session(id).await?.is_none(), "Session collision");
         }
+        anyhow::ensure!(permitted(requested.is_some()).await, "Sync paused");
         store.stage_neo(id, source, &participant, &raw).await?;
         if requested.is_none() {
             return Ok(json!({"status":"copied","session_id":id,"cursor":cursor,"epoch":snapshot.epoch}));
         }
+        anyhow::ensure!(permitted(true).await, "Transfer paused");
         store.request_neo(id, source, &raw).await?;
     }
     let request = format!("{}:{participant}:{cursor}",snapshot.epoch);
@@ -289,6 +304,7 @@ async fn pull(state: &AppState, id: &str, source: &str, requested: Option<u64>) 
     if !witnessed {
         let reply = tokio::time::timeout(std::time::Duration::from_secs(20), async {
             let mut socket = match socket { Some(socket) => socket, None => link::Link::connect(&device).await? };
+            anyhow::ensure!(!state.is_retired() && permitted(true).await, "Transfer paused");
             socket.request(id, "release", &request, 4).await
         }).await??;
         if reply["status"] == "superseded" {
@@ -324,6 +340,7 @@ async fn pull(state: &AppState, id: &str, source: &str, requested: Option<u64>) 
     } else { None };
     root.time.updated = crate::now_millis();
     root.extra.insert("neoAppearance".into(), snapshot.appearance);
+    anyhow::ensure!(!state.is_retired() && permitted(true).await, "Transfer paused");
     store.install_neo(&key, &root, prior.as_ref(), &messages[skip..], &receipts, fence.as_deref(), &participant, &raw, &proof).await?;
     let event = if fence.is_some() { event_type::SESSION_UPDATED } else { event_type::SESSION_CREATED };
     state.publish(EventPayload::new(event, json!({"sessionID":id,"info":root})));

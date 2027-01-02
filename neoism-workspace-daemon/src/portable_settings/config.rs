@@ -93,6 +93,20 @@ fn text(path: &Path) -> Result<String> {
 }
 
 pub(super) fn read(path: &Path) -> Result<Config> {
+    let config = load(path)?;
+    ensure!(config.json["agent"]["all-devices"] == true
+        && config.json["agent"].get("sync-portable-preferences").is_none_or(|v| v == true),
+        "Portable settings not enabled");
+    Ok(config)
+}
+
+pub(super) fn read_disabled(path: &Path) -> Result<Config> {
+    let config = load(path)?;
+    ensure!(config.json["agent"]["all-devices"] == false, "All Devices is still enabled");
+    Ok(config)
+}
+
+fn load(path: &Path) -> Result<Config> {
     ensure!(
         cfg!(any(target_os = "macos", target_os = "linux", windows)),
         "Desktop settings only"
@@ -102,9 +116,8 @@ pub(super) fn read(path: &Path) -> Result<Config> {
     // or ambiguous documents as a fresh/default configuration.
     let json: Value = serde_json::from_str(&text)?;
     ensure!(
-        json["agent"]["all-devices"] == true
-            && json.get("appearance").is_none_or(Value::is_object),
-        "Portable settings not enabled"
+        json.get("appearance").is_none_or(Value::is_object),
+        "Invalid appearance preferences"
     );
     let root = members(&text)?;
     for key in ["agent", "appearance"] {

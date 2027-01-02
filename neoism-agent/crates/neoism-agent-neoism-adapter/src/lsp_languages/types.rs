@@ -22,6 +22,7 @@ pub(in crate::lsp) enum LspTransportSpec {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::lsp) enum WorkspaceRootStrategySpec {
     NearestMarker,
+    OrderedMarkersOrGit,
     CargoMetadata { manifest: &'static str },
 }
 

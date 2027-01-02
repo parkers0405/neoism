@@ -27,6 +27,8 @@ mod names;
 mod nt;
 #[path = "policy.rs"]
 mod policy;
+#[path = "undo.rs"]
+pub(super) mod undo;
 
 const FRAME: usize = 512 * 1024;
 const META: usize = 8 * 1024 * 1024;
@@ -126,14 +128,18 @@ impl Link<'_> {
         }
         let requested: BTreeSet<String> =
             self.exchange(&need.keys().cloned().collect())?;
-        ensure!(
-            requested.iter().all(|h| offered.contains(h)),
-            "Unadvertised object"
-        );
+        let mut bytes = need.values().sum::<usize>();
+        for key in &requested {
+            ensure!(offered.contains(key), "Unadvertised object");
+            bytes += blobs.get(key).context("Missing outgoing data")?.len();
+        }
+        self.wire.observe(Measurement::Payload(bytes));
         for sending in [self.first, !self.first] {
             if sending {
                 for key in &requested {
-                    self.send(blobs.get(key).context("Missing outgoing data")?)?;
+                    let data = blobs.get(key).context("Missing outgoing data")?;
+                    self.send(data)?;
+                    self.wire.observe(Measurement::Transferred(data.len()));
                 }
             } else {
                 for (hash, len) in &need {
@@ -143,6 +149,7 @@ impl Link<'_> {
                         "Rejected sync data"
                     );
                     blobs.insert(hash.clone(), data.into());
+                    self.wire.observe(Measurement::Transferred(*len));
                 }
             }
         }
@@ -183,9 +190,9 @@ pub(super) fn run(
         }
     };
     #[cfg(windows)]
-    if files::interrupted(_pins.0.last(), _pins.1.last(), key, peer).unwrap_or(true) {
+    if files::check_session(root, _pins.0.last(), _pins.1.last(), key, peer).is_err() {
         link.exchange(&false)?;
-        return Ok(paused("Check HEAD and project-sync/live-*/pending before retrying. The journal maps old-N originals and new-N replacements to paths"));
+        return Ok(paused("Check HEAD, legacy live-* state and project-sync/undo-*/pending before retrying. The journal maps old-N originals and new-N replacements to paths"));
     }
     let setup = history::open(root, key);
     let hello = setup.as_ref().ok().map(|(_, h)| h);
@@ -215,7 +222,7 @@ pub(super) fn run(
     #[cfg(windows)]
     let pending = nt::child(_state_pin.last(), "pending", nt::Access::Read)?.is_some();
     #[cfg(unix)]
-    let pending = dir.join("pending").try_exists()?;
+    let pending = undo::interrupted(&dir)? || undo::interrupted(&undo::directory(root, state)?)?;
     if link.exchange(&pending)? || pending {
         return Ok(paused("Interrupted update. Inspect the journal and originals at project-sync/live-*/pending before resuming"));
     }
@@ -228,6 +235,7 @@ pub(super) fn run(
                 "Divergent history or fast-forward beyond the linear sync limit",
             ));
         }
+        link.wire.observe(Measurement::FastForward);
         let result = history::advance(&repo, &dir, &hello, &remote, ahead, &mut link);
         let ok = link.exchange(&result.is_ok())?;
         if !ok || result.is_err() {
@@ -240,7 +248,9 @@ pub(super) fn run(
     }
 
     let mut blobs = Blobs::new();
+    link.wire.observe(Measurement::Scanning);
     let scan = files::scan(&repo, &mut blobs);
+    if let Ok(manifest) = &scan { link.wire.observe(Measurement::Scanned(manifest.len())); }
     if !link.exchange(&scan.is_ok())? || scan.is_err() {
         return Ok(paused(
             "Unsafe, changing or oversized worktree. Check both devices",
@@ -249,14 +259,19 @@ pub(super) fn run(
     let ours = scan?;
     let baseline = dir.join("baseline");
     let base = files::load(&baseline, &mut blobs)?;
+    link.wire.observe(Measurement::Baseline(base.is_some()));
     let id = digest(&serde_json::to_vec(&ours)?);
     let prior = base
         .as_ref()
         .map(|m| serde_json::to_vec(m).map(|b| digest(&b)))
         .transpose()?;
     let (their_id, their_prior) = link.exchange(&(id.clone(), prior.clone()))?;
+    if id == their_id { link.wire.observe(Measurement::Payload(0)); }
     if id == their_id && prior.as_ref() == Some(&id) && prior == their_prior && !advanced
     {
+        link.wire.observe(Measurement::Target(ours.len()));
+        link.wire.observe(Measurement::Applying(0));
+        link.wire.observe(Measurement::Verifying);
         return Ok((
             "synced".into(),
             format!(
@@ -339,6 +354,7 @@ pub(super) fn run(
     }
     let plan = digest(&serde_json::to_vec(&target)?);
     ensure!(plan == link.exchange(&plan)?, "Sync plans differ");
+    link.wire.observe(Measurement::Target(target.len()));
     let changes = files::apply(
         &repo,
         &dir,
@@ -350,6 +366,7 @@ pub(super) fn run(
         None,
         Some(&mut link),
     );
+    if changes.is_ok() { link.wire.observe(Measurement::Verifying); }
     if !link.exchange(&changes.is_ok())? || changes.is_err() {
         return Ok(paused("Checkout changed or writes failed. Baseline retained, retry after checking files"));
     }

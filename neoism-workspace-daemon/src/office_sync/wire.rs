@@ -1,6 +1,8 @@
 //! A pair first intersects scoped project fingerprints. In each direction the
 //! receiver then pulls native streams; replicas are never offered as sources.
 use super::*;
+use crate::sync_progress::{Meter, REPLICAS};
+use neoism_protocol::sync_progress::{Preferences, Replicas};
 use axum::extract::ws::{WebSocket, Message};
 use futures::{SinkExt, StreamExt};
 use neoism_protocol::office_sync::{Office, Operation, Reply, Cursor, Page, MAX_PAGE_BYTES, MAX_RECORDS};
@@ -114,7 +116,7 @@ async fn publish(link: &mut Link, local: &Local, v2: bool) -> Result<()> {
                 let Reply::Page { page } = local.call(Operation::Pull { office: head.office.clone(), after: after.clone() }).await? else { anyhow::bail!("pull") };
                 validate(&page, head, &after)?;
                 let expected = page.cursor.clone();
-                local.verify(Some(&head.office.git_repo_key)).await?;
+                ensure!(store::allowed(&local.verify(Some(&head.office.git_repo_key)).await?, &head.office));
                 link.send(Frame::Page(page)).await?;
                 let Frame::Ack { id: ack, cursor } = link.recv().await? else { anyhow::bail!("receipt") };
                 ensure!(id == ack && expected == cursor);
@@ -134,7 +136,7 @@ async fn publish(link: &mut Link, local: &Local, v2: bool) -> Result<()> {
     }
 }
 
-async fn receive(link: &mut Link, local: &Local, v2: bool) -> Result<bool> {
+async fn receive(link: &mut Link, local: &Local, v2: bool, progress: &Meter<Replicas>) -> Result<bool> {
     let Frame::Catalog(entries) = link.recv().await? else { anyhow::bail!("expected catalog") };
     ensure!(v2 || entries.iter().all(|h| h.office.kind != neoism_protocol::office_sync::Kind::Build));
     heads(local, &entries)?;
@@ -146,7 +148,22 @@ async fn receive(link: &mut Link, local: &Local, v2: bool) -> Result<bool> {
     }
     let mut more = false;
     let mut pages = 0;
+    let choices = local.verify(None).await?;
+    let eligible = |feature| local.projects.values().any(|key| choices.allows_project(feature, key));
+    let mut history = (v2 && eligible(Feature::History)).then_some(0);
+    let mut cabinet = eligible(Feature::Cabinet).then_some(0);
+    for head in &entries {
+        if !store::allowed(&choices, &head.office) { continue; }
+        let total = if head.office.kind == neoism_protocol::office_sync::Kind::Build { &mut history } else { &mut cabinet };
+        if let Some(n) = total { *n += 1; }
+    }
+    progress.update(|r| { r.history.total = history; r.cabinet.total = cabinet; });
     for head in entries {
+        if !store::allowed(&choices, &head.office) { continue; }
+        let caught_up = |r: &mut Replicas| {
+            if head.office.kind == neoism_protocol::office_sync::Kind::Build { r.history.done += 1; }
+            else { r.cabinet.done += 1; }
+        };
         let id = head.office.id();
         let directory = local.directory(&head.office.git_repo_key)?.to_owned();
         let after = if let Some(old) = cursors.get(&id) {
@@ -160,6 +177,7 @@ async fn receive(link: &mut Link, local: &Local, v2: bool) -> Result<bool> {
         if after == head.cursor {
             // The last receipt may have been lost after the durable write.
             link.send(Frame::Ack { id, cursor: after }).await?;
+            progress.update(caught_up);
             continue;
         }
         ensure!(after.revision < head.cursor.revision);
@@ -172,6 +190,7 @@ async fn receive(link: &mut Link, local: &Local, v2: bool) -> Result<bool> {
         let Reply::Cursor { cursor } = local.call(Operation::Apply { directory, page }).await? else { anyhow::bail!("apply") };
         ensure!(cursor == expected);
         link.send(Frame::Ack { id, cursor }).await?;
+        if expected == head.cursor { progress.update(caught_up); }
         pages += 1;
     }
     link.send(Frame::Done).await?;
@@ -181,17 +200,23 @@ async fn receive(link: &mut Link, local: &Local, v2: bool) -> Result<bool> {
 // A reverse grant is never sent over the link. The listener proves possession
 // of a saved personal pairing to the exact authenticated client address. The
 // client checks it against its live registry and proves the same grant back.
-async fn settings(link: &mut Link, local: &Local, ip: IpAddr) -> Result<()> {
+async fn settings(link: &mut Link, local: &Local, ip: IpAddr, progress: &Meter<Replicas>) -> Result<()> {
     let challenge = uuid::Uuid::new_v4().simple().to_string();
     let proof = |role: &str, key: &str, nonce: &str| format!("{:x}", Sha256::new()
         .chain_update(b"neoism/reciprocal/v2").chain_update(role).chain_update(&local.peer)
         .chain_update(nonce).chain_update(key).finalize());
     let host = matches!(link, Link::Host(_));
+    // Withhold the reciprocal proof when paused. Neither peer then sends a
+    // preference snapshot, but the project handshake can continue normally.
+    let preferences = local.verify(None).await?.allows(Feature::Preferences);
     let reverse = if host {
         let Frame::Reciprocal { challenge: nonce, proof: None } = link.recv().await? else { anyhow::bail!("challenge") };
         ensure!(nonce.len() == 32);
-        let mut devices = tokio::task::spawn_blocking(pairing::devices).await?.into_values().filter(|d| d.addr.ip() == ip);
-        let key = devices.next().filter(|_| devices.next().is_none()).map(|d| d.peer);
+        // Use only the local tailnet's identity data. Still require exactly
+        // one matching pairing and the normal reciprocal credential proof.
+        let same_desktop = trust::same_desktop_as(ip).await;
+        let mut devices = tokio::task::spawn_blocking(pairing::devices).await?.into_values().filter(|d| same_desktop(d.addr.ip()));
+        let key = devices.next().filter(|_| preferences && devices.next().is_none()).map(|d| d.peer);
         let answer = key.as_ref().map(|k| proof("host", k, &nonce));
         link.send(Frame::Reciprocal { challenge: challenge.clone(), proof: answer }).await?;
         let Frame::Reciprocal { proof: answer, .. } = link.recv().await? else { anyhow::bail!("answer") };
@@ -201,28 +226,41 @@ async fn settings(link: &mut Link, local: &Local, ip: IpAddr) -> Result<()> {
         let Frame::Reciprocal { challenge: nonce, proof: answer } = link.recv().await? else { anyhow::bail!("answer") };
         ensure!(nonce.len() == 32);
         let grants = tokio::task::spawn_blocking(crate::server::mobile_device::office_upgrade::personal).await?;
-        let key = grants.into_iter().map(|(k,_)| k).find(|k| Some(proof("host", k, &challenge)) == answer);
+        let key = grants.into_iter().map(|(k,_)| k).find(|k| preferences && Some(proof("host", k, &challenge)) == answer);
         let response = key.as_ref().map(|k| proof("client", k, &nonce));
         link.send(Frame::Reciprocal { challenge: nonce, proof: response }).await?;
         key
     };
     if reverse.is_none() { return Ok(()); }
-    local.verify(None).await?;
-    let payload = crate::portable_settings::snapshot().await.ok().filter(|b| b.len() <= 65536).map(|b| STANDARD.encode(b));
+    // If paused mid-handshake, still exchange an empty frame.
+    let payload = if local.verify(None).await?.allows(Feature::Preferences) {
+        progress.update(|r| r.preferences = Preferences::Exchanging);
+        crate::portable_settings::snapshot().await.ok().filter(|b| b.len() <= 65536).map(|b| STANDARD.encode(b))
+    } else { None };
     link.send(Frame::Settings(payload)).await?;
     let Frame::Settings(data) = link.recv().await? else { anyhow::bail!("settings") };
     if let Some(data) = data {
+        if !local.verify(None).await?.allows(Feature::Preferences) {
+            progress.update(|r| r.preferences = Preferences::Unavailable);
+            return Ok(());
+        }
         let bytes = STANDARD.decode(data)?;
         ensure!(bytes.len() <= 65536);
-        local.verify(None).await?;
-        let _ = crate::portable_settings::merge(bytes).await;
+        let merged = crate::portable_settings::merge(bytes).await.is_ok();
+        progress.update(|r| r.preferences = if merged { Preferences::Merged } else { Preferences::Unavailable });
+    } else {
+        progress.update(|r| r.preferences = Preferences::Unavailable);
     }
     Ok(())
 }
 
 pub(super) async fn exchange(mut link: Link, mut local: Local, v2: bool, ip: IpAddr) -> Result<bool> {
     local.verify(None).await?;
-    if v2 { settings(&mut link, &local, ip).await?; }
+    let progress = REPLICAS.start(local.device.as_deref().unwrap_or(&local.peer));
+    if v2 { settings(&mut link, &local, ip, &progress.0).await?; }
+    let choices = local.verify(None).await?;
+    local.projects.retain(|_, key| choices.allows_project(Feature::Cabinet, key)
+        || (v2 && choices.allows_project(Feature::History, key)));
     let tag = |key: &String| format!("{:x}", Sha256::new().chain_update(&local.peer).chain_update(key).finalize());
     let client = matches!(link, Link::Client(_));
     if !client { link.send(Frame::Projects(local.projects.values().map(tag).collect())).await?; }
@@ -231,13 +269,16 @@ pub(super) async fn exchange(mut link: Link, mut local: Local, v2: bool, ip: IpA
     let tags: BTreeSet<_> = tags.into_iter().collect();
     local.projects.retain(|_,key| tags.contains(&tag(key)));
     if client { link.send(Frame::Projects(local.projects.values().map(tag).collect())).await?; }
-    if local.projects.is_empty() { return Ok(false); }
-    if client {
-        let more = receive(&mut link, &local, v2).await?;
+    let more = if local.projects.is_empty() {
+        false
+    } else if client {
+        let more = receive(&mut link, &local, v2, &progress.0).await?;
         publish(&mut link, &local, v2).await?;
-        Ok(more)
+        more
     } else {
         publish(&mut link, &local, v2).await?;
-        receive(&mut link, &local, v2).await
-    }
+        receive(&mut link, &local, v2, &progress.0).await?
+    };
+    progress.observed();
+    Ok(more)
 }

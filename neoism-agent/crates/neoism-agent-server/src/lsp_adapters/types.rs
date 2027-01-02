@@ -66,6 +66,7 @@ pub(in crate::lsp) enum AdapterOrigin {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::lsp) enum WorkspaceRootStrategy {
     NearestMarker,
+    OrderedMarkersOrGit,
     CargoMetadata { manifest: String },
 }
 
@@ -157,6 +158,7 @@ impl LanguageAdapter {
             markers: spec.markers.clone(),
             root_strategy: match &spec.root_policy {
                 LanguageRootPolicy::NearestMarker => WorkspaceRootStrategy::NearestMarker,
+                LanguageRootPolicy::OrderedMarkersOrGit => WorkspaceRootStrategy::OrderedMarkersOrGit,
                 LanguageRootPolicy::CargoMetadata { manifest } => {
                     WorkspaceRootStrategy::CargoMetadata {
                         manifest: manifest.clone(),

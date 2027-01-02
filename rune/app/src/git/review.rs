@@ -555,7 +555,8 @@ const DIGITS: usize = 5;
 /// the theme's syntax colours. One element per line keeps a fast scroll at the display's rate.
 /// `piece` is which stretch of a wrapped line this row holds; only the first has the gutter.
 fn code(app: &App, lang: Option<&str>, line: &Line, numbers: &[Option<usize>], piece: usize) -> El {
-    use rune_kit::syntax::{Paint, Syntax, highlight};
+    use crate::syntax::highlight;
+    use rune_kit::syntax::{Paint, Syntax};
     let p = app.pal;
     let review = &app.git_panel.review;
     let cols = if review.no_wrap { 0 } else { review.cols };
@@ -663,7 +664,7 @@ fn diff_row(app: &App, index: usize) -> El {
     let s = app.ty.scale();
     let review = &app.git_panel.review;
     let Some(row_kind) = review.rows.get(index).copied() else { return el().h(ROW * s); };
-    let lang = |f: usize| rune_kit::syntax::lang_for_path(&review.files[f].path);
+    let lang = |f: usize| crate::syntax::lang_for_path(&review.files[f].path);
     let pick = move |f: usize, i: usize| move |a: &mut App| {
         let review = &mut a.git_panel.review;
         review.target = if review.target == Some((f, i)) { None } else { Some((f, i)) };

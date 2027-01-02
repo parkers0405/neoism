@@ -352,6 +352,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(desktop_chrome, || crate::connection_celebration::view(app))
         .child_if(!cfg!(target_os = "ios"), || app.heartbeat.view())
         .children(crate::ui::phone_share::copy_toast(app))
+        .children(super::sync_ui::view(app))
 }
 
 pub(crate) fn composer_footer(app: &App, plus: Option<El>, send: Option<El>) -> El {

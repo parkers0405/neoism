@@ -196,6 +196,7 @@ pub(crate) mod composition_checkpoints;
 pub(crate) mod composition_wait;
 pub(crate) mod cabinet;
 mod office_sync;
+mod unsync;
 mod device_jobs;
 mod shared_neo;
 mod neo_history;
@@ -2203,7 +2204,8 @@ impl AppState {
 impl SessionStore {
     pub(crate) async fn mobile_prompt_receipt(&self, id: &str) -> anyhow::Result<Option<(String, String)>> {
         self.db.fetch_optional(
-            "SELECT session_id, digest FROM mobile_prompt_receipts WHERE message_id = ?",
+            "SELECT session_id, digest FROM mobile_prompt_receipts WHERE message_id = ?1
+             UNION ALL SELECT session_id, digest FROM neo_retired_receipts WHERE message_id = ?1",
             vec![text(id)],
         ).await?.map(|row| Ok((row.get_str("session_id")?, row.get_str("digest")?))).transpose()
     }
@@ -2333,6 +2335,8 @@ impl SessionStore {
         self.db.execute(shared_neo::CREATE, Vec::new()).await?;
         self.db.execute(neo_transfer::FENCES, Vec::new()).await?;
         self.db.execute(neo_transfer::COPIES, Vec::new()).await?;
+        self.db.execute(unsync::ARCHIVE, Vec::new()).await?;
+        self.db.execute(unsync::RECEIPTS, Vec::new()).await?;
         self.db.execute(neo_history::CREATE, Vec::new()).await?;
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_sessions_neo_owner ON sessions(json_extract(info_json, '$.neoSessionId')) WHERE json_extract(info_json, '$.neoSessionId') IS NOT NULL", Vec::new()).await?;
         // List metadata lives in a compact sidecar. Creating it is constant

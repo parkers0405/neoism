@@ -100,6 +100,54 @@ fn update_helper() -> Result<PathBuf, String> {
 /// `neoism update ...`: the helper does the work, told which executable asked and its process
 /// (`update-cli.ts`). The macOS helper re-entry passes through untouched.
 fn update(args: &[String]) -> Result<i32, String> {
+    // Parse value-taking options, so e.g. a tag named "nightly" cannot
+    // accidentally exempt a stable invocation from the restore gate.
+    let mut nightly = false;
+    let mut pinned = false;
+    let mut flags = args.iter().skip(1);
+    if args[0] != "--macos-update-helper" {
+        while let Some(flag) = flags.next() {
+            match flag.as_str() {
+                "nightly" | "--nightly" => nightly = true,
+                "--target-version" => {
+                    let tag = flags.next().ok_or("Missing release tag")?;
+                    if pinned || tag.starts_with('-') || tag.trim().is_empty() { return Err("Invalid release tag".into()); }
+                    pinned = true;
+                }
+                "--help" | "-h" => return run_helper(&["update".into(), "--help".into()]),
+                "--relaunch" | "--no-relaunch" | "--force" => (),
+                _ => return Err(format!("Unknown update option: {flag}")),
+            }
+        }
+    }
+    if nightly && pinned { return Err("--nightly and --target-version cannot be combined".into()); }
+    if nightly { return run_helper(args); }
+    if crate::unsync::enrolled()? {
+        use std::io::{self, IsTerminal};
+        if args[0] == "--macos-update-helper" || !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+            return Err("Unsync this computer first in Settings > All Devices, then retry the stable update.".into());
+        }
+        eprintln!("Unsync this computer?\n{}\nSave work in all windows before updating.\n[1] Unsync only and keep nightly\n[2] Unsync and continue the requested update (--force)\n[Enter] Cancel", crate::ui::modal::Modal::UNSYNC_RESTORE);
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
+        let stable = match answer.trim() {
+            "1" => false, "2" => true, _ => return Err("Cancelled. No changes made.".into()),
+        };
+        let _guard = crate::unsync::restore()?;
+        if !stable { println!("This computer is unsynced. Keeping nightly."); return Ok(0); }
+        return stable_after_restore(args);
+    }
+    run_helper(args)
+}
+
+pub(crate) fn stable_after_restore(args: &[String]) -> Result<i32, String> {
+    crate::unsync::verify_restored()?;
+    let mut command = args.to_vec();
+    if !command.iter().any(|arg| arg == "--force") { command.push("--force".into()); }
+    run_helper(&command)
+}
+
+fn run_helper(args: &[String]) -> Result<i32, String> {
     let helper = update_helper()?;
     let mut command = Command::new(helper);
     command.args(args);

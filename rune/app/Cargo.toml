@@ -28,6 +28,7 @@ wgpu = { version = "~30.0.1", default-features = false, features = ["std", "wgsl
 rune = { git = "https://github.com/anomalyco/rune", rev = "e970367bd7d2a51e2e7d58e2978ea32eac7780cb" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "e970367bd7d2a51e2e7d58e2978ea32eac7780cb", features = ["markdown"] }
 neoism-protocol = { path = "../../neoism-protocol" }
+neoism-workspace-domain = { path = "../../neoism-workspace-domain" }
 neoism-agent-bridge = { path = "../../neoism-agent-bridge" }
 neoism-drawing = { path = "../../neoism-drawing" }
 serde = { version = "1", features = ["derive"] }

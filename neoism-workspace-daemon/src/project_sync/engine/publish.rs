@@ -95,6 +95,7 @@ impl<'a> Batch<'a> {
         path: &str,
         original: Option<File>,
         data: Option<&[u8]>,
+        modified: Option<std::time::SystemTime>,
     ) -> Result<()> {
         let replacement = if let Some(data) = data {
             let mut file = required(
@@ -102,7 +103,12 @@ impl<'a> Batch<'a> {
                 &format!("new-{}", self.swaps.len()),
                 Access::Private,
             )?;
-            if let Err(error) = file.write_all(data).and_then(|_| file.sync_all()) {
+            let write = (|| -> std::io::Result<()> {
+                file.write_all(data)?;
+                if let Some(time) = modified { file.set_modified(time)?; }
+                file.sync_all()
+            })();
+            if let Err(error) = write {
                 nt::remove(&file)?;
                 return Err(error.into());
             }
@@ -181,12 +187,13 @@ impl<'a> Batch<'a> {
                 "Branch advanced"
             );
         }
-        self.add(git, ".git/index", Some(old_index), Some(&index))?;
+        self.add(git, ".git/index", Some(old_index), Some(&index), None)?;
         self.add(
             refs,
             &format!(".git/{branch}"),
             old_ref,
             Some(format!("{next}\n").as_bytes()),
+            None,
         )
     }
 
@@ -237,13 +244,17 @@ impl<'a> Batch<'a> {
             history::verify(repo, hello, head)?;
         }
         let mut rows = Vec::new();
-        for item in &self.swaps {
+        for (i, item) in self.swaps.iter().enumerate() {
             let hash = |f: &File| -> Result<String> {
                 (&*f).seek(SeekFrom::Start(0))?;
-                Ok(digest(&bytes(f)?))
+                let limit = if i == 0 { TOTAL + META + 36 } else { FILE };
+                let mut hasher = Sha256::new();
+                let n = std::io::copy(&mut f.take(limit as u64 + 1), &mut hasher)?;
+                ensure!(n <= limit as u64 && n == f.metadata()?.len(), "Invalid swap size");
+                Ok(format!("{:x}", hasher.finalize()))
             };
             rows.push((
-                &item.path,
+                if i == 0 { "state:undo" } else { &item.path },
                 item.original.as_ref().map(hash).transpose()?,
                 item.replacement.as_ref().map(hash).transpose()?,
             ));

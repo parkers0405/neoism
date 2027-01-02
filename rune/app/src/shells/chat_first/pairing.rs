@@ -1,6 +1,7 @@
 //! Pairing state, device persistence, and connection flow.
 
 mod view;
+mod linked;
 #[cfg(test)]
 #[path = "pairing_tests.rs"]
 mod tests;
@@ -12,10 +13,12 @@ use super::navigation::close_history;
 use crate::app::Sidebar;
 use crate::app::{App, Connection};
 use crate::device_pair::ChatProfile;
+use neoism_protocol::all_devices::{Feature, Policy};
 
 #[derive(Default)]
 pub(crate) struct Pairing {
     pub(crate) enabled: bool,
+    pub(crate) policy: Policy,
     pub(crate) all: bool,
     pub(crate) background: bool,
     #[cfg(target_os = "ios")]
@@ -33,6 +36,7 @@ pub(crate) struct Pairing {
     pub(super) local_name: Option<String>,
     pub(super) gate: bool,
     pub(super) adding: bool,
+    pub(super) return_settings: Option<Box<crate::settings::Settings>>,
     pub(super) instance: bool,
     instance_name: rune::TextEdit,
     probe: Option<crate::device_pair::Reply<Device>>,
@@ -72,20 +76,35 @@ fn is_instance(endpoint: &str) -> bool {
 
 impl App {
     pub(crate) fn toggle_all_devices(&mut self) {
-        let enabled = !self.mobile_pairing.enabled;
-        if let Err(error) = crate::config::update_at(&crate::config::dir(), &[
-            ("agent.all-devices", enabled.into()),
-            ("agent.sync-matching-projects", (enabled && !cfg!(target_os = "ios")).into()),
-        ]) {
+        self.save_device_choice("agent.all-devices", !self.mobile_pairing.enabled);
+    }
+
+    pub(crate) fn save_device_choice(&mut self, path: &str, enabled: bool) {
+        if self.unsync.is_some() {
+            self.modal = Some(crate::ui::modal::Modal::notice("Unsync in progress", "Wait for the restore to finish before changing device settings."));
+            return;
+        }
+        if let Err(error) = crate::config::update_at(&crate::config::dir(), &[(path, enabled.into())]) {
             self.modal = Some(crate::ui::modal::Modal::notice("Could not save All Devices", &error.to_string()));
             return;
         }
-        self.configure_devices(&serde_json::json!({"agent":{"all-devices":enabled}}));
+        self.configure_devices(&crate::config::read());
     }
 
     pub(crate) fn configure_devices(&mut self, config: &serde_json::Value) -> bool {
-        let enabled = config["agent"]["all-devices"].as_bool().unwrap_or(false);
-        if enabled == self.mobile_pairing.enabled { return false; }
+        let policy = Policy::from_config(config);
+        let enabled = policy.enabled;
+        let old = &self.mobile_pairing.policy;
+        if *old == policy { return false; }
+        let changed = |feature| old.selected(feature) != policy.selected(feature)
+            || old.project_keys().chain(policy.project_keys()).any(|repo|
+                old.project_selected(feature, repo) != policy.project_selected(feature, repo));
+        let compute = changed(Feature::Compute);
+        let history = changed(Feature::History) || changed(Feature::Cabinet);
+        self.mobile_pairing.policy = policy;
+        if compute { self.reset_compute_choices(); }
+        if history { self.mobile_pairing.copies = Default::default(); }
+        if enabled == self.mobile_pairing.enabled { return true; }
         self.mobile_pairing.enabled = enabled;
         self.filter_devices(enabled);
         true
@@ -225,6 +244,7 @@ pub(crate) fn device_opening(selection: crate::servers::Selection) -> crate::wor
 }
 
 fn select_device(app: &mut App, device: Device) {
+    app.mobile_pairing.return_settings = None;
     let new_tab = picker_opens_tab(app);
     if app.mobile_pairing.devices && app.mobile_pairing.all { app.filter_devices(false); }
     app.mobile_pairing.devices = false;
@@ -329,6 +349,9 @@ pub(super) fn back(app: &mut App) {
     change_form(app, false);
     if app.mobile_pairing.pending.is_none() && app.mobile_pairing.claim.is_none() {
         app.mobile_pairing.adding = false;
+        if let Some(settings) = app.mobile_pairing.return_settings.take() {
+            app.settings = Some(*settings);
+        }
     }
 }
 
@@ -459,6 +482,7 @@ pub(crate) fn poll_pairing(app: &mut App) -> bool {
         match result {
             Ok(device) => {
                 app.mobile_pairing.gate = false;
+                app.mobile_pairing.return_settings = None;
                 back(app);
                 select_device(app, device);
             }
@@ -493,6 +517,7 @@ pub(crate) fn poll_pairing(app: &mut App) -> bool {
     let device = app.mobile_pairing.pending.take().unwrap();
     if current {
         app.mobile_pairing.gate = false;
+        app.mobile_pairing.return_settings = None;
         back(app);
         remember_device(app, device);
     }
@@ -541,6 +566,7 @@ impl App {
 }
 
 fn pair_another(app: &mut App) {
+    app.mobile_pairing.return_settings = app.settings.take().map(Box::new);
     change_form(app, false);
     app.mobile_pairing.adding = true;
 }

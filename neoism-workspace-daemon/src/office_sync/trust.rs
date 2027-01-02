@@ -10,7 +10,12 @@ fn computer(node: &Value) -> bool {
         && node["ID"].as_str().is_some_and(|id| !id.is_empty())
 }
 
-async fn verified() -> Result<BTreeSet<IpAddr>> {
+// Indices identify a single Peer entry within one status snapshot, never across
+// snapshots. An inbound connection and its reciprocal saved pairing may use
+// different addresses of that node (e.g. Tailscale IPv4 and IPv6).
+type DesktopAddresses = BTreeMap<IpAddr, usize>;
+
+async fn verified() -> Result<DesktopAddresses> {
     use tokio::io::AsyncReadExt;
     for cli in crate::tailnet::cli_candidates() {
         let mut cmd = tokio::process::Command::new(cli);
@@ -28,13 +33,13 @@ async fn verified() -> Result<BTreeSet<IpAddr>> {
         let me = &status["Self"];
         ensure!(status["BackendState"] == "Running" && computer(me) && me["UserID"].as_u64().is_some_and(|u| u > 0));
         let mut all = BTreeSet::new();
-        let mut allowed = BTreeSet::new();
-        for node in status["Peer"].as_object().into_iter().flat_map(|p| p.values()) {
+        let mut allowed = DesktopAddresses::new();
+        for (index, node) in status["Peer"].as_object().into_iter().flat_map(|p| p.values()).enumerate() {
             for addr in node["TailscaleIPs"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 let ip = addr.parse::<IpAddr>()?;
                 ensure!(all.insert(ip));
                 if computer(node) && node["ID"] != me["ID"] && node["UserID"] == me["UserID"] {
-                    allowed.insert(ip);
+                    allowed.insert(ip, index);
                 }
             }
         }
@@ -43,15 +48,24 @@ async fn verified() -> Result<BTreeSet<IpAddr>> {
     anyhow::bail!("no local tailnet identity")
 }
 
-pub(crate) async fn desktop(ip: IpAddr) -> bool {
-    type Cache = Option<(Instant, BTreeSet<IpAddr>)>;
+async fn desktops() -> std::sync::Arc<DesktopAddresses> {
+    type Cache = Option<(Instant, std::sync::Arc<DesktopAddresses>)>;
     static STATUS: tokio::sync::Mutex<Cache> = tokio::sync::Mutex::const_new(None);
     let mut cache = STATUS.lock().await;
     if let Some((at, ips)) = cache.as_ref() {
-        if at.elapsed() < Duration::from_secs(5) { return ips.contains(&ip); }
+        if at.elapsed() < Duration::from_secs(5) { return ips.clone(); }
     }
     let ips = timeout(Duration::from_secs(3), verified()).await.ok().and_then(Result::ok).unwrap_or_default();
-    let ok = ips.contains(&ip);
-    *cache = Some((Instant::now(), ips));
-    ok
+    let ips = std::sync::Arc::new(ips);
+    *cache = Some((Instant::now(), ips.clone()));
+    ips
+}
+
+pub(crate) async fn desktop(ip: IpAddr) -> bool {
+    desktops().await.contains_key(&ip)
+}
+
+pub(super) async fn same_desktop_as(ip: IpAddr) -> impl Fn(IpAddr) -> bool {
+    let ips = desktops().await;
+    move |other| ips.get(&ip).is_some_and(|id| ips.get(&other) == Some(id))
 }

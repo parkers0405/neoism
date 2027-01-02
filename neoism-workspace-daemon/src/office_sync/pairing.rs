@@ -18,11 +18,22 @@ pub(super) fn read(path: &Path, max: u64) -> Option<String> {
     (text.len() <= max as usize).then_some(text)
 }
 
+pub(crate) fn policy() -> Policy {
+    if !cfg!(any(target_os = "macos", target_os = "linux", windows)) { return Policy::default(); }
+    let root = config_directory();
+    // Enrollment (.pending) protects against a downgrade, not against sync.
+    // Only a restore already in progress may veto an otherwise enabled policy.
+    if !matches!(root.join("all-devices.restoring").symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Policy::default();
+    }
+    read(&root.join("config.json"), 4 << 20)
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .map(|cfg| Policy::from_config(&cfg)).unwrap_or_default()
+}
+
 pub(crate) fn enabled() -> bool {
-    cfg!(any(target_os = "macos", target_os = "linux", windows))
-        && read(&config_directory().join("config.json"), 4 << 20)
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .is_some_and(|cfg| cfg["agent"]["all-devices"] == true)
+    let choices = policy();
+    [Feature::History, Feature::Cabinet, Feature::Preferences].into_iter().any(|f| choices.allows(f))
 }
 
 #[derive(Deserialize)]
@@ -60,7 +71,10 @@ impl Saved {
 }
 
 pub(super) fn devices() -> BTreeMap<String, Device> {
-    if !enabled() { return BTreeMap::new(); }
+    if !enabled() {
+        crate::sync_progress::REPLICAS.clear();
+        return BTreeMap::new();
+    }
     let path = ConfigGroup::Devices.directory(&config_directory()).join("mobile-devices.json");
     let Some(saved) = read(&path, 4 << 20).and_then(|s| serde_json::from_str::<Vec<Saved>>(&s).ok()) else { return BTreeMap::new() };
     let devices: Vec<_> = saved.into_iter().filter_map(Saved::personal).collect();

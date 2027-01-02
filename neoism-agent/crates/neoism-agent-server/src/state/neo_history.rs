@@ -118,7 +118,10 @@ impl AppState {
             .await
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .is_some_and(|v| v["agent"]["all-devices"] == true);
+            .is_some_and(|v| {
+                use neoism_protocol::all_devices::{Feature, Policy};
+                Policy::from_config(&v).allows(Feature::History)
+            });
         if !enabled {
             if query
                 .cursor

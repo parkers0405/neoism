@@ -7,6 +7,7 @@ pub fn rendered(app: &App, scope: &'static str, source: &str) -> El {
     let look = (app.pal as *const _ as usize, app.ty.size.to_bits(), app.ty.weight.to_bits(), app.window[0].to_bits());
     rune::memo(format!("markdown:{scope}"), (source, look), || {
         rune_kit::markdown::Markdown::new(source.to_owned())
+            .highlighter(crate::syntax::highlighter())
             .highlights(crate::agent::prose::highlights(source, app.pal))
             .reveal(0.0).code_frame(timeline::code_frame(app, scope.into())).selectable(true)
             .on_link_tx(|a: &mut App, url: &str, _| a.open_link(url))

@@ -227,7 +227,7 @@ impl App {
                     Inbound::Agent(m) if a.connection == Connection::Connected && matches!(&*m, Reply::SessionProjects { .. } | Reply::ProjectSessionPage { .. }
                         | Reply::ProjectSessionPageFailed { .. } | Reply::SessionProjectsChanged | Reply::Cabinet(_)
                         | Reply::CatalogActivity { .. } | Reply::NeoAppearance(_) | Reply::NeoProfile { .. } | Reply::ProjectSyncStatus { .. }
-                        | Reply::NeoResolved { .. } | Reply::OfficeReplicas { .. } | Reply::OfficeHistory { .. }
+                        | Reply::NeoResolved { .. } | Reply::OfficeReplicas { .. } | Reply::OfficeHistory { .. } | Reply::SyncProgress { .. }
                         | Reply::ComputeCapabilities { .. } | Reply::MobilePromptReady) => {
                         if matches!(&*m, Reply::SessionProjects { catalog_identity, .. } if catalog_identity == "rune-sidebar") { a.workspace_ready = true; }
                         a.apply_agent(*m);

@@ -108,11 +108,21 @@ impl App {
     pub(super) fn device_project_rows(&self) -> Vec<ProjectRow> {
         let selected = self.mobile_pairing.project.as_deref();
         let mut rows = vec![ProjectRow { value: ALL_PROJECTS.into(), title: "All Projects".into(),
-            description: "All Devices".into(), footer: String::new(), current: selected.is_none(), disabled: false }];
-        for (value, group) in self.device_groups() {
+            description: "All Devices".into(), footer: String::new(), current: selected.is_none(), disabled: false, removal: None }];
+        for (value, mut group) in self.device_groups() {
+            // Apply exclusions to the switcher only. A merged repository is not a
+            // single checkout; never remove another host's path with one click.
+            let had_paths = !group.paths.is_empty();
+            let identity = |s: &Source<'_>| super::task_state::identity(s.selection, cfg!(target_os = "ios"));
+            group.paths.retain(|(s, path)| !self.hidden_projects.contains(&identity(s), path));
+            if had_paths && group.paths.is_empty() { continue; }
+            let removal = match group.paths.as_slice() {
+                [(s, path)] if *path != "/" && crate::startup::absolute(path) => Some((identity(s), (*path).to_owned())),
+                _ => None,
+            };
             rows.push(ProjectRow { current: selected == Some(&value), value, title: group.label,
                 description: group.paths.iter().map(|(_, path)| *path).collect::<Vec<_>>().join(" · "),
-                footer: group.paths.iter().map(|(s, _)| s.name).collect::<Vec<_>>().join(" "), disabled: false });
+                footer: group.paths.iter().map(|(s, _)| s.name).collect::<Vec<_>>().join(" "), disabled: false, removal });
         }
         rows
     }

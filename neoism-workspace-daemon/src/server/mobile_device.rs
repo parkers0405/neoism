@@ -553,6 +553,7 @@ async fn session(socket: &mut WebSocket, endpoint: String, label: String, file_s
     if !send(socket, workspace_reply(request_id, WorkspaceServerMessage::HelloAck {
         accepted: true, reason: Some("mobile device bearer".into()), peer_identity: None,
         connected_host_id: Some(crate::workspace::machine_host_id()), workspace_lifecycle: false,
+        server_version: Some(env!("CARGO_PKG_VERSION").into()),
     })).await { return; }
     if mobile_prompt && !send(socket, agent_reply(request_id, AgentServerMessage::MobilePromptReady)).await { return; }
     if let Some(scope) = &file_scope {

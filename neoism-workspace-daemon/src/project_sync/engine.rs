@@ -2,7 +2,21 @@
 use anyhow::{ensure, Result};
 use std::path::Path;
 
+pub(crate) enum Measurement {
+    FastForward,
+    Scanning,
+    Scanned(usize),
+    Baseline(bool),
+    Payload(usize),
+    Transferred(usize),
+    Target(usize),
+    Applying(usize),
+    Applied(usize),
+    Verifying,
+}
+
 pub(crate) trait Wire {
+    fn observe(&self, _event: Measurement) {}
     fn send(&mut self, frame: Vec<u8>) -> Result<()>;
     fn recv(&mut self) -> Result<Vec<u8>>;
 }
@@ -10,6 +24,16 @@ pub(crate) trait Wire {
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[path = "engine/live.rs"]
 mod live;
+
+pub(super) fn unsync(state: &Path) -> Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    return live::undo::restore(state);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        ensure!(!state.try_exists()?, "Project restore unavailable on this platform");
+        Ok(())
+    }
+}
 
 pub(crate) fn reconcile(
     root: &Path,

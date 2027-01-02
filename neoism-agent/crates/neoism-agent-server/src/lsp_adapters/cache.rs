@@ -160,6 +160,14 @@ fn resolve_adapters_uncached(
         apply_config(&mut adapter, &object);
         adapters.push(adapter);
     }
+    // Pre-existing Blood setups may use an arbitrary server ID. Don't open the
+    // same documents in the new default as well. Leave explicit adapters alone.
+    if adapters.iter().any(|adapter| {
+        adapter.origin == AdapterOrigin::Configured
+            && adapter.extensions().any(|ext| ext.eq_ignore_ascii_case("blood"))
+    }) {
+        adapters.retain(|adapter| adapter.origin != AdapterOrigin::BuiltIn || adapter.id != "blood");
+    }
     adapters
 }
 

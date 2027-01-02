@@ -86,7 +86,9 @@ impl App {
     }
 
     pub(super) fn conversation_directory(&self) -> Option<String> {
-        if self.conv_all { return None; }
+        // A removed filter falls back to All Projects. Leave the workspace's actual
+        // root and conv_all alone: remote reconnect uses those to re-register the tab.
+        if self.conv_all || self.project_hidden(&self.cwd) { return None; }
         // A specific remote folder can have the very same spelling as this Mac's home.
         if self.remote_project_workspace() { return Some(self.cwd.clone()); }
         catalog_scope(&self.cwd)

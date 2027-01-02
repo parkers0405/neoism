@@ -116,6 +116,7 @@ pub(crate) fn app_with_cors(state: AppState, allowed_origins: &[String]) -> Rout
         .route("/v2/neo/session", post(crate::session_routes::neo_session))
         .route("/v2/neo/resolve", post(crate::neo::resolve))
         .route("/v2/office-sync", post(crate::office_sync::handle))
+        .route(crate::office_sync::UNSYNC, post(crate::office_sync::unsync))
         .route("/v2/device-jobs", post(crate::device_build::handle))
         // Private local operator endpoint, not a public SDK operation.
         .route("/cabinet", get(crate::state::cabinet::get).post(crate::state::cabinet::post))
@@ -1108,7 +1109,7 @@ async fn authenticate_request(
     }
     // Replication operations are internal daemon transactions, not an API
     // for ordinary session callers, paired workspaces, or hosted agents.
-    if matches!(request.uri().path(), "/v2/office-sync" | "/v2/device-jobs") && (!signed_daemon
+    if matches!(request.uri().path(), "/v2/office-sync" | crate::office_sync::UNSYNC | "/v2/device-jobs") && (!signed_daemon
         || !claims.as_ref().is_some_and(|c| c.is_system_workflow())
         || request.method() != Method::POST || request.uri().query().is_some()
         || state.services().hosted || state.services().workspace_worker.is_some())
@@ -1124,7 +1125,11 @@ async fn authenticate_request(
         if claims.is_system_workflow()
             && !neoism_agent_service_api::daemon_credential::system_workflow_allows(
                 request.method().as_str(),
-                request.uri().path(),
+                // Only the exact local-only POST above shares the office capability.
+                match request.uri().path() {
+                    crate::office_sync::UNSYNC => "/v2/office-sync",
+                    path => path,
+                },
             )
         {
             return auth_error(

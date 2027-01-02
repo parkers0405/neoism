@@ -839,10 +839,7 @@ fn code_slabs(app: &App, session: &str, id: &str, source: &str, arriving: bool, 
     let open = closed.is_none() && arriving;
     // Colour runs up to the last complete line while the block is still arriving.
     let coloured = if open { code.rfind('\n').map_or(0, |end| end + 1) } else { code.len() };
-    let highlights = match language {
-        Some(lang) if rune_kit::syntax::known(lang) => rune_kit::syntax::highlight(Some(lang), &code[..coloured]),
-        _ => std::rc::Rc::from(Vec::new()),
-    };
+    let highlights = crate::syntax::highlight(language, &code[..coloured]);
     let theme = syntax_theme(&p);
     // Blank lines that end the block are drawn, as the kit draws them, but not numbered.
     let shown = code;
@@ -1007,7 +1004,7 @@ fn reasoning_row(app: &App, session_id: &str, message: &HistoryMessage, streamin
         let arriving = streaming && index == last;
         let block = rune::memo(format!("reasoning:{}:{index}", message.id), (piece, look, arriving), || {
             let (rendered, diagrams) = crate::ui::mermaid::prepare(app, piece, &format!("reasoning:{}:{index}", message.id), timeline_width(app));
-            Markdown::new(rendered.into_owned()).streaming(arriving).reveal(0.0)
+            Markdown::new(rendered.into_owned()).highlighter(crate::syntax::highlighter()).streaming(arriving).reveal(0.0)
                 .code_frame(diagram_frame(app, session_id, diagrams, format!("reasoning:{}:{index}", message.id))).selectable(true)
                 .on_link_tx(|a: &mut App, url: &str, _: &mut Tx| a.open_link(url))
                 .render(&style).selection_group(false)
@@ -1259,7 +1256,7 @@ fn reply_row(app: &App, session_id: &str, message: &HistoryMessage, after: &[His
                                  let (rendered, diagrams) = crate::ui::mermaid::prepare(app, &display, &format!("message:{}:{n}:{k}", message.id), width);
                                  let images = images.clone();
                                  let message_id = message.id.clone();
-                                 let mut md = Markdown::new(rendered.into_owned());
+                                 let mut md = Markdown::new(rendered.into_owned()).highlighter(crate::syntax::highlighter());
                                  let interactive = !markers.is_empty() && !session_id.is_empty();
                                  if interactive {
                                      let (host, session, id) = (host.clone(), session_id.clone(), message_id.clone());

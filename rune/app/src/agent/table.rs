@@ -183,6 +183,7 @@ pub fn view(app: &App, table: &Table, width: f32, style: &MarkdownStyle, scroll_
                 _ => cell.items_start(),
             };
             let md = Markdown::new(text.clone()).highlights(super::prose::highlights(&text, p)).selectable(true)
+                .highlighter(crate::syntax::highlighter())
                     // A link in a cell opens like one in prose: the browser, or the file.
                     .on_link_tx(|a: &mut App, url: &str, _: &mut Tx| a.open_link(url));
             let mut wrapper = col();

@@ -225,6 +225,10 @@ pub(crate) fn open_settings(app: &mut App) {
 }
 
 pub(super) fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if event.key == Key::Escape && app.modal.is_none() && app.mobile_pairing.return_settings.is_some() {
+        super::pairing::back(app);
+        return true;
+    }
     if app.image_preview_key(event, tx) { return true; }
     if app.modal.is_none() && app.picker.is_none() && app.theme_key(event) { return true; }
     if app.capture_binding(event, tx) { return true; }

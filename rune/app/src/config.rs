@@ -66,6 +66,22 @@ pub(crate) fn update_at(root: &std::path::Path, updates: &[(&str, Value)]) -> st
     for (key, value) in updates {
         text = jsonc_edit::set_path(&text, &key.split('.').collect::<Vec<_>>(), value.clone())?;
     }
+    // Persist enrollment before committing either enable or pause. Never infer
+    // completion from a false switch: the daemon owns removal after restore.
+    #[cfg(not(target_os = "ios"))]
+    if updates.iter().any(|(key, value)| *key == "agent.all-devices" && value == true)
+        && !matches!(root.join("all-devices.restoring").symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
+    {
+        return Err(Error::other("Finish Unsync on this computer before enabling All Devices again."));
+    }
+    #[cfg(not(target_os = "ios"))]
+    if updates.iter().any(|(key, _)| *key == "agent.all-devices")
+        || (updates.iter().any(|(key, _)| key.starts_with("agent."))
+            && serde_json::from_str::<Value>(&strip_trailing_commas(&strip_comments(&text)))
+                .is_ok_and(|v| v["agent"]["all-devices"] == true))
+    {
+        crate::unsync::mark_pending(root)?;
+    }
     if original.as_ref() == Some(&text) { return Ok(()); }
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     file.write_all(text.as_bytes())?;

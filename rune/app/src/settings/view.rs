@@ -11,6 +11,8 @@ use crate::ui::theme::{glyph, NERD, panel_bg, rgb};
 use rune::tok::TextStyle;
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 
+mod devices;
+
 const MARGIN: f32 = 40.0;
 const COMPACT_W: f32 = 720.0;
 const COMPACT_H: f32 = 430.0;
@@ -27,7 +29,7 @@ fn icon(glyph: &'static str, size: f32, color: u32) -> El {
 }
 
 fn is_mobile_subpage(category: Category) -> bool {
-    matches!(category, Category::Agent | Category::Themes | Category::Backgrounds | Category::Layout | Category::Vi | Category::Keybinds | Category::Ui)
+    matches!(category, Category::Agent | Category::Devices | Category::Themes | Category::Backgrounds | Category::Layout | Category::Vi | Category::Keybinds | Category::Ui)
 }
 
 pub(crate) fn mobile_back(app: &mut App) {
@@ -56,10 +58,11 @@ fn modal_page(settings: &Settings, width: f32) -> (bool, Category) {
 
 type DesktopSection = (&'static str, Category, &'static str, &'static str, &'static str);
 
-fn desktop_sections() -> [DesktopSection; 7] {
+fn desktop_sections() -> [DesktopSection; 8] {
     [
         ("Chat", Category::Layout, "Layout", "mobile-settings-top-chrome", "header style show chat title chat width input bar neo activity delegated sessions bubble footer window show content tabs show workspace tabs show status bar show skills show automations"),
-        ("Chat", Category::Agent, Category::Agent.label(), "mobile-settings-models", "models default model providers connect manage accounts all devices experimental agent.all-devices paired hosts projects chats sync matching projects branch edits deletions commits"),
+        ("Chat", Category::Agent, Category::Agent.label(), "mobile-settings-models", "models default model providers connect manage accounts"),
+        ("Chat", Category::Devices, Category::Devices.label(), "settings-all-devices", "experimental agent.all-devices paired hosts chat history cabinet governors ministers portable preferences remote compute matching project file sync matching projects branch edits deletions commits opt outs sync-chat-history sync-cabinet sync-portable-preferences remote-compute sync-matching-projects"),
         ("Appearance", Category::Themes, "Themes", "mobile-settings-themes", "colors light dark"),
         ("Appearance", Category::Backgrounds, "Backgrounds", "mobile-settings-backgrounds", "wallpaper image"),
         ("Editing", Category::Vi, "Vim & Cursor", "mobile-settings-vi", "editor glass"),
@@ -82,16 +85,13 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
     let (wide, category) = modal_page(settings, app.window[0] - horizontal_inset);
     let sidebar_w = if wide { 240.0 } else { 0.0 };
     let subpage = is_mobile_subpage(category);
-    let body = if category == Category::Agent {
+    let body = if category == Category::Devices {
+        col().key("settings-devices-scroll").w_full().h(0.0).grow(1.0).scroll(ScrollSpec { stick_bottom: false })
+            .child(devices::page(app, settings, s).padding(if wide { 26.0 } else { 12.0 }))
+            .max_w(820.0)
+    } else if category == Category::Agent {
         col().key("settings-models-scroll").w_full().h(0.0).grow(1.0).scroll(ScrollSpec { stick_bottom: false })
             .child(col().w_full().padding(24.0).gap(10.0)
-                .child(mobile_toggle(app, s, "all-devices-toggle", "All Devices (experimental)", app.mobile_pairing.enabled)
-                    .on_press(App::toggle_all_devices))
-                .child(text(if cfg!(target_os = "ios") {
-                    "Browse chats across paired devices. Desktops on the same Git repository and branch can sync edits, deletions and local commits. This phone does not sync files."
-                } else {
-                    "Browse chats across paired devices. Desktops on the same Git repository and branch can sync edits, deletions and local commits."
-                }).font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap())
                 .child_if(settings.phone_sender.is_none(), || col().w_full().gap(10.0)
                 .child(text("Models").font(app.ty.sans(16.0, 600.0)).color(rgb(p.fg)))
             .child(row().key("settings-default-model").label("Choose default model").w_full().h(70.0).px(14.0).gap(12.0).center_y()
@@ -178,6 +178,7 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
         let root = if query.is_empty() { root
             .child_if(settings.phone_sender.is_some(), || super::phone_sender::view(app, settings.phone_sender.as_ref().unwrap()))
             .child(item("mobile-settings-models", Category::Agent))
+            .child(item("settings-all-devices", Category::Devices))
             .child(text("Appearance").font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
             .child(profile_header_toggle(app, s))
             .child(item("mobile-settings-themes", Category::Themes))
@@ -484,6 +485,7 @@ fn summary(category: Category) -> &'static str {
         Category::Markdown => "Notes and Markdown documents, separate from the code editor.",
         Category::Terminal => "Shells, blocks and the terminal's own behaviour.",
         Category::Agent => "Models, defaults and how the agent works.",
+        Category::Devices => "Choose what this device shares with paired hosts.",
         Category::Presence => "What other people in a shared workspace see of you.",
         Category::Ui => "Panels, tabs and the window itself.",
         Category::Developer => "Frame rate diagnostics.",
@@ -511,7 +513,9 @@ fn content_with_inset(app: &App, settings: &Settings, s: f32, horizontal_inset: 
     if settings.loading {
         page = page.child(text("Loading settings\u{2026}").font(app.ty.chat_sized(12.5)).color(rgb(p.dim)));
     }
-    if settings.category == Category::Themes && !settings.searching() {
+    if settings.category == Category::Devices && !settings.searching() {
+        page = page.child(devices::page(app, settings, s));
+    } else if settings.category == Category::Themes && !settings.searching() {
         page = page.child(themes(app, settings, s, horizontal_inset));
     } else if settings.category == Category::Backgrounds && !settings.searching() {
         page = page.child(backgrounds(app, settings, s, horizontal_inset));

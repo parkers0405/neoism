@@ -802,7 +802,8 @@ impl AgentInner {
             || local_bind_target(&self.agent_server).is_none()
             || directory.len() > 4096
             || !std::path::Path::new(directory).is_absolute()
-            || !tokio::task::spawn_blocking(crate::office_sync::enabled).await.ok()?
+            || !tokio::task::spawn_blocking(|| crate::office_sync::policy()
+                .allows(neoism_protocol::all_devices::Feature::Compute)).await.ok()?
             || !mobile::known_project(self, directory).await
         {
             return None;
@@ -812,9 +813,12 @@ impl AgentInner {
         let key = self.catalog_keys(std::iter::once(directory)).await.remove(directory);
         let Some(key) = key else { return Some((None, None)); };
         tokio::task::spawn_blocking(move || {
+            if !crate::office_sync::policy().allows_project(neoism_protocol::all_devices::Feature::Compute, &key) {
+                return None;
+            }
             let branch = crate::project_sync::branch(&path, &key);
-            (Some(key), branch)
-        }).await.ok()
+            Some((Some(key), branch))
+        }).await.ok()?
     }
 
     fn permits_cabinet(&self, editing: bool) -> bool {

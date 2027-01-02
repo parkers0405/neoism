@@ -38,7 +38,7 @@ pub(super) fn cards(app: &App, buffer: &Buffer, lines: &[Line], diagrams: &[merm
         // Highlight the entire fence, as chat does, so multiline strings/comments
         // keep their state. Distribute tokens, not repeated scans per source line.
         if language != "mermaid" {
-        for (range, paint) in rune_kit::syntax::highlight(Some(&language), &source).iter() {
+        for (range, paint) in crate::syntax::highlight(Some(&language), &source).iter() {
             let color = match paint {
                 rune_kit::syntax::Paint::Kind(kind) => super::super::view::syntax_color(app.pal, *kind).map(rgb),
                 rune_kit::syntax::Paint::Color(color) => Some(*color),

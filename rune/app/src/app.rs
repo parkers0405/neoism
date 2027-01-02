@@ -66,6 +66,8 @@ pub struct App {
     pub(crate) editor_vi: bool,
     pub(crate) mobile_composer_menu: bool,
     pub(crate) mobile_pairing: crate::shells::chat_first::Pairing,
+    pub(crate) first_sync: crate::shells::chat_first::sync_ui::FirstSync,
+    pub(crate) unsync: Option<crate::unsync::Pending>,
     pub(crate) device_invite: Option<crate::ui::phone_share::PendingInvite>,
     pub(crate) pairing_copy: Option<rune::SecretCopy>,
     pub(crate) pairing_copied_until: Option<std::time::Instant>,
@@ -221,6 +223,7 @@ pub struct App {
     pub project_menu: Option<crate::agent::ProjectMenu>,
     /// Confirmed folder choices by server ID; None is this machine.
     pub added_projects: std::collections::HashMap<Option<String>, Vec<String>>,
+    pub(crate) hidden_projects: crate::agent::projects::HiddenProjects,
     /// The "Add project" card, while open.
     pub project_add: Option<crate::agent::ProjectAdd>,
     /// A create or clone the daemon is doing for the card.
@@ -413,6 +416,8 @@ impl App {
             editor_vi: config.editor_vi,
             mobile_composer_menu: false,
             mobile_pairing: Default::default(),
+            first_sync: Default::default(),
+            unsync: None,
             device_invite: None,
             pairing_copy: None,
             pairing_copied_until: None,
@@ -533,6 +538,7 @@ impl App {
             conv_header: None,
             project_menu: None,
             added_projects: Default::default(),
+            hidden_projects: Default::default(),
             project_add: None,
             project_job: None,
             conv_follow: Default::default(),

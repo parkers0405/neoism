@@ -36,6 +36,8 @@ fn builtin(label: &str, ext: &str) -> (&'static str, u32) {
     }
 
     match ext {
+        // Solid drop (Nerd Fonts md-water), in anomalyco/blood's site/public/favicon.svg red.
+        neoism_workspace_domain::syntax::blood::LANGUAGE => ("\u{f058c}", 0xdc1f3a),
         "rs" => ("\u{e7a8}", 0xdea584),
         "py" | "pyc" | "pyi" | "pyw" => ("\u{e73c}", 0xffe873),
         "js" | "mjs" | "cjs" => ("\u{e74e}", 0xcbcb41),

@@ -126,13 +126,25 @@ pub(super) fn server_root_for_file(
     file: &Path,
     adapter: &LanguageAdapter,
 ) -> PathBuf {
-    let nearest = nearest_marker_root(workspace_root, file, &adapter.markers);
+    let nearest = || nearest_marker_root(workspace_root, file, &adapter.markers);
     match &adapter.root_strategy {
-        WorkspaceRootStrategy::NearestMarker => nearest,
+        WorkspaceRootStrategy::NearestMarker => nearest(),
+        // A member's package.blood must not hide its enclosing workspace.blood.
+        WorkspaceRootStrategy::OrderedMarkersOrGit => adapter
+            .markers
+            .iter()
+            .find_map(|marker| nearest_manifest(workspace_root, file, marker))
+            .and_then(|manifest| manifest.parent().map(Path::to_path_buf))
+            .or_else(|| {
+                bounded_ancestors(workspace_root, file)
+                    .find(|dir| dir.join(".git").exists())
+                    .map(Path::to_path_buf)
+            })
+            .unwrap_or_else(|| workspace_root.to_path_buf()),
         WorkspaceRootStrategy::CargoMetadata { manifest } => {
             nearest_manifest(workspace_root, file, manifest)
                 .and_then(|manifest| cached_cargo_workspace_root(runtime, &manifest))
-                .unwrap_or(nearest)
+                .unwrap_or_else(nearest)
         }
     }
 }

@@ -44,6 +44,8 @@ pub enum Action {
     ConfirmRemove,
     ConfirmFork,
     ForgetDevice,
+    UnsyncOnly,
+    UnsyncStable,
     CopyServerInvite,
     CopyDeviceInvite,
     ClosePairedFile,
@@ -64,6 +66,23 @@ pub struct Modal {
 }
 
 impl Modal {
+    pub(crate) const UNSYNC_RESTORE: &'static str = "Remove chats copied from other computers and restore synced settings and files where safe. Your local chats and the originals on other computers stay in place.";
+
+    /// Separate opt-in to replace the application. Enter/Escape must default to
+    /// cancelling, not restoring data or changing the installed version.
+    pub(crate) fn unsync(keep_version: Action, return_to_stable: Action) -> Self {
+        Self {
+            title: "Unsync this computer?".into(),
+            body: format!("{}\n\nReturning to stable also downloads the latest stable version and restarts Neoism after the restore succeeds. Save work in every window first.", Self::UNSYNC_RESTORE),
+            buttons: vec![
+                Button { label: "Unsync only · Keep nightly".into(), key: String::new(), action: keep_version },
+                Button { label: "Unsync and return to stable".into(), key: String::new(), action: return_to_stable },
+                Button { label: "Cancel".into(), key: "Esc".into(), action: Action::Close },
+            ],
+            selected: 2,
+        }
+    }
+
     pub fn fast_server_ready(name: &str, invite: &str) -> Self {
         Self { title: "Fast Server ready".into(),
             body: format!("{name}\n\n{FAST_INVITE_PROMPT}\n\n{invite}\n\nClick the link to copy the invite.\nStop hosting ends this temporary session; project files are kept."),
@@ -129,6 +148,7 @@ impl App {
             Action::CancelConnect => self.cancel_connect(),
             Action::ConfirmRemove => self.confirm_remove(),
             Action::ForgetDevice => crate::shells::chat_first::forget_device(self),
+            Action::UnsyncOnly | Action::UnsyncStable => self.begin_unsync(action == Action::UnsyncStable),
             Action::CopyServerInvite | Action::CopyDeviceInvite => {},
             Action::ClosePairedFile => {},
             Action::Workflow(operation) => self.confirm_workflow_operation(operation),
@@ -234,7 +254,12 @@ pub fn view(app: &App) -> El {
         let selected = index == modal.selected;
         let action = button.action;
         let row = row().w_full().h(ACTION_H * s).px(10.0 * s).center_y().justify_between().radius(6.0 * s);
-        let row = if action == Action::CopyDeviceInvite { row.key("copy-device-invite").label(button.label.clone()) } else { row };
+        let row = match action {
+            Action::CopyDeviceInvite => row.key("copy-device-invite").label(button.label.clone()),
+            Action::UnsyncOnly => row.key("unsync-only").label(button.label.clone()),
+            Action::UnsyncStable => row.key("unsync-stable").label(button.label.clone()),
+            _ => row,
+        };
         actions = actions.child(row
             .fill(if selected { rgb(p.hover) } else { Color::TRANSPARENT })
             .child(text(button.label.clone()).font(app.ty.sized(ACTION)).color(rgb(p.fg)))

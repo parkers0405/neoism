@@ -183,7 +183,7 @@ fn slice_spans(spans: &[Span], range: Range<usize>) -> Vec<Span> {
 fn ink(app: &App, line: &Line) -> Vec<Span> {
     if matches!(line.kind, Kind::Frontmatter) { return page::ink(app, line); }
     if let Kind::Code { language } = &line.kind {
-        return rune_kit::syntax::highlight(Some(language), &line.text).iter().filter_map(|(range, paint)| {
+        return crate::syntax::highlight(Some(language), &line.text).iter().filter_map(|(range, paint)| {
             let color = match paint {
                 rune_kit::syntax::Paint::Kind(kind) => super::view::syntax_color(app.pal, *kind).map(rgb),
                 rune_kit::syntax::Paint::Color(color) => Some(*color),

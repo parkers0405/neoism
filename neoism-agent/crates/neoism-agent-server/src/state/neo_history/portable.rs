@@ -216,15 +216,15 @@ impl SessionStore {
             }
         }
         self.db
-            .execute(
+            .commit_replica(vec![(
                 "INSERT INTO neo_history_copies(source, cursor, body) VALUES(?,?,?)
-            ON CONFLICT(source) DO UPDATE SET cursor=excluded.cursor, body=excluded.body",
+            ON CONFLICT(source) DO UPDATE SET cursor=excluded.cursor, body=excluded.body".into(),
                 vec![
                     text(source),
                     text(cursor),
                     text(serde_json::to_string(&views)?),
                 ],
-            )
+            )])
             .await?;
         Ok(())
     }

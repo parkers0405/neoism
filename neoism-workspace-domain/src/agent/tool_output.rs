@@ -260,6 +260,7 @@ fn lang_from_path(path: &str) -> Option<String> {
     let ext = path.rsplit('.').next()?.to_ascii_lowercase();
     let lang = match ext.as_str() {
         "rs" => "rust",
+        "blood" => "blood",
         "ts" => "typescript",
         "tsx" => "tsx",
         "js" | "jsx" | "mjs" | "cjs" => "javascript",

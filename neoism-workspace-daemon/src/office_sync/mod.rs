@@ -3,16 +3,20 @@
 mod pairing;
 mod store;
 mod trust;
+mod unsync;
 mod wire;
+
+pub(crate) use unsync::unsync;
 
 use anyhow::{Result, ensure};
 use neoism_protocol::office_sync::{Entry, Operation, Record, Reply};
+use neoism_protocol::all_devices::{Feature, Policy};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::LazyLock, time::Duration};
 use tokio::time::{sleep, timeout};
 
-pub(crate) use pairing::enabled;
+pub(crate) use pairing::{enabled, policy};
 pub(crate) const PROTOCOL: &str = "neoism.office-sync.v1";
 pub(crate) const VERSION: &str = "x-neoism-replica-version";
 pub(crate) use trust::desktop;
@@ -51,7 +55,11 @@ pub(crate) fn start() -> Task {
         let mut jobs = BTreeMap::<String, Task>::new();
         loop {
             let devices = tokio::task::spawn_blocking(pairing::devices).await.unwrap_or_default();
-            jobs.retain(|id, task| devices.contains_key(id) && !task.0.is_finished());
+            jobs.retain(|id, task| {
+                if devices.contains_key(id) && !task.0.is_finished() { return true; }
+                crate::sync_progress::REPLICAS.forget(id);
+                false
+            });
             for (id, device) in devices {
                 jobs.entry(id).or_insert_with(|| Task(tokio::spawn(worker(device))));
             }
@@ -70,6 +78,7 @@ async fn worker(device: pairing::Device) {
             let projects = store::projects(None).await?;
             let local = store::Local::new(device.peer.clone(), projects, Some(device.id.clone()))?;
             let Some((socket, v2)) = timeout(Duration::from_secs(5), device.connect()).await?? else {
+                crate::sync_progress::REPLICAS.forget(&device.id);
                 ensure!(matches!(local.call(Operation::Revoke).await?, Reply::Acked));
                 return Ok(None);
             };
@@ -96,7 +105,8 @@ pub(crate) async fn serve(socket: axum::extract::ws::WebSocket, peer: String, sc
 
 async fn eligible() -> Result<Vec<store::Local>> {
     let (devices, grants) = tokio::task::spawn_blocking(|| {
-        if !enabled() { return (BTreeMap::new(), vec![]); }
+        let choices = policy();
+        if !choices.allows(Feature::History) && !choices.allows(Feature::Cabinet) { return (BTreeMap::new(), vec![]); }
         (pairing::devices(), crate::server::mobile_device::office_upgrade::personal())
     }).await?;
     if devices.is_empty() && grants.is_empty() { return Ok(vec![]); }

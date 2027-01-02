@@ -19,6 +19,20 @@ An instance uses the existing chat shell and the v2 HTTP/event API directly. It 
 
 To exercise a real standalone server with temporary state, run `NEOISM_TEST_AGENT_BINARY=/absolute/path/to/neoism-agent rune/app/build.sh test instance_live_catalog_without_daemon -- --ignored`.
 
+## All Devices
+
+Open **Settings > All Devices** in Rune. These are local machine choices, not project config or portable settings. `agent.all-devices` must be explicitly `true`. The five choices default to on when omitted; toggling the master never writes them. An existing explicit `false` is kept, even if an older master switch wrote it. Services require a regular, strict JSON `config.json` for the full set of features. The device picker changes the current view, not these saved permissions.
+
+| Switch | Local key | Scope |
+| --- | --- | --- |
+| Chat history | `agent.sync-chat-history` | Personal Neo history and standby copies, plus independent Build chat replicas |
+| Cabinet | `agent.sync-cabinet` | Governor and Minister conversations with their presentation metadata, not appointments or permissions |
+| Portable preferences | `agent.sync-portable-preferences` | Supported preferences between reciprocally paired desktops |
+| Remote compute | `agent.remote-compute` | Compatible host selection and delegated builds. Personal Neo ownership transfer also requires history because it transfers a checkpoint. |
+| Matching project file sync | `agent.sync-matching-projects` | Authorized desktop checkouts on matching Git repository and branch, including deletions and local commits. Never on iOS. |
+
+Under **Project exceptions**, expand a known Git repository. The same feature names under `agent.project-sync["git:v1:<64 lowercase hex digits>"]` apply to Build history, Cabinet, compute and files for that repository across checkouts. For example, set `sync-matching-projects` there to `false` to veto files only. `true` or omission follows the global switch; neither adds a pairing, grant, project or permission. Personal Neo and preferences have no repository identity. Both desktops must allow a transfer. Pausing is not removal: cached data, live paired-host access, already submitted work and committed ownership decisions are not undone. Ordinary paired chat requests do not identify themselves as compute jobs, so a previously advertised host can remain selectable until its capability expires (up to 30 seconds).
+
 ## Layout
 
 ```

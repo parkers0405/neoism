@@ -441,8 +441,26 @@ impl Db {
             "INSERT OR REPLACE INTO office_replicas VALUES(?,?,?,?)".into(),
             vec![text(peer), text(id), text(encode(&entry)?), text(fingerprint)],
         ));
-        self.execute_transaction(batch).await?;
+        self.commit_replica(batch).await?;
         Ok(entry.cursor)
+    }
+
+    // A page can be queued behind other Turso writers while the operator
+    // disables sync. Re-read consent after acquiring the writer and at commit.
+    pub(super) async fn commit_replica(&self, batch: Vec<(String, Vec<super::SqlValue>)>) -> Result<()> {
+        let _writer = self.lock_writer().await;
+        let mut connection = self.database.connect()?;
+        let tx = connection.transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate).await?;
+        ensure!(crate::office_sync::master().await == Some(true));
+        for (sql, params) in batch {
+            tx.execute(&sql, params).await?;
+        }
+        if crate::office_sync::master().await != Some(true) {
+            tx.rollback().await?;
+            anyhow::bail!("Sync disabled");
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn history(&self, peer: &str, entry: Entry, before: Option<String>) -> Result<Reply> {
@@ -520,16 +538,16 @@ impl AppState {
                         && cursor.revision <= head.revision
                         && cursor == position(&office, cursor.revision)
                 );
-                db.execute(
+                db.commit_replica(vec![(
                     "INSERT INTO office_acks VALUES(?,?,?,?) ON CONFLICT(peer,id) DO UPDATE SET
-                    rev=excluded.rev,digest=excluded.digest WHERE excluded.rev>office_acks.rev",
+                    rev=excluded.rev,digest=excluded.digest WHERE excluded.rev>office_acks.rev".into(),
                     vec![
                         text(&peer),
                         text(office.id()),
                         int(cursor.revision as i64),
                         text(cursor.digest),
                     ],
-                )
+                )])
                 .await?;
                 Ok(Reply::Acked)
             }

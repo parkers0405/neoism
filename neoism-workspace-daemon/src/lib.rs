@@ -35,6 +35,7 @@ pub mod persistence;
 mod plugin_resources;
 mod process;
 mod project_sync;
+mod sync_progress;
 pub mod search;
 pub mod server;
 pub mod sessions;

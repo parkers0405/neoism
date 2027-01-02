@@ -501,6 +501,8 @@ pub struct LanguageRouteCapability {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LanguageRootPolicy {
     NearestMarker,
+    /// Search all ancestors for each marker in order. Git is a fallback, not language evidence.
+    OrderedMarkersOrGit,
     CargoMetadata { manifest: String },
 }
 

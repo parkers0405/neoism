@@ -400,7 +400,10 @@ impl App {
         }
         let vi = self.editor_vi;
         if vi && self.editor_leader_key(event) { return true; }
-        let Some(key) = editor_key(event) else { return false };
+        let comment = (event.mods.cmd || event.mods.ctrl) && !event.mods.alt && !event.mods.shift
+            && (matches!(event.key, rune::Key::Command('/')) || matches!(&event.key, rune::Key::Text(t) if t == "/"))
+            && self.active_buffer().is_some_and(|b| b.prompt.is_none() && neoism_workspace_domain::syntax::blood::matches_path(&b.path));
+        let Some(key) = (if comment { Some(Key::Ctrl('/')) } else { editor_key(event) }) else { return false };
         let rows = self.active_buffer().and_then(|b| b.view_rect).map_or(30, |r| (r[3] / view::line_height(self)).floor().max(1.0) as usize);
         let wrap_cols = self.active_buffer().map_or(0, |b| view::wrap_cols(self, b));
         let clipboard = self.clipboard.clone();
@@ -460,7 +463,12 @@ impl App {
         if key == Key::Esc && buffer.prompt.is_none() && buffer.doc.mode != Mode::Insert { buffer.search_highlight = None; }
         // Enter searches from where the prompt opened, not from the previewed match.
         if searching.is_some() && key == Key::Enter && let Some(origin) = buffer.search_origin { buffer.doc.set_cursor(origin); }
-        let outcome = buffer.doc.key(key, &mut buffer.prompt, clipboard.as_deref());
+        let outcome = if comment {
+            buffer.doc.toggle_line_comment(neoism_workspace_domain::syntax::blood::LINE_COMMENT);
+            Outcome::Handled
+        } else {
+            buffer.doc.key(key, &mut buffer.prompt, clipboard.as_deref())
+        };
         buffer.search_step(searching, key);
         markdown::normalize(buffer);
         if (buffer.doc.cursor(), buffer.doc.revision) != before || std::mem::take(&mut buffer.doc.follow_cursor) {

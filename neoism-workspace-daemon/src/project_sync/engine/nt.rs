@@ -124,6 +124,53 @@ pub(super) fn identity(file: &File) -> Result<(u32, u32, u32)> {
     ))
 }
 
+// Enumerate the pinned directory, not a second resolution of the drive path.
+pub(super) fn children(dir: &File) -> Result<Vec<String>> {
+    let mut result = Vec::new();
+    let mut class = FileIdBothDirectoryRestartInfo;
+    loop {
+        let mut data = [0u64; 1024];
+        if unsafe {
+            GetFileInformationByHandleEx(dir.as_raw_handle(), class,
+                data.as_mut_ptr().cast(), size_of::<[u64; 1024]>() as u32)
+        } == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES as i32) {
+                return Ok(result);
+            }
+            return Err(err.into());
+        }
+        class = FileIdBothDirectoryInfo;
+        let mut offset = 0;
+        loop {
+            let start = offset + offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+            ensure!(start <= std::mem::size_of_val(&data));
+            let ptr = unsafe { data.as_ptr().cast::<u8>().add(offset) };
+            let field = |at| unsafe { ptr.add(at).cast::<u32>().read_unaligned() as usize };
+            let len = field(offset_of!(FILE_ID_BOTH_DIR_INFO, FileNameLength));
+            let next = field(offset_of!(FILE_ID_BOTH_DIR_INFO, NextEntryOffset));
+            ensure!(len > 0 && len % 2 == 0 && start + len <= std::mem::size_of_val(&data));
+            let name = unsafe { std::slice::from_raw_parts(
+                data.as_ptr().cast::<u16>().add(start / 2), len / 2) };
+            let name = String::from_utf16(name)?;
+            if !matches!(name.as_str(), "." | "..") {
+                ensure!(result.len() < COUNT, "Too many sync state entries");
+                result.push(name);
+            }
+            if next == 0 { break; }
+            ensure!(next % 8 == 0 && offset + next >= start + len);
+            offset += next;
+        }
+    }
+}
+
+// Never silently strip read-only, encrypted, compressed or special attributes.
+pub(super) fn ordinary(file: &File) -> Result<()> {
+    ensure!(info(file)?.dwFileAttributes & !(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_ARCHIVE) == 0,
+        "Unsupported Windows file attributes");
+    Ok(())
+}
+
 fn regular(file: &File) -> Result<()> {
     let meta = info(file)?;
     ensure!(

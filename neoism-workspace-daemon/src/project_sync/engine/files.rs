@@ -3,7 +3,7 @@ use std::{
     ffi::CString,
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::DirBuilderExt,
+        unix::fs::{DirBuilderExt, PermissionsExt},
     },
 };
 
@@ -29,14 +29,20 @@ pub(super) fn state_directory(root: &Path, state: &Path, id: &str) -> Result<Pat
         .recursive(true)
         .mode(0o700)
         .create(state)?;
-    let dir = state.canonicalize()?.join(format!("live-{id}"));
+    let state = state.canonicalize()?;
+    let meta = state.metadata()?;
+    ensure!(meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0
+        && !root.starts_with(&state), "Unsafe state directory");
+    let dir = state.join(format!("live-{id}"));
     ensure!(!dir.starts_with(&root), "Unsafe sync directory");
     if !dir.try_exists()? {
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        File::open(&state)?.sync_all()?;
     }
     let meta = dir.symlink_metadata()?;
     ensure!(
-        meta.is_dir() && meta.mode() & 0o077 == 0 && meta.dev() == root.metadata()?.dev(),
+        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() }
+            && meta.mode() & 0o077 == 0 && meta.dev() == root.metadata()?.dev(),
         "Private sync state on same volume required"
     );
     Ok(dir)
@@ -48,7 +54,7 @@ pub(super) fn lock(root: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn open(path: &Path) -> Result<File> {
+pub(super) fn open(path: &Path) -> Result<File> {
     let f = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -173,6 +179,28 @@ fn read_regular(file: File) -> Result<(Vec<u8>, bool)> {
     Ok((data, meta.mode() & 0o100 != 0))
 }
 
+// An editor may save to the old inode after we moved it. Don't rotate that
+// recovery slot away if it no longer holds the bytes we displaced.
+fn check_previous(dir: &Path) -> Result<()> {
+    let previous = dir.join("previous");
+    if !previous.try_exists()? {
+        return Ok(());
+    }
+    ensure!(previous.symlink_metadata()?.is_dir(), "Indirect recovery directory");
+    let input = open(&previous.join("displaced.json"))?;
+    ensure!(input.metadata()?.len() <= META as u64, "Oversized recovery map");
+    let displaced: Vec<Option<(Entry, u32)>> = serde_json::from_reader(input.take(META as u64))?;
+    for (i, item) in displaced.into_iter().enumerate() {
+        if let Some((entry, mode)) = item {
+            let file = open(&previous.join(i.to_string()))?;
+            ensure!(file.metadata()?.mode() & 0o7777 == mode, "Displaced file mode changed");
+            let (bytes, _) = read_regular(file)?;
+            ensure!(digest(&bytes) == entry.hash, "Edits preserved in previous/{i}; inspect paths.json");
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn scan(repo: &Repository, blobs: &mut Blobs) -> Result<Manifest> {
     let root = repo.workdir().context("No checkout")?;
     let mut result = Manifest::new();
@@ -226,6 +254,24 @@ pub(super) fn scan(repo: &Repository, blobs: &mut Blobs) -> Result<Manifest> {
     Ok(result)
 }
 
+// Missing is distinct from a file skipped by the scanner (e.g. a secret).
+pub(super) fn mode(root: &Path, path: &str) -> Result<Option<u32>> {
+    let (dir, name) = match parent(root, path, false) {
+        Ok(pair) => pair,
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut stat = std::mem::MaybeUninit::uninit();
+    if unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), stat.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } < 0 {
+        let e = std::io::Error::last_os_error();
+        return if e.kind() == std::io::ErrorKind::NotFound { Ok(None) } else { Err(e.into()) };
+    }
+    let meta = unsafe { stat.assume_init() };
+    ensure!(meta.st_mode & libc::S_IFMT == libc::S_IFREG && meta.st_nlink == 1
+        && meta.st_uid == unsafe { libc::geteuid() } && meta.st_mode & 0o7000 == 0, "Unsafe file");
+    Ok(Some(u32::from(meta.st_mode) & 0o777))
+}
+
 pub(super) fn apply(
     repo: &Repository,
     dir: &Path,
@@ -238,11 +284,30 @@ pub(super) fn apply(
     link: Option<&mut Link<'_>>,
 ) -> Result<()> {
     let root = repo.workdir().context("Missing checkout")?;
+    let dir = undo::directory(root, dir.parent().context("Missing state")?)?;
+    publish(repo, &dir, hello, head, before, after, blobs, advance, link, None)
+}
+
+pub(super) fn publish(
+    repo: &Repository,
+    dir: &Path,
+    hello: &Hello,
+    head: Oid,
+    before: &Manifest,
+    after: &Manifest,
+    blobs: &Blobs,
+    advance: Option<Oid>,
+    link: Option<&mut Link<'_>>,
+    restore: Option<&undo::Record>,
+) -> Result<()> {
+    let root = repo.workdir().context("Missing checkout")?;
     let paths: BTreeSet<_> = before
         .keys()
         .chain(after.keys())
-        .filter(|p| before.get(*p) != after.get(*p))
+        .filter(|p| before.get(*p) != after.get(*p)
+            || restore.is_some_and(|r| r.needs_restore(p)))
         .collect();
+    if let Some(link) = &link { link.wire.observe(Measurement::Applying(paths.len())); }
     let prep = (|| -> Result<_> {
         ensure!(
             after.len() <= COUNT
@@ -257,8 +322,13 @@ pub(super) fn apply(
             ensure!(folded.insert(p.to_lowercase()), "Case alias");
         }
         let stage = tempfile::tempdir_in(dir)?;
+        let mut modes = BTreeMap::new();
+        let mut staged = BTreeMap::new();
         for (i, path) in paths.iter().enumerate() {
             ensure!(allowed(repo, path), "Excluded path");
+            let current = mode(root, path)?;
+            ensure!(current.is_some() == before.contains_key(*path), "Protected path collision");
+            modes.insert(*path, current);
             if let Some(entry) = after.get(*path) {
                 let data = &blobs[&entry.hash];
                 ensure!(!policy::secret(data), "Excluded content");
@@ -268,22 +338,43 @@ pub(super) fn apply(
                     .mode(if entry.executable { 0o755 } else { 0o644 })
                     .open(stage.path().join(i.to_string()))?;
                 output.write_all(data)?;
+                if let Some(record) = restore {
+                    let original = record.original_mode(path)?;
+                    output.set_permissions(fs::Permissions::from_mode(original))?;
+                } else if let Some(mode) = current {
+                    // Don't broaden read/write access on a private local file.
+                    let mode = if entry.executable { mode | 0o100 } else { mode & !0o111 };
+                    output.set_permissions(fs::Permissions::from_mode(mode))?;
+                }
+                staged.insert(*path, output.metadata()?.mode() & 0o777);
                 output.sync_all()?;
             }
         }
         let guard = history::index_lock(repo)?;
         history::verify(repo, hello, head)?;
+        if restore.is_some() || !paths.is_empty() || advance.is_some() {
+            check_previous(dir)?;
+        }
         ensure!(
             scan(repo, &mut Blobs::new())? == *before,
             "Local changes during sync"
         );
-        Ok((guard, stage))
+        let record = if let Some(record) = restore {
+            record.verify(root, hello, head, before)?;
+            None
+        } else if !paths.is_empty() || advance.is_some() {
+            Some(undo::prepare(dir, root, hello, head, advance, before, after, blobs, &modes, &staged)?)
+        } else {
+            None
+        };
+        Ok((guard, stage, record, modes))
     })();
-    if let Some(link) = link {
+    let mut link = link;
+    if let Some(link) = &mut link {
         ensure!(link.exchange(&prep.is_ok())?, "Peer changed during sync");
     }
-    let (_index, stage) = prep?;
-    if paths.is_empty() && advance.is_none() {
+    let (_index, stage, record, modes) = prep?;
+    if paths.is_empty() && advance.is_none() && restore.is_none() {
         return Ok(());
     }
     let pending = dir.join("pending");
@@ -292,8 +383,19 @@ pub(super) fn apply(
     let mut journal = File::create_new(pending.join("paths.json"))?;
     journal.write_all(&serde_json::to_vec(&paths)?)?;
     journal.sync_all()?;
+    let displaced: Vec<_> = paths.iter().map(|path| before.get(*path).zip(modes[*path])).collect();
+    let mut map = File::create_new(pending.join("displaced.json"))?;
+    serde_json::to_writer(&mut map, &displaced)?;
+    map.sync_all()?;
+    if restore.is_none() {
+        File::create_new(pending.join("enrolled"))?.sync_all()?;
+    }
     backup.sync_all()?;
     File::open(dir)?.sync_all()?;
+    if let Some(record) = record {
+        record.persist(dir.join("undo"))?;
+        File::open(dir)?.sync_all()?;
+    }
     let source = File::open(stage.path())?;
     for (i, path) in paths.iter().enumerate() {
         let slot = CString::new(i.to_string())?;
@@ -324,8 +426,10 @@ pub(super) fn apply(
             };
             ensure!(rc == 0, "Cannot preserve original");
             backup.sync_all()?;
-            let (bytes, x) = read_regular(open(&pending.join(i.to_string()))?)?;
-            if digest(&bytes) != entry.hash || x != entry.executable {
+            let saved = open(&pending.join(i.to_string()))?;
+            let permissions = saved.metadata()?.mode() & 0o7777;
+            let (bytes, x) = read_regular(saved)?;
+            if digest(&bytes) != entry.hash || x != entry.executable || Some(permissions) != modes[*path] {
                 unsafe {
                     libc::linkat(backup.as_raw_fd(), slot.as_ptr(), fd, name.as_ptr(), 0);
                 }
@@ -340,17 +444,24 @@ pub(super) fn apply(
             fs::remove_file(stage.path().join(i.to_string()))?;
         }
         parent.sync_all()?;
+        if let Some(link) = &link { link.wire.observe(Measurement::Applied(1)); }
     }
     ensure!(scan(repo, &mut Blobs::new())? == *after, "Concurrent save");
     history::verify(repo, hello, head)?;
     if let Some(next) = advance {
-        history::finish(repo, hello, head, next, &pending)?;
+        history::finish(repo, hello, head, next, &pending, restore.is_some())?;
+        history::verify(repo, hello, next)?;
     }
     // Keep the previous update's originals for recovery, even if an editor
     // still has the displaced inode open. Never follow paths from a manifest.
     let previous = dir.join("previous");
     if previous.try_exists()? {
+        check_previous(dir)?;
         fs::remove_dir_all(&previous)?;
+    }
+    if restore.is_some() {
+        fs::remove_file(dir.join("undo"))?;
+        File::open(dir)?.sync_all()?;
     }
     fs::rename(pending, previous)?;
     File::open(dir)?.sync_all()?;

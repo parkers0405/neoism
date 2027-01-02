@@ -47,10 +47,7 @@ pub(super) fn resume(state: &AppState) {
             if state.is_retired() {
                 return;
             }
-            if !config()
-                .await
-                .is_ok_and(|v| v["agent"]["all-devices"] == true)
-            {
+            if !permitted(false).await {
                 continue;
             }
             let Ok(sources) = link::sources().await else {
@@ -86,7 +83,8 @@ async fn refresh(state: &AppState, source: &str) -> anyhow::Result<()> {
             if matches!(err.downcast_ref::<tokio_tungstenite::tungstenite::Error>(),
                 Some(tokio_tungstenite::tungstenite::Error::Http(r)) if matches!(r.status().as_u16(), 401 | 403))
             {
-                store.hide_neo_history(source).await?;
+                let _sync = BRIDGE.read().await;
+                if permitted(false).await { store.hide_neo_history(source).await?; }
             }
             return Err(err);
         }
@@ -96,6 +94,7 @@ async fn refresh(state: &AppState, source: &str) -> anyhow::Result<()> {
     let mut bytes = Vec::new();
     let mut total = 0;
     loop {
+        if !permitted(false).await { return Ok(()); }
         let request = if bytes.is_empty() {
             cursor.clone()
         } else {
@@ -105,7 +104,9 @@ async fn refresh(state: &AppState, source: &str) -> anyhow::Result<()> {
             .request(VIEW, "history", &request, 20 + bytes.len() as u64)
             .await?;
         if reply["status"] == "pending" {
-            return store.hide_neo_history(source).await;
+            let _sync = BRIDGE.read().await;
+            if permitted(false).await { store.hide_neo_history(source).await?; }
+            return Ok(());
         }
         let page = &reply["snapshot"];
         if bytes.is_empty() {
@@ -137,6 +138,7 @@ async fn refresh(state: &AppState, source: &str) -> anyhow::Result<()> {
     }
     let raw = String::from_utf8(bytes)?;
     anyhow::ensure!(digest(&raw) == cursor, "History mismatch");
+    let _sync = BRIDGE.read().await;
     if !state.is_retired() && trusted_history_source(source).await {
         store.save_neo_history(source, &cursor, &raw).await?;
     }

@@ -127,6 +127,9 @@ struct State {
     data: Envelope,
     observed: Preferences,
     pending: Preferences,
+    // Local only. Save just values replaced by peers, never the config or credentials.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    before: Preferences,
 }
 
 impl State {
@@ -139,6 +142,7 @@ impl State {
             },
             observed: Preferences::new(),
             pending: Preferences::new(),
+            before: Preferences::new(),
         }
     }
 
@@ -152,6 +156,9 @@ impl State {
             {
                 continue;
             }
+            // This machine edited the value independently. A later Unsync must
+            // preserve that edit, even after another remote write.
+            self.before.remove(&key);
             let rows = self.data.keys.entry(key).or_default();
             let mut clock = Clock::new();
             for row in rows.iter() {
@@ -219,6 +226,7 @@ async fn reconcile(incoming: Option<Envelope>) -> Result<Vec<u8>> {
         if key == Key::Model && !desired.is_null() && !config.available(desired).await {
             continue;
         }
+        state.before.entry(key).or_insert_with(|| local.clone());
         state.pending.insert(key, desired.clone());
     }
     state.pending.retain(|key, _| current.contains_key(key));
@@ -232,4 +240,32 @@ async fn reconcile(incoming: Option<Envelope>) -> Result<Vec<u8>> {
         db.write(&state).await?;
     }
     Ok(bytes)
+}
+
+pub(crate) fn require_disabled(path: &Path) -> Result<()> {
+    config::read_disabled(path).map(|_| ())
+}
+
+/// Called under the same config.lock as reconcile, after All Devices is off.
+/// If power fails after apply, a retry sees the restored values and only has
+/// to clear the local revision history. An unobserved manual edit wins.
+pub(crate) async fn unsync(path: &Path) -> Result<()> {
+    let root = crate::persistence::resolve_state_dir(None);
+    if !root.join("portable-settings/preferences.db").try_exists()? { return Ok(()); }
+    let mut cache = store::CACHE.lock().await;
+    let db = store::open(&mut cache, &root).await?;
+    let Some(state) = db.read().await? else { return Ok(()) };
+    let cfg = config::read_disabled(path)?;
+    let current = cfg.preferences();
+    let mut updates = Preferences::new();
+    for (&key, before) in &state.before {
+        let Some(now) = current.get(&key) else { continue };
+        if now != before && (state.observed.get(&key) == Some(now) || state.pending.get(&key) == Some(now)) {
+            updates.insert(key, before.clone());
+        }
+    }
+    if !updates.is_empty() { cfg.apply(path, &updates)?; }
+    let restored = config::read_disabled(path)?.preferences();
+    ensure!(updates.iter().all(|(key, value)| restored.get(key) == Some(value)), "Settings changed while restoring");
+    db.clear().await
 }

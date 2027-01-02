@@ -50,7 +50,7 @@ pub(in super::super) fn pairing_view(app: &App, width: f32, height: f32) -> El {
                 surface(field(&state.password, "pair-password", "Host password").secure().on_edit(|a: &mut App| &mut a.mobile_pairing.password))
             })
             .child(row().w_full().gap(8.0)
-                .child(pair_button(app, "pair-scan", "Scan QR Code", !ready).grow(1.0)
+                .child_if(cfg!(any(target_os = "ios", target_os = "macos")), || pair_button(app, "pair-scan", if cfg!(target_os = "macos") { "Open QR image" } else { "Scan QR code" }, !ready).grow(1.0)
                     .on_press_tx(|a: &mut App, tx| {
                         a.mobile_pairing.invite.focused = false;
                         a.mobile_pairing.password.focused = false;
@@ -63,7 +63,7 @@ pub(in super::super) fn pairing_view(app: &App, width: f32, height: f32) -> El {
         .child(col().w_full().grow(1.0).shrink().min_h(0.0).items_center().scroll(rune::ScrollSpec { stick_bottom: false })
             .child(col().key("pair-content").w_full().min_h(height.max(0.0)).py(if state.adding { 56.0 } else { 20.0 })
                 .justify_center().items_center().gap(22.0).child(wordmark).child(form)))
-        .child_if(state.adding, || button(app, "pair-back", "Back to chats", Icon::Close, false).absolute(12.0, 6.0)
+        .child_if(state.adding, || button(app, "pair-back", "Back", Icon::Close, false).absolute(12.0, 6.0)
             .on_press(super::back))
 }
 

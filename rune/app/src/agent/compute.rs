@@ -1,6 +1,7 @@
 //! Compute is a property of a new turn, never of the Explorer or a display name.
 use crate::{app::App, tabs::TabKind, workspace::devices::Source};
 use super::slash::Selection;
+use neoism_protocol::all_devices::Feature;
 use neoism_protocol::agent::AgentClientMessage as Request;
 use std::time::{Duration, Instant};
 
@@ -46,6 +47,7 @@ impl Device {
 }
 
 struct Pending {
+    cancelled: bool,
     target: Device,
     origin: String,
     tab: u64,
@@ -71,6 +73,17 @@ pub(crate) struct Compute {
 }
 
 impl App {
+    pub(crate) fn reset_compute_choices(&mut self) {
+        // Keep receipts, deliveries and the draft. A late create confirmation
+        // must be consumed by compute_created, not the normal new-chat path.
+        let c = &mut self.mobile_pairing.compute;
+        c.caps.clear();
+        c.next = None;
+        c.menu = None;
+        if let Some(p) = c.pending.as_mut() { p.cancelled = true; }
+        c.confirmed = None;
+    }
+
     pub(crate) fn invalidate_compute(&mut self) {
         let c = &mut self.mobile_pairing.compute;
         c.caps.retain(|cap| cap.link.workspace != self.workspace_id);
@@ -91,6 +104,7 @@ impl App {
         let Some(base) = self.device_sources().find(|s| s.id == self.workspace_id) else { return };
         let repo = base.summaries().find(|t| t.directory.as_ref() == Some(&path)).and_then(|t| t.git_repo_key.as_deref())
             .or_else(|| self.mobile_pairing.compute.caps.iter().find(|c| c.link.workspace == self.workspace_id && c.directory == path)?.repo.as_deref());
+        if repo.is_some_and(|key| !self.mobile_pairing.policy.project_selected(Feature::Compute, key)) { return; }
         let mut queries = Vec::new();
         for source in self.device_sources() {
             let Some(link) = Link::of(source) else { continue };
@@ -139,13 +153,15 @@ impl App {
     }
 
     pub(crate) fn compute_choices(&self) -> Vec<Device> {
-        if !self.mobile_pairing.all || self.reading_copy() { return vec![]; }
+        if !self.mobile_pairing.all || !self.mobile_pairing.policy.selected(Feature::Compute) || self.reading_copy() { return vec![]; }
+        if self.is_neo() && !self.mobile_pairing.policy.selected(Feature::History) { return vec![]; }
         let c = &self.mobile_pairing.compute;
         let Some(directory) = self.compute_directory() else { return vec![] };
         let selection = &self.composer.selection;
         if selection.model.is_empty() { return vec![]; }
         let Some(base) = c.caps.iter().find(|c| c.link.workspace == self.workspace_id && c.directory == directory
             && c.confirmed.is_some_and(|at| at.elapsed() < Duration::from_secs(30))) else { return vec![] };
+        if base.repo.as_ref().is_some_and(|key| !self.mobile_pairing.policy.project_selected(Feature::Compute, key)) { return vec![]; }
         if !self.device_sources().any(|s| Link::of(s).as_ref() == Some(&base.link)) { return vec![]; }
         let mut choices = Vec::<Device>::new();
         for s in self.device_sources() {
@@ -230,14 +246,15 @@ impl App {
         let tab = self.active_tab().id;
         let link = target.link.clone();
         let attachments = self.attach.pending.get(&tab).into_iter().flatten().map(|f| f.token.clone()).collect();
-        self.mobile_pairing.compute.pending = Some(Pending { target, origin: self.workspace_id.clone(), tab, text: text.into(), selection, attachments, since: Instant::now() });
+        self.mobile_pairing.compute.pending = Some(Pending { cancelled: false, target, origin: self.workspace_id.clone(), tab, text: text.into(), selection, attachments, since: Instant::now() });
         self.with_workspace(&link.workspace, |a| a.send_agent(request));
         true
     }
 
     pub(super) fn compute_created(&mut self, sid: &str, directory: Option<&str>, model: Option<&str>, agent: Option<&str>) -> bool {
         let Some(p) = self.mobile_pairing.compute.pending.as_ref().filter(|p| p.target.id() == self.workspace_id) else { return false };
-        let valid = self.mobile_pairing.all && !sid.is_empty() && !self.sessions.contains_key(sid)
+        let valid = !p.cancelled && self.mobile_pairing.all && self.mobile_pairing.policy.selected(Feature::Compute)
+            && !sid.is_empty() && !self.sessions.contains_key(sid)
             && directory == Some(p.target.directory.as_str()) && model.is_none_or(|m| m == p.selection.model)
             && agent.is_none_or(|a| p.selection.agent.is_empty() || a == p.selection.agent)
             && self.device_sources().any(|s| Link::of(s).as_ref() == Some(&p.target.link));
@@ -311,6 +328,7 @@ impl App {
         if self.mobile_pairing.compute.pending.is_some() && self.mobile_pairing.compute.fixture.is_some() {
             tx.wake_after(Duration::ZERO);
         }
+        if !self.mobile_pairing.policy.selected(Feature::Compute) { return changed; }
         if self.mobile_pairing.compute.next.is_none_or(|at| at <= now) {
             self.refresh_compute(now);
             self.mobile_pairing.compute.next = Some(now + Duration::from_secs(5));

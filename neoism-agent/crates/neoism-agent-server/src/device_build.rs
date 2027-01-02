@@ -8,6 +8,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures::{stream, SinkExt, StreamExt};
 use neoism_agent_core::{Id, PermissionRule};
 use neoism_agent_service_api::server_registry::{config_directory, ConfigGroup};
+use neoism_protocol::all_devices::{Feature, Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -287,14 +288,17 @@ fn paired(saved: Saved) -> Option<Device> {
     })
 }
 
+fn policy() -> Policy {
+    std::fs::read(config_directory().join("config.json"))
+        .ok().and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+        .map(|c| Policy::from_config(&c)).unwrap_or_default()
+}
+
 async fn devices() -> Result<Vec<Device>, &'static str> {
     tokio::task::spawn_blocking(|| {
         let root = config_directory();
-        let config = std::fs::read(root.join("config.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        if !config.is_some_and(|c| c["agent"]["all-devices"] == true) {
-            return Err("All Devices is off");
+        if !policy().allows(Feature::Compute) {
+            return Err("Remote compute is off");
         }
         let path = ConfigGroup::Devices.directory(&root).join("mobile-devices.json");
         let data = match std::fs::read(path) {
@@ -316,12 +320,7 @@ async fn devices() -> Result<Vec<Device>, &'static str> {
 }
 
 async fn enabled() -> bool {
-    tokio::task::spawn_blocking(|| {
-        std::fs::read(config_directory().join("config.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
-            .is_some_and(|c| c["agent"]["all-devices"] == true)
-    })
+    tokio::task::spawn_blocking(|| policy().allows(Feature::Compute))
     .await
     .unwrap_or(false)
 }

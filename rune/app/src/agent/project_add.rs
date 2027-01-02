@@ -43,11 +43,19 @@ impl Source {
     }
 }
 
+#[derive(Clone)]
+struct RemovedProject {
+    host: String,
+    path: String,
+    title: String,
+}
+
 pub struct ProjectAdd {
     /// The source being filled in; `None` on the list of sources.
     pub source: Option<Source>,
     pub query: TextEdit,
     pub selected: usize,
+    restore: Vec<RemovedProject>,
     /// Where the project goes, when chosen in the folder browser instead of the default.
     pub location: Option<String>,
     /// What the daemon said went wrong with the last try.
@@ -78,6 +86,11 @@ struct Plan {
 }
 
 impl ProjectAdd {
+    fn matching_projects(&self) -> impl Iterator<Item = &RemovedProject> {
+        let query = self.query.text.trim().to_lowercase();
+        self.restore.iter().filter(move |p| p.path.to_lowercase().contains(&query) || p.title.to_lowercase().contains(&query))
+    }
+
     fn sources(&self) -> Vec<Source> {
         let needle = self.query.text.trim().to_lowercase();
         SOURCES.into_iter().filter(|s| needle.is_empty() || s.title().to_lowercase().contains(&needle) || s.detail().to_lowercase().contains(&needle)).collect()
@@ -163,7 +176,21 @@ impl App {
         self.project_menu = None;
         let mut query = TextEdit::new("");
         query.focused = true;
-        self.project_add = Some(ProjectAdd { source: None, query, selected: 0, location: None, error: None });
+        let mut hosts = std::collections::BTreeMap::from([(super::task_state::host(self), "")]);
+        if self.mobile_pairing.all {
+            for source in self.device_sources() {
+                hosts.insert(super::task_state::identity(source.selection, cfg!(target_os = "ios")), source.name);
+            }
+        }
+        let mut restore = Vec::new();
+        for (host, name) in hosts {
+            for path in self.hidden_projects.paths(&host) {
+                let mut title = super::sidebar::project_name(path);
+                if !name.is_empty() { title.push_str(&format!(" · {name}")); }
+                restore.push(RemovedProject { host: host.clone(), path: path.clone(), title });
+            }
+        }
+        self.project_add = Some(ProjectAdd { source: None, query, selected: 0, restore, location: None, error: None });
     }
 
     pub fn close_project_add(&mut self) { self.project_add = None; }
@@ -171,7 +198,7 @@ impl App {
     fn choose_source(&mut self, source: Source) {
         if source == Source::Folder {
             self.project_add = None;
-            return self.open_file_browser(crate::browser::Mode::ChooseDirectory);
+            return self.open_project_browser();
         }
         if let Some(add) = &mut self.project_add {
             add.source = Some(source);
@@ -271,7 +298,15 @@ impl App {
     fn project_add_accept(&mut self) {
         let Some(add) = &self.project_add else { return };
         match add.source {
-            None => if let Some(source) = add.sources().get(add.selected).copied() { self.choose_source(source) },
+            None => {
+                let sources = add.sources();
+                if let Some(source) = sources.get(add.selected) { return self.choose_source(*source); }
+                let project = add.matching_projects().nth(add.selected - sources.len()).cloned();
+                if let Some(project) = project {
+                    self.close_project_add();
+                    self.restore_project(&project.host, &project.path);
+                }
+            }
             Some(_) if self.project_job.is_some() => {}
             Some(source) => if let Ok(plan) = self.project_plan(source, &add.query.text) { self.start_project(plan) },
         }
@@ -280,7 +315,7 @@ impl App {
     /// Keys while the card is open; every key stops here.
     pub fn project_add_key(&mut self, event: &KeyEvent) -> bool {
         let Some(add) = self.project_add.as_mut() else { return false };
-        let count = add.sources().len().max(1);
+        let count = (add.sources().len() + add.matching_projects().count()).max(1);
         match &event.key {
             Key::Escape => self.project_add = None,
             Key::Enter => self.project_add_accept(),
@@ -340,7 +375,8 @@ pub fn view(app: &App) -> El {
         None => {
             body = body.child(heading("Sources"));
             let sources = add.sources();
-            if sources.is_empty() {
+            let offset = sources.len();
+            if sources.is_empty() && add.matching_projects().next().is_none() {
                 body = body.child(text("No matching sources").font(app.ty.chat_sized(13.0)).color(rgb(p.muted)).ml(18.0 * s).my(10.0 * s));
             }
             for (index, source) in sources.into_iter().enumerate() {
@@ -353,6 +389,24 @@ pub fn view(app: &App) -> El {
                         .child(text(source.detail()).font(app.ty.chat_sized(12.0)).color(rgb(p.muted)).truncate()))
                     .on_pointer_move(move |a: &mut App, _| { if let Some(add) = a.project_add.as_mut().filter(|add| add.selected != index) { add.selected = index; } })
                     .on_press(move |a: &mut App| a.choose_source(source)));
+            }
+            // A paired directory may not exist on the client running this picker.
+            for (i, project) in add.matching_projects().enumerate() {
+                if i == 0 { body = body.child(heading("Add back to project list")); }
+                let index = offset + i;
+                let RemovedProject { host, path, title } = project.clone();
+                body = body.child(row().key(format!("project-restore:{host}:{path}")).label(format!("Add {title} back to project list: {path}"))
+                    .h(46.0 * s).mx(8.0 * s).px(10.0 * s).gap(12.0 * s).center_y().radius(9.0 * s)
+                    .fill(if index == add.selected { rgb(p.fg).alpha(0.07) } else { Color::TRANSPARENT })
+                    .child(icon(crate::ui::theme::glyph::PLUS, 14.0, p.blue))
+                    .child(col().grow(1.0).shrink().min_w(0.0)
+                        .child(text(title).font(app.ty.sans(14.0, 500.0)).color(rgb(p.fg)).truncate())
+                        .child(text(path.clone()).font(app.ty.chat_sized(12.0)).color(rgb(p.muted)).truncate()))
+                    .on_pointer_move(move |a: &mut App, _| { if let Some(add) = a.project_add.as_mut() { add.selected = index; } })
+                    .on_press(move |a: &mut App| {
+                        a.close_project_add();
+                        a.restore_project(&host, &path);
+                    }));
             }
             hints.extend([(vec!["\u{2191}", "\u{2193}"], "Navigate"), (vec!["Enter"], "Select"), (vec!["Backspace"], "Back"), (vec!["Esc"], "Close")]);
         }

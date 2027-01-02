@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 // tool calls, synthetic instructions, permissions and provider state stay put.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     pub id: String,
     pub epoch: u64,
     pub predecessor: String,

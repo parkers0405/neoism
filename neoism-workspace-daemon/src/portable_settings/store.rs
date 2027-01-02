@@ -109,10 +109,17 @@ impl Store {
                     .pending
                     .iter()
                     .chain(&state.observed)
+                    .chain(&state.before)
                     .all(|(key, value)| key.valid(value)),
             "Invalid local settings state"
         );
         Ok(Some(state))
+    }
+
+    pub(super) async fn clear(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM portable_v1 WHERE id=1", ()).await?;
+        ensure!(self.read().await?.is_none(), "Could not clear preferences history");
+        Ok(())
     }
 
     // A single atomic row includes the full causal frontier and the intent

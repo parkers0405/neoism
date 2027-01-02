@@ -5,7 +5,7 @@ use axum::{extract::State, Extension, Json};
 use neoism_agent_core::{event_type, EventPayload, SessionInfo, TimeInfo};
 use serde_json::{json, Value};
 use crate::{caller, error::ApiError, state::AppState};
-mod transfer;
+pub(crate) mod transfer;
 pub(crate) use transfer::{resume, trusted_history_source, visible};
 
 pub(crate) const OWNER: &str = "local-operator";
@@ -47,7 +47,7 @@ pub(crate) fn legacy_owned(info: &SessionInfo) -> bool {
         && info.extra.get(caller::HOST_LOCAL_ACCESS_KEY).and_then(Value::as_bool) == Some(true)
 }
 
-async fn owner_lock(state: &AppState, claims: Option<&caller::CallerClaims>) -> Result<(String, tokio::sync::OwnedMutexGuard<()>), ApiError> {
+pub(crate) async fn owner_lock(state: &AppState, claims: Option<&caller::CallerClaims>) -> Result<(String, tokio::sync::OwnedMutexGuard<()>), ApiError> {
     if state.services().hosted || state.services().workspace_worker.is_some()
         || claims.is_some_and(|claims| !root_operator(claims)) {
         return Err(ApiError::forbidden("Neo requires the root operator capability; workspace credentials cannot access Neo"));

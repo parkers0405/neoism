@@ -46,7 +46,12 @@ pub(super) fn apply_config(adapter: &mut LanguageAdapter, object: &Map<String, V
 
     if let Some(markers) = object.get("markers") {
         match string_array(markers, false) {
-            Ok(markers) => adapter.markers = markers,
+            Ok(markers) => {
+                adapter.markers = markers;
+                if adapter.root_strategy == WorkspaceRootStrategy::OrderedMarkersOrGit {
+                    adapter.root_strategy = WorkspaceRootStrategy::NearestMarker;
+                }
+            }
             Err(error) => set_error(adapter, format!("invalid root markers: {error}")),
         }
     }

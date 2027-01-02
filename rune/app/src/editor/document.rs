@@ -271,6 +271,42 @@ impl Document {
         indent
     }
 
+    /// Toggle the current line or selection as one edit, preserving both selection endpoints.
+    pub fn toggle_line_comment(&mut self, marker: &str) {
+        self.clamp_cursor();
+        let (first, last) = self.selection_range().unwrap_or((self.cursor(), self.cursor()));
+        let last = last.line.min(self.lines.len() - 1);
+        let uncomment = self.lines[first.line..=last].iter()
+            .filter(|line| first.line == last || !line.trim().is_empty())
+            .all(|line| line.trim_start().starts_with(marker));
+        let prefix = format!("{marker} ");
+        self.end_insert_group();
+        self.clear_vertical_goal();
+        self.save_undo();
+        for row in first.line..=last {
+            let line = &mut self.lines[row];
+            let text = line.trim_start();
+            if text.is_empty() && first.line != last { continue; }
+            let at = line.len() - text.len();
+            let removed = if uncomment {
+                let len = if text.starts_with(&prefix) { prefix.len() } else { marker.len() };
+                line.replace_range(at..at + len, "");
+                len
+            } else {
+                line.insert_str(at, &prefix);
+                0
+            };
+            let adjust = |col: &mut usize| {
+                if *col < at { return; }
+                if uncomment { *col = col.saturating_sub(removed).max(at); } else { *col += prefix.len(); }
+            };
+            if row == self.cursor_line { adjust(&mut self.cursor_col); }
+            if let Some(anchor) = &mut self.visual_anchor && anchor.line == row { adjust(&mut anchor.col); }
+        }
+        self.mark_edited();
+        self.commit_undo();
+    }
+
     /// `>>` / `<<` over a line span, keeping the cursor on the same text.
     pub fn indent_line_span(&mut self, start_line: usize, end_line: usize, outdent: bool) {
         self.break_undo_group();

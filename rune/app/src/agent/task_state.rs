@@ -7,7 +7,7 @@ pub(crate) fn host(app: &App) -> String {
     identity(app.server.link.current.as_ref(), cfg!(target_os = "ios"))
 }
 
-fn identity(current: Option<&Selection>, phone: bool) -> String {
+pub(super) fn identity(current: Option<&Selection>, phone: bool) -> String {
     let local = if phone { "phone" } else { "desktop" };
     let Some(server) = current.filter(|s| !s.is_local()) else { return local.into(); };
     // Mobile selection IDs embed the URL. Use only the origin and public CA pin,

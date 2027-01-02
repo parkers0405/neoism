@@ -43,6 +43,7 @@ pub struct Place {
 
 pub struct Browser {
     pub mode: Mode,
+    adding_project: bool,
     pub current: String,
     pub path: TextEdit,
     pub filter: TextEdit,
@@ -122,7 +123,7 @@ impl Browser {
     fn new(mode: Mode, start: &str, workspace: &str) -> Browser {
         let recents = load_recents();
         let mut b = Browser {
-            mode, current: String::new(), path: TextEdit::default(), filter: TextEdit::default(), entries: Vec::new(), selected: None,
+            mode, adding_project: false, current: String::new(), path: TextEdit::default(), filter: TextEdit::default(), entries: Vec::new(), selected: None,
             back: Vec::new(), forward: Vec::new(), places: places(workspace, &recents), recents, error: None, listing: 0,
             follow: Default::default(),
         };
@@ -227,6 +228,11 @@ pub enum Picked {
 }
 
 impl App {
+    pub(crate) fn open_project_browser(&mut self) {
+        self.open_file_browser(Mode::ChooseDirectory);
+        if let Some(b) = &mut self.browser { b.adding_project = true; }
+    }
+
     pub fn open_file_browser(&mut self, mode: Mode) {
         self.picker = None;
         self.finder = None;
@@ -274,6 +280,7 @@ impl App {
         let current = b.current.clone();
         b.remember(&current);
         match picked {
+            Picked::Directory(path) if b.adding_project && self.project_hidden(&path) => self.restore_project(&crate::agent::task_state::host(self), &path),
             // Opened from the add-project card: the pick is where the project goes.
             Picked::Directory(path) => if !self.project_location_picked(&path) { self.change_directory(&path) },
             Picked::Image(path) => self.attach_images(&[path.into()]),

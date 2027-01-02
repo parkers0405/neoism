@@ -575,6 +575,10 @@ pub enum AgentClientMessage {
     Ping,
     /// Read the local desktop's committed office copies, never another device's pairing list.
     ListOfficeReplicas { request_id: u64 },
+    /// Local daemon operator only. No peer, path, credentials or control flags.
+    GetSyncProgress { request_id: u64 },
+    /// Authenticated local desktop only, after turning off All Devices.
+    UnsyncComputer { request_id: u64 },
     OfficeHistory { request_id: u64, office_id: String, before: Option<String> },
     /// The selection is automatic. Only a read-only query (None) is accepted.
     ProjectSync {
@@ -775,6 +779,9 @@ impl CabinetRejection {
 pub enum AgentServerMessage {
     Cabinet(CabinetCatalog),
     OfficeReplicas { request_id: u64, entries: Vec<crate::office_sync::Entry> },
+    SyncProgress { request_id: u64, snapshot: crate::sync_progress::Snapshot },
+    /// A null error means every local restore step completed.
+    UnsyncResult { request_id: u64, error: Option<String> },
     OfficeHistory {
         request_id: u64,
         office_id: String,

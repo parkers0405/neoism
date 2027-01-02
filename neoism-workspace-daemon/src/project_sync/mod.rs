@@ -1,7 +1,10 @@
 //! Desktop-only, bilateral opt-in. Discovery runs per pairing, never per project.
 mod engine;
 mod pairing;
+mod progress;
 mod transport;
+
+use crate::sync_progress::PROJECTS;
 
 use std::{
     collections::BTreeMap,
@@ -29,11 +32,26 @@ fn peer_from_digest(digest: &[u8]) -> String {
 }
 
 pub(crate) fn revoked(digest: &[u8]) {
-    forget(&peer_from_digest(digest));
+    let peer = peer_from_digest(digest);
+    PROJECTS.forget(&peer);
+    crate::sync_progress::REPLICAS.forget(&crate::office_sync::peer_digest(digest));
+    forget(&peer);
 }
 
 fn state_dir() -> PathBuf {
     crate::persistence::resolve_state_dir(None).join("project-sync")
+}
+
+// Include blocking engines that outlive a cancelled discovery/transport task.
+static PARTICIPATION: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+
+/// Called by the local orchestrator after disabling participation.
+pub(crate) async fn unsync() -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(|| {
+        let _exclusive = PARTICIPATION.write();
+        REPORTS.lock().clear();
+        engine::unsync(&state_dir())
+    }).await?
 }
 
 fn valid_key(key: &str) -> bool {
@@ -189,11 +207,12 @@ pub(crate) fn start() -> Task {
         loop {
             let devices = pairing::devices().await;
             READY.store(devices.is_some(), std::sync::atomic::Ordering::Release);
-            if devices.is_none() { REPORTS.lock().clear(); }
+            if devices.is_none() { REPORTS.lock().clear(); PROJECTS.clear(); }
             let devices = devices.unwrap_or_default();
             pairs.retain(|id, task| {
                 if devices.contains_key(id) && !task.0.is_finished() { return true; }
                 task.0.abort();
+                PROJECTS.forget(id);
                 forget(id);
                 false
             });
@@ -219,12 +238,17 @@ async fn watch(device: pairing::Device) {
     loop {
         let run = async {
             let _permit = DIALS.acquire().await?;
+            let progress = PROJECTS.start(&device.id);
             let local = catalog().await?;
             if local.is_empty() {
                 forget(&device.id);
+                progress.0.batch(Some(0), 0);
+                progress.observed();
                 return Ok(Default::default());
             }
-            transport::discover(&device, local, &mut cursor).await
+            let next = transport::discover(&device, local, &mut cursor, &progress.0).await?;
+            progress.observed();
+            Ok::<_, anyhow::Error>(next)
         };
         let next = match timeout(SESSION_TIMEOUT, run).await {
             Ok(Ok(next)) => next,

@@ -16,6 +16,11 @@ pub(super) fn pin_checkout(
     let mut dirs = Dirs::absolute(root)?;
     let volume = nt::Volume::pin(root, &dirs)?;
     let state = Dirs::absolute(state)?;
+    validate(root, &mut dirs, &state)?;
+    Ok((dirs, state, volume))
+}
+
+pub(super) fn validate(root: &Path, dirs: &mut Dirs, state: &Dirs) -> Result<()> {
     let project = nt::identity(dirs.last())?;
     let storage = nt::identity(state.last())?;
     ensure!(project.0 == storage.0, "State on different volume");
@@ -43,17 +48,18 @@ pub(super) fn pin_checkout(
             "Indirect Git storage"
         );
     }
-    Ok((dirs, state, volume))
+    Ok(())
 }
 
 // Check the journal even when a crash left the index or branch temporarily
 // absent. HEAD stays symbolic throughout the transaction.
-pub(super) fn interrupted(
+pub(super) fn check_session(
+    root: &Path,
     git: &File,
     state: &File,
     key: &str,
     peer: &str,
-) -> Result<bool> {
+) -> Result<()> {
     let head = child(git, "HEAD", Access::Read)?.context("Missing HEAD")?;
     let data = bytes(&head)?;
     let branch = std::str::from_utf8(&data)?
@@ -64,17 +70,11 @@ pub(super) fn interrupted(
         "live-{}",
         digest(&serde_json::to_vec(&(peer, key, branch))?)
     );
-    let Some(dir) = child(state, &name, Access::Directory)? else {
-        return Ok(false);
-    };
-    Ok(child(&dir, "pending", Access::Read)?.is_some())
+    undo::inspect(root, state, &name)
 }
 
-pub(super) fn state_directory(_: &Path, state: &Path, id: &str) -> Result<PathBuf> {
-    let mut dirs = Dirs::absolute(state)?;
-    let name = format!("live-{id}");
-    dirs.push(&name, true)?;
-    Ok(state.join(name))
+pub(super) fn state_directory(root: &Path, state: &Path, id: &str) -> Result<PathBuf> {
+    undo::enroll(root, state, id)
 }
 
 pub(super) fn lock(root: &Path) -> Result<File> {
@@ -137,6 +137,14 @@ fn parent(root: &Path, path: &str, create: bool) -> Result<Option<Dirs>> {
 
 fn leaf(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or_default()
+}
+
+pub(super) fn mode(root: &Path, path: &str, entry: Option<&Entry>) -> Result<Option<u32>> {
+    let Some(dir) = parent(root, path, false)? else { return Ok(None) };
+    let Some(file) = child(dir.last(), leaf(path), Access::Read)? else { return Ok(None) };
+    nt::ordinary(&file)?;
+    // A protected/secret file omitted from the scan isn't an absent file.
+    Ok(Some(if entry.context("Protected Windows path")?.executable { 0o755 } else { 0o644 }))
 }
 
 pub(super) fn allowed(repo: &Repository, path: &str) -> bool {
@@ -234,11 +242,30 @@ pub(super) fn apply(
     link: Option<&mut Link<'_>>,
 ) -> Result<()> {
     let root = repo.workdir().context("Missing checkout")?;
+    let journal = undo::journal(root, dir.parent().context("Missing state")?)?;
+    publish(repo, &journal, hello, head, before, after, blobs, advance, link, None)
+}
+
+pub(super) fn publish(
+    repo: &Repository,
+    dir: &Path,
+    hello: &Hello,
+    head: Oid,
+    before: &Manifest,
+    after: &Manifest,
+    blobs: &Blobs,
+    advance: Option<Oid>,
+    link: Option<&mut Link<'_>>,
+    restore: Option<&undo::Record>,
+) -> Result<()> {
+    let root = repo.workdir().context("Missing checkout")?;
     let paths: BTreeSet<_> = before
         .keys()
         .chain(after.keys())
         .filter(|p| before.get(*p) != after.get(*p))
         .collect();
+    let count = paths.len();
+    if let Some(link) = &link { link.wire.observe(Measurement::Applying(count)); }
     let prep = (|| -> Result<_> {
         let handle_budget: usize = paths
             .iter()
@@ -257,6 +284,9 @@ pub(super) fn apply(
             "Invalid Windows manifest"
         );
         history::verify(repo, hello, head)?;
+        if let Some(record) = restore {
+            record.verify(root, hello, head, before)?;
+        }
         ensure!(
             scan(repo, &mut Blobs::new())? == *before,
             "Local edits during sync"
@@ -268,7 +298,11 @@ pub(super) fn apply(
             ensure!(allowed(repo, path), "Excluded path");
             if let Some(entry) = after.get(*path) {
                 let executable = if let Some(tree) = &next_tree {
-                    tree.get_path(Path::new(path))?.filemode() == 0o100755
+                    match tree.get_path(Path::new(path)) {
+                        Ok(e) => e.filemode() == 0o100755,
+                        Err(e) if restore.is_some() && e.code() == git2::ErrorCode::NotFound => false,
+                        Err(e) => return Err(e.into()),
+                    }
                 } else {
                     repo.index()?
                         .get_path(Path::new(path), 0)
@@ -284,6 +318,7 @@ pub(super) fn apply(
             let old = child(dirs.last(), leaf(path), Access::Move)?;
             match (&old, before.get(*path)) {
                 (Some(file), Some(entry)) => {
+                    nt::ordinary(file)?;
                     ensure!(digest(&bytes(file)?) == entry.hash, "Concurrent edit")
                 }
                 (None, None) => (),
@@ -291,25 +326,33 @@ pub(super) fn apply(
             }
             operations.push((dirs, old));
         }
-        Ok((state, operations))
+        let journal = if !paths.is_empty() || advance.is_some() || restore.is_some() {
+            Some(undo::transaction(state.last(), dir, root, hello, head, advance,
+                before, after, blobs, paths.iter().copied().zip(operations.iter().map(|(_, old)| old.as_ref())), restore)?)
+        } else { None };
+        Ok((state, operations, journal))
     })();
-    if let Some(link) = link {
+    let mut link = link;
+    if let Some(link) = &mut link {
         ensure!(link.exchange(&prep.is_ok())?, "Peer not ready");
     } else {
-        ensure!(advance.is_some(), "Missing peer");
+        ensure!(advance.is_some() || restore.is_some(), "Missing peer");
     }
-    let (state, ops) = prep?;
-    if ops.is_empty() && advance.is_none() {
-        return Ok(());
-    }
+    let (state, ops, journal) = prep?;
+    let Some((old_record, next)) = journal else { return Ok(()) };
     let mut batch = publish::Batch::new(state.last());
+    // Swap the durable record first. A failed install rolls it back LAST.
+    batch.add(Dirs(vec![state.last().try_clone()?]), "undo", Some(old_record), Some(&next), None)?;
     for ((dirs, old), path) in ops.into_iter().zip(paths) {
         batch.add(
             dirs,
             path,
             old,
             after.get(path).map(|e| blobs[&e.hash].as_ref()),
+            restore.and_then(|r| r.modified(path)),
         )?;
     }
-    batch.commit(repo, hello, head, advance, after)
+    batch.commit(repo, hello, head, advance, after)?;
+    if let Some(link) = &link { link.wire.observe(Measurement::Applied(count)); }
+    Ok(())
 }

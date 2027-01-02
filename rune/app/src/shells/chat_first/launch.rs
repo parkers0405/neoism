@@ -13,6 +13,8 @@ use rune::AppSpec;
 
 #[cfg(debug_assertions)]
 mod motion;
+#[cfg(debug_assertions)]
+mod first_sync;
 
 const WINDOW_SIZE: (f32, f32) = if cfg!(target_os = "ios") { (390.0, 844.0) } else { (1252.0, 674.0) };
 
@@ -24,19 +26,21 @@ pub(crate) fn window() -> rune::App<App> {
         setup: Some(crate::setup),
         poll: Some(|app, clock, tx| {
             #[cfg(debug_assertions)]
-            let fixture = motion::advance(app, clock);
+            let fixture = motion::advance(app, clock) | first_sync::advance(app, clock);
             #[cfg(not(debug_assertions))]
             let fixture = false;
             #[cfg(target_os = "ios")]
             let header = native_header::poll(app);
             #[cfg(not(target_os = "ios"))]
             let header = false;
-            crate::poll(app, clock, tx) | header | fixture
+            crate::poll(app, clock, tx) | app.tick_first_sync(tx) | header | fixture
         }),
         on_key: Some(on_key),
         scenes: &[
             #[cfg(debug_assertions)]
             ("neo-desktop-motion", motion::start),
+            #[cfg(debug_assertions)]
+            ("first-sync", first_sync::start),
             ("connected", crate::connection_celebration::fixture),
             ("goal-celebration", crate::goal_celebration::fixture),
             ("welcome", |_| {}),
@@ -326,6 +330,8 @@ pub(crate) fn window() -> rune::App<App> {
                 app.apply_opened_file("main.rs", b"fn main() {\n}\n");
             }),
             ("editor-input", super::editor_scenes::input),
+            ("editor-blood", super::editor_scenes::blood),
+            ("editor-blood-fence", super::editor_scenes::blood_fence),
             ("editor-splits", super::editor_scenes::splits),
             ("lsp-complete-plain", |app| { app.set_editor_vi(false); lsp_completion_fixture(app); }),
             ("lsp-complete", lsp_completion_fixture),
@@ -384,10 +390,22 @@ pub(crate) fn window() -> rune::App<App> {
                 if std::env::var_os("NEOISM_RUNE_OFFLINE").is_some() { app.preview_device_catalog(); }
             }),
             ("device-picker", |app| { super::pairing::history_scene(app); super::open_systems(app, false); }),
+            #[cfg(debug_assertions)]
+            ("linked-devices", App::linked_devices_scene),
             ("device-settings", |app| {
                 super::pairing::history_scene(app);
                 open_settings(app);
                 app.settings.as_mut().unwrap().category = crate::settings::Category::Agent;
+            }),
+            #[cfg(debug_assertions)]
+            ("unsync-preview", |app| {
+                use crate::ui::modal::{Action, Modal};
+                assert!(std::env::var_os("NEOISM_RUNE_OFFLINE").is_some());
+                super::pairing::history_scene(app);
+                open_settings(app);
+                app.settings.as_mut().unwrap().category = crate::settings::Category::Devices;
+                // The approval scene cannot modify data or invoke an installer.
+                app.modal = Some(Modal::unsync(Action::Close, Action::Close));
             }),
             ("neo-wrap", neo_wrap),
             ("chat-emoji", |app| {

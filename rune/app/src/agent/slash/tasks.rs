@@ -46,6 +46,7 @@ pub(super) fn view(app: &App, composer: [f32; 4], top: f32) -> El {
                     Status::Pending => ("□", p.muted),
                 };
                 let markdown = Markdown::new(todo.content.clone())
+                    .highlighter(crate::syntax::highlighter())
                     .highlights(crate::agent::prose::highlights(&todo.content, p))
                     .reveal(0.0).code_frame(timeline::code_frame(app, "task".into())).selectable(true)
                     .on_link_tx(|a: &mut App, url: &str, _: &mut Tx| a.open_link(url))

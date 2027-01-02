@@ -13,6 +13,7 @@ mod preferences;
 pub(crate) mod skills;
 mod view;
 mod studio;
+pub(crate) mod sync_ui;
 
 #[cfg(test)]
 mod tests;

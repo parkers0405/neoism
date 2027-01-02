@@ -2,6 +2,7 @@
 //! Session or use the origin id as a connection selector.
 use crate::{app::App, ui::theme::rgb, workspace::devices::Source};
 use neoism_protocol::{agent::AgentClientMessage as Request, office_sync::{Entry, Record, Role}};
+use neoism_protocol::all_devices::Feature;
 use rune::{El, ScrollSpec, col, row, text};
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,8 @@ impl App {
 
     pub(super) fn poll_offices(&mut self, tx: &mut rune::Tx) -> bool {
         if cfg!(target_os = "ios") { return false; }
+        let policy = &self.mobile_pairing.policy;
+        if !policy.selected(Feature::History) && !policy.selected(Feature::Cabinet) { return false; }
         if self.mobile_pairing.copies.reading.is_some() && !self.reading_copy() { self.close_copy(); }
         if let Some(r) = &self.mobile_pairing.copies.reading && !r.personal {
             let origin = self.mobile_pairing.copies.entries.iter().find(|e| e.office.id() == r.id).map(|e| e.office.source_id());
@@ -83,10 +86,12 @@ impl App {
 
     pub(super) fn receive_copies(&mut self, request: u64, mut entries: Vec<Entry>) -> bool {
         if !self.local_office_reply() || self.mobile_pairing.copies.list != Some(request) { return false; }
+        let policy = &self.mobile_pairing.policy;
         let copies = &mut self.mobile_pairing.copies;
         copies.list = None;
         let mut seen = std::collections::HashSet::new();
-        entries.retain(|e| !e.office.revoked && !e.office.git_repo_key.is_empty() && !e.office.origin_id.is_empty()
+        entries.retain(|e| policy.allows_project(Feature::for_office(e.office.kind), &e.office.git_repo_key)
+            && !e.office.revoked && !e.office.git_repo_key.is_empty() && !e.office.origin_id.is_empty()
             && !e.office.appointment_id.is_empty() && seen.insert(e.office.id()));
         if let Some(r) = &copies.reading && !r.personal && !entries.iter().any(|e| e.office.id() == r.id) { copies.reading = None; }
         let changed = copies.entries != entries;

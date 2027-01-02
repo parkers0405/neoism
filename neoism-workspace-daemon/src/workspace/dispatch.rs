@@ -786,6 +786,7 @@ fn handle_hello(
                 reason: Some(reason.to_string()),
                 peer_identity,
                 connected_host_id: Some(machine_host_id()),
+                server_version: Some(env!("CARGO_PKG_VERSION").into()),
                 workspace_lifecycle: true,
             }])
         }
@@ -803,6 +804,7 @@ fn handle_hello(
                     reason: Some(reason.to_string()),
                     peer_identity: None,
                     connected_host_id: None,
+                    server_version: None,
                     workspace_lifecycle: false,
                 }],
                 disconnect: true,

@@ -46,9 +46,11 @@ impl Saved {
 }
 
 pub(super) fn enabled() -> bool {
-    super::read_file(config_directory().join("config.json"), 4 << 20)
-        .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
-        .is_some_and(|cfg| cfg["agent"]["all-devices"] == true && cfg["agent"]["sync-matching-projects"] == true)
+    crate::office_sync::policy().allows(neoism_protocol::all_devices::Feature::Files)
+}
+
+pub(super) fn allowed(key: &str) -> bool {
+    crate::office_sync::policy().allows_project(neoism_protocol::all_devices::Feature::Files, key)
 }
 
 pub(super) async fn devices() -> Option<BTreeMap<String, Device>> {

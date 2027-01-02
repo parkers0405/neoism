@@ -488,9 +488,16 @@ impl<S: 'static> Host<S> {
             WindowEvent::Touch(touch) => {
                 #[cfg(target_os = "ios")]
                 if let Some(at) = super::ios_scroll_trace_time() {
-                    eprintln!("[ios-scroll] touch={:?} delivered={at:.6}", touch.phase);
+                    eprintln!("[ios-scroll] touch={:?} delivered={at:.6} sampled={:.6}", touch.phase, touch.timestamp);
                 }
                 crate::window::touch(rt, &touch, scale);
+                // The direct display-link draw consumes all pan samples. Don't
+                // also schedule a UIKit paint per move once the link is live.
+                // The link watchdog still requests a paint if delivery stops.
+                #[cfg(target_os = "ios")]
+                if touch.phase == winit::event::TouchPhase::Moved && l.paced() && rt.scrolling() {
+                    return;
+                }
                 l.request_redraw();
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {

@@ -116,9 +116,14 @@ impl<S: 'static> Host<S> {
         }
         #[cfg(target_os = "ios")]
         let target = if !hidden && !resizing {
-            // A display tick requests a paint, but input, navigation and live updates must
-            // still be allowed to paint when there is no tick to consume.
-            l.native.pacing.as_ref().filter(|p| p.pending()).and_then(|p| p.take_target())
+            // Both a display-link wake and a UIKit redraw can arrive for the
+            // same refresh. Touch/stream updates have already reached the
+            // runtime; latch them together on the next tick. Advancing with
+            // `now` here can submit a duplicate frame at the previous target.
+            if let Some(link) = &l.native.pacing {
+                if link.wait_for_tick(self.rt.scrolling()) { return; }
+                link.take_target()
+            } else { None }
         } else { None };
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let target: Option<Instant> = None;

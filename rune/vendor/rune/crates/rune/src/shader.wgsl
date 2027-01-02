@@ -538,6 +538,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         } else {
             let texel = vec2<i32>(i.uv.xy + floor(screen - i.rect.xy));
             cov = textureLoad(atlas, texel, 0).r;
+            // A vertically translated mask includes one extra output row.
+            // The atlas guarantees transparent texels above and below it.
+            if i.uv.w < 0.0 {
+                cov = mix(cov, textureLoad(atlas, texel - vec2<i32>(0, 1), 0).r, -i.uv.w);
+            }
         }
         col = i.fill * pow(cov, i.params.w);
     }

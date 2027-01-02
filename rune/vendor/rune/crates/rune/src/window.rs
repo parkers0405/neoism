@@ -803,8 +803,9 @@ fn gesture_phase(phase: TouchPhase) -> crate::GesturePhase {
 }
 
 /// Hands a winit touch (a finger, or a pen where the system reports it as one) to the runtime
-/// in window points, timed on a clock that starts with the first touch.
+/// in window points. iOS supplies UIKit's own sample time and release velocity.
 pub(crate) fn touch<S: 'static>(rt: &mut crate::Runtime<S>, touch: &winit::event::Touch, scale: f32) {
+    #[cfg(not(target_os = "ios"))]
     static START: std::sync::OnceLock<crate::time::Instant> = std::sync::OnceLock::new();
     let phase = match touch.phase {
         TouchPhase::Started => crate::TouchPhase::Started,
@@ -812,7 +813,14 @@ pub(crate) fn touch<S: 'static>(rt: &mut crate::Runtime<S>, touch: &winit::event
         TouchPhase::Ended => crate::TouchPhase::Ended,
         TouchPhase::Cancelled => crate::TouchPhase::Cancelled,
     };
+    #[cfg(not(target_os = "ios"))]
     let time = START.get_or_init(crate::time::Instant::now).elapsed().as_secs_f64();
+    #[cfg(target_os = "ios")]
+    let time = touch.timestamp;
+    #[cfg(target_os = "ios")]
+    if phase == crate::TouchPhase::Ended {
+        rt.set_pan_release(touch.id, touch.pan_velocity);
+    }
     rt.touch(touch.id, phase, touch.location.x as f32 / scale, touch.location.y as f32 / scale, time);
 }
 

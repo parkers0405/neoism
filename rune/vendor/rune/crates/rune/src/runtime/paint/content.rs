@@ -18,6 +18,8 @@ pub(super) struct LeafBox {
     /// The scale of the nearest still ancestor, which moving text rasterizes at.
     pub rest: f32,
     pub gliding: bool,
+    #[cfg(target_os = "ios")]
+    pub translating_y: bool,
     pub caret: Option<[f32; 4]>,
 }
 
@@ -48,6 +50,8 @@ impl<S: 'static> Runtime<S> {
             scale_motion,
             rest,
             gliding,
+            #[cfg(target_os = "ios")]
+            translating_y,
             caret: input_caret,
         } = b;
         let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
@@ -198,6 +202,14 @@ impl<S: 'static> Runtime<S> {
             } else {
                 ([0.0; 2], [0.0; 2])
             };
+            // When a transcript moves, use the same glyph mask on every frame.
+            // Moving the quad with the box avoids quantizing the finger or coast
+            // to four vertical phases, and avoids re-rasterizing a whole screen
+            // of text when the fractional phase changes.
+            #[cfg(target_os = "ios")]
+            let (mask_glide, dy) = if translating_y { ([glide[0], 0.0], off[1]) } else { (glide, 0.0) };
+            #[cfg(not(target_os = "ios"))]
+            let mask_glide = glide;
             let mut clip = clip;
             if let Some(inp) = n.input.as_ref().filter(|i| i.single_line) {
                 let scroll = single_line_scroll(&mut self.input_scroll, &n.path, inp, &spec.content, layout, s, (x1 - x0) / tk.max(1e-4)) * tk;
@@ -255,10 +267,12 @@ impl<S: 'static> Runtime<S> {
                     let pl_r_origin = if scale_motion == ScaleMotion::Still { pl_origin } else { [0.0, 0.0] };
                     self.glyph_scratch.clear();
                     self.text.set_glyph_inks(inp.placeholder_color, &[]);
-                    self.text.set_glide(glide);
+                    self.text.set_glide(mask_glide);
                     self.text.glyphs_for_layout_scaled(&pl, pl_r_origin, raster, false, &mut self.glyph_scratch);
                     self.text.set_glide([0.0; 2]);
                     let pc = premul(inp.placeholder_color, o, srgb);
+                    #[cfg(target_os = "ios")]
+                    let pl_origin = [pl_origin[0], pl_origin[1] + dy];
                     for q in &self.glyph_scratch {
                         self.instances.extend(glyph_or_image(q, &self.text, &mut self.images, pc, clip, fade)
                             .map(|g| zoom_glyph(g, pl_origin, pl_r_origin, tk / raster)));
@@ -430,7 +444,7 @@ impl<S: 'static> Runtime<S> {
             self.glyph_scratch.clear();
             self.text.set_glyph_inks(color, &spec.spans);
             let origin = rest_origin;
-            self.text.set_glide(glide);
+            self.text.set_glide(mask_glide);
             let r_origin = if scale_motion == ScaleMotion::Still { origin } else { [0.0, 0.0] };
             let has_hl_fg = spec.highlights.iter().any(|h| h.fg.is_some());
             // A cell of a longer run draws its slice of the run's glyphs, shaped in context.
@@ -467,6 +481,8 @@ impl<S: 'static> Runtime<S> {
                 tk / raster
             };
             self.text.set_glide([0.0; 2]);
+            #[cfg(target_os = "ios")]
+            let origin = [origin[0], origin[1] + dy];
             let base = premul(color, o, srgb);
             let lands = self.flights.iter().any(|f| f.lands(&n.path, n.key.as_deref()));
             for q in if lands { &[][..] } else { &self.glyph_scratch[..] } {

@@ -844,6 +844,12 @@ pub enum TouchPhase {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Touch {
     pub device_id: DeviceId,
+    /// UIKit sample time in seconds since boot, independent of event-loop delivery.
+    #[cfg(target_os = "ios")]
+    pub timestamp: f64,
+    /// UIKit's one-finger release velocity, in view points per second.
+    #[cfg(target_os = "ios")]
+    pub pan_velocity: Option<[f32; 2]>,
     pub phase: TouchPhase,
     pub location: PhysicalPosition<f64>,
     /// Describes how hard the screen was pressed. May be `None` if the platform
@@ -1085,6 +1091,10 @@ mod tests {
                 with_window_event(AxisMotion { device_id: did, axis: 0, value: 0.0 });
                 with_window_event(Touch(event::Touch {
                     device_id: did,
+                    #[cfg(target_os = "ios")]
+                    timestamp: 0.0,
+                    #[cfg(target_os = "ios")]
+                    pan_velocity: None,
                     phase: event::TouchPhase::Started,
                     location: (0.0, 0.0).into(),
                     id: 0,
@@ -1174,6 +1184,10 @@ mod tests {
 
         let _ = event::Touch {
             device_id: did,
+            #[cfg(target_os = "ios")]
+            timestamp: 0.0,
+            #[cfg(target_os = "ios")]
+            pan_velocity: None,
             phase: event::TouchPhase::Started,
             location: (0.0, 0.0).into(),
             id: 0,

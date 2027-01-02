@@ -457,6 +457,16 @@ impl<S: 'static> Runtime<S> {
                 let raw = if unscaled { r_exact } else { raw_edges.map(snap_px) };
                 self.pixel_snap.snapped(n.id, motion, (r_exact, raw), rigid, (snap_layer, sc), pinh.snap.parent)
             };
+            // Snap the box at rest, not the motion of the entire transcript.
+            // Otherwise a slow coast can move for many frames without a single
+            // pixel of glyph movement. Keep the same translation for the ink.
+            #[cfg(target_os = "ios")]
+            let translating_y = pinh.snap.touch_y && snaps && unscaled && snap_layer == 0;
+            #[cfg(target_os = "ios")]
+            let (r, gliding) = if translating_y {
+                let dy = rigid[1] - (rigid[1] + 0.5).floor();
+                ([r[0], r[1] + dy, r[2], r[3] + dy], true)
+            } else { (r, gliding) };
             let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
             // `El::rotate`: this subtree draws into a layer turned about its origin.
             // The layer takes the clips from above; the node's own clips apply inside, upright.
@@ -1152,6 +1162,8 @@ impl<S: 'static> Runtime<S> {
                         scale_motion,
                         rest: pinh.still.0,
                         gliding,
+                        #[cfg(target_os = "ios")]
+                        translating_y,
                         caret: input_caret.map(|(caret, _)| caret),
                     },
                     &sel_ranges,
@@ -1195,12 +1207,28 @@ impl<S: 'static> Runtime<S> {
             let mut dy = pinh.dy;
             let snap_off = pinh.snap.off || n.vis_flags.no_pixel_snap() || turn_index != 0;
             let mut snap_rigid = pinh.snap.rigid;
+            #[cfg(target_os = "ios")]
+            let mut touch_y = pinh.snap.touch_y;
             if n.scroll.is_some()
                 && let Some(st) = self.scrolls.get(&n.id)
             {
                 let offset = self.stuck_offset(i, p.rect.edges()[3]).unwrap_or(st.offset);
                 let held = self.bottom_offset(i, p.rect.edges()[3]).is_some_and(|b| (offset - b).abs() < 0.5);
                 let exact = offset as f32 + st.slack.height();
+                #[cfg(target_os = "ios")]
+                let exact = if self.touch.scroll.as_ref().is_some_and(|t| t.id == n.id && !t.horizontal) {
+                    touch_y = true;
+                    // The coast stops at 1 pt/s. Ease the fractional remainder
+                    // toward that landing pixel over the last few device pixels,
+                    // rather than rounding the entire path or jumping on rest.
+                    let speed = st.coast();
+                    if speed.abs() > 1.0 && offset > 0.0 && offset < st.max {
+                        let remaining = (speed - speed.signum()) * s / SCROLL_DECAY;
+                        let end = exact * s + remaining;
+                        let t = (1.0 - remaining.abs() / 5.0).max(0.0);
+                        exact + (end.round() - end) * t * t * (3.0 - 2.0 * t) / s
+                    } else { exact }
+                } else { exact };
                 // Hold a reversal across a rounding boundary, not a full pixel of real travel:
                 // `grid` rounds to 1/64 of a device pixel. Always land at the layout offset.
                 let rounded = grid(exact, s);
@@ -1251,7 +1279,10 @@ impl<S: 'static> Runtime<S> {
                 hit_opacity: hit_opacity * kids_fade, group_rect: if hover_owner { rect_pt } else { pinh.group_rect },
                 scale_motion, still: if scale_motion == ScaleMotion::Still { (scale, anchor, anchor_to) } else { pinh.still },
                 in_cache, skip_paint, turn: turn_index,
-                snap: pixel_snap::Inherit { off: snap_off, rigid: snap_rigid, layer: if cover.is_some() { 0 } else { snap_layer }, parent: snap_rest.filter(|_| cover.is_none() && snap_rigid == pinh.snap.rigid && pixel_snap::frames(&n.vis)) } };
+                snap: pixel_snap::Inherit { off: snap_off, rigid: snap_rigid,
+                    #[cfg(target_os = "ios")]
+                    touch_y,
+                    layer: if cover.is_some() { 0 } else { snap_layer }, parent: snap_rest.filter(|_| cover.is_none() && snap_rigid == pinh.snap.rigid && pixel_snap::frames(&n.vis)) } };
             // Shown only under its group's hover, it takes presses where the pointer hovers the
             // group: a press in the same frame as the move that reveals it finds it, as a page's
             // `:hover` applies before the press does.

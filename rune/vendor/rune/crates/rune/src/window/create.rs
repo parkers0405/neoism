@@ -207,6 +207,9 @@ impl<S: 'static> Host<S> {
         let native = Native { cloak, frame };
         #[cfg(target_os = "ios")]
         let native = Native { pacing: super::ios_pacing::DisplayLink::new(self.frame_wake.clone()), _present: super::ios_scroll_trace_time().and_then(|_| {
+            // Simulator drawables don't implement addPresentedHandler:. Keep
+            // the touch/display-link trace usable there without claiming FPS.
+            if cfg!(target_abi = "sim") { return None; }
             let log = Arc::new(crate::frame::present_time::metal::Log::untraced());
             let hook = crate::frame::present_time::metal::LayerHook::attach(&surface, log);
             if hook.is_none() { eprintln!("[ios-scroll] presentation probe unavailable"); }

@@ -14,6 +14,12 @@ pub(crate) struct Schedule {
 impl Schedule {
     pub(crate) fn active(self) -> bool { self.started.is_some() }
     pub(crate) fn paced(self) -> bool { self.tick.is_some() }
+    /// Once the link has proved it is ticking, UIKit paints and live updates
+    /// during a scroll must share its next frame, not submit another drawable.
+    /// Startup, rest and watchdog recovery still use ordinary redraws.
+    pub(crate) fn wait_for_tick(self, scrolling: bool, pending: bool) -> bool {
+        scrolling && self.paced() && !pending
+    }
     pub(crate) fn deadline(self) -> Option<Instant> { self.tick.or(self.started).map(|at| at + STALL) }
 
     pub(crate) fn set_active(&mut self, active: bool, now: Instant) {
@@ -43,10 +49,14 @@ mod tests {
         s.set_active(true, now);
         assert!(s.active());
         assert!(!s.paced());
+        assert!(!s.wait_for_tick(true, false));
         s.set_active(true, now + Duration::from_millis(40));
         assert_eq!(s.deadline(), Some(now + STALL));
         s.delivered(now + Duration::from_millis(45));
         assert!(s.paced());
+        assert!(s.wait_for_tick(true, false));
+        assert!(!s.wait_for_tick(true, true));
+        assert!(!s.wait_for_tick(false, false));
         assert_eq!(s.deadline(), Some(now + Duration::from_millis(145)));
     }
 

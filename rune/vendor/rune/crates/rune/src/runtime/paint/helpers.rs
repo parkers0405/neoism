@@ -271,6 +271,20 @@ pub(super) fn scale_about(rect: [f32; 4], origin: [f32; 2], r_origin: [f32; 2], 
 /// its atlas footprint in `uv.zw`, so the shader samples it filtered.
 pub(super) fn zoom_glyph(mut g: Instance, origin: [f32; 2], r_origin: [f32; 2], k: f32) -> Instance {
     if k == 1.0 && origin == r_origin { return g; }
+    // A pure vertical translation needs only two rows of the original mask.
+    // Cover both fractional edges: moving a tightly fitted quad by half a
+    // pixel without growing it would clip ink at the top or bottom.
+    #[cfg(target_os = "ios")]
+    if k == 1.0 && origin[0] == r_origin[0] && g.params[1] == KIND_GLYPH && g.radii[3] == 0.0 && g.uv[2] == 0.0 {
+        let top = g.rect[1] + (origin[1] - r_origin[1]);
+        g.rect[1] = top.floor();
+        let fraction = top - g.rect[1];
+        if fraction > 0.0 {
+            g.rect[3] += 1.0;
+            g.uv[3] = -fraction;
+        }
+        return g;
+    }
     if g.params[1] == KIND_GLYPH && g.radii[3] > 0.0 {
         // An outline glyph (`text::Outline`) magnifies its pen and pixel instead of its mask.
         g.radii = [origin[0] + (g.radii[0] - r_origin[0]) * k, origin[1] + (g.radii[1] - r_origin[1]) * k, g.radii[2], g.radii[3] * k];

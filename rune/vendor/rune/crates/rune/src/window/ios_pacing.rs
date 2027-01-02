@@ -35,8 +35,11 @@ define_class!(
             };
             let Ok(period) = Duration::try_from_secs_f64(target - previous) else { return };
             let now = Instant::now();
-            let Ok(delay) = Duration::try_from_secs_f64((target - media_now).max(0.0)) else { return };
-            let Some(deadline) = now.checked_add(delay) else { return };
+            // Keep the display's time base even if UIKit invokes us a little
+            // late. Substituting `now` injects callback jitter into momentum.
+            let Ok(delay) = Duration::try_from_secs_f64((target - media_now).abs()) else { return };
+            let deadline = if target >= media_now { now.checked_add(delay) } else { now.checked_sub(delay) };
+            let Some(deadline) = deadline else { return };
             let tick = self.ivars();
             if let Some(at) = super::ios_scroll_trace_time() {
                 eprintln!("[ios-scroll] callback={at:.6} target={target:.6} period_ms={:.3}", period.as_secs_f64() * 1000.0);
@@ -84,6 +87,10 @@ impl DisplayLink {
     pub(super) fn running(&self) -> bool { self.schedule.get().paced() }
 
     pub(super) fn pending(&self) -> bool { self.schedule.get().active() && self.target.ivars().target.get().is_some() }
+
+    pub(super) fn wait_for_tick(&self, scrolling: bool) -> bool {
+        self.schedule.get().wait_for_tick(scrolling, self.pending())
+    }
 
     pub(super) fn fallback_at(&self) -> Option<Instant> { self.schedule.get().deadline() }
 

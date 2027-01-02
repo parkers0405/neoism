@@ -37,6 +37,8 @@ pub struct WinitViewState {
     doubletap_gesture_recognizer: RefCell<Option<Retained<UITapGestureRecognizer>>>,
     rotation_gesture_recognizer: RefCell<Option<Retained<UIRotationGestureRecognizer>>>,
     pan_gesture_recognizer: RefCell<Option<Retained<UIPanGestureRecognizer>>>,
+    velocity_observer: Retained<UIPanGestureRecognizer>,
+    completed_velocity: Cell<Option<[f32; 2]>>,
 
     // for iOS delta references the start of the Gesture
     rotation_last_delta: Cell<CGFloat>,
@@ -311,6 +313,16 @@ declare_class!(
             app_state::handle_nonuser_event(mtm, gesture_event);
         }
 
+        #[method(scrollVelocity:)]
+        fn scroll_velocity(&self, recognizer: &UIPanGestureRecognizer) {
+            // UIKit resets the recognizer to Possible before touchesEnded:
+            // reaches the view. Capture the final value in the action itself.
+            if recognizer.state() == UIGestureRecognizerState::Ended {
+                let velocity = recognizer.velocityInView(Some(self));
+                self.ivars().completed_velocity.set(Some([velocity.x as f32, velocity.y as f32]));
+            }
+        }
+
         #[method(panGesture:)]
         fn pan_gesture(&self, recognizer: &UIPanGestureRecognizer) {
             let window = self.window().unwrap();
@@ -440,6 +452,9 @@ impl WinitView {
             doubletap_gesture_recognizer: RefCell::new(None),
             rotation_gesture_recognizer: RefCell::new(None),
             pan_gesture_recognizer: RefCell::new(None),
+            // SAFETY: construct this UIKit object on the main thread.
+            velocity_observer: unsafe { UIPanGestureRecognizer::new(mtm) },
+            completed_velocity: Cell::new(None),
 
             rotation_last_delta: Cell::new(0.0),
             pinch_last_delta: Cell::new(0.0),
@@ -458,6 +473,21 @@ impl WinitView {
         }
 
         this.setMultipleTouchEnabled(true);
+
+        // Measure velocity only. Do not emit PanGesture in addition to Touch,
+        // steal taps, cancel a selection or delay the view's raw touch events.
+        let observer = &this.ivars().velocity_observer;
+        observer.setDelegate(Some(ProtocolObject::from_ref(&*this)));
+        observer.setMaximumNumberOfTouches(1);
+        // SAFETY: the selector above takes one recognizer, and all of these
+        // UIKit calls run on the view's main thread.
+        unsafe {
+            observer.addTarget_action(&this, sel!(scrollVelocity:));
+            observer.setCancelsTouchesInView(false);
+            observer.setDelaysTouchesBegan(false);
+            observer.setDelaysTouchesEnded(false);
+        }
+        this.addGestureRecognizer(observer);
 
         if let Some(scale_factor) = window_attributes.platform_specific.scale_factor {
             this.setContentScaleFactor(scale_factor as _);
@@ -640,6 +670,14 @@ impl WinitView {
             };
             let touch_id = touch as *const UITouch as u64;
             let phase = touch.phase();
+            let pan_velocity = if phase == UITouchPhase::Ended {
+                self.ivars().completed_velocity.take()
+            } else {
+                if matches!(phase, UITouchPhase::Began | UITouchPhase::Cancelled) {
+                    self.ivars().completed_velocity.set(None);
+                }
+                None
+            };
             let phase = match phase {
                 UITouchPhase::Began => TouchPhase::Started,
                 UITouchPhase::Moved => TouchPhase::Moved,
@@ -660,6 +698,8 @@ impl WinitView {
                 window_id: RootWindowId(window.id()),
                 event: WindowEvent::Touch(Touch {
                     device_id: DEVICE_ID,
+                    timestamp: touch.timestamp(),
+                    pan_velocity,
                     id: touch_id,
                     location: physical_location,
                     force,

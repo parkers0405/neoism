@@ -112,6 +112,10 @@ pub(super) struct Inherit {
     /// The translation in points from scrolls, sticky shifts and growth rows above, which
     /// snaps as a whole.
     pub rigid: [f32; 2],
+    /// A vertical iOS pan translates this subtree between physical pixels.
+    /// Its resting geometry still snaps; only the common translation glides.
+    #[cfg(target_os = "ios")]
+    pub touch_y: bool,
     /// The nearest scaled layer above or here, as an index into this frame's layers plus one
     /// (0: none).
     pub layer: u32,

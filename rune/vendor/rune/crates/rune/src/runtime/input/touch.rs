@@ -272,10 +272,24 @@ impl<S: 'static> Runtime<S> {
         }
     }
 
+    #[cfg(target_os = "ios")]
+    pub(crate) fn set_pan_release(&mut self, id: u64, velocity: Option<[f32; 2]>) {
+        let Some(f) = self.touch.finger.as_mut().filter(|f| f.id == id && f.mode == Mode::Pan) else { return };
+        // Keep the pan's locked axis. Use UIKit's final points/sec directly,
+        // not a position prediction or the delta of two delivered callbacks.
+        let Some([x, y]) = velocity else { return };
+        let speed = if f.horizontal { x } else { y };
+        if speed.is_finite() { f.velocity = speed; }
+    }
+
     fn touch_up(&mut self, id: u64, x: f32, y: f32, time: f64, cancelled: bool) {
         let Some(f) = self.touch.finger.take_if(|f| f.id == id) else { return };
         let pan = f.mode == Mode::Pan;
         let velocity = if pan && !cancelled && time - f.at < FLING_HOLD { f.velocity } else { 0.0 };
+        #[cfg(target_os = "ios")]
+        if pan && crate::window::ios_scroll_trace_time().is_some() {
+            eprintln!("[ios-scroll] release={time:.6} speed={velocity:.2} gap_ms={:.2} horizontal={}", (time - f.at) * 1000.0, f.horizontal);
+        }
         self.touch_scroll_end(f.scroll, velocity);
         if f.mode == Mode::ContextMenu {
             self.pointer_leave();

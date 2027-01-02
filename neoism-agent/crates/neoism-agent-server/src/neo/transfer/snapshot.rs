@@ -8,13 +8,15 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub(super) struct Snapshot {
     pub id: String,
+    pub epoch: u64,
+    pub predecessor: String,
     pub created: u64,
     pub appearance: Value,
     turns: Vec<Turn>,
     pub receipts: Vec<(String, String)>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Turn {
     id: String,
@@ -84,10 +86,19 @@ impl Snapshot {
             None => presentation(&config().await?["neo"]),
         };
         let receipts = state.inner.store.neo_receipts(id).await?;
-        Ok(Self { id: id.into(), created: root.time.created, appearance, turns, receipts })
+        let (epoch, predecessor) = super::authority(state, id).await?;
+        Ok(Self { id: id.into(), epoch, predecessor, created: root.time.created, appearance, turns, receipts })
+    }
+
+    pub fn extends(&self, old: &Self) -> anyhow::Result<usize> {
+        anyhow::ensure!(self.created == old.created && self.turns.starts_with(&old.turns), "Divergent personal history");
+        anyhow::ensure!(old.receipts.iter().all(|item| self.receipts.binary_search(item).is_ok()), "Lost prompt receipt");
+        Ok(old.turns.len())
     }
 
     pub fn restore(&self) -> anyhow::Result<Vec<MessageWithParts>> {
+        anyhow::ensure!(self.epoch < i64::MAX as u64 && (if self.epoch == 0 { self.predecessor.is_empty() } else { hex(&self.predecessor) }), "Invalid predecessor");
+        anyhow::ensure!(self.receipts.windows(2).all(|w| w[0].0 < w[1].0), "Duplicate receipts");
         anyhow::ensure!(presentation(&self.appearance) == self.appearance, "Invalid appearance");
         let session = Id::parse(IdKind::Session, self.id.clone())?;
         let mut ids = std::collections::HashSet::new();

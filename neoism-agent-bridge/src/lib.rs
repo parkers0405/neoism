@@ -92,6 +92,11 @@ impl AgentInner {
         }
     }
 
+    // A direct HTTP client cannot attest the server's opt-in or checkout.
+    async fn compute_project(&self, _: &str) -> Option<(Option<String>, Option<String>)> {
+        None
+    }
+
     fn permits_cabinet(&self, _: bool) -> bool {
         false
     }

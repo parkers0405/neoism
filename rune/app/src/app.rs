@@ -605,6 +605,7 @@ impl App {
     pub(crate) fn apply(&mut self, event: Inbound) {
         if matches!(event, Inbound::Disconnected(_) | Inbound::Connected { again: true } | Inbound::Woke | Inbound::PairedRecovered) {
             self.personal_link_changed();
+            self.invalidate_compute();
         }
         if let Inbound::Reply { family, message, .. } = &event && family == "Workspace" && let Some(ack) = message.get("HelloAck") {
             self.neo.host_id = ack["connected_host_id"].as_str().map(str::to_owned);

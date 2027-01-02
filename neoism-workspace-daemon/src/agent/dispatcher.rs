@@ -90,6 +90,9 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
                 handle_search_threads(inner, query, generation, directory).await;
             });
         }
+        AgentClientMessage::GetComputeCapabilities { request_id, directory } => {
+            session.spawn_request(handle_compute_capabilities(inner, request_id, directory));
+        }
         AgentClientMessage::ListSessionProjects {
             catalog_identity,
             generation,

@@ -180,6 +180,8 @@ pub fn composer(app: &App, max_w: f32) -> El {
     let cs = app.ty.scale();
     let card_key = format!("composer-card:{tab_id}");
     let card_width = app.rects.get(&card_key).map_or(max_w, |r| r[2]);
+    let compute = crate::shells::chat_first::compute::button(app, card_width);
+    let short_model = mobile_draft && compute.is_some() && card_width < 320.0 * cs;
     let model_label = match app.model.split_once('/') {
         Some(_) if card_width < 320.0 * cs => app.model.rsplit('/').next().unwrap_or(&app.model).to_owned(),
         Some((provider, model)) => {
@@ -190,8 +192,8 @@ pub fn composer(app: &App, max_w: f32) -> El {
         None => app.model.clone(),
     };
     let model = row().key("composer-model").label("Choose model").h(44.0).gap(7.0 * cs).center_y().shrink()
-        .px(if mobile_draft { 8.0 } else { 0.0 }).radius(8.0).hover(rgb(p.hover))
-        .child(super::slash::provider_mark(app, 14.0 * cs))
+        .px(if mobile_draft && !short_model { 8.0 } else { 0.0 }).radius(8.0).hover(rgb(p.hover))
+        .children((!short_model).then(|| super::slash::provider_mark(app, 14.0 * cs)))
         .child(text(model_label).font(app.ty.sans(13.5, 500.0)).color(rgb(p.fg)).truncate().shrink())
         .child(icon(app, glyph::CHEVRON_DOWN, 0.45, rgb(p.muted)))
         .on_press(move |s: &mut App| {
@@ -286,7 +288,8 @@ pub fn composer(app: &App, max_w: f32) -> El {
         col().w_full().gap(if mobile_draft { 8.0 } else { 22.0 })
             .child(if mobile_draft { col().w_full().pr(cursor_room).child(input.min_h((app.ty.size * 1.6).max(52.0))) } else { input })
             .child(row().key("composer-chip-row").w_full().gap(6.0).center_y()
-                .child(if mobile_draft { plus() } else { attach }.ml(-8.0)).child(el().grow(1.0)).child(model.mr(8.0)).child_opt(mic()).child(send))
+                .child(if mobile_draft { plus() } else { attach }.ml(-8.0)).child(el().grow(1.0))
+                .child(model.mr(if short_model { 0.0 } else { 8.0 })).child_opt(mic()).child(send))
     };
     // Where this tab's card is. The card's own key is shared by every tab and workspace, so it
     // stays one element and Rune reports its rect only when it moves: a tab or workspace whose
@@ -336,22 +339,32 @@ pub fn composer(app: &App, max_w: f32) -> El {
     });
     let column = col().w_full().max_w(max_w).child_opt(replying).child(card);
     if mobile_draft {
-        column.child(row().w_full().px(12.0).child(row().w_full().h(36.0).px(10.0).gap(8.0).center_y()
+        let run_on = compute.is_some();
+        let narrow = run_on && card_width < 290.0 * cs;
+        let folder = app.new_chat_folder_label();
+        let folder_width = if run_on {
+            (crate::ui::marquee::natural(&folder, app.ty.small()) + 32.0 * cs).min(card_width * 0.40)
+        } else { max_w };
+        column.child(row().w_full().px(12.0).child(row().key("composer-project-strip").w_full().h(36.0).px(10.0).gap(if narrow { 4.0 } else { 8.0 }).center_y()
             .fill(rgb(p.surface).alpha(0.7)).corners([0.0, 0.0, 12.0, 12.0])
             .child(if app.agent_instance() { el().grow(1.0) } else { row().key("mobile-composer-folder").label("Choose a folder").h_full().px(4.0).gap(8.0).center_y().radius(6.0).hover(rgb(p.hover))
                 .on_layout(|a: &mut App, rect| { a.rects.insert("mobile-composer-folder".into(), rect); })
-                .grow(1.0).shrink().min_w(0.0)
+                .grow(1.0).shrink().min_w(0.0).max_w(folder_width)
                 .child(icon(app, glyph::FOLDER, 0.85, rgb(p.dim)))
-                .child(text(app.new_chat_folder_label()).font(app.ty.small()).color(rgb(p.fg)).truncate().shrink())
+                .child(text(folder).font(app.ty.small()).color(rgb(p.fg)).truncate().shrink())
                 .on_press(|a: &mut App| {
                     a.close_prompt_picker();
                     a.mobile_composer_menu = false;
                     a.tabs[a.active].draft.focused = false;
                     a.open_composer_project_menu();
                 }) })
-            .child(el().label("Agent commands").h_full().px(4.0).center().hover(rgb(p.hover))
-                .child(text("/ commands").font(app.ty.small()).color(rgb(p.dim)))
+            .children(compute)
+            .children(run_on.then(|| el().grow(1.0)))
+            .child(el().key("composer-commands").label("Agent commands").h_full().px(4.0).center().hover(rgb(p.hover))
+                .child(text(if narrow { "/" } else { "/ commands" }).font(app.ty.small()).color(rgb(p.dim)))
                 .on_press(App::open_mobile_commands))))
+    } else if let Some(run_on) = compute {
+        column.child(row().key("composer-project-strip").w_full().px(12.0).center_y().child(run_on))
     } else if compact || app.composer.hints_hidden { column } else { column.child(row().w_full().px(28.0).child(footer)) }
 }
 

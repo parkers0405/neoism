@@ -914,6 +914,21 @@ pub(crate) struct V2PromptRequest {
     pub variant: Option<String>,
 }
 
+// Stamp only the outgoing projection. Never trust flattened session metadata,
+// even when this store cannot supply an origin.
+async fn project_source_ids(state: &AppState, sessions: &mut [SessionInfo]) {
+    if sessions.is_empty() { return; }
+    let origin = state.inner.store.office_origin().await;
+    for session in sessions {
+        session.extra.remove("source_id");
+        session.extra.remove("sourceId");
+        if let Some(origin) = &origin {
+            let id = format!("chat:v1:{origin}:{}", session.id.as_str());
+            session.extra.insert("sourceId".into(), Value::String(id));
+        }
+    }
+}
+
 /// Saved-directory discovery plus all authorized pinned root metadata. Neither
 /// collection has a recent-session cutoff; no message/history reads are needed.
 pub(crate) async fn v2_session_projects(
@@ -939,11 +954,12 @@ pub(crate) async fn v2_session_projects(
         })
         .unwrap_or(crate::state::TenantQueryScope::LocalAll);
     let items = state.inner.store.session_projects(scope, claims).await?;
-    let pinned = state
+    let mut pinned = state
         .inner
         .store
         .pinned_root_sessions(scope, claims)
         .await?;
+    project_source_ids(&state, &mut pinned).await;
     // Return the compact list metadata directly: the live activity projection
     // would load every full session to discover families, defeating this query.
     Ok(Json(
@@ -1051,6 +1067,7 @@ pub(crate) async fn v2_session_list(
                 *session = full;
             }
         }
+        project_source_ids(&state, &mut page.items).await;
         return Ok(Json(Page {
             items: crate::catalog_activity::project(&state, page.items).await?,
             cursor: PageCursor {
@@ -1065,6 +1082,7 @@ pub(crate) async fn v2_session_list(
         sessions.retain(|session| crate::caller::allows_session(&claims, session));
     }
     filter_sessions(&mut sessions, &query);
+    project_source_ids(&state, &mut sessions).await;
     Ok(Json(Page {
         items: crate::catalog_activity::project(&state, sessions).await?,
         cursor: PageCursor::default(),

@@ -29,6 +29,7 @@ pub(crate) struct Pairing {
     pub(crate) continuity: crate::agent::neo::Continuity,
     pub(crate) journal: crate::agent::neo::Journal,
     pub(crate) copies: crate::agent::replicas::Copies,
+    pub(crate) compute: crate::agent::compute::Compute,
     pub(super) local_name: Option<String>,
     pub(super) gate: bool,
     pub(super) adding: bool,
@@ -93,6 +94,7 @@ impl App {
     fn filter_devices(&mut self, all: bool) {
         self.mobile_pairing.conflicts = Default::default();
         self.mobile_pairing.copies = Default::default();
+        self.mobile_pairing.compute = Default::default();
         self.mobile_pairing.resolution = None;
         self.mobile_pairing.devices = false;
         self.mobile_pairing.project = None;
@@ -634,7 +636,31 @@ pub(super) fn conflict_scene(app: &mut App) {
 
 /// Two personal peers plus a workspace grant. Identical session ids, office
 /// titles and checkout basenames across hosts are intentional.
-pub(super) fn cabinet_scene(app: &mut App, mode: &str) {
+pub(super) fn compute_scene(app: &mut App, mode: &'static str) {
+    if std::env::var_os("NEOISM_RUNE_OFFLINE").is_none() { return; }
+    let personal = matches!(mode, "relay" | "epoch" | "saved");
+    cabinet_scene(app, if personal { mode } else { "local" });
+    app.select_workspace(if matches!(mode, "continued" | "phone" | "relay" | "epoch") { 1 } else { 0 });
+    if mode != "saved" { super::close_history(app); }
+    if personal && mode != "saved" {
+        if let Some(i) = app.tabs.iter().position(|t| matches!(&t.kind, crate::tabs::TabKind::Agent { session: Some(s) } if s == "ses_2")) {
+            app.select_tab(app.tabs[i].id);
+        }
+    } else if mode != "continued" && mode != "saved" {
+        app.open_chat_with_draft(None);
+        app.conv_all = false;
+        app.tabs[app.active].draft.replace_text("Check the navigation on narrow screens.");
+    }
+    app.init_compute_preview(mode);
+    if mode == "long" {
+        app.ty.size = 22.0;
+        for device in &mut app.mobile_pairing.saved {
+            if device.name == "Studio" { device.name = "Design Studio MacBook Pro Upstairs".into(); }
+        }
+    }
+}
+
+pub(super) fn cabinet_scene(app: &mut App, mode: &'static str) {
     use neoism_protocol::agent::{AgentServerMessage, CabinetCatalog, CabinetEntry, Minister};
     if std::env::var_os("NEOISM_RUNE_OFFLINE").is_none() { return; }
     app.mobile_pairing.local_name = Some("Laptop".into());
@@ -652,9 +678,10 @@ pub(super) fn cabinet_scene(app: &mut App, mode: &str) {
         app.conv_all = true;
         app.cwd = format!("/{name}/site");
         let handoff = matches!(mode, "moved" | "lost" | "ineligible" | "busy" | "restore");
-        let personal = if handoff && i >= 1 { "ses_2".into() }
+        let personal = if (handoff && i >= 1) || (matches!(mode, "relay" | "epoch") && i == 0) { "ses_2".into() }
             else if i == 3 { "ses_0".to_owned() } else if mode == "ambiguous" { "ses_1".to_owned() } else { format!("ses_{}", i + 1) };
         app.neo.preview_resolution = match (mode, i) {
+            ("relay" | "epoch" | "saved", 0) => Some(mode),
             ("moved" | "busy", 1) => Some("moved"),
             ("lost" | "moved", 2) | (_, 3) => Some("primary"),
             ("busy", 2) => Some("busy"),
@@ -683,7 +710,7 @@ pub(super) fn cabinet_scene(app: &mut App, mode: &str) {
             if id == "governor" { catalog.governors.push(entry); } else { catalog.items.push(entry); }
         }
         app.apply_agent(AgentServerMessage::Cabinet(catalog));
-        if i == 1 && matches!(mode, "offline" | "reconnected" | "lost" | "ineligible") {
+        if i == 1 && matches!(mode, "offline" | "reconnected" | "lost" | "ineligible" | "saved") {
             app.apply(crate::daemon::Inbound::Disconnected("Asleep".into()));
             if mode == "reconnected" {
                 app.apply(crate::daemon::Inbound::Connected { again: true });

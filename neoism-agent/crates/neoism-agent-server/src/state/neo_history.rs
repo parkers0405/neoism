@@ -1,25 +1,26 @@
-//! Personal Neo's display timeline. Never feed this view to context, export,
-//! recovery or queue code. The originals and the atomic, authenticated Turso
-//! checkpoints are the only durable records; retries need no import ledger.
+//! Display projections never enter messages, recovery or the prompt queue.
+//! Portable context is a bounded, untrusted extract, not model turn replay.
+mod portable;
 use super::{decode_json, text, AppState, SessionInfo, SessionStore};
 use crate::{caller, error::ApiError, neo, session_message_routes::MessageListQuery};
 use neoism_agent_core::{
     AssistantMessage, AssistantPath, CompletedTime, CreatedTime, Id, IdKind, MessageInfo,
     MessageWithParts, Part, TextPart, UserMessage, UserModel,
 };
-use serde::Deserialize;
+pub(super) use portable::CREATE;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 // Ignore appearance, receipts and any future non-display checkpoint fields.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Snapshot {
     id: String,
     turns: Vec<Turn>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Turn {
     id: String,
@@ -95,6 +96,16 @@ impl AppState {
         claims: Option<&caller::CallerClaims>,
         query: &MessageListQuery,
     ) -> Result<Option<Vec<MessageWithParts>>, ApiError> {
+        self.history_view(root, claims, query, false).await
+    }
+
+    async fn history_view(
+        &self,
+        root: &SessionInfo,
+        claims: Option<&caller::CallerClaims>,
+        query: &MessageListQuery,
+        outside_root: bool,
+    ) -> Result<Option<Vec<MessageWithParts>>, ApiError> {
         if claims
             .is_some_and(|c| !neo::root_operator(c) || !caller::allows_session(c, root))
             || !neo::personal(self, root).await?
@@ -120,6 +131,9 @@ impl AppState {
         }
         let store = &self.inner.store;
         let (sources, mut entries) = store.timeline(root, claims).await?;
+        if outside_root {
+            entries.retain(|e| sources[e.source].host.is_some());
+        }
         // Clock regressions cannot put a response before its prompt. Order
         // equal logical times by stable source identity then source position.
         entries.sort_unstable_by_key(|e| (e.clock, e.source, e.position));
@@ -178,9 +192,9 @@ impl AppState {
 }
 
 impl SessionStore {
-    async fn timeline(
+    async fn local_timeline(
         &self,
-        root: &SessionInfo,
+        root: Option<&SessionInfo>,
         claims: Option<&caller::CallerClaims>,
     ) -> anyhow::Result<(Vec<Source>, Vec<Entry>)> {
         let mut sources = Vec::new();
@@ -197,7 +211,7 @@ impl SessionStore {
             let Ok(info) = serde_json::from_str::<SessionInfo>(&raw) else {
                 continue;
             };
-            let current = session == root.id.as_str();
+            let current = root.is_some_and(|r| session == r.id.as_str());
             let fence = row.get_opt_str("successor")?;
             if session != info.id.as_str()
                 || claims.is_some_and(|c| !caller::allows_session(c, &info))
@@ -206,7 +220,7 @@ impl SessionStore {
             }
             if current {
                 anyhow::ensure!(
-                    fence.is_none() && info.extra == root.extra,
+                    fence.is_none() && root.is_some_and(|r| info.extra == r.extra),
                     "Personal history changed"
                 );
             } else if fence.as_deref().is_some_and(|f| f != "dormant")
@@ -238,9 +252,19 @@ impl SessionStore {
             });
         }
         anyhow::ensure!(
-            sources.iter().any(|s| s.host.is_none()),
+            root.is_none() || sources.iter().any(|s| s.host.is_none()),
             "Personal history changed"
         );
+        Ok((sources, entries))
+    }
+
+    async fn timeline(
+        &self,
+        root: &SessionInfo,
+        claims: Option<&caller::CallerClaims>,
+    ) -> anyhow::Result<(Vec<Source>, Vec<Entry>)> {
+        let (mut sources, mut entries) = self.local_timeline(Some(root), claims).await?;
+        let synchronized = self.append_portable(&mut sources, &mut entries).await?;
 
         // A release can precede installation after a crash. Only the atomic
         // install's persistent pin proves the copy has become native history.
@@ -250,7 +274,7 @@ impl SessionStore {
         ).await?;
         for copy in copies {
             let host = copy.get_str("source")?;
-            if !neo::trusted_history_source(&host).await {
+            if synchronized.contains(&host) || !neo::trusted_history_source(&host).await {
                 continue;
             }
             let session = copy.get_str("session_id")?;
@@ -378,13 +402,7 @@ impl SessionStore {
 
 impl Turn {
     fn display(self, source: &Source, root: &Id) -> Option<MessageWithParts> {
-        let hidden =
-            |id: &str| id.starts_with("msg_peer_") || id.starts_with("msg_workflow_");
-        if hidden(&self.id)
-            || self.parent.as_deref().is_some_and(hidden)
-            || self.text.trim().is_empty()
-            || self.text == "[Non-text content omitted]"
-        {
+        if !self.visible() {
             return None;
         }
         let id = Id::parse(IdKind::Message, source.display_id(&self.id)).ok()?;
@@ -435,7 +453,7 @@ impl Turn {
             id: Id::parse(IdKind::Part, format!("prt_nh_{id}")).ok()?,
             session_id: root.clone(),
             message_id: id,
-            text: neo::visible(&self.text),
+            text: portable::portable(&self.text),
             synthetic: None,
             time: None,
         });

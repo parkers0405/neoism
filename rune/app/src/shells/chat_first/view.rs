@@ -302,6 +302,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
         .child_if(tool && !pairing && app.diag_popup.is_some(), || crate::editor::diag_popup::view(app))
         .child_if(files && !pairing && app.tree_dnd.is_some(), || crate::tree::drag::ghost(app))
         .child_if(history && app.mobile_pairing.devices && !pairing, || device_picker(app, header_bottom, bottom))
+        .child_if(app.mobile_pairing.compute.menu.is_some() && !pairing && app.settings.is_none(), || super::compute::menu(app))
         .child_if(!opening_neo && chat_visible && app.settings.is_none() && (!history || !compact) && !pairing, || crate::agent::overlay(app, [top, right, bottom, left]))
         .child_if(app.mobile_composer_menu && (!history || !compact) && !pairing, || crate::agent::mobile_menu(app))
         .child_if(app.project_menu.is_some(), || crate::agent::project_menu(app))

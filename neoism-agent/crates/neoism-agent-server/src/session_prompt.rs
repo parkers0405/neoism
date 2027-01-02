@@ -713,6 +713,7 @@ pub(crate) async fn append_prompt_admission(
         plugin_snapshot.config().experimental.batch_tool,
     );
     drop(history);
+    state.add_neo_history_context(&info, &mut provider_messages).await;
     if restarting {
         provider_messages.push(ProviderMessage::text(
             ProviderRole::User,
@@ -839,6 +840,7 @@ pub(crate) async fn append_prompt_admission(
             plugin_snapshot.config().experimental.batch_tool,
         );
         drop(history);
+        state.add_neo_history_context(&info, &mut provider_messages).await;
         let max_steps_reached = step_number >= step_limit;
         if max_steps_reached {
             provider_messages.push(ProviderMessage::text(
@@ -2502,6 +2504,7 @@ async fn rebuilt_compaction_messages(
         goals_enabled,
         snapshot.config().experimental.batch_tool,
     );
+    state.add_neo_history_context(&info, &mut messages).await;
     push_compaction_continuation(&mut messages, &history);
     if max_steps_reached {
         messages.push(ProviderMessage::text(

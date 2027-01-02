@@ -335,6 +335,7 @@ impl App {
         if text.is_empty() { self.replay_empty_wordmark(); return; }
         if matches!(self.tabs[index].kind, TabKind::Agent { .. }) {
             if self.tabs[index].pending_prompt.is_some() { return; }
+            if self.start_compute(&text) { return; }
             if matches!(self.tabs[index].kind, TabKind::Agent { session: None }) && self.waiting_for_remote_project() {
                 self.modal = Some(crate::ui::modal::Modal::notice("Waiting for remote folder", "Your draft is still here. Send it once the host confirms the folder."));
                 return;

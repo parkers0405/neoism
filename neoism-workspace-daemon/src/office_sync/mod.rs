@@ -2,6 +2,7 @@
 //! route, appointment mutation or remote choice of a local path.
 mod pairing;
 mod store;
+mod trust;
 mod wire;
 
 use anyhow::{Result, ensure};
@@ -13,6 +14,8 @@ use tokio::time::{sleep, timeout};
 
 pub(crate) use pairing::enabled;
 pub(crate) const PROTOCOL: &str = "neoism.office-sync.v1";
+pub(crate) const VERSION: &str = "x-neoism-replica-version";
+pub(crate) use trust::desktop;
 pub(crate) const LIMIT: usize = 512 * 1024;
 const ROUND: Duration = Duration::from_secs(60);
 static ACTIVE: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Default::default);
@@ -63,26 +66,30 @@ async fn worker(device: pairing::Device) {
         let run = async {
             let _permit = OUTBOUND.acquire().await?;
             let _lease = Lease::acquire(&device.peer)?;
+            ensure!(desktop(device.addr.ip()).await);
             let projects = store::projects(None).await?;
-            if projects.is_empty() { return Ok(false); }
-            let socket = timeout(Duration::from_secs(5), device.connect()).await??;
             let local = store::Local::new(device.peer.clone(), projects, Some(device.id.clone()))?;
-            wire::exchange(wire::Link::Client(socket), local).await
+            let Some((socket, v2)) = timeout(Duration::from_secs(5), device.connect()).await?? else {
+                ensure!(matches!(local.call(Operation::Revoke).await?, Reply::Acked));
+                return Ok(None);
+            };
+            wire::exchange(wire::Link::Client(socket), local, v2, device.addr.ip()).await.map(Some)
         };
         let delay = match timeout(ROUND, run).await {
-            Ok(Ok(more)) => { backoff = 4; if more { 1 } else { 10 } }
+            Ok(Ok(None)) => return std::future::pending().await,
+            Ok(Ok(Some(more))) => { backoff = 4; if more { 1 } else { 10 } }
             _ => { backoff = (backoff * 2).min(30); backoff }
         };
         sleep(Duration::from_secs(delay)).await;
     }
 }
 
-pub(crate) async fn serve(socket: axum::extract::ws::WebSocket, peer: String, scope: PathBuf) {
+pub(crate) async fn serve(socket: axum::extract::ws::WebSocket, peer: String, scope: PathBuf, v2: bool, ip: std::net::IpAddr) {
     let run = async {
         let _lease = Lease::acquire(&peer)?;
         let projects = store::projects(Some(&scope)).await?;
         let local = store::Local::new(peer, projects, None)?;
-        wire::exchange(wire::Link::Host(socket), local).await
+        wire::exchange(wire::Link::Host(socket), local, v2, ip).await
     };
     let _ = timeout(ROUND, run).await;
 }
@@ -120,7 +127,17 @@ async fn recovered() -> Result<BTreeMap<String, (Entry, std::sync::Arc<store::Lo
         for entry in entries {
             if !entry.office.revoked && peer.directory(&entry.office.git_repo_key)? == entry.directory {
                 let id = entry.office.id();
-                if records.insert(id.clone(), (entry, peer.clone())).is_some() { ambiguous.insert(id); }
+                if let Some((other, _)) = records.get(&id) {
+                    let other: &Entry = other;
+                    if other.office.source_id() != entry.office.source_id() || other.directory != entry.directory
+                        || other.office.kind != entry.office.kind || other.office.git_repo_key != entry.office.git_repo_key
+                        || (other.cursor.revision == entry.cursor.revision && *other != entry) {
+                        ambiguous.insert(id);
+                        continue;
+                    }
+                    if other.cursor.revision >= entry.cursor.revision { continue; }
+                }
+                records.insert(id, (entry, peer.clone()));
             }
         }
     }

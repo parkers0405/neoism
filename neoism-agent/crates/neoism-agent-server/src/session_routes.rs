@@ -286,9 +286,26 @@ pub(crate) async fn create_session_in_directory(
 async fn create_session_in_directory_inner(
     state: &AppState,
     directory: &str,
+    request: CreateSessionRequest,
+    extra: BTreeMap<String, Value>,
+    pending_import: Option<Value>,
+) -> Result<SessionInfo, ApiError> {
+    let publish = pending_import.is_none();
+    let info = prepare_session(state, directory, request, extra, pending_import, false).await?;
+    state.inner.store.insert_session(&info).await?;
+    finish_session_creation(state, &info, publish).await;
+    Ok(info)
+}
+
+// Appointments must validate the prepared root and commit it with its office
+// before publishing anything. Ordinary session creation uses the same defaults.
+pub(crate) async fn prepare_session(
+    state: &AppState,
+    directory: &str,
     mut request: CreateSessionRequest,
     mut extra: BTreeMap<String, Value>,
     pending_import: Option<Value>,
+    exact_build: bool,
 ) -> Result<SessionInfo, ApiError> {
     if let Some(worker) = &state.services().workspace_worker {
         if !worker.admits_path(FsPath::new(directory)) {
@@ -384,7 +401,8 @@ async fn create_session_in_directory_inner(
     }
     let now = now_millis();
     let id = neoism_agent_core::new_session_id();
-    let directory = directory.to_owned();
+    let requested = directory;
+    let directory = requested.to_owned();
     let directory = tokio::task::spawn_blocking(move || {
         let directory = crate::windows_process::canonicalize_path(FsPath::new(
             &directory,
@@ -405,6 +423,9 @@ async fn create_session_in_directory_inner(
     .map_err(|error| {
         ApiError::internal(format!("directory discovery failed: {error}"))
     })??;
+    if exact_build && directory.to_str() != Some(requested) {
+        return Err(ApiError::bad_request("Use the exact canonical project directory"));
+    }
     if let (Some(runtime), Some(choices)) = (external, request.external_options.take()) {
         if choices.len() > 256 {
             return Err(ApiError::bad_request("Too many external options"));
@@ -453,6 +474,12 @@ async fn create_session_in_directory_inner(
     }
     let loaded_config = snapshot.config();
     let agents = crate::plugins::agent_catalog(&snapshot, &directory)?;
+    if exact_build && (directory != requested
+        || !agents.get("build").is_some_and(|agent| agent.native && agent.mode == "primary")
+        || !crate::plugins::enabled(&snapshot, neoism_agent_builtins::plugin::subagents::ID))
+    {
+        return Err(ApiError::bad_request("Minister requires a native Build with messaging in the exact project"));
+    }
     let is_child = request.parent_id.is_some();
     if let Some(parent_id) = request.parent_id.as_ref() {
         let parent = state
@@ -535,7 +562,7 @@ async fn create_session_in_directory_inner(
         }
     }
     let info = SessionInfo {
-        id: id.clone(),
+        id,
         slug: slug(),
         project_id: project_context.info.id,
         workspace_id: request.workspace_id,
@@ -581,7 +608,10 @@ async fn create_session_in_directory_inner(
         extra,
     };
 
-    state.inner.store.insert_session(&info).await?;
+    Ok(info)
+}
+
+pub(crate) async fn finish_session_creation(state: &AppState, info: &SessionInfo, publish: bool) {
     // Session-scoped package activation is another native process launch path;
     // workspace-host registration filtering alone does not cover it.
     if !state.services().shared_control_plane() {
@@ -592,13 +622,12 @@ async fn create_session_in_directory_inner(
             tracing::warn!(%error, session_id = %info.id, "session Agent package candidate rejected");
         }
     }
-    if pending_import.is_none() {
+    if publish {
         state.publish(EventPayload::new(
             event_type::SESSION_CREATED,
-            json!({ "sessionID": id, "info": info }),
+            json!({ "sessionID": info.id, "info": info }),
         ));
     }
-    Ok(info)
 }
 
 pub(crate) async fn session_get(

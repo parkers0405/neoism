@@ -76,8 +76,9 @@ impl App {
         }
         let live: HashSet<_> = self.device_sources().filter(|s| s.online).flat_map(|s| s.offices().filter_map(move |t|
             s.office_identity(&t.session_id, t.directory.as_deref()?).map(|(_, id)| id))).collect();
+        let live_sources: HashSet<_> = self.device_sources().filter(|s| s.online).flat_map(|s| s.summaries().filter_map(|t| t.source_id.as_deref())).collect();
         for copy in &self.mobile_pairing.copies.entries {
-            if !live.contains(copy.office.id().as_str()) {
+            if !live.contains(copy.office.id().as_str()) && !live_sources.contains(copy.office.source_id().as_str()) {
                 groups.entry(format!("repo:{}", copy.office.git_repo_key)).or_default().copies.push(copy);
             }
         }
@@ -165,7 +166,7 @@ impl App {
                 }
             }
             for c in group.copies {
-                if c.office.kind == neoism_protocol::office_sync::Kind::Minister { rows.push(ConvRow::Copy(c)); }
+                if c.office.kind != neoism_protocol::office_sync::Kind::Governor { rows.push(ConvRow::Copy(c)); }
             }
             for (source, path) in group.paths {
                 let directory = path.trim_end_matches('/');

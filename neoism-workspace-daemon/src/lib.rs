@@ -27,6 +27,7 @@ pub mod hosts;
 pub mod language_server;
 mod local_service;
 mod office_sync;
+mod portable_settings;
 pub mod pairing;
 mod path;
 pub mod permissions;

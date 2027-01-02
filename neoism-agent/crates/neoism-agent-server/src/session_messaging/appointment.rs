@@ -9,6 +9,8 @@ const INVALID: &str = "Select a chat you manage in its exact directory";
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Appoint {
+        #[serde(default)]
+        create: bool,
         target: Option<String>,
         target_title: Option<String>,
         directory: String,
@@ -39,6 +41,49 @@ async fn local_owner(state: &AppState, chat: &SessionInfo) -> bool {
         && chat.extra.get(crate::caller::CREATED_BY_EXTRA_KEY).is_none_or(|v| v == crate::neo::OWNER)
 }
 
+fn validate_profile(profile: &Minister) -> Result<(), String> {
+    if !profile.valid() || profile.name.contains(char::is_control) || profile.responsibility.contains(char::is_control) {
+        return Err("Expected a role of 1–48 characters and description up to 240 characters".into());
+    }
+    Ok(())
+}
+
+async fn prepare_minister(
+    state: &AppState,
+    source: &SessionInfo,
+    directory: &str,
+    profile: &Minister,
+    permissions: &[PermissionRule],
+) -> Result<SessionInfo, String> {
+    use crate::caller;
+    let path = std::path::Path::new(directory);
+    if !path.is_absolute() || (source.is_neo() && path.starts_with(&source.directory))
+        || (!source.is_neo() && directory != source.directory) {
+        return Err("Select the exact authorized project directory".into());
+    }
+    ensure_tool_permission(permissions, "session_message", directory).map_err(|e| e.to_string())?;
+    // Independent local root: no task lineage, external runtime, caller grants or prompt.
+    let request = neoism_agent_core::CreateSessionRequest {
+        title: Some(profile.name.clone()), agent: Some("build".into()),
+        parent_id: None, workspace_id: None, model: None, permission: None,
+        external_provider: None, external_options: None,
+    };
+    let extra = std::collections::BTreeMap::from([
+        (caller::TENANT_EXTRA_KEY.into(), json!("local")),
+        (caller::CREATED_BY_EXTRA_KEY.into(), json!(crate::neo::OWNER)),
+        (caller::DIRECTORY_PREFIXES_EXTRA_KEY.into(), json!([])),
+        (caller::EXECUTION_POLICY_EXTRA_KEY.into(), json!({"mode":"native-local"})),
+    ]);
+    let chat = crate::session_routes::prepare_session(state, directory, request, extra, None, true)
+        .await.map_err(|e| e.to_string())?;
+    ensure_tool_permission(permissions, "session_message", chat.id.as_str()).map_err(|e| e.to_string())?;
+    if !can_share(source, &chat) || cabinet::check(state, &chat).await.is_err()
+        || cabinet::managed(state, &chat).await.is_err() {
+        return Err(INVALID.into());
+    }
+    Ok(chat)
+}
+
 pub(super) async fn execute(
     state: &AppState,
     source: &SessionInfo,
@@ -53,20 +98,52 @@ pub(super) async fn execute(
         || !cabinet::can_receive_invalidation(state, None) {
         return Err("Requires personal Neo or a directory Governor".into());
     }
-    let _traffic = state.inner.session_messaging.lock().await;
+    let traffic = state.inner.session_messaging.lock().await;
     // Match send's lock order and keep prompt admission serialized through the write.
     let mut slot = state.inner.direct_prompt.lock().await;
-    let direct = slot.get_mut(&source.id).ok_or("Requires the current direct personal Neo turn")?;
+    let direct = slot.get_mut(&source.id).ok_or("Requires a direct personal Neo or Governor turn")?;
     if direct.upstream.is_some() || direct.appointed || !enabled(state, source).await? {
         return Err("Cabinet action unavailable for this turn".into());
     }
     direct_turn(state, source, assistant, Some(direct)).await?;
-    let selected;
     let removing = matches!(request, Request::Appoint { remove: true, .. });
     let is_governor = matches!(request, Request::Appoint { office: Office::Governor, .. });
     let scope = direct.generation.as_ref().map(|_| source.directory.as_str());
     if is_governor && scope.is_some() { return Err("Only personal Neo can appoint Governors".into()); }
     if removing && scope.is_some() { return Err("Only personal Neo can remove titles".into()); }
+    if let Request::Appoint { create: true, directory, role, description, .. } = &request {
+        if is_governor || ["target", "target_title", "remove"].iter().any(|key| input.get(*key).is_some()) {
+            return Err("create:true requires a new Minister without target, target_title or remove".into());
+        }
+        let name = role.as_deref().map(|s| s.trim().to_owned()).unwrap_or_else(|| Minister::suggested_title(""));
+        let responsibility = description.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&name).to_owned();
+        let profile = Minister { name, responsibility, avatar: avatar() };
+        validate_profile(&profile)?;
+
+        // Do not block cancellation, new turns or revocations during project discovery.
+        let prompt = direct.prompt.clone();
+        drop(slot);
+        drop(traffic);
+        let chat = prepare_minister(state, source, directory, &profile, permissions).await?;
+        let traffic = state.inner.session_messaging.lock().await;
+        let mut slot = state.inner.direct_prompt.lock().await;
+        let direct = slot.get_mut(&source.id).filter(|d| d.prompt == prompt && !d.appointed && d.upstream.is_none())
+            .ok_or("Cabinet action unavailable for this turn")?;
+        if !enabled(state, source).await? { return Err("Messaging disabled".into()); }
+        direct_turn(state, source, assistant, Some(direct)).await?;
+        direct.appointed = true;
+        state.inner.store.insert_session_with_minister(&chat, Some(&profile)).await.map_err(|e| e.to_string())?;
+        state.inner.cabinet_changes.send_replace(());
+        drop(slot);
+        drop(traffic);
+        crate::session_routes::finish_session_creation(state, &chat, true).await;
+        let catalog = state.cabinet(Some(source), scope).await.map_err(|e| e.to_string())?;
+        let entry = catalog.items.into_iter().find(|e| chat.id.as_str() == e.session_id)
+            .ok_or("Appointment unavailable after save")?;
+        return result("Minister created", json!(entry));
+    }
+
+    let selected;
     let change = match request {
         Request::Appoint { target, target_title, directory, role, description, .. } => {
             if scope.is_some_and(|path| path != directory) { return Err(INVALID.into()); }
@@ -99,9 +176,7 @@ pub(super) async fn execute(
                     .or_else(|| existing.as_ref().map(|m| m.responsibility.clone())).unwrap_or_default(),
                 avatar: existing.as_ref().map(|m| m.avatar).unwrap_or_else(avatar),
             };
-            if !minister.valid() || minister.name.contains(char::is_control) || minister.responsibility.contains(char::is_control) {
-                return Err("Expected a role of 1–48 characters and description up to 240 characters".into());
-            }
+            validate_profile(&minister)?;
             selected = chat.id;
             let profile = (!removing).then_some(minister);
             if is_governor { Change::Governor { session_id: target, directory, governor: profile } }

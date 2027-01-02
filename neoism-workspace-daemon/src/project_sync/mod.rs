@@ -40,7 +40,7 @@ fn valid_key(key: &str) -> bool {
     key.strip_prefix("git:v1:").is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
 }
 
-fn canonical(path: &Path) -> Option<PathBuf> {
+pub(crate) fn canonical(path: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     let dir = dunce::canonicalize(path).ok()?;
     #[cfg(not(windows))]
@@ -69,7 +69,7 @@ fn identity(dir: &Path) -> Option<String> {
     crate::agent::catalog_git::from_config(&read_file(git.join("config"), 256 * 1024)?)
 }
 
-fn branch(dir: &Path, key: &str) -> Option<String> {
+pub(crate) fn branch(dir: &Path, key: &str) -> Option<String> {
     if identity(dir).as_deref() != Some(key) { return None; }
     let head = read_file(dir.join(".git/HEAD"), 1024)?;
     let name = head.trim_end_matches(['\r','\n']).strip_prefix("ref: refs/heads/")?;

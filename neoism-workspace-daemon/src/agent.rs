@@ -795,6 +795,28 @@ impl AgentInner {
         self.agent_http.execute(request).await
     }
 
+    // MobileChat reaches this only via the personal /session allowlist, never
+    // via a workspace grant. No filesystem lookup until the exact catalog hit.
+    async fn compute_project(&self, directory: &str) -> Option<(Option<String>, Option<String>)> {
+        if !matches!(*self.host.authority.lock(), AgentAuthority::Operator | AgentAuthority::MobileChat)
+            || local_bind_target(&self.agent_server).is_none()
+            || directory.len() > 4096
+            || !std::path::Path::new(directory).is_absolute()
+            || !tokio::task::spawn_blocking(crate::office_sync::enabled).await.ok()?
+            || !mobile::known_project(self, directory).await
+        {
+            return None;
+        }
+        let path = std::path::PathBuf::from(directory);
+        let path = tokio::task::spawn_blocking(move || crate::project_sync::canonical(&path)).await.ok()??;
+        let key = self.catalog_keys(std::iter::once(directory)).await.remove(directory);
+        let Some(key) = key else { return Some((None, None)); };
+        tokio::task::spawn_blocking(move || {
+            let branch = crate::project_sync::branch(&path, &key);
+            (Some(key), branch)
+        }).await.ok()
+    }
+
     fn permits_cabinet(&self, editing: bool) -> bool {
         local_bind_target(&self.agent_server).is_some() && match &*self.host.authority.lock() {
             AgentAuthority::Operator => true,

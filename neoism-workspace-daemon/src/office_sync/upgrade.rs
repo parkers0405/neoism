@@ -33,7 +33,7 @@ pub(crate) fn personal() -> Vec<(String, PathBuf)> {
 }
 
 pub(super) async fn dispatch(
-    State(state): State<MobileState>, uri: Uri, headers: HeaderMap, ws: WebSocketUpgrade,
+    State(state): State<MobileState>, source: Option<ConnectInfo<SocketAddr>>, uri: Uri, headers: HeaderMap, ws: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
     let protocol = headers.get(header::SEC_WEBSOCKET_PROTOCOL);
     if !protocol.is_some_and(|p| p.as_bytes().starts_with(b"neoism.office-sync.")) {
@@ -46,19 +46,24 @@ pub(super) async fn dispatch(
     let AuthenticatedDevice { mut alive, file_scope, .. } = state.credentials.lock().authenticate(&token)
         .filter(|d| !d.workspace).ok_or(StatusCode::UNAUTHORIZED)?;
     let peer = office_sync::peer(&token);
+    let ip = source.ok_or(StatusCode::FORBIDDEN)?.0.ip();
+    let v2 = headers.get(office_sync::VERSION).is_some_and(|v| v == "2");
     let permit = state.sessions.try_acquire_owned().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let root = state.workspace_root;
     let scope = tokio::task::spawn_blocking(move || {
         if !office_sync::enabled() { return None; }
         directory(file_scope, &root)
     }).await.ok().flatten().ok_or(StatusCode::FORBIDDEN)?;
-    Ok(ws.protocols([office_sync::PROTOCOL]).max_message_size(office_sync::LIMIT)
+    if !office_sync::desktop(ip).await { return Err(StatusCode::FORBIDDEN); }
+    let mut response = ws.protocols([office_sync::PROTOCOL]).max_message_size(office_sync::LIMIT)
         .max_frame_size(office_sync::LIMIT).on_upgrade(move |socket| async move {
             let _permit = permit;
             tokio::select! {
                 biased;
                 _ = alive.changed() => {},
-                _ = office_sync::serve(socket, peer, scope) => {},
+                _ = office_sync::serve(socket, peer, scope, v2, ip) => {},
             }
-        }))
+        });
+    if v2 { response.headers_mut().insert(office_sync::VERSION, axum::http::HeaderValue::from_static("2")); }
+    Ok(response)
 }

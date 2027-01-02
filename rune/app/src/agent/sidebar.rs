@@ -589,7 +589,7 @@ pub fn conversations(app: &App) -> El {
                     .radius(9.0 * s).hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
                     .child(text(format!("{} · Offline", e.office.origin_id)).font(meta).color(rgb(p.muted)).truncate())
                     .child(row().center_y().gap(8.0 * s)
-                        .child(crate::ui::neo::chat_portrait(app, e.office.profile.avatar, face, &id, "sidebar", None))
+                        .child_if(e.office.kind != neoism_protocol::office_sync::Kind::Build, || crate::ui::neo::chat_portrait(app, e.office.profile.avatar, face, &id, "sidebar", None))
                         .child(text(e.office.profile.name.clone()).font(title_font).color(rgb(p.fg)).shrink().truncate()))
                     .on_press(move |a: &mut App| a.open_copy(id.clone())))
             }

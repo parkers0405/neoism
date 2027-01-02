@@ -12,6 +12,7 @@ pub(crate) struct Source<'a> {
     pub name: &'a str,
     pub online: bool,
     pub daemon: Option<&'a crate::daemon::Daemon>,
+    pub cwd: &'a str,
     pub selection: Option<&'a crate::servers::Selection>,
     pub personal_id: Option<&'a str>,
     pub host_id: Option<&'a str>,
@@ -39,6 +40,8 @@ impl<'a> Source<'a> {
     pub fn has_tab(self, id: &str) -> bool {
         self.tabs.iter().any(|t| matches!(&t.kind, TabKind::Agent { session: Some(s) } if self.families.root_of(s) == id))
     }
+
+    pub(crate) fn creating(self) -> bool { self.tabs.iter().any(|t| t.pending_prompt.is_some()) }
 
     fn appointment(self, id: &str, directory: &str) -> Option<(bool, &'a neoism_protocol::agent::CabinetEntry)> {
         if !self.cabinet { return None; }
@@ -127,6 +130,7 @@ impl App {
                 };
                 Some(Source {
                     daemon: daemon.as_ref(), selection: current,
+                    cwd: parked.map_or(&self.cwd, |s| &s.cwd),
                     personal_id: parked.map_or_else(|| self.neo_sidebar_id(), |s| s.neo.catalog_session()),
                     host_id: parked.map_or(&self.neo, |s| &s.neo).host_id.as_deref(),
                     preview_resolution: parked.map_or(&self.neo, |s| &s.neo).preview_resolution,
@@ -205,6 +209,7 @@ impl App {
                 count += 1;
                 match event {
                     Inbound::Connected { .. } => {
+                        a.invalidate_compute();
                         a.connection = Connection::Connected;
                         a.workspace_ready = false;
                         a.reset_catalog_requests();
@@ -215,13 +220,15 @@ impl App {
                     }
                     Inbound::Woke if a.connection == Connection::Connected => a.refresh_catalog(),
                     Inbound::Disconnected(_) | Inbound::Connecting => {
+                        a.invalidate_compute();
                         a.connection = Connection::Connecting;
                         a.workspace_ready = false;
                     }
                     Inbound::Agent(m) if a.connection == Connection::Connected && matches!(&*m, Reply::SessionProjects { .. } | Reply::ProjectSessionPage { .. }
                         | Reply::ProjectSessionPageFailed { .. } | Reply::SessionProjectsChanged | Reply::Cabinet(_)
                         | Reply::CatalogActivity { .. } | Reply::NeoAppearance(_) | Reply::NeoProfile { .. } | Reply::ProjectSyncStatus { .. }
-                        | Reply::NeoResolved { .. } | Reply::OfficeReplicas { .. } | Reply::OfficeHistory { .. }) => {
+                        | Reply::NeoResolved { .. } | Reply::OfficeReplicas { .. } | Reply::OfficeHistory { .. }
+                        | Reply::ComputeCapabilities { .. } | Reply::MobilePromptReady) => {
                         if matches!(&*m, Reply::SessionProjects { catalog_identity, .. } if catalog_identity == "rune-sidebar") { a.workspace_ready = true; }
                         a.apply_agent(*m);
                     }
@@ -255,6 +262,25 @@ impl App {
         if self.device_sources().any(|s| s.id == id && s.online) {
             self.with_catalog(id, |a| a.load_more_chats(directory));
         }
+    }
+
+    // A catalog can become a real chat workspace without selecting it or touching
+    // the sender's explorer, terminal, navigation, or pinned project filter.
+    pub(crate) fn park_compute_target(&mut self, id: &str) -> bool {
+        if self.workspace_closing.is_some() { return false; }
+        if self.workspace_index(id).is_some() { return true; }
+        let Some(i) = self.mobile_pairing.catalogs.iter().position(|s| s.workspace_id == id) else { return false };
+        let state = self.mobile_pairing.catalogs.remove(i);
+        self.workspaces.push(super::Entry { id: id.into(), title: state.workspace_name.clone(),
+            server: state.link.current.as_ref().map(|s| s.id.clone()), state: Some(state) });
+        self.with_workspace(id, |a| {
+            if let Some(c) = &a.server.link.current && let Some(token) = &c.auth_token {
+                let outbox = crate::config::state_tree("mobile-outbox");
+                a.mobile_outbox.bind(&c.endpoint, token, outbox.parent().unwrap());
+            }
+            a.apply(Inbound::Connected { again: false });
+        });
+        true
     }
 
     pub(crate) fn select_chat_owner(&mut self, id: &str) -> bool {

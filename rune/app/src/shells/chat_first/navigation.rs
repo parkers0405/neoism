@@ -230,6 +230,7 @@ pub(super) fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if app.capture_binding(event, tx) { return true; }
     if app.modal.is_none() && crate::keys::zoom_shortcut(app, event, tx) { return true; }
     if super::pairing::device_key(app, event) { return true; }
+    if event.key == Key::Escape && app.mobile_pairing.compute.menu.take().is_some() { return true; }
     if app.reading_copy() && app.settings.is_none() && app.modal.is_none() && app.focus != Focus::Sidebar {
         if event.key == Key::Escape { app.close_copy(); }
         return true;

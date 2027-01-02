@@ -20,6 +20,8 @@ mod outcome;
 mod skeleton;
 mod projects;
 mod devices;
+pub(crate) mod compute;
+pub(crate) mod compute_preview;
 pub(crate) mod replicas;
 pub(crate) mod device_conflicts;
 mod project_add;
@@ -1149,6 +1151,10 @@ impl App {
     }
 
     pub(crate) fn submit_prompt(&mut self, session_id: &str, text: String) {
+        self.submit_prompt_with_files(session_id, text, None);
+    }
+
+    fn submit_prompt_with_files(&mut self, session_id: &str, text: String, routed: Option<Vec<attach::Attached>>) {
         if self.mobile_pairing.all && self.is_neo_session(session_id)
             && (!self.can_send_to_leader() || self.active_session().as_deref() != Some(session_id)) { return; }
         let mode = if self.is_neo_session(session_id) { Some("neo".to_owned()) }
@@ -1156,7 +1162,10 @@ impl App {
         let draft = self.workspace_neo_target(session_id).and_then(|_| self.tabs.iter().find(|t|
             matches!(&t.kind, TabKind::Agent { session: Some(id) } if id == session_id)))
             .map(|t| (t.id, self.attach.pending.get(&t.id).cloned().unwrap_or_default()));
-        let (attachments, echo) = self.take_attachments(session_id);
+        let (attachments, echo) = match routed {
+            Some(files) => Self::prompt_files(files),
+            None => self.take_attachments(session_id),
+        };
         let author = self.local_name.clone();
         let sender = self.local_sender_profile();
         let turn_at_top = self.turn_at_top;
@@ -1260,6 +1269,7 @@ impl App {
         session.loaded = true;
         self.threads.push(ThreadSummary {
             git_repo_key: None,
+            source_id: None,
             session_id: session_id.into(), title: title.into(), directory: Some(self.cwd.clone()), model: None, agent: None,
             external_provider: None, updated_at: 0, message_count: 0, catalog_activity: None, neo_completed: false, busy: false, pinned: false,
             ..serde_json::from_value(json!({"session_id": session_id, "title": title})).unwrap()
@@ -1280,6 +1290,9 @@ impl App {
     /// Conservatively request views, except for events explicitly ignored by this dispatch.
     /// Content deltas are paced separately by the inbox drain.
     pub(crate) fn apply_agent(&mut self, mut message: AgentServerMessage) -> bool {
+        if let AgentServerMessage::ComputeCapabilities { request_id, directory, enabled, desktop, branch, git_repo_key, models, .. } = message {
+            return self.received_capabilities(request_id, directory, enabled, desktop, branch, git_repo_key, models);
+        }
         if let AgentServerMessage::OfficeReplicas { request_id, entries } = message { return self.receive_copies(request_id, entries); }
         if let AgentServerMessage::OfficeHistory { request_id, office_id, records, more } = message {
             return self.office_page(request_id, office_id, records, more);
@@ -1611,7 +1624,8 @@ impl App {
                 }
                 self.refresh_sessions_menu();
             }
-            AgentServerMessage::ThreadCreated { session_id, directory, .. } => {
+            AgentServerMessage::ThreadCreated { session_id, directory, model, agent, .. } => {
+                if self.compute_created(&session_id, directory.as_deref(), model.as_deref(), agent.as_deref()) { return true; }
                 if let Some(index) = self.pending_chat(directory.as_deref()) {
                     self.tabs[index].kind = TabKind::Agent { session: Some(session_id.clone()) };
                     self.tabs[index].project = None;

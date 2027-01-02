@@ -499,7 +499,7 @@ async fn execute_stateful_tool_call(
             }))
         }
         "device_build" => {
-            crate::device_build::execute(state, session_id, message_id, &input, permissions).await.map(Some)
+            crate::device_build::execute(state, session_id, message_id, _call_id, &input, permissions).await.map(Some)
         }
         "session_message" => {
             crate::session_messaging::execute_native(state, session_id.as_str(), message_id, &input, permissions).await.map(Some)
@@ -654,6 +654,9 @@ async fn execute_stateful_tool_call(
             let parent = state.inner.store.get_session(session_id.as_str()).await.map_err(|error| error.to_string())?
                 .ok_or_else(|| "Session not found".to_string())?;
             if !parent.is_neo() { return Err("neo_task is only available to Neo".into()); }
+            if input["durable"] == true || input.get("target").is_some() {
+                return crate::device_build::delegate(state, session_id, message_id, _call_id, &input, permissions).await.map(Some);
+            }
             let delegate = crate::neo::delegate(state, &parent, &input).await.map_err(|e| e.to_string())?;
             let mut input = input;
             input["subagent_type"] = json!("build");
@@ -1531,6 +1534,13 @@ pub(crate) fn execute_tool_call_scoped<'a>(
             .get_session(session_id.as_str())
             .await
             .map_err(|error| error.to_string())?;
+        if let Some(info) = session.as_ref().filter(|s| s.extra.contains_key("deviceBuildTools")) {
+            if info.directory != directory || !crate::tool_selection::tool_allowed_for_session(tool_name, info)
+                || crate::agent_tool_registry::tool_contribution(&snapshot, tool_name).is_none_or(|c|
+                    c.plugin_id == neoism_agent_builtins::plugin::mcp::ID || c.plugin_id == neoism_agent_builtins::plugin::custom_tools::ID) {
+                return Err("Tool outside the paired Build scope".into());
+            }
+        }
         // Existing-chat workflows own only this turn. Never stamp the shared session
         // with workflowRunID, which would also restrict later interactive turns.
         let unattended = session

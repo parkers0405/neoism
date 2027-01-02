@@ -14,13 +14,27 @@ pub(super) struct Personal {
     workspace_root: Option<String>,
 }
 
-pub(super) async fn saved(source: &str) -> anyhow::Result<Personal> {
+impl Personal {
+    pub fn grant(&self) -> String { digest(&self.token) }
+}
+
+async fn personal_devices() -> anyhow::Result<Vec<(String, Personal)>> {
     let file = ConfigGroup::Devices.directory(&config_directory()).join("mobile-devices.json");
     let devices: Vec<Personal> = serde_json::from_slice(&tokio::fs::read(file).await?)?;
-    let mut matches = devices.into_iter().filter(|d| {
+    Ok(devices.into_iter().filter(|d| {
         d.workspace_root.is_none() && d.token.starts_with("ndm_") && d.token.len() == 47
-            && format!("{:x}", Sha256::new().chain_update(&d.endpoint).chain_update([0]).chain_update(&d.token).finalize()) == source
-    });
+    }).map(|d| {
+        let source = format!("{:x}", Sha256::new().chain_update(&d.endpoint).chain_update([0]).chain_update(&d.token).finalize());
+        (source, d)
+    }).collect())
+}
+
+pub(super) async fn sources() -> anyhow::Result<Vec<String>> {
+    Ok(personal_devices().await?.into_iter().map(|(source, _)| source).collect())
+}
+
+pub(super) async fn saved(source: &str) -> anyhow::Result<Personal> {
+    let mut matches = personal_devices().await?.into_iter().filter_map(|(key, device)| (key == source).then_some(device));
     let device = matches.next().ok_or_else(|| anyhow::anyhow!("Missing personal pairing"))?;
     anyhow::ensure!(matches.next().is_none(), "Ambiguous personal pairing");
     Ok(device)
@@ -94,7 +108,7 @@ impl Link {
         for _ in 0..8 {
             let value = self.read().await?;
             let msg = &value["AgentReply"]["message"];
-            if op == "checkpoint" && msg["NeoCheckpoint"]["request_id"] == seq {
+            if matches!(op, "checkpoint" | "history") && msg["NeoCheckpoint"]["request_id"] == seq {
                 return Ok(json!({"status":"checkpoint", "snapshot":msg["NeoCheckpoint"]["snapshot"]}));
             }
             if msg["NeoResolved"]["request_id"] == seq { return Ok(msg["NeoResolved"].clone()); }

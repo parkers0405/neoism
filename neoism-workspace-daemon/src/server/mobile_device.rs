@@ -733,13 +733,14 @@ async fn workspace_upgrade(
     let protocol = neoism_agent_server::device_build::PROTOCOL;
     if headers.get("sec-websocket-protocol").is_some_and(|v| v == protocol) {
         let scope = file_scope.ok_or(StatusCode::FORBIDDEN)?;
+        let peer_id = format!("{:x}", Sha256::digest(format!("device-build-v1:{token}")));
         return Ok(ws.protocols([protocol]).max_message_size(128 * 1024).max_frame_size(128 * 1024)
             .on_upgrade(move |socket| async move {
                 let _permit = permit;
                 let run = async move {
                     let root = scope.path().to_owned();
                     if !tokio::task::spawn_blocking(move || scope.validate()).await.ok().flatten().is_some_and(|s| s.path() == root) { return; }
-                    agent::device_build::serve(socket, state.agent_endpoint, root, label).await;
+                    agent::device_build::serve(socket, state.agent_endpoint, root, label, peer_id).await;
                 };
                 tokio::select! {
                     biased;

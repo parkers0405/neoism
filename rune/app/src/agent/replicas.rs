@@ -16,6 +16,7 @@ pub(crate) struct Copies {
 }
 
 pub(crate) struct Reading {
+    personal: bool,
     id: String,
     origin: (String, u64),
     request: Option<u64>,
@@ -41,9 +42,11 @@ impl App {
     pub(super) fn poll_offices(&mut self, tx: &mut rune::Tx) -> bool {
         if cfg!(target_os = "ios") { return false; }
         if self.mobile_pairing.copies.reading.is_some() && !self.reading_copy() { self.close_copy(); }
-        if let Some(r) = &self.mobile_pairing.copies.reading {
+        if let Some(r) = &self.mobile_pairing.copies.reading && !r.personal {
+            let origin = self.mobile_pairing.copies.entries.iter().find(|e| e.office.id() == r.id).map(|e| e.office.source_id());
             let live = self.device_sources().filter(|s| s.online).find_map(|s| {
-                s.offices().find(|t| s.office_identity(&t.session_id, t.directory.as_deref().unwrap_or_default()).is_some_and(|(_, id)| id == r.id))
+                s.offices().chain(s.summaries()).find(|t| (origin.is_some() && t.source_id == origin)
+                    || s.office_identity(&t.session_id, t.directory.as_deref().unwrap_or_default()).is_some_and(|(_, id)| id == r.id))
                     .map(|t| (s.id.to_owned(), t.session_id.clone()))
             });
             if let Some((workspace, session)) = live && self.select_chat_owner(&workspace) {
@@ -85,7 +88,7 @@ impl App {
         let mut seen = std::collections::HashSet::new();
         entries.retain(|e| !e.office.revoked && !e.office.git_repo_key.is_empty() && !e.office.origin_id.is_empty()
             && !e.office.appointment_id.is_empty() && seen.insert(e.office.id()));
-        if let Some(r) = &copies.reading && !entries.iter().any(|e| e.office.id() == r.id) { copies.reading = None; }
+        if let Some(r) = &copies.reading && !r.personal && !entries.iter().any(|e| e.office.id() == r.id) { copies.reading = None; }
         let changed = copies.entries != entries;
         copies.entries = entries;
         changed
@@ -94,9 +97,20 @@ impl App {
     pub(super) fn open_copy(&mut self, id: String) {
         if !self.mobile_pairing.all || !self.mobile_pairing.copies.entries.iter().any(|e| e.office.id() == id) { return; }
         crate::shells::chat_first::select_chat_from_history(self);
-        self.mobile_pairing.copies.reading = Some(Reading { id, origin: (self.workspace_id.clone(), self.active_tab().id),
+        self.mobile_pairing.copies.reading = Some(Reading { id, personal: false, origin: (self.workspace_id.clone(), self.active_tab().id),
             records: Vec::new(), more: false, request: None, missing: false });
         self.read_office_page();
+    }
+
+    pub(crate) fn show_personal_snapshot(&mut self, snapshot: &serde_json::Value) -> bool {
+        let Some(turns) = snapshot["turns"].as_array() else { return false };
+        let records = turns.iter().filter_map(|t| Some(Record { message_id: t["id"].as_str()?.into(),
+            text: t["text"].as_str()?.into(), role: if t["parent"].is_null() { Role::User } else { Role::Assistant },
+            author: None, created_ms: t["created"].as_i64().unwrap_or_default(), updated_ms: 0, deleted: false })).collect();
+        crate::shells::chat_first::select_chat_from_history(self);
+        self.mobile_pairing.copies.reading = Some(Reading { id: String::new(), personal: true, records,
+            origin: (self.workspace_id.clone(), self.active_tab().id), more: false, request: None, missing: false });
+        true
     }
 
     fn read_office_page(&mut self) {
@@ -138,16 +152,17 @@ impl App {
 pub(crate) fn transcript(app: &App) -> El {
     let copies = &app.mobile_pairing.copies;
     let r = copies.reading.as_ref().unwrap();
-    let Some(entry) = copies.entries.iter().find(|e| e.office.id() == r.id) else { return col() };
     let p = app.pal;
-    let name = &entry.office.profile.name;
+    let name = if r.personal { "Neo".to_owned() } else if let Some(entry) = copies.entries.iter().find(|e| e.office.id() == r.id) {
+        entry.office.profile.name.clone()
+    } else { return col() };
     let mut list = col().key(format!("office-history:{}", r.id)).w_full().grow(1.0).shrink().padding(20.0).gap(14.0)
         .scroll(ScrollSpec { stick_bottom: true });
     if r.missing || r.more { list = list.child(text(if r.missing { "History unavailable. Retry" } else { "Earlier messages" })
         .font(app.ty.sans(13.0, 500.0)).color(rgb(p.blue)).on_press(App::read_office_page)); }
     if r.request.is_some() { list = list.child(text("Loading…").font(app.ty.sans(13.0, 450.0)).color(rgb(p.dim))); }
     for m in r.records.iter().filter(|m| !m.deleted) {
-        let author = m.author.as_deref().unwrap_or(if m.role == Role::User { "You" } else { name });
+        let author = m.author.as_deref().unwrap_or(if m.role == Role::User { "You" } else { &name });
         list = list.child(col().w_full().gap(5.0)
             .child(text(author.to_owned()).font(app.ty.sans(13.0, 600.0)).color(rgb(p.dim)))
             .child(text(m.text.clone()).font(app.ty.chat_sized(15.0)).color(rgb(p.fg)).wrap()));

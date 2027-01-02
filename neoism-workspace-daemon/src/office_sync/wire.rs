@@ -7,6 +7,8 @@ use neoism_protocol::office_sync::{Office, Operation, Reply, Cursor, Page, MAX_P
 use serde::{Serialize, Deserialize};
 use tokio_tungstenite::tungstenite::Message as ClientMessage;
 use store::Local;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::net::IpAddr;
 
 pub(super) enum Link { Client(pairing::Socket), Host(WebSocket) }
 
@@ -17,6 +19,8 @@ struct Head { office: Office, cursor: Cursor }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Frame {
+    Reciprocal { challenge: String, proof: Option<String> },
+    Settings(Option<String>),
     Projects(Vec<String>),
     Catalog(Vec<Head>),
     Pull { id: String, after: Cursor },
@@ -88,8 +92,9 @@ fn validate(page: &Page, head: &Head, after: &Cursor) -> Result<()> {
 
 const PAGES: usize = 16;
 
-async fn publish(link: &mut Link, local: &Local) -> Result<()> {
-    let Reply::Catalog { entries } = local.call(Operation::Catalog).await? else { anyhow::bail!("catalog") };
+async fn publish(link: &mut Link, local: &Local, v2: bool) -> Result<()> {
+    let op = if v2 { Operation::ProjectCatalog } else { Operation::Catalog };
+    let Reply::Catalog { entries } = local.call(op).await? else { anyhow::bail!("catalog") };
     let mut catalog = Vec::new();
     for entry in entries {
         ensure!(local.directory(&entry.office.git_repo_key)? == entry.directory);
@@ -129,8 +134,9 @@ async fn publish(link: &mut Link, local: &Local) -> Result<()> {
     }
 }
 
-async fn receive(link: &mut Link, local: &Local) -> Result<bool> {
+async fn receive(link: &mut Link, local: &Local, v2: bool) -> Result<bool> {
     let Frame::Catalog(entries) = link.recv().await? else { anyhow::bail!("expected catalog") };
+    ensure!(v2 || entries.iter().all(|h| h.office.kind != neoism_protocol::office_sync::Kind::Build));
     heads(local, &entries)?;
     let Reply::Replicas { entries: saved } = local.call(Operation::Replicas).await? else { anyhow::bail!("replicas") };
     let mut cursors = BTreeMap::new();
@@ -172,8 +178,51 @@ async fn receive(link: &mut Link, local: &Local) -> Result<bool> {
     Ok(more)
 }
 
-pub(super) async fn exchange(mut link: Link, mut local: Local) -> Result<bool> {
+// A reverse grant is never sent over the link. The listener proves possession
+// of a saved personal pairing to the exact authenticated client address. The
+// client checks it against its live registry and proves the same grant back.
+async fn settings(link: &mut Link, local: &Local, ip: IpAddr) -> Result<()> {
+    let challenge = uuid::Uuid::new_v4().simple().to_string();
+    let proof = |role: &str, key: &str, nonce: &str| format!("{:x}", Sha256::new()
+        .chain_update(b"neoism/reciprocal/v2").chain_update(role).chain_update(&local.peer)
+        .chain_update(nonce).chain_update(key).finalize());
+    let host = matches!(link, Link::Host(_));
+    let reverse = if host {
+        let Frame::Reciprocal { challenge: nonce, proof: None } = link.recv().await? else { anyhow::bail!("challenge") };
+        ensure!(nonce.len() == 32);
+        let mut devices = tokio::task::spawn_blocking(pairing::devices).await?.into_values().filter(|d| d.addr.ip() == ip);
+        let key = devices.next().filter(|_| devices.next().is_none()).map(|d| d.peer);
+        let answer = key.as_ref().map(|k| proof("host", k, &nonce));
+        link.send(Frame::Reciprocal { challenge: challenge.clone(), proof: answer }).await?;
+        let Frame::Reciprocal { proof: answer, .. } = link.recv().await? else { anyhow::bail!("answer") };
+        key.filter(|k| Some(proof("client", k, &challenge)) == answer)
+    } else {
+        link.send(Frame::Reciprocal { challenge: challenge.clone(), proof: None }).await?;
+        let Frame::Reciprocal { challenge: nonce, proof: answer } = link.recv().await? else { anyhow::bail!("answer") };
+        ensure!(nonce.len() == 32);
+        let grants = tokio::task::spawn_blocking(crate::server::mobile_device::office_upgrade::personal).await?;
+        let key = grants.into_iter().map(|(k,_)| k).find(|k| Some(proof("host", k, &challenge)) == answer);
+        let response = key.as_ref().map(|k| proof("client", k, &nonce));
+        link.send(Frame::Reciprocal { challenge: nonce, proof: response }).await?;
+        key
+    };
+    if reverse.is_none() { return Ok(()); }
     local.verify(None).await?;
+    let payload = crate::portable_settings::snapshot().await.ok().filter(|b| b.len() <= 65536).map(|b| STANDARD.encode(b));
+    link.send(Frame::Settings(payload)).await?;
+    let Frame::Settings(data) = link.recv().await? else { anyhow::bail!("settings") };
+    if let Some(data) = data {
+        let bytes = STANDARD.decode(data)?;
+        ensure!(bytes.len() <= 65536);
+        local.verify(None).await?;
+        let _ = crate::portable_settings::merge(bytes).await;
+    }
+    Ok(())
+}
+
+pub(super) async fn exchange(mut link: Link, mut local: Local, v2: bool, ip: IpAddr) -> Result<bool> {
+    local.verify(None).await?;
+    if v2 { settings(&mut link, &local, ip).await?; }
     let tag = |key: &String| format!("{:x}", Sha256::new().chain_update(&local.peer).chain_update(key).finalize());
     let client = matches!(link, Link::Client(_));
     if !client { link.send(Frame::Projects(local.projects.values().map(tag).collect())).await?; }
@@ -184,11 +233,11 @@ pub(super) async fn exchange(mut link: Link, mut local: Local) -> Result<bool> {
     if client { link.send(Frame::Projects(local.projects.values().map(tag).collect())).await?; }
     if local.projects.is_empty() { return Ok(false); }
     if client {
-        let more = receive(&mut link, &local).await?;
-        publish(&mut link, &local).await?;
+        let more = receive(&mut link, &local, v2).await?;
+        publish(&mut link, &local, v2).await?;
         Ok(more)
     } else {
-        publish(&mut link, &local).await?;
-        receive(&mut link, &local).await
+        publish(&mut link, &local, v2).await?;
+        receive(&mut link, &local, v2).await
     }
 }

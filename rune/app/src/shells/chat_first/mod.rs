@@ -8,6 +8,7 @@ mod navigation;
 mod page_history;
 pub(crate) use page_history::{BuildLink, PageForward};
 mod pairing;
+pub(crate) mod compute;
 mod preferences;
 pub(crate) mod skills;
 mod view;

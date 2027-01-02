@@ -307,6 +307,39 @@ pub(crate) async fn handle_cabinet(inner: Arc<AgentInner>, edit: Option<Value>) 
     let _ = inner.tx.send(message);
 }
 
+pub(crate) async fn handle_compute_capabilities(
+    inner: Arc<AgentInner>,
+    request_id: u64,
+    directory: String,
+) {
+    let lookup = async {
+        let (key, branch) = inner.compute_project(&directory).await?;
+        // Match mobile prompt validation: never load project config, send
+        // account metadata, or substitute the bundled model picker catalog.
+        let configured = http_get_json(&inner, "/v2/providers/configured").await.ok()?;
+        let mut models = Vec::new();
+        for provider in configured["providers"].as_array()?.iter().filter_map(provider_info_from_value) {
+            if provider.id.is_empty() { continue; }
+            for model in provider.models {
+                if !model.id.is_empty() {
+                    models.push(format!("{}/{}", provider.id, model.id));
+                }
+            }
+        }
+        models.sort_unstable();
+        models.dedup();
+        (!models.is_empty()).then_some((key, branch, models))
+    };
+    let result = tokio::time::timeout(Duration::from_secs(10), lookup).await.ok().flatten();
+    let enabled = result.is_some();
+    let (git_repo_key, branch, models) = result.unwrap_or_default();
+    let _ = inner.tx.send(AgentServerMessage::ComputeCapabilities {
+        request_id, directory, enabled, desktop: enabled,
+        platform: if enabled { std::env::consts::OS.into() } else { String::new() },
+        git_repo_key, branch, models,
+    });
+}
+
 pub(crate) async fn handle_session_projects(
     inner: Arc<AgentInner>,
     catalog_identity: String,
@@ -600,6 +633,7 @@ pub(crate) fn thread_summary_from_session(session: &Value) -> Option<ThreadSumma
         .map(str::to_owned);
     Some(ThreadSummary {
         session_id,
+        source_id: session["sourceId"].as_str().map(str::to_owned),
         title,
         directory,
         git_repo_key: None,

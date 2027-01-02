@@ -40,7 +40,7 @@ impl App {
 
     pub(crate) fn device_history_tick(&mut self, tx: &mut rune::Tx) -> bool {
         if !self.mobile_pairing.all { return false; }
-        let changed = self.poll_leader(tx) | self.poll_offices(tx) | self.journal_identity_draft(tx);
+        let changed = self.poll_leader(tx) | self.poll_offices(tx) | self.journal_identity_draft(tx) | self.compute_tick(tx);
         if self.sidebar != Some(Sidebar::Conversations) { return changed; }
         let now = Instant::now();
         if let Some(next) = self.mobile_pairing.conflicts.next && next > now {

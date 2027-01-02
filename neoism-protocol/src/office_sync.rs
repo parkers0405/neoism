@@ -9,6 +9,8 @@ pub const MAX_PAGE_BYTES: usize = 256 * 1024;
 pub enum Kind {
     Governor,
     Minister,
+    /// An independent project conversation. The profile is presentation only.
+    Build,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -31,6 +33,11 @@ pub struct Office {
 }
 
 impl Office {
+    /// Same source across role changes; never use a session ID alone across stores.
+    pub fn source_id(&self) -> String {
+        format!("chat:v1:{}:{}", self.origin_id, self.session_id)
+    }
+
     /// Stable projection ID. Validated opaque components cannot include ':'.
     pub fn id(&self) -> String {
         format!("office:v1:{}:{}", self.origin_id, self.appointment_id)
@@ -95,6 +102,8 @@ pub struct Request {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
     Catalog,
+    /// Includes independent Build streams. Only for negotiated desktop links.
+    ProjectCatalog,
     Cursor { office: Office },
     Pull { office: Office, after: Cursor },
     Apply { directory: String, page: Page },

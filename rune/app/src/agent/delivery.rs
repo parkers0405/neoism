@@ -101,6 +101,9 @@ impl Item {
 }
 
 impl Outbox {
+    pub(crate) fn awaiting_delivery(&self) -> bool {
+        self.items.iter().any(|item| !matches!(item.state, State::Failed(_)))
+    }
     pub(crate) fn bind(&mut self, endpoint: &str, token: &str, root: &Path) {
         let dir = directory(endpoint, token, root);
         if self.dir.as_ref() == Some(&dir) { return; }

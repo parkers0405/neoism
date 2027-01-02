@@ -148,6 +148,10 @@ impl Daemon {
     /// and must be resolved by the HTTP worker, not by the UI callback.
     pub(crate) fn http_target(&self) -> Option<Target> { self.target.lock().unwrap().clone() }
 
+    pub(crate) fn preview_compute_target(&self, target: Target) {
+        if self.link_number == 0 && std::env::var_os("NEOISM_RUNE_OFFLINE").is_some() { *self.target.lock().unwrap() = Some(target); }
+    }
+
     /// Start a connection to the local daemon. `wake` asks the UI thread to drain `inbox`.
     pub fn start(wake: impl Fn() + Send + Sync + 'static) -> (Daemon, Inbox) { Daemon::start_to(None, wake) }
 

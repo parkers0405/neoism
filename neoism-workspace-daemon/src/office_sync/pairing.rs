@@ -35,7 +35,7 @@ struct Saved {
 pub(super) struct Device {
     pub id: String,
     pub peer: String,
-    addr: SocketAddr,
+    pub addr: SocketAddr,
     pin: Vec<u8>,
     token: String,
 }
@@ -77,7 +77,8 @@ pub(super) fn devices() -> BTreeMap<String, Device> {
 
 pub(super) type Socket = WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
 impl Device {
-    pub async fn connect(&self) -> Result<Socket> {
+    // None means an explicit 401 from the pinned server, never a network error.
+    pub async fn connect(&self) -> Result<Option<(Socket, bool)>> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.pin.clone().into())?;
         let config = rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
@@ -87,9 +88,13 @@ impl Device {
         let mut request = format!("wss://{}/mobile-device/session", self.addr).into_client_request()?;
         request.headers_mut().insert("authorization", format!("Bearer {}", self.token).parse()?);
         request.headers_mut().insert("sec-websocket-protocol", PROTOCOL.parse()?);
+        request.headers_mut().insert(VERSION, "2".parse()?);
         let limits = WebSocketConfig { max_message_size: Some(LIMIT), max_frame_size: Some(LIMIT), ..Default::default() };
-        let (socket, response) = tokio_tungstenite::client_async_with_config(request, tls, Some(limits)).await?;
+        let (socket, response) = match tokio_tungstenite::client_async_with_config(request, tls, Some(limits)).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status().as_u16() == 401 => return Ok(None),
+            other => other?,
+        };
         ensure!(response.headers().get("sec-websocket-protocol").is_some_and(|v| v == PROTOCOL));
-        Ok(socket)
+        Ok(Some((socket, response.headers().get(VERSION).is_some_and(|v| v == "2"))))
     }
 }

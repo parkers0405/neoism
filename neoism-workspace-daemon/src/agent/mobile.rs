@@ -79,7 +79,7 @@ async fn post_mobile_prompt(inner: &AgentInner, session: &str, id: &str, body: V
     }
 }
 
-async fn known_project(inner: &AgentInner, directory: &str) -> bool {
+pub(super) async fn known_project(inner: &AgentInner, directory: &str) -> bool {
     http_get_json(inner, "/v2/session-projects").await.ok().is_some_and(|value| {
         value["items"].as_array().is_some_and(|items| items.iter().any(|item| item["directory"].as_str() == Some(directory)))
     })
@@ -169,7 +169,7 @@ impl MobileAgent {
     pub(crate) fn admit(&mut self, message: Request) -> Result<(), &'static str> {
         let inner = self.agent.inner.clone();
         match message {
-            Request::ResumeStream { session_id } if safe_segment(&session_id) => {
+            Request::ResumeStream { session_id } if self.personal_grant.is_some() && safe_segment(&session_id) => {
                 let handles = inner.stream_handles.lock();
                 if handles.len() >= 17 && !handles.contains_key(&session_id) { return Err(BUSY); }
                 drop(handles);
@@ -263,6 +263,8 @@ impl MobileAgent {
         let author = self.label.clone();
         // Reject unknown capabilities before spawning anything.
         match &message {
+            Request::GetComputeCapabilities { directory, .. }
+                if self.personal_grant.is_some() && directory.len() <= 4096 => (),
             Request::ProjectSync { directory, git_repo_key, enabled: None }
                 if directory.len() <= 4096 && git_repo_key.len() <= 80 => (),
             Request::ListSessionProjects { .. } | Request::ListProjectSessions { .. }
@@ -272,6 +274,7 @@ impl MobileAgent {
             Request::ConnectListConnections { provider_id } if safe_segment(provider_id) => (),
             Request::GetNeoTaskActivity { session_id }
             | Request::GetHistory { session_id, .. } | Request::SwitchThread { session_id }
+            | Request::ResumeStream { session_id }
             | Request::SetPinned { session_id, .. }
             | Request::CancelInflight { session_id }
                 if safe_segment(session_id) => (),
@@ -292,14 +295,33 @@ impl MobileAgent {
                 let handles = inner.stream_handles.lock();
                 if handles.len() >= 17 && !handles.contains_key(session_id) { return Err(BUSY); }
                 drop(handles);
-                events::start_event_stream(&inner, session_id);
+                if self.personal_grant.is_some() { events::start_event_stream(&inner, session_id); }
             }
             _ => (),
         }
+        let personal = self.personal_grant.is_some();
         self.jobs.spawn(async move {
             let tx = inner.tx.clone();
             if tokio::time::timeout(Duration::from_secs(30), async move {
+                if !personal {
+                    if let Request::GetHistory { session_id, .. } | Request::SwitchThread { session_id } | Request::ResumeStream { session_id } = &message {
+                        let info = super::http::http_get_json(&inner, &format!("/v2/sessions/{session_id}")).await;
+                        if !info.is_ok_and(|s| s["id"] == *session_id && s["sessionRole"] != "neo") {
+                            let _ = inner.tx.send(Reply::Error { message: DENIED.into() });
+                            return;
+                        }
+                        if !matches!(message, Request::GetHistory { .. }) {
+                            let handles = inner.stream_handles.lock();
+                            if handles.len() >= 17 && !handles.contains_key(session_id) { return; }
+                            drop(handles);
+                            events::start_event_stream(&inner, session_id);
+                            if matches!(message, Request::ResumeStream { .. }) { return; }
+                        }
+                    }
+                }
                 match message {
+                    Request::GetComputeCapabilities { request_id, directory } =>
+                        handle_compute_capabilities(inner, request_id, directory).await,
                     Request::ProjectSync { directory, git_repo_key, enabled: None } => {
                         // The coordinator only reports exact catalog observations.
                         let reply = crate::project_sync::request(directory, git_repo_key, None).await;

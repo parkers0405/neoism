@@ -48,6 +48,7 @@ fn pinned_summary(session: &Value) -> Option<ThreadSummary> {
     if super::neo::session_is_neo(session) { return None; }
     Some(ThreadSummary {
         session_id: session["id"].as_str()?.to_owned(),
+        source_id: session["sourceId"].as_str().map(str::to_owned),
         title: session["title"].as_str().unwrap_or("Untitled").to_owned(),
         directory: session["directory"].as_str().map(str::to_owned),
         git_repo_key: session["git_repo_key"].as_str().map(str::to_owned),

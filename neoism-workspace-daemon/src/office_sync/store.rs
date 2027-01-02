@@ -86,7 +86,7 @@ impl Local {
 
     pub async fn call(&self, op: Operation) -> Result<Reply> {
         let key = match &op {
-            Operation::Catalog | Operation::Replicas => None,
+            Operation::Catalog | Operation::ProjectCatalog | Operation::Replicas | Operation::Revoke => None,
             Operation::Cursor { office } | Operation::Pull { office, .. } | Operation::Ack { office, .. }
                 | Operation::History { office, .. } => Some(office.git_repo_key.as_str()),
             Operation::Apply { page, directory } => {

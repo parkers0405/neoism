@@ -532,7 +532,7 @@ async fn agent_proxy_inner(
 ) -> Response {
     // The peer and project scope are constructed by the local replication
     // scheduler. Neither proxy may accept them from a client request.
-    if path.trim_matches('/') == "v2/office-sync" {
+    if matches!(path.trim_matches('/'), "v2/office-sync" | "v2/device-jobs") {
         return (StatusCode::FORBIDDEN, "Internal replication route").into_response();
     }
     let (workspace_id, root, subject) = if system {

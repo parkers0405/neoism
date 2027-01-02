@@ -133,6 +133,11 @@ pub enum AgentClientMessage {
         #[serde(default)]
         cursor: Option<String>,
     },
+    /// Read-only discovery for an exact host catalog entry. Grants no execution rights.
+    GetComputeCapabilities {
+        request_id: u64,
+        directory: String,
+    },
     /// Discover authorized project directories, independently of session pages.
     ListSessionProjects {
         catalog_identity: String,
@@ -877,6 +882,16 @@ pub enum AgentServerMessage {
         semantic: serde_json::Value,
         error: Option<String>,
     },
+    ComputeCapabilities {
+        request_id: u64,
+        directory: String,
+        enabled: bool,
+        platform: String,
+        desktop: bool,
+        branch: Option<String>,
+        git_repo_key: Option<String>,
+        models: Vec<String>,
+    },
     /// Catalog stream reconnected: client must re-discover summaries with its current identity.
     SessionProjectsChanged,
     SessionProjects {
@@ -1463,6 +1478,9 @@ pub type SessionListInfo = serde_json::Value;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ThreadSummary {
     pub session_id: String,
+    /// Origin-scoped catalog identity, not a session address or credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
     pub title: String,
     /// Workspace root the session anchors to.
     #[serde(default)]

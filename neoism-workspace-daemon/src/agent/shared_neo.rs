@@ -37,18 +37,18 @@ pub(super) async fn resolve(inner: Arc<AgentInner>, request_id: u64, expected: O
 
 pub(super) async fn handoff(inner: Arc<AgentInner>, request_id: u64, id: String, op: String, source: String, grant: String) {
     let result = tokio::time::timeout(Duration::from_secs(25), async {
-        if !session(&id) || source.len() > 160 || !matches!(op.as_str(), "pull" | "replicate" | "saved" | "checkpoint" | "release") { return None; }
+        if !session(&id) || source.len() > 160 || !matches!(op.as_str(), "history" | "pull" | "relay" | "replicate" | "saved" | "checkpoint" | "release") { return None; }
         let data = json!({"expected":id,"handoff":{"op":op,"source":source,"grant":grant}});
         let body = http::http_post_json(&inner, "/v2/neo/resolve", &data).await.ok()?;
         let status = body["status"].as_str()?;
         match (op.as_str(), status) {
-            ("checkpoint", "checkpoint") | ("saved", "copied") if body["session_id"] == id => {
+            ("history" | "checkpoint", "checkpoint") | ("saved", "copied") if body["session_id"] == id => {
                 let snapshot = body.get("snapshot")?.clone();
                 Some(Reply::NeoCheckpoint { request_id, snapshot })
             }
-            ("pull" | "replicate", "ready") | ("replicate", "copied") | ("release", "released") if body["session_id"] == id =>
+            ("pull" | "relay" | "replicate", "ready") | ("replicate", "copied") | ("release", "released") if body["session_id"] == id =>
                 Some(Reply::NeoResolved { request_id, status: status.into(), session_id: Some(id) }),
-            (_, "busy") => Some(Reply::NeoResolved { request_id, status: status.into(), session_id: None }),
+            ("release", "superseded") | (_, "busy") => Some(Reply::NeoResolved { request_id, status: status.into(), session_id: None }),
             _ => None,
         }
     }).await;

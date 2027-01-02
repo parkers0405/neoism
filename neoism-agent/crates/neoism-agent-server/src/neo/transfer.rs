@@ -2,6 +2,7 @@
 //! may release, and only the recipient that saved this exact checkpoint may
 //! install. Neither side interprets a timeout as a change of ownership.
 mod link;
+mod history;
 mod snapshot;
 pub(crate) use snapshot::visible;
 
@@ -23,6 +24,7 @@ pub(crate) async fn trusted_history_source(source: &str) -> bool {
 // standby, or resume the exact pull previously requested by the operator.
 pub(crate) fn resume(state: &AppState) {
     if state.services().hosted || state.services().workspace_worker.is_some() { return; }
+    history::resume(state);
     let weak = Arc::downgrade(&state.inner);
     tokio::spawn(async move {
         let mut delay = 5;
@@ -35,8 +37,8 @@ pub(crate) fn resume(state: &AppState) {
             let Ok(links) = state.inner.store.pending_neo_links().await else { continue; };
             for (id, source, requested) in links {
                 if !config().await.is_ok_and(|v| v["agent"]["all-devices"] == true) { break; }
-                let _ = pull(&state, &id, &source, !requested).await;
-                if requested { break; }
+                let _ = pull(&state, &id, &source, requested).await;
+                if requested.is_some() { break; }
             }
         }
     });
@@ -58,7 +60,30 @@ async fn config() -> anyhow::Result<Value> {
 fn hex(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) }
 fn digest(s: &str) -> String { format!("{:x}", Sha256::digest(s.as_bytes())) }
 fn status(name: &str) -> Value { json!({"status":name,"session_id":null}) }
-fn ready(id: &str) -> Value { json!({"status":"ready","session_id":id}) }
+fn ready(id: &str, epoch: u64) -> Value { json!({"status":"ready","session_id":id,"epoch":epoch}) }
+
+// Installed checkpoints retain the proof minted by the prior owner's fence.
+// For pre-epoch installs reconstruct that exact legacy decision, not a new one.
+async fn authority(state: &AppState, id: &str) -> anyhow::Result<(u64, String)> {
+    let store = &state.inner.store;
+    if let Some(fence) = store.neo_fence(id).await? {
+        return Ok((fence.split_once(':').map_or(Ok(0), |(e,_)| e.parse::<u64>())?, String::new()));
+    }
+    if let Some((source, participant, raw, true, false)) = store.neo_copy(id).await? {
+        let value: Value = serde_json::from_str(&raw)?;
+        if let Some(epoch) = value["epoch"].as_u64() {
+            anyhow::ensure!(hex(&participant) && epoch < i64::MAX as u64, "Invalid install");
+            return Ok((epoch + 1, participant));
+        }
+        let grant = link::saved(&source).await?.grant();
+        return Ok((1, digest(&format!("{grant}:{participant}:{}", digest(&raw)))));
+    }
+    Ok((0, String::new()))
+}
+
+fn decision(id: &str, grant: &str, request: &str) -> String {
+    digest(&format!("neo-relay-v2:{id}:{grant}:{request}"))
+}
 fn unavailable(_: ApiError) -> anyhow::Error { anyhow::anyhow!("Personal Neo unavailable") }
 
 pub(super) async fn handle(state: &AppState, id: &str, request: Request) -> Result<Value, ApiError> {
@@ -67,19 +92,31 @@ pub(super) async fn handle(state: &AppState, id: &str, request: Request) -> Resu
         return Ok(status("pending"));
     }
     let result = match request.op.as_str() {
+        "history" if request.grant.as_deref().is_some_and(hex) =>
+            history::serve(state, id, &request.source).await,
         "saved" if hex(&request.source) => {
             let _ = link::saved(&request.source).await.map_err(|_| ApiError::forbidden("Personal pairing required"))?;
-            let Some((_, raw, _)) = state.inner.store.neo_copy(id, &request.source).await? else { return Ok(status("pending")); };
+            let Some((source, _, raw, _, _)) = state.inner.store.neo_copy(id).await? else { return Ok(status("pending")); };
+            if source != request.source { return Ok(status("pending")); }
             let mut value: Value = serde_json::from_str(&raw).map_err(|_| ApiError::conflict("Invalid saved conversation"))?;
-            value.as_object_mut().map(|v| v.remove("receipts"));
+            if let Some(v) = value.as_object_mut() { v.remove("receipts"); v.remove("predecessor"); }
             return Ok(json!({"status":"copied", "session_id":id,"cursor":digest(&raw),"snapshot":value}));
         }
-        "pull" | "replicate" if hex(&request.source) => {
+        "pull" | "replicate" | "relay" => {
+            let (source, epoch) = match request.op.as_str() {
+                "relay" => match request.source.split_once(':') {
+                    Some((source, epoch)) if hex(source) && epoch.parse::<u64>().is_ok_and(|n| n < i64::MAX as u64 && n.to_string() == epoch) =>
+                        (source.to_owned(), epoch.parse::<u64>().ok()),
+                    _ => return Ok(status("pending")),
+                },
+                _ if hex(&request.source) => (request.source, (request.op == "pull").then_some(0)),
+                _ => return Ok(status("pending")),
+            };
             // Keep processing a received release even if the initiating client
             // disconnects. This task cannot execute or resubmit a prompt.
             let state = state.clone();
             let id = id.to_owned();
-            tokio::spawn(async move { pull(&state, &id, &request.source, request.op == "replicate").await }).await
+            tokio::spawn(async move { pull(&state, &id, &source, epoch).await }).await
                 .map_err(|_| ApiError::conflict("Ownership pending"))?
         }
         "checkpoint" | "release" if request.grant.as_deref().is_some_and(hex) =>
@@ -118,10 +155,12 @@ async fn give(state: &AppState, id: &str, request: &Request) -> anyhow::Result<V
     let (key, _owner) = owner_lock(state, None).await.map_err(unavailable)?;
     let store = &state.inner.store;
     let release = request.op == "release";
-    let successor = digest(&format!("{}:{}", request.grant.as_deref().unwrap_or_default(), request.source));
+    let grant = request.grant.as_deref().unwrap_or_default();
+    let (epoch, _) = authority(state, id).await?;
+    let successor = format!("{epoch}:{}", decision(id, grant, &request.source));
     let proof = || json!({"status":"released","session_id":id});
     if let Some(fence) = store.neo_fence(id).await? {
-        return Ok(if release && fence == successor { proof() } else { status("pending") });
+        return Ok(if release && fence == successor { proof() } else if release { status("superseded") } else { status("pending") });
     }
     let Ok(_write) = state.inner.neo_transfer.try_write() else { return Ok(status("busy")); };
     let _initializing = state.inner.session_coordinator.prompt_admission_guard(id).await;
@@ -149,85 +188,144 @@ async fn give(state: &AppState, id: &str, request: &Request) -> anyhow::Result<V
         }
         return Ok(json!({"status":"checkpoint","session_id":id,"snapshot":snapshot}));
     }
-    let Some((participant, expected)) = request.source.split_once(':') else { return Ok(status("pending")); };
-    if !hex(participant) || digest(&raw) != expected { return Ok(status("pending")); }
+    let Some((requested, target)) = request.source.split_once(':') else { return Ok(status("pending")); };
+    let Some((participant, expected)) = target.split_once(':') else { return Ok(status("pending")); };
+    if requested != epoch.to_string() || !hex(participant) || digest(&raw) != expected { return Ok(status("superseded")); }
     if !store.fence_neo(id, &successor).await? { return Ok(status("pending")); }
     Ok(proof())
 }
 
-async fn pull(state: &AppState, id: &str, source: &str, replicate: bool) -> anyhow::Result<Value> {
-    // Serialize pulls on this recipient, not on a network-wide lease.
+// An incoming copy is not authority. Reacquiring an existing root requires
+// the immediate successor's receipt AND an exact prefix of the local log.
+async fn returning(state: &AppState, key: &str, snapshot: &Snapshot, fence: &str) -> anyhow::Result<(SessionInfo, usize, Vec<(String,String)>)> {
+    let store = &state.inner.store;
+    let (epoch, proof) = match fence.split_once(':') {
+        Some((n, proof)) => (n.parse::<u64>()?, proof),
+        None => (0, fence),
+    };
+    anyhow::ensure!(epoch.checked_add(1) == Some(snapshot.epoch) && proof == snapshot.predecessor && hex(proof), "Unproven successor");
+    let root = store.neo_session(key).await?.ok_or_else(|| anyhow::anyhow!("Missing predecessor"))?;
+    anyhow::ensure!(root.id.as_str() == snapshot.id && root.is_neo() && root.time.archived.is_none()
+        && root.extra.get("neoOwner") == Some(&json!(OWNER)) && root.parent_id.is_none()
+        && root.extra.get(caller::CREATED_BY_EXTRA_KEY) == Some(&json!(OWNER))
+        && root.extra.get(caller::TENANT_EXTRA_KEY) == Some(&json!("local"))
+        && store.neo_primary(key).await?.as_deref() == Some(root.id.as_str()), "Invalid predecessor");
+    let old = Snapshot::capture(state, &root).await?;
+    let skip = snapshot.extends(&old)?;
+    let receipts = snapshot.receipts.iter().filter(|item| old.receipts.binary_search(item).is_err()).cloned().collect();
+    Ok((root, skip, receipts))
+}
+
+async fn pull(state: &AppState, id: &str, source: &str, requested: Option<u64>) -> anyhow::Result<Value> {
     let gate = state.inner.subtask_parent_locks.lock().await.entry("neo:pull".into())
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone();
     let Ok(_pull) = gate.try_lock() else { return Ok(status("busy")); };
     let store = &state.inner.store;
     let device = link::saved(source).await?;
-    let copy = store.neo_copy(id, source).await?;
-    if store.neo_fenced(id).await? { return Ok(status("pending")); }
-    let (participant, mut raw, released) = copy.unwrap_or_else(|| {
-        (digest(&Id::ascending(IdKind::Event).to_string()), String::new(), false)
-    });
-    if !released {
-        let result = tokio::time::timeout(std::time::Duration::from_secs(12), async {
-            let mut socket = link::Link::connect(&device).await?;
-            if !replicate && !raw.is_empty() {
-                {
-                    let (_key, _owner) = owner_lock(state, None).await.map_err(unavailable)?;
-                    store.request_neo(id, source).await?;
-                }
-                let reply = socket.request(id, "release", &format!("{participant}:{}", digest(&raw)), 2).await?;
-                if reply["status"] == "released" && reply["session_id"] == id { return Ok(None); }
-                if reply["status"] == "busy" { return Ok(Some(status("busy"))); }
-            }
-            let reply = socket.checkpoint(id, &participant).await?;
-            if reply["status"] == "busy" { return Ok(Some(status("busy"))); }
-            anyhow::ensure!(reply["status"] == "checkpoint" && reply["snapshot"]["id"] == id, "No checkpoint");
-            raw = reply["snapshot"].to_string();
-            anyhow::ensure!(raw.len() <= MAX_COPY, "Too large");
-            let snapshot: Snapshot = serde_json::from_str(&raw)?;
-            snapshot.restore()?;
-            {
+    let fence = store.neo_fence(id).await?;
+    let mut participant = digest(&Id::ascending(IdKind::Event).to_string());
+    let mut raw = String::new();
+    let mut witnessed = false;
+    let mut reserved = false;
+    if let Some((saved_source, who, copy, released, pending)) = store.neo_copy(id).await? {
+        if released && !pending {
+            if fence.is_none() {
                 let (key, _owner) = owner_lock(state, None).await.map_err(unavailable)?;
-                match candidate(state, &key).await.map_err(unavailable)? {
-                    Candidate::Empty => (),
-                    Candidate::Root(root, false) if root.id.as_str() != id && idle(state, &root).await? => (),
-                    _ => return Ok(Some(status("pending"))),
-                }
-                anyhow::ensure!(store.get_session(id).await?.is_none(), "Session collision");
-                store.stage_neo(id, source, &participant, &raw).await?;
-                if !replicate { store.request_neo(id, source).await?; }
+                let (epoch, _) = authority(state, id).await?;
+                anyhow::ensure!(saved_source == source && requested.is_none_or(|e| e + 1 == epoch), "Stale confirmation");
+                return match candidate(state, &key).await.map_err(unavailable)? {
+                    Candidate::Root(root, true) if root.id.as_str() == id => Ok(ready(id, epoch)),
+                    _ => Ok(status("pending")),
+                };
             }
-            if replicate { return Ok(Some(json!({"status":"copied","session_id":id,"cursor":digest(&raw)}))); }
-            let reply = socket.request(id, "release", &format!("{participant}:{}", digest(&raw)), 4).await?;
-            if reply["status"] == "busy" { return Ok(Some(status("busy"))); }
-            anyhow::ensure!(reply["status"] == "released" && reply["session_id"] == id, "No release proof");
-            Ok::<_, anyhow::Error>(None)
+        } else {
+            anyhow::ensure!(saved_source == source, "Different source");
+            participant = who;
+            raw = copy;
+            witnessed = released;
+            reserved = pending;
+        }
+    }
+    if reserved && requested.is_none() { return Ok(status("pending")); }
+    let mut socket = None;
+    // Once reserved, never substitute another checkpoint for a possibly
+    // committed release. A retry asks the same grant for the same decision.
+    if !reserved && (requested.is_none() || raw.is_empty()) {
+        let (link, reply) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let mut link = link::Link::connect(&device).await?;
+            let reply = link.checkpoint(id, &participant).await?;
+            Ok::<_, anyhow::Error>((link,reply))
         }).await??;
-        if let Some(reply) = result { return Ok(reply); }
+        if reply["status"] == "busy" { return Ok(status("busy")); }
+        anyhow::ensure!(reply["status"] == "checkpoint", "No checkpoint");
+        raw = reply["snapshot"].to_string();
+        socket = Some(link);
+    }
+    anyhow::ensure!(raw.len() <= MAX_COPY, "Too large");
+    let snapshot: Snapshot = serde_json::from_str(&raw)?;
+    anyhow::ensure!(snapshot.id == id && requested.is_none_or(|epoch| epoch == snapshot.epoch), "Stale checkpoint");
+    let messages = snapshot.restore()?;
+    let cursor = digest(&raw);
+    if !reserved {
+        let (key, _owner) = owner_lock(state, None).await.map_err(unavailable)?;
+        if let Some(fence) = &fence {
+            returning(state, &key, &snapshot, fence).await?;
+        } else {
+            match candidate(state, &key).await.map_err(unavailable)? {
+                Candidate::Empty => (),
+                Candidate::Root(root, false) if root.id.as_str() != id && idle(state, &root).await? => (),
+                _ => return Ok(status("pending")),
+            }
+            anyhow::ensure!(store.get_session(id).await?.is_none(), "Session collision");
+        }
+        store.stage_neo(id, source, &participant, &raw).await?;
+        if requested.is_none() {
+            return Ok(json!({"status":"copied","session_id":id,"cursor":cursor,"epoch":snapshot.epoch}));
+        }
+        store.request_neo(id, source, &raw).await?;
+    }
+    let request = format!("{}:{participant}:{cursor}",snapshot.epoch);
+    let proof = decision(id, &device.grant(), &request);
+    if !witnessed {
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let mut socket = match socket { Some(socket) => socket, None => link::Link::connect(&device).await? };
+            socket.request(id, "release", &request, 4).await
+        }).await??;
+        if reply["status"] == "superseded" {
+            store.decline_neo(id, &participant, &raw).await?;
+            return Ok(status("pending"));
+        }
+        if reply["status"] == "busy" { return Ok(status("busy")); }
+        anyhow::ensure!(reply["status"] == "released" && reply["session_id"] == id, "No release proof");
         store.witness_neo(id, &participant, &raw).await?;
     }
+    anyhow::ensure!(trusted_history_source(source).await, "Pairing removed");
     let (key, _owner) = owner_lock(state, None).await.map_err(unavailable)?;
     let Ok(_write) = state.inner.neo_transfer.try_write() else { return Ok(status("busy")); };
-    let prior = match candidate(state, &key).await.map_err(unavailable)? {
-        Candidate::Root(root, true) if root.id.as_str() == id => return Ok(ready(id)),
-        Candidate::Root(root, false) if root.id.as_str() != id => Some(root),
-        Candidate::Empty => None,
-        _ => return Ok(status("pending")),
+    let (mut root, prior, skip, receipts) = if let Some(fence) = &fence {
+        let (root, skip, receipts) = returning(state, &key, &snapshot, fence).await?;
+        (root, None, skip, receipts)
+    } else {
+        let prior = match candidate(state, &key).await.map_err(unavailable)? {
+            Candidate::Root(root, false) if root.id.as_str() != id => Some(root),
+            Candidate::Empty => None,
+            _ => return Ok(status("pending")),
+        };
+        let mut root = root_info(state, &key, None).await.map_err(unavailable)?;
+        root.id = Id::parse(IdKind::Session, id.to_owned())?;
+        root.time.created = snapshot.created;
+        (root, prior, 0, snapshot.receipts)
     };
-    let _admission = if let Some(old) = &prior {
+    let _admission = if let Some(old) = prior.as_ref().or_else(|| fence.as_ref().map(|_| &root)) {
         let initializing = state.inner.session_coordinator.prompt_admission_guard(old.id.as_str()).await;
         let guard = crate::execution_activity::admission_guard(state, old.id.as_str()).await;
         if guard.is_none() || !idle(state, old).await? { return Ok(status("busy")); }
         Some((initializing, guard))
     } else { None };
-    let snapshot: Snapshot = serde_json::from_str(&raw)?;
-    anyhow::ensure!(snapshot.id == id, "Wrong saved session");
-    let messages = snapshot.restore()?;
-    let mut root = root_info(state, &key, None).await.map_err(unavailable)?;
-    root.id = Id::parse(IdKind::Session, id.to_owned())?;
-    root.time.created = snapshot.created;
-    root.extra.insert("neoAppearance".into(), snapshot.appearance.clone());
-    store.install_neo(&key, &root, prior.as_ref(), &messages, &snapshot.receipts).await?;
-    state.publish(EventPayload::new(event_type::SESSION_CREATED, json!({"sessionID":id,"info":root})));
-    Ok(ready(id))
+    root.time.updated = crate::now_millis();
+    root.extra.insert("neoAppearance".into(), snapshot.appearance);
+    store.install_neo(&key, &root, prior.as_ref(), &messages[skip..], &receipts, fence.as_deref(), &participant, &raw, &proof).await?;
+    let event = if fence.is_some() { event_type::SESSION_UPDATED } else { event_type::SESSION_CREATED };
+    state.publish(EventPayload::new(event, json!({"sessionID":id,"info":root})));
+    Ok(ready(id, snapshot.epoch + 1))
 }

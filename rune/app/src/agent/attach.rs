@@ -559,6 +559,10 @@ impl App {
             self.clear_draft_attachment_images(tab);
             self.attach.pending.remove(&tab)
         }).unwrap_or_default();
+        Self::prompt_files(list)
+    }
+
+    pub(super) fn prompt_files(list: Vec<Attached>) -> (Vec<Attachment>, Vec<HistoryAttachment>) {
         let wire = list.iter().map(|a| Attachment { kind: a.mime.clone(), path: Some(a.name.clone()), bytes: a.bytes.to_vec() }).collect();
         let echo = list.iter().map(|a| HistoryAttachment {
             filename: a.name.clone(),

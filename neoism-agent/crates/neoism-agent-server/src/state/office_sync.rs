@@ -1,4 +1,4 @@
-//! Native appointments are the only publishers. Inbound transcripts have no FK
+//! Only native project chats publish. Inbound transcripts have no FK
 //! to sessions, prompts, Cabinet, search, or the execution/event machinery.
 use super::{cabinet, decode_json, int, text, AppState, Db, SessionStore};
 use anyhow::{ensure, Context, Result};
@@ -11,6 +11,11 @@ use std::collections::{BTreeMap, HashSet};
 type Projects = BTreeMap<String, String>;
 
 impl SessionStore {
+    pub(crate) async fn office_origin(&self) -> Option<String> {
+        let row = self.db.fetch_optional("SELECT origin FROM office_identity WHERE slot=1", vec![]).await.ok()??;
+        row.get_str("origin").ok().filter(|s| token(s))
+    }
+
     pub(super) async fn init_office_sync(&self) -> Result<()> {
         if !self.table_has_column("session_cabinet", "appointment").await? {
             self.db
@@ -32,6 +37,7 @@ impl SessionStore {
                 appointment TEXT NOT NULL, mid TEXT NOT NULL, UNIQUE(appointment,mid))",
             "CREATE INDEX IF NOT EXISTS office_delta ON office_changes(appointment,rev)",
             "CREATE TABLE IF NOT EXISTS office_sent(appointment TEXT NOT NULL,mid TEXT NOT NULL,PRIMARY KEY(appointment,mid))",
+            "CREATE TABLE IF NOT EXISTS office_builds(session_id TEXT PRIMARY KEY, stream TEXT NOT NULL UNIQUE, directory TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS office_acks(peer TEXT NOT NULL,id TEXT NOT NULL,rev INTEGER NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(peer,id))",
             "CREATE TABLE IF NOT EXISTS office_revocations(peer TEXT PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS office_replicas(peer TEXT NOT NULL,id TEXT NOT NULL,entry TEXT NOT NULL,
@@ -45,6 +51,9 @@ impl SessionStore {
         // Keep only a dirty index, never a second copy of raw messages. This also
         // covers undo, deletes and edits that leave the session clock unchanged.
         for (op, row) in [("insert", "NEW"), ("update", "NEW"), ("delete", "OLD")] {
+            schema.push((format!("CREATE TRIGGER IF NOT EXISTS office_build_{op} AFTER {op} ON messages BEGIN
+                INSERT OR REPLACE INTO office_changes(appointment,mid)
+                SELECT stream,{row}.id FROM office_builds WHERE session_id={row}.session_id AND {row}.tenant_id='local'; END"), vec![]));
             schema.push((format!("CREATE TRIGGER IF NOT EXISTS office_{op} AFTER {op} ON messages BEGIN
                 INSERT OR REPLACE INTO office_changes(appointment,mid)
                 SELECT c.appointment,{row}.id FROM session_cabinet c JOIN office_sources s ON s.appointment=c.appointment
@@ -119,7 +128,8 @@ fn human_id(mid: &str) -> bool {
     token(mid) && !mid.starts_with("msg_peer_") && !mid.starts_with(crate::workflow::WORKFLOW_WAKE_MESSAGE_PREFIX)
 }
 
-fn visible(message: MessageWithParts, session: &str, mid: &str) -> Option<Record> {
+fn visible(message: MessageWithParts, office: &Office, mid: &str) -> Option<Record> {
+    let session = office.session_id.as_str();
     if !human_id(mid) {
         return None;
     }
@@ -128,7 +138,7 @@ fn visible(message: MessageWithParts, session: &str, mid: &str) -> Option<Record
             if m.session_id.as_str() == session
                 && m.id.as_str() == mid
                 && m.system.is_none()
-                && m.author.as_deref() != Some(neoism_agent_core::UserMessage::NEO_TASK_AUTHOR) =>
+                && (office.kind == Kind::Build || m.author.as_deref() != Some(neoism_agent_core::UserMessage::NEO_TASK_AUTHOR)) =>
         {
             (Role::User, m.author, m.time.created, m.time.created)
         }
@@ -187,7 +197,8 @@ impl Db {
             .and_then(|raw| serde_json::from_str(&raw).ok()))
     }
 
-    async fn visible_record(&self, session: &str, mid: &str) -> Result<Option<Record>> {
+    async fn visible_record(&self, office: &Office, mid: &str) -> Result<Option<Record>> {
+        let session = office.session_id.as_str();
         let Some(message) = self.office_message(session, mid).await? else {
             return Ok(None);
         };
@@ -196,13 +207,13 @@ impl Db {
             if !self
                 .office_message(session, parent)
                 .await?
-                .and_then(|m| visible(m, session, parent))
+                .and_then(|m| visible(m, office, parent))
                 .is_some_and(|r| r.role == Role::User)
             {
                 return Ok(None);
             }
         }
-        Ok(visible(message, session, mid))
+        Ok(visible(message, office, mid))
     }
 
     async fn head(&self, office: &Office) -> Result<Cursor> {
@@ -290,7 +301,7 @@ impl Db {
             let mid = row.get_str("mid")?;
             let rev = row.get_i64("rev")? as u64;
             if mid != " " {
-                let mut record = self.visible_record(&page.office.session_id, &mid).await?;
+                let mut record = self.visible_record(&page.office, &mid).await?;
                 if record
                     .as_ref()
                     .is_some_and(|r| encode(r).is_ok_and(|s| s.len() + overhead + 1 > MAX_PAGE_BYTES))
@@ -491,8 +502,8 @@ impl AppState {
                     .await?;
                 return Ok(Reply::Acked);
             }
-            Operation::Catalog => Ok(Reply::Catalog {
-                entries: self.office_catalog(&projects).await?,
+            Operation::Catalog | Operation::ProjectCatalog => Ok(Reply::Catalog {
+                entries: self.office_catalog(&projects, matches!(op, Operation::ProjectCatalog)).await?,
             }),
             Operation::Pull { office, after } => {
                 let dir = directory(&projects, &office)?;
@@ -564,7 +575,39 @@ impl AppState {
         Ok(result)
     }
 
+    async fn native_build(&self, stream: &str, dir: &str, key: &str) -> Result<Option<Office>> {
+        let store = &self.inner.store;
+        let Some(row) = store.db.fetch_optional("SELECT b.session_id,i.origin FROM office_builds b
+            JOIN sessions s ON s.id=b.session_id CROSS JOIN office_identity i
+            WHERE b.stream=? AND b.directory=? AND s.tenant_id='local' AND i.slot=1
+            AND NOT EXISTS(SELECT 1 FROM session_cabinet c WHERE c.session_id=b.session_id)",
+            vec![text(stream),text(dir)]).await? else { return Ok(None) };
+        let session_id = row.get_str("session_id")?;
+        let Some(chat) = store.get_session(&session_id).await? else { return Ok(None) };
+        if chat.id.as_str() != session_id || chat.directory != dir || chat.parent_id.is_some()
+            || chat.workspace_id.is_some() || chat.time.archived.is_some() || chat.is_neo()
+            || chat.agent.as_deref() != Some("build")
+            || ["hidden", "externalAgent", "neoOwnerKey", "neoTargetWorkspaceId"].iter().any(|k| chat.extra.contains_key(*k))
+        { return Ok(None); }
+        if chat.extra.contains_key("neoSessionId") {
+            // Independent Neo-created roots are scoped to their exact project,
+            // unlike subagents. Resolve the persisted personal owner first.
+            if chat.extra.get(crate::caller::DIRECTORY_PREFIXES_EXTRA_KEY) != Some(&serde_json::json!([dir]))
+                || cabinet::managed(self, &chat).await.is_err() { return Ok(None); }
+        } else if cabinet::check(self, &chat).await.is_err() { return Ok(None); }
+        let title = chat.title.trim();
+        let name = if title.is_empty() || sensitive(title) || title.chars().any(char::is_control) {
+            "Build".to_owned()
+        } else { title.chars().take(48).collect() };
+        Ok(Some(Office {
+            origin_id: row.get_str("origin")?, appointment_id: stream.into(), session_id,
+            kind: Kind::Build, git_repo_key: key.into(), revoked: false,
+            profile: neoism_protocol::agent::Minister { name, responsibility: String::new(), avatar: 1 },
+        }))
+    }
+
     async fn native_office(&self, appointment: &str, dir: &str, key: &str) -> Result<Option<Office>> {
+        if appointment.starts_with("build_") { return self.native_build(appointment, dir, key).await; }
         let store = &self.inner.store;
         let Some(row) = store.db.fetch_optional("SELECT c.session_id,c.minister,c.governor,i.origin
             FROM session_cabinet c JOIN sessions s ON s.id=c.session_id CROSS JOIN office_identity i
@@ -621,15 +664,30 @@ impl AppState {
         db.head(office).await
     }
 
-    async fn office_catalog(&self, projects: &Projects) -> Result<Vec<Entry>> {
+    async fn office_catalog(&self, projects: &Projects, builds: bool) -> Result<Vec<Entry>> {
         let db = &self.inner.store.db;
         let mut entries = Vec::new();
+        // An inactive generation cannot be resurrected by a later unarchive,
+        // unappointment or checkout change. No writes to Cabinet or sessions.
+        if builds {
+            for dir in projects.keys() {
+                db.execute("INSERT OR IGNORE INTO office_builds(session_id,stream,directory)
+                    SELECT i.session_id,'build_'||lower(hex(randomblob(16))),i.directory
+                    FROM session_list_index i WHERE i.directory=? AND i.parent_id IS NULL
+                    AND i.tenant_id='local' AND i.workspace_id IS NULL AND i.archived IS NULL
+                    AND json_extract(i.summary_json,'$.agent')='build'
+                    AND NOT EXISTS(SELECT 1 FROM session_cabinet c WHERE c.session_id=i.session_id)
+                    AND NOT EXISTS(SELECT 1 FROM office_builds b WHERE b.session_id=i.session_id) LIMIT 128",
+                    vec![text(dir)]).await?;
+            }
+        }
         // Include retired sources even after session_cabinet or sessions are
         // deleted. A missing grant never authorizes a tombstone or a new binding.
         let rows = db
             .fetch_all(
                 "SELECT appointment,directory FROM office_sources UNION SELECT appointment,directory
-            FROM session_cabinet WHERE tenant='local' AND title_only=0 AND appointment!=''",
+            FROM session_cabinet WHERE tenant='local' AND title_only=0 AND appointment!=''
+            UNION SELECT stream AS appointment,directory FROM office_builds",
                 vec![],
             )
             .await?;
@@ -637,6 +695,7 @@ impl AppState {
             let dir = row.get_str("directory")?;
             let Some(key) = projects.get(&dir) else { continue };
             let id = row.get_str("appointment")?;
+            if !builds && id.starts_with("build_") { continue; }
             let old: Option<Office> = db
                 .fetch_optional("SELECT office FROM office_sources WHERE appointment=?", vec![text(&id)])
                 .await?
@@ -663,6 +722,9 @@ impl AppState {
                         vec![text(&id),text(&dir),text(encode(&office)?),text(encode(&old)?)]),
                     ("INSERT OR REPLACE INTO office_changes(appointment,mid) SELECT ?,' ' WHERE changes()=1".into(), vec![text(&id)]),
                 ]).await?;
+            }
+            if office.revoked && office.kind == Kind::Build && old.as_ref() != Some(&office) {
+                db.execute("DELETE FROM office_builds WHERE stream=?", vec![text(&id)]).await?;
             }
             if !office.revoked {
                 db.bootstrap(&office).await?;

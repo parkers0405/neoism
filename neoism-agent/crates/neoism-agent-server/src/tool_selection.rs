@@ -4,6 +4,10 @@ use neoism_agent_core::ToolListItem;
 use serde_json::Value;
 
 pub(crate) fn tool_allowed_for_session(tool: &str, session: &neoism_agent_core::SessionInfo) -> bool {
+    if let Some(tools) = session.extra.get("deviceBuildTools") {
+        return matches!(tool, "read"|"glob"|"grep"|"edit"|"write"|"apply_patch")
+            && tools.as_array().is_some_and(|items|items.iter().any(|name|name==tool));
+    }
     if session.is_neo() {
         // Root sessions delegate to an explicit workspace, not a nested child.
         tool != "task"

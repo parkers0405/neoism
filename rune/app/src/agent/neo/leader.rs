@@ -21,8 +21,8 @@ pub(crate) struct Owner {
     pub(crate) look: neoism_protocol::agent::NeoLook,
 }
 
-#[derive(serde::Deserialize)]
-struct Answer { status: String, session_id: Option<String> }
+#[derive(Default, serde::Deserialize)]
+struct Answer { status: String, session_id: Option<String>, epoch: Option<u64>, snapshot: Option<serde_json::Value> }
 
 struct Probe {
     workspace: String,
@@ -41,7 +41,11 @@ pub(crate) struct Resolution {
     origin: (String, u64),
     recovery: bool,
     navigate: bool,
+    operation: Option<Operation>,
 }
+
+#[derive(Clone, Copy)]
+enum Operation { Save, Replicate, Relay(u64), Verify(u64) }
 
 #[derive(Default)]
 pub(crate) struct Continuity {
@@ -112,11 +116,26 @@ impl Source<'_> {
         self.resolve(expected, None, wake)
     }
 
-    fn resolve(self, expected: Option<String>, replicate: Option<String>, wake: Option<rune::Waker>) -> Option<Probe> {
+    fn resolve(self, expected: Option<String>, handoff: Option<(&'static str, String)>, wake: Option<rune::Waker>) -> Option<Probe> {
         if !self.personal_ready() { return None; }
         let request_id = uuid::Uuid::new_v4().as_u64_pair().0;
         let mut probe = Probe { workspace: self.id.into(), identity: self.identity(), machine: self.host_id.map(str::to_owned),
             link: self.daemon.map(|d| (d.link_number, d.target_epoch())), request_id, receiver: None, answer: None };
+        if let Some(mode @ ("epoch" | "relay" | "saved")) = self.preview_resolution
+            && std::env::var_os("NEOISM_RUNE_OFFLINE").is_some() && self.daemon.is_some_and(|d| d.link_number == 0) {
+            let op = handoff.as_ref().map_or("verify", |(op, _)| *op);
+            let (status, epoch) = match op {
+                "replicate" | "saved" => ("copied", 4),
+                "relay" if mode == "epoch" => ("ready", 6),
+                _ => ("ready", 5),
+            };
+            eprintln!("[compute] personal {op} expected={expected:?} status={status} epoch={epoch}");
+            probe.answer = Some(Answer { snapshot: (op == "saved").then(|| serde_json::json!({"id":expected,"turns":[
+                {"id":"a", "parent":null,"text":"What changed in the navigation?"},
+                {"id":"b", "parent":"a", "text":"The project title now stays on one line."}]})),
+                session_id: expected, status: status.into(), epoch: Some(epoch) });
+            return Some(probe);
+        }
         let Some(daemon) = self.daemon else {
             // Isolated native scenes have no socket. Use their actual preloaded session.
             let id = self.personal_id.map(str::to_owned);
@@ -129,11 +148,11 @@ impl Source<'_> {
                 _ => "empty",
             };
             eprintln!("[personal fixture] {} expected={expected:?} response={status} id={id:?}", self.name);
-            probe.answer = Some(Answer { status: status.into(), session_id: id });
+            probe.answer = Some(Answer { status: status.into(), session_id: id, ..Default::default() });
             return Some(probe);
         };
         if let Some(c) = self.selection {
-            if replicate.is_some() { return None; }
+            if handoff.is_some() { return None; }
             let target = daemon.http_target().filter(|t| t.url == c.endpoint && t.auth_token == c.auth_token)?;
             daemon.paired_prompt(crate::daemon::Family::Agent, target, Request::ResolveNeo { request_id, expected });
         } else {
@@ -145,12 +164,12 @@ impl Source<'_> {
                     url.path_segments_mut().ok()?.pop_if_empty().extend(["v2", "neo", "resolve"]);
                     let client = reqwest::Client::builder().timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build().ok()?;
                     let mut body = serde_json::json!({"expected":expected});
-                    if let Some(source) = replicate { body["handoff"] = serde_json::json!({"op":"replicate", "source":source}); }
+                    if let Some((op, source)) = handoff { body["handoff"] = serde_json::json!({"op":op, "source":source}); }
                     let request = client.post(url).json(&body);
                     let request = if let Some(token) = token { request.bearer_auth(token) } else { request };
                     request.send().await.ok()?.error_for_status().ok()?.json::<Answer>().await.ok()
                 }));
-                let _ = tx.send(answer.unwrap_or(Answer { status: "pending".into(), session_id: None }));
+                let _ = tx.send(answer.unwrap_or(Answer { status: "pending".into(), ..Default::default() }));
                 if let Some(wake) = wake { wake(); }
             }).ok()?;
             probe.receiver = Some(rx);
@@ -231,6 +250,7 @@ impl App {
     }
 
     pub(super) fn request_leader(&mut self) {
+        self.close_copy();
         self.load_pin();
         if let Some(r) = &mut self.mobile_pairing.resolution {
             r.navigate = true;
@@ -264,7 +284,7 @@ impl App {
         let Some(probes) = sources.into_iter().map(|s| s.probe(expected.clone(), self.waker.clone())).collect::<Option<Vec<_>>>()
             else { return self.neo_error("Reconnect the personal device to resume Neo.".into()); };
         self.mobile_pairing.resolution = Some(Resolution { probes, expected, deadline: Instant::now() + Duration::from_secs(25),
-            recovery: false, navigate, origin: (self.workspace_id.clone(), self.active_tab().id) });
+            recovery: false, navigate, operation: None, origin: (self.workspace_id.clone(), self.active_tab().id) });
     }
 
     fn scan_successors(&mut self, navigate: bool) -> bool {
@@ -273,8 +293,8 @@ impl App {
         let mut seen = std::collections::HashSet::new();
         let probes: Vec<_> = self.device_sources().filter(|s| s.personal_ready() && s.identity() != owner.identity && seen.insert(s.identity()))
             .filter_map(|s| s.probe(None, self.waker.clone())).collect();
-        if probes.is_empty() { return false; }
-        self.mobile_pairing.resolution = Some(Resolution { probes, expected: None, recovery: true, navigate,
+        if probes.is_empty() { return navigate && self.read_saved_personal(); }
+        self.mobile_pairing.resolution = Some(Resolution { probes, expected: None, recovery: true, navigate, operation: None,
             deadline: Instant::now() + Duration::from_secs(20), origin: (self.workspace_id.clone(), self.active_tab().id) });
         true
     }
@@ -298,7 +318,7 @@ impl App {
         if let Some(at) = self.mobile_pairing.continuity.checkpoint && at > now { tx.wake_after(at - now); return; }
         if !self.leader_source().is_some_and(|s| s.personal_ready() && s.selection.is_some()) { return; }
         let result = self.device_sources().find(|s| s.selection.is_none() && s.daemon.is_some() && s.personal_ready())
-            .and_then(|s| s.resolve(Some(owner.session.clone()), Some(owner.identity.clone()), None));
+            .and_then(|s| s.resolve(Some(owner.session.clone()), Some(("replicate", owner.identity.clone())), None));
         let delay = Duration::from_secs(45);
         self.mobile_pairing.continuity.copy = result.and_then(|p| p.receiver);
         self.mobile_pairing.continuity.checkpoint = Some(now + delay);
@@ -309,7 +329,7 @@ impl App {
         let Some(resolution) = &mut self.mobile_pairing.resolution else { return false };
         let Some(probe) = resolution.probes.iter_mut().find(|p| p.workspace == self.workspace_id && p.request_id == request
             && p.link == self.daemon.as_ref().map(|d| (d.link_number, d.target_epoch())) && p.answer.is_none()) else { return false };
-        probe.answer = Some(Answer { status, session_id });
+        probe.answer = Some(Answer { status, session_id, ..Default::default() });
         true
     }
 
@@ -338,7 +358,9 @@ impl App {
             return false;
         }
         let navigate = resolution.navigate;
+        let allow_saved = resolution.recovery && resolution.operation.is_none();
         if !self.complete_resolution(resolution, tx) && navigate {
+            if allow_saved && self.read_saved_personal() { return true; }
             self.neo_error("Personal Neo is pending. Reconnect the original personal devices and try again. No conversation was substituted.".into());
         }
         true
@@ -359,6 +381,30 @@ impl App {
             return true;
         }
         let Some(p) = resolution.probes.first() else { return false };
+        if let Some(op) = resolution.operation {
+            let Some(answer) = &p.answer else { return false };
+            let Some(owner) = &self.mobile_pairing.leader else { return false };
+            if answer.session_id.as_ref() != Some(&owner.session) || p.identity != "local" { return false; }
+            match op {
+                Operation::Save => {
+                    let Some(snapshot) = answer.snapshot.as_ref().filter(|s| s["id"].as_str() == Some(&owner.session)) else { return false };
+                    if !resolution.navigate || answer.status != "copied" { return false; }
+                    return self.show_personal_snapshot(snapshot);
+                }
+                Operation::Replicate => {
+                    let Some(epoch) = answer.epoch.filter(|_| answer.status == "copied") else { return false };
+                    if !resolution.navigate || !self.can_relay_compute() { return false; }
+                    return self.personal_operation(Operation::Relay(epoch), &p.workspace);
+                }
+                Operation::Relay(epoch) => {
+                    if answer.status != "ready" || epoch.checked_add(1).is_none_or(|e| Some(e) != answer.epoch) { return false; }
+                    self.mobile_pairing.continuity.moved = true;
+                    self.mobile_pairing.continuity.check = true;
+                    return self.personal_operation(Operation::Verify(epoch + 1), &p.workspace);
+                }
+                Operation::Verify(epoch) => if answer.epoch.is_some_and(|n| n != epoch) { return false; },
+            }
+        }
         if !resolution.recovery && let Some(o) = &self.mobile_pairing.leader && p.identity == o.identity
             && p.answer.as_ref().is_some_and(|a| a.status == "moved" && a.session_id.as_ref() == Some(&o.session)) {
             self.mobile_pairing.continuity.moved = true;
@@ -383,6 +429,7 @@ impl App {
         self.mobile_pairing.continuity = Default::default();
         self.mobile_pairing.leader = Some(owner);
         if !resolution.navigate { return true; }
+        self.close_copy();
         if !self.select_chat_owner(&p.workspace) { return false; }
         self.neo.target = self.daemon.as_ref().and_then(|d| d.http_target());
         self.neo.workspace = self.workspace_id.clone();
@@ -395,9 +442,43 @@ impl App {
     }
 
     pub(crate) fn can_send_to_leader(&self) -> bool {
-        !self.mobile_pairing.continuity.check && !self.mobile_pairing.continuity.moved
+        !self.mobile_pairing.continuity.check && !self.mobile_pairing.continuity.moved && self.mobile_pairing.resolution.is_none()
             && self.mobile_pairing.leader.as_ref().is_some_and(|o| o.workspace == self.workspace_id
             && self.active_session().as_deref() == Some(&o.session))
             && self.leader_source().is_some_and(|s| s.personal_ready())
+    }
+
+    pub(crate) fn can_relay_compute(&self) -> bool {
+        !cfg!(target_os = "ios") && self.can_send_to_leader() && self.server.remote()
+            && self.composer.outbox.is_empty() && !self.mobile_outbox.awaiting_delivery() && self.active_session().is_some_and(|id| self.sessions.get(&id)
+                .is_some_and(|s| !s.streaming && s.pending_prompts.is_empty() && s.queued_prompts == 0 && !s.compacting))
+            && self.compute_choices().iter().any(|d| d.local)
+    }
+
+    pub(crate) fn request_compute_relay(&mut self, id: &str) {
+        if self.can_relay_compute() { self.personal_operation(Operation::Replicate, id); }
+    }
+
+    fn read_saved_personal(&mut self) -> bool {
+        let Some(id) = self.device_sources().find(|s| s.selection.is_none() && s.personal_ready()).map(|s| s.id.to_owned()) else { return false };
+        self.personal_operation(Operation::Save, &id)
+    }
+
+    fn personal_operation(&mut self, op: Operation, id: &str) -> bool {
+        let Some(o) = &self.mobile_pairing.leader else { return false };
+        if cfg!(target_os = "ios") || o.identity == "local" || o.identity.is_empty() || o.session.is_empty() { return false; }
+        let handoff = match op {
+            Operation::Save => Some(("saved", o.identity.clone())),
+            Operation::Replicate => Some(("replicate", o.identity.clone())),
+            Operation::Relay(epoch) => Some(("relay", format!("{}:{epoch}", o.identity))),
+            Operation::Verify(_) => None,
+        };
+        let expected = Some(o.session.clone());
+        let probe = self.device_sources().find(|s| s.id == id && s.selection.is_none() && s.personal_ready() && s.daemon.is_some())
+            .and_then(|s| s.resolve(expected.clone(), handoff, self.waker.clone()));
+        let Some(probe) = probe else { return false };
+        self.mobile_pairing.resolution = Some(Resolution { expected, probes: vec![probe], operation: Some(op), recovery: true,
+            deadline: Instant::now() + Duration::from_secs(25), navigate: true, origin: (self.workspace_id.clone(), self.active_tab().id) });
+        true
     }
 }

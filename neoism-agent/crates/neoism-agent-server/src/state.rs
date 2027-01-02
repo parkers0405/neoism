@@ -196,6 +196,7 @@ pub(crate) mod composition_checkpoints;
 pub(crate) mod composition_wait;
 pub(crate) mod cabinet;
 mod office_sync;
+mod device_jobs;
 mod shared_neo;
 mod neo_history;
 mod neo_transfer;
@@ -1332,6 +1333,7 @@ impl AppState {
         *state.inner.event_writer_handle.lock().await = Some(writer_handle);
         let resume_started = crate::perf::now();
         let phase_started = crate::perf::now();
+        crate::device_build::resume(&state);
         if let Err(error) = crate::session_queue::resume_prompt_queues(state.clone()).await {
             tracing::warn!(%error, "Saved prompts could not be resumed; agent remains available");
         }
@@ -2331,6 +2333,7 @@ impl SessionStore {
         self.db.execute(shared_neo::CREATE, Vec::new()).await?;
         self.db.execute(neo_transfer::FENCES, Vec::new()).await?;
         self.db.execute(neo_transfer::COPIES, Vec::new()).await?;
+        self.db.execute(neo_history::CREATE, Vec::new()).await?;
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_sessions_neo_owner ON sessions(json_extract(info_json, '$.neoSessionId')) WHERE json_extract(info_json, '$.neoSessionId') IS NOT NULL", Vec::new()).await?;
         // List metadata lives in a compact sidecar. Creating it is constant
         // time even for legacy databases whose session JSON is many gigabytes.
@@ -2898,6 +2901,7 @@ impl SessionStore {
                 Vec::new(),
             )
             .await?;
+        self.init_device_jobs().await?;
         self.db
             .execute(
                 r#"
@@ -4131,23 +4135,37 @@ impl SessionStore {
     }
 
     pub(crate) async fn insert_session(&self, info: &SessionInfo) -> anyhow::Result<()> {
-        self.db
-            .execute_transaction(vec![
-                (
-                    "INSERT INTO sessions (id, tenant_id, info_json, updated) VALUES (?, ?, ?, ?)"
-                        .to_string(),
-                    vec![
-                        text(info.id.to_string()),
-                        text(crate::caller::session_tenant(info)),
-                        text(serde_json::to_string(info)?),
-                        int(store_i64(info.time.updated)),
-                    ],
-                ),
-                session_list_index_statement(info)?,
-                conversation_search::dirty_session(info.id.as_str()),
-            ])
-            .await?;
-        Ok(())
+        self.insert_session_with_minister(info, None).await
+    }
+
+    pub(crate) async fn insert_session_with_minister(
+        &self,
+        info: &SessionInfo,
+        minister: Option<&neoism_agent_service_api::Minister>,
+    ) -> anyhow::Result<()> {
+        let mut writes = vec![
+            (
+                "INSERT INTO sessions (id, tenant_id, info_json, updated) VALUES (?, ?, ?, ?)".into(),
+                vec![
+                    text(info.id.to_string()),
+                    text(crate::caller::session_tenant(info)),
+                    text(serde_json::to_string(info)?),
+                    int(store_i64(info.time.updated)),
+                ],
+            ),
+            session_list_index_statement(info)?,
+            conversation_search::dirty_session(info.id.as_str()),
+        ];
+        if let Some(profile) = minister {
+            // A new root cannot have an existing office. Any conflict must roll
+            // back the session and both projections, never update another chat.
+            writes.push((
+                "INSERT INTO session_cabinet (session_id, directory, minister, governor, tenant, title_only, appointment)
+                 VALUES (?, ?, ?, '', 'local', 0, lower(hex(randomblob(16))))".into(),
+                vec![text(info.id.as_str()), text(&info.directory), text(serde_json::to_string(profile)?)],
+            ));
+        }
+        self.db.execute_transaction(writes).await
     }
 
     pub(crate) async fn upsert_workflow(

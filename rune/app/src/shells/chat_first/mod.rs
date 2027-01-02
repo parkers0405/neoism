@@ -23,7 +23,7 @@ pub(crate) use navigation::{
     close_history, desktop_shortcut, new_chat, new_chat_tab, open_history, open_settings, select_chat_from_history,
 };
 pub(crate) use pairing::{
-    Pairing, accept_scanned_invite, device_trigger, forget_device, pairing_wordmark, poll_pairing,
+    Pairing, accept_scanned_invite, device_opening, device_trigger, forget_device, pairing_wordmark, poll_pairing,
     device_key, open_systems, restore_device,
 };
 pub(crate) use preferences::{

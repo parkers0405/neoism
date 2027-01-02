@@ -21,6 +21,7 @@ pub struct Prompt {
 pub struct Prompts { pending: Vec<Prompt> }
 
 impl Prompts {
+    pub(crate) fn direct(&self, id: &str) -> bool { self.pending.iter().any(|p| p.session == id) }
     fn insert(&mut self, prompt: Prompt) {
         // Stream reattach replays pending requests. Do not erase typed answers or progress.
         if !self.pending.iter().any(|p| p.session == prompt.session && p.id == prompt.id && p.permission.is_some() == prompt.permission.is_some()) {
@@ -58,7 +59,7 @@ impl App {
     pub(crate) fn has_prompt(&self) -> bool { self.prompt_index().is_some() }
 
     pub(super) fn has_direct_prompt(&self, id: &str) -> bool {
-        self.composer.prompts.pending.iter().any(|p| p.session == id)
+        self.composer.prompts.direct(id)
     }
 
     pub(crate) fn sync_prompt_focus(&mut self, enabled: bool) -> bool {

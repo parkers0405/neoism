@@ -41,6 +41,12 @@ pub enum AgentClientMessage {
     SetGovernor { session_id: String, directory: String, governor: Option<Minister> },
     /// Resolve the paired host's persistent Neo chat. No client-selected scope or path.
     OpenNeo { request_id: u64 },
+    /// Personal chat only. None probes without creating, an empty string
+    /// creates only if still empty, and a nonempty ID verifies the owner.
+    ResolveNeo { request_id: u64, expected: Option<String> },
+    /// Explicit personal-only link. `pull` names a saved personal selector;
+    /// `checkpoint` and `release` are the two host-to-host phases.
+    NeoHandoff { request_id: u64, session_id: String, op: String, source: String },
     /// Refresh a linked top-level Build without opening it or changing the sidebar scope.
     GetNeoTaskActivity { session_id: String },
     /// Read a raster image inside this conversation's host-side workspace.
@@ -562,6 +568,15 @@ pub enum AgentClientMessage {
     /// [`AgentServerMessage::Pong`]. Useful for keep-alives and
     /// connection-health probes.
     Ping,
+    /// Read the local desktop's committed office copies, never another device's pairing list.
+    ListOfficeReplicas { request_id: u64 },
+    OfficeHistory { request_id: u64, office_id: String, before: Option<String> },
+    /// The selection is automatic. Only a read-only query (None) is accepted.
+    ProjectSync {
+        directory: String,
+        git_repo_key: String,
+        enabled: Option<bool>,
+    },
 }
 
 #[path = "neo_profile.rs"]
@@ -701,6 +716,10 @@ impl Minister {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CabinetEntry {
+    /// Stable appointment identity for trusted replicas. A display title is
+    /// neither a replica identifier nor authorization to operate this chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub office_id: Option<String>,
     pub session_id: String,
     pub directory: String,
     pub minister: Minister,
@@ -750,6 +769,13 @@ impl CabinetRejection {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AgentServerMessage {
     Cabinet(CabinetCatalog),
+    OfficeReplicas { request_id: u64, entries: Vec<crate::office_sync::Entry> },
+    OfficeHistory {
+        request_id: u64,
+        office_id: String,
+        records: Option<Vec<crate::office_sync::Record>>,
+        more: bool,
+    },
     CabinetUpdateFailed,
     CabinetError(CabinetFailure),
     CabinetRejected { session_id: String, directory: String, reason: CabinetRejection },
@@ -761,6 +787,11 @@ pub enum AgentServerMessage {
     NeoProfile { session: String, avatar: NeoAvatar, request_id: u64, error: Option<String> },
     /// Only the chat identifier crosses the paired connection, never operator metadata.
     NeoOpened { request_id: u64, session_id: Option<String> },
+    /// Correlated resolution on this connection; never transfer a prompt
+    /// or infer ownership from a timeout, a device name, or a directory.
+    NeoResolved { request_id: u64, status: String, session_id: Option<String> },
+    /// Private reply to a checkpoint request, never broadcast to other peers.
+    NeoCheckpoint { request_id: u64, snapshot: serde_json::Value },
     /// Bounded image data; an empty payload means unavailable or unauthorized.
     ChatImage { session_id: String, source: String, bytes: Vec<u8>, #[serde(default)] preview: bool },
     /// Only for clients that opted in; avoids a JSON number per byte.
@@ -1350,6 +1381,15 @@ pub enum AgentServerMessage {
     // -- Maintenance --------------------------------------------------
     /// Reply to [`AgentClientMessage::Ping`].
     Pong,
+    ProjectSyncStatus {
+        directory: String,
+        git_repo_key: String,
+        enabled: bool,
+        /// off, waiting, syncing, synced, paused, conflict or error.
+        state: String,
+        branch: Option<String>,
+        detail: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1427,6 +1467,9 @@ pub struct ThreadSummary {
     /// Workspace root the session anchors to.
     #[serde(default)]
     pub directory: Option<String>,
+    /// Host-derived Git identity for display grouping only, never authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_repo_key: Option<String>,
     /// `<provider>/<model_id>` or empty for "server default".
     #[serde(default)]
     pub model: Option<String>,

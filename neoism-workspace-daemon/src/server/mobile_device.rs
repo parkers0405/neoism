@@ -341,6 +341,7 @@ impl Credentials {
             return Ok(false);
         };
         device.alive = None;
+        crate::project_sync::revoked(&hash);
         self.persist_change(None)?;
         self.devices.remove(&hash);
         Ok(true)
@@ -451,8 +452,15 @@ async fn upgrade(State(state): State<MobileState>, uri: Uri, headers: HeaderMap,
     if uri.query().is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let AuthenticatedDevice { label, mut alive, file_scope, .. } = extract_bearer(&headers)
-        .and_then(|token| state.credentials.lock().authenticate(&token))
+    let (AuthenticatedDevice { label, mut alive, file_scope, .. }, personal_grant) = extract_bearer(&headers)
+        .and_then(|token| {
+            let device = state.credentials.lock().authenticate(&token)?;
+            // A workspace credential can reach this endpoint but must never
+            // inherit the ability to move a personal conversation. Bind the
+            // handoff to the verified pairing, not a client-supplied label.
+            let grant = (!device.workspace).then(|| format!("{:x}", Sha256::digest(token.as_bytes())));
+            Some((device, grant))
+        })
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let permit = state.sessions.clone().try_acquire_owned().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     // Unified pairing policy: old scope-less credentials inherit this host's
@@ -469,7 +477,7 @@ async fn upgrade(State(state): State<MobileState>, uri: Uri, headers: HeaderMap,
         tokio::select! {
             biased;
             _ = alive.changed() => tracing::debug!("mobile chat ended: credential invalidated"),
-            _ = session(&mut socket, state.agent_endpoint, label, file_scope, state.avatar_path, session_alive) => return,
+            _ = session(&mut socket, state.agent_endpoint, label, file_scope, state.avatar_path, session_alive, personal_grant) => return,
         }
         // The session is cancelled before notifying the peer. Don't rely on
         // TCP teardown for notification or let a stalled peer retain a slot.
@@ -540,7 +548,7 @@ async fn hello(socket: &mut WebSocket) -> Option<(u64, bool, bool, bool)> {
     None
 }
 
-async fn session(socket: &mut WebSocket, endpoint: String, label: String, file_scope: Option<FileScope>, avatar_path: PathBuf, alive: watch::Receiver<()>) {
+async fn session(socket: &mut WebSocket, endpoint: String, label: String, file_scope: Option<FileScope>, avatar_path: PathBuf, alive: watch::Receiver<()>, personal_grant: Option<String>) {
     let Ok(Some((request_id, neo_appearance, neo_profile, mobile_prompt))) = timeout(Duration::from_secs(5), hello(socket)).await else { return; };
     if !send(socket, workspace_reply(request_id, WorkspaceServerMessage::HelloAck {
         accepted: true, reason: Some("mobile device bearer".into()), peer_identity: None,
@@ -552,6 +560,7 @@ async fn session(socket: &mut WebSocket, endpoint: String, label: String, file_s
     }
     let (tx, mut rx) = agent::reply_queue::channel();
     let mut agent = MobileAgent::new(endpoint, label, tx);
+    if let Some(grant) = personal_grant { agent.allow_personal_handoff(grant); }
     let mut avatar_tick = tokio::time::interval(Duration::from_secs(2));
     avatar_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // The profile subscription supersedes the legacy read-only appearance stream.
@@ -693,11 +702,52 @@ async fn workspace_upgrade(
     ws: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
     if uri.query().is_some() { return Err(StatusCode::BAD_REQUEST); }
-    let mut alive = extract_bearer(&headers)
-        .and_then(|token| state.credentials.lock().authenticate(&token))
+    let token = extract_bearer(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let AuthenticatedDevice { mut alive, file_scope, label, .. } = state.credentials.lock().authenticate(&token)
         .filter(|device| device.workspace)
-        .ok_or(StatusCode::UNAUTHORIZED)?.alive;
+        .ok_or(StatusCode::UNAUTHORIZED)?;
     let permit = state.sessions.try_acquire_owned().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if headers.get("sec-websocket-protocol").is_some_and(|v| v.as_bytes().starts_with(b"neoism.project-sync.")) {
+        use crate::project_sync;
+        if headers["sec-websocket-protocol"] != project_sync::PROTOCOL || !project_sync::ready() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let scope = file_scope.ok_or(StatusCode::FORBIDDEN)?;
+        let peer_id = project_sync::peer_id(&token);
+        return Ok(ws.protocols([project_sync::PROTOCOL]).max_message_size(project_sync::MAX_FRAME)
+            .max_frame_size(project_sync::MAX_FRAME).on_upgrade(move |socket| async move {
+                let _permit = permit;
+                let run = async move {
+                    let root = scope.path().to_owned();
+                    if tokio::task::spawn_blocking(move || scope.validate()).await.ok().flatten().is_some_and(|s| s.path() == root) {
+                        project_sync::serve(socket, root, peer_id).await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = alive.changed() => {},
+                    _ = timeout(project_sync::SESSION_TIMEOUT, run) => {},
+                }
+            }));
+    }
+    let protocol = neoism_agent_server::device_build::PROTOCOL;
+    if headers.get("sec-websocket-protocol").is_some_and(|v| v == protocol) {
+        let scope = file_scope.ok_or(StatusCode::FORBIDDEN)?;
+        return Ok(ws.protocols([protocol]).max_message_size(128 * 1024).max_frame_size(128 * 1024)
+            .on_upgrade(move |socket| async move {
+                let _permit = permit;
+                let run = async move {
+                    let root = scope.path().to_owned();
+                    if !tokio::task::spawn_blocking(move || scope.validate()).await.ok().flatten().is_some_and(|s| s.path() == root) { return; }
+                    agent::device_build::serve(socket, state.agent_endpoint, root, label).await;
+                };
+                tokio::select! {
+                    biased;
+                    _ = alive.changed() => {},
+                    _ = timeout(Duration::from_secs(35), run) => {},
+                }
+            }));
+    }
     Ok(ws.max_frame_size(64 * 1024 * 1024).on_upgrade(move |socket| async move {
         let _permit = permit;
         let output = host.sessions.subscribe();
@@ -707,6 +757,7 @@ async fn workspace_upgrade(
             _ = alive.changed() => {},
             _ = super::socket::handle_socket(
                 socket, host.sessions, output, None, Some("valid workspace device token"),
+                file_scope.map(|s| PathBuf::from(s.path())),
                 Some(peer.ip().to_string()), host.workspaces, host.pairing_tokens,
                 host.crdt, host.lsp_runtime,
             ) => {},
@@ -714,9 +765,13 @@ async fn workspace_upgrade(
     }))
 }
 
+#[path = "../office_sync/upgrade.rs"]
+pub(crate) mod office_upgrade;
+
 fn phone_router(state: MobileState) -> Router {
+    office_upgrade::register(&state);
     Router::new().route("/mobile-device/claim", post(claim))
-        .route("/mobile-device/session", get(upgrade))
+        .route("/mobile-device/session", get(office_upgrade::dispatch))
         .layer(DefaultBodyLimit::max(4096)).with_state(state)
 }
 

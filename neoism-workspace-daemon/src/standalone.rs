@@ -380,7 +380,10 @@ async fn run(cli: Cli, nonce: Option<String>, hosted_nonce: Option<String>) -> S
     let mut app = server::router(host.clone());
     // Never add the mobile plane to Fast Server, persistent hosted workspaces,
     // or temporary hosts, even if they inherit its environment.
-    let _mobile_listener = if nonce.is_none() && hosted_nonce.is_none() && cli.temporary_parent_pid.is_none() {
+    let desktop = nonce.is_none() && hosted_nonce.is_none() && cli.temporary_parent_pid.is_none();
+    let _sync = desktop.then(crate::project_sync::start);
+    let _offices = desktop.then(crate::office_sync::start);
+    let _mobile_listener = if desktop {
         if let Some((operator_routes, listener)) = server::mobile_device::start(host).await? {
             app = app.merge(operator_routes);
             Some(listener)

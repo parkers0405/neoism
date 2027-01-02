@@ -19,6 +19,9 @@ mod history;
 mod outcome;
 mod skeleton;
 mod projects;
+mod devices;
+pub(crate) mod replicas;
+pub(crate) mod device_conflicts;
 mod project_add;
 pub(crate) mod prose;
 mod resync;
@@ -540,6 +543,7 @@ impl App {
         let directory = self.conversation_directory();
         // Every project at once goes through the catalog, five chats a project.
         if directory.is_none() { return self.refresh_catalog(); }
+        if self.mobile_pairing.all { self.refresh_catalog(); }
         // Another project's list starts over; the same one refreshes its head in place.
         if *self.thread_paging.scope.borrow() != directory {
             *self.thread_paging.scope.borrow_mut() = directory.clone();
@@ -560,6 +564,7 @@ impl App {
         if self.sidebar != Some(crate::app::Sidebar::Conversations) || !self.conv_query.text.trim().is_empty() { return; }
         let (offset, max, viewport) = self.conv_follow.scroll.get();
         if viewport <= 0.0 || max - offset > viewport { return; }
+        if self.mobile_pairing.all { return self.load_device_projects(); }
         if self.conversations_dashboard() {
             if self.catalog.more_projects() > 0 { self.load_more_projects(); }
         } else if !self.thread_paging.loading && let Some(cursor) = self.thread_paging.next.clone() {
@@ -589,7 +594,7 @@ impl App {
         if matches!(activity, "running" | "background") {
             self.awaiting_finish.insert(session_id.to_owned());
         }
-        let viewed = if own { self.neo_seen(session_id) } else {
+        let viewed = !self.mobile_pairing.background && if own { self.neo_seen(session_id) } else {
             matches!(&self.active_tab().kind, TabKind::Agent { session: Some(s) } if s == session_id)
         };
         if own && activity == "running" { self.neo.attention = None; }
@@ -649,6 +654,8 @@ impl App {
     pub fn sidebar_working(&self) -> bool {
         self.sidebar == Some(crate::app::Sidebar::Conversations)
             && ((sidebar::Status::for_neo(self).animated())
+                || (self.mobile_pairing.all && self.device_sources().any(|s| s.online && (s.neo_status.animated()
+                    || s.summaries().any(|t| s.status(self, t).animated()))))
                 || self.threads.iter().any(|t| !matches!(self.activity_of(t), "idle" | "permission") || self.sessions.get(&t.session_id).is_some_and(|s| s.compacting)))
     }
 
@@ -701,6 +708,8 @@ impl App {
     }
 
     pub fn open_conversation(&mut self, session_id: &str) {
+        self.checkpoint_identity_draft();
+        self.close_copy();
         self.close_automations();
         crate::shells::chat_first::select_chat_from_history(self);
         // Opening a finished conversation reads it.
@@ -869,13 +878,13 @@ impl App {
         }
     }
 
-    fn update_background_jobs(&mut self, root: String, tasks: &[neoism_protocol::agent::BackgroundJobRuntime], epoch: Option<&str>, revision: Option<u64>) {
+    fn update_background_jobs(&mut self, root: String, tasks: &[neoism_protocol::agent::BackgroundJobRuntime], epoch: Option<&str>, revision: Option<u64>) -> bool {
         if let (Some(epoch), Some(revision)) = (epoch, revision) {
-            if self.background_job_versions.get(&root).is_some_and(|(old, rev)| old == epoch && *rev >= revision) { return; }
+            if self.background_job_versions.get(&root).is_some_and(|(old, rev)| old == epoch && *rev >= revision) { return false; }
             self.background_job_versions.insert(root.clone(), (epoch.to_owned(), revision));
         } else if self.background_job_versions.contains_key(&root) {
             // An unsequenced attach snapshot can't supersede live, sequenced changes.
-            return;
+            return false;
         }
         // A job delta can lead the catalog. Never let it end a model turn or
         // manufacture an unread reply; only catalog events own completion badges.
@@ -887,6 +896,7 @@ impl App {
             }
         }
         self.background_jobs.insert(root, tasks.len());
+        true
     }
 
     /// Whether any conversation the sidebar lists is at work (its loader is turning).
@@ -1139,6 +1149,8 @@ impl App {
     }
 
     pub(crate) fn submit_prompt(&mut self, session_id: &str, text: String) {
+        if self.mobile_pairing.all && self.is_neo_session(session_id)
+            && (!self.can_send_to_leader() || self.active_session().as_deref() != Some(session_id)) { return; }
         let mode = if self.is_neo_session(session_id) { Some("neo".to_owned()) }
             else { Some(self.composer.selection.agent.clone()).filter(|a| !a.is_empty()) };
         let draft = self.workspace_neo_target(session_id).and_then(|_| self.tabs.iter().find(|t|
@@ -1221,7 +1233,8 @@ impl App {
             delivery: PromptDelivery::Steer,
         };
         if paired {
-            self.mobile_outbox.enqueue(prompt, !idle);
+            let personal_once = self.mobile_pairing.all && matches!(&prompt, AgentClientMessage::SubmitPrompt { mode, .. } if mode.as_deref() == Some("neo"));
+            self.mobile_outbox.queue_prompt(prompt, !idle, personal_once);
             // Even an idle send can race the host becoming busy. A receipt
             // retires the retry copy, not this ID's eligibility for admission.
             if self.mobile_outbox.failure(session_id, &echo.id).is_none() {
@@ -1246,6 +1259,7 @@ impl App {
         session.part_parents.clear();
         session.loaded = true;
         self.threads.push(ThreadSummary {
+            git_repo_key: None,
             session_id: session_id.into(), title: title.into(), directory: Some(self.cwd.clone()), model: None, agent: None,
             external_provider: None, updated_at: 0, message_count: 0, catalog_activity: None, neo_completed: false, busy: false, pinned: false,
             ..serde_json::from_value(json!({"session_id": session_id, "title": title})).unwrap()
@@ -1266,6 +1280,16 @@ impl App {
     /// Conservatively request views, except for events explicitly ignored by this dispatch.
     /// Content deltas are paced separately by the inbox drain.
     pub(crate) fn apply_agent(&mut self, mut message: AgentServerMessage) -> bool {
+        if let AgentServerMessage::OfficeReplicas { request_id, entries } = message { return self.receive_copies(request_id, entries); }
+        if let AgentServerMessage::OfficeHistory { request_id, office_id, records, more } = message {
+            return self.office_page(request_id, office_id, records, more);
+        }
+        if let AgentServerMessage::NeoResolved { request_id, status, session_id } = message {
+            return self.receive_neo_resolution(request_id, status, session_id);
+        }
+        if let AgentServerMessage::ProjectSyncStatus { directory, git_repo_key, state, branch, detail, .. } = message {
+            return self.receive_device_conflict(directory, git_repo_key, state == "conflict", branch, detail);
+        }
         match &mut message {
             AgentServerMessage::HistoryChunk { session_id, messages, .. }
             | AgentServerMessage::SessionHistoryEdited { session_id, messages: Some(messages), .. } => self.restore_senders(session_id, messages),
@@ -1473,7 +1497,8 @@ impl App {
             if !root.is_empty() { self.update_background_jobs(root, jobs, snapshot.background_jobs_epoch.as_deref(), snapshot.background_jobs_revision); }
         }
         if let AgentServerMessage::BackgroundTasksUpdated { session_id, epoch, revision, tasks } = &message {
-            self.update_background_jobs(self.families.root_of(session_id).to_owned(), tasks, Some(epoch), Some(*revision));
+            // Unlike RuntimeSnapshot, a rejected standalone job update has no other state to apply.
+            return self.update_background_jobs(self.families.root_of(session_id).to_owned(), tasks, Some(epoch), Some(*revision));
         }
         // The daemon found its stream from the agent again: what was said in between is in
         // the history only.
@@ -1518,6 +1543,7 @@ impl App {
             AgentServerMessage::Cabinet(snapshot) => {
                 self.catalog.cabinet_link = self.cabinet_link();
                 self.catalog.cabinet = snapshot;
+                self.catalog.update_offices();
                 self.minister_tip = None;
                 self.reconcile_minister_saves();
                 self.catalog.cabinet_error = None;
@@ -1526,6 +1552,7 @@ impl App {
             // older hosts. Drop stale roles without interrupting chat with a save error.
             AgentServerMessage::CabinetError(_) | AgentServerMessage::CabinetRejected { .. } | AgentServerMessage::CabinetUpdateFailed if !self.can_manage_cabinet() => {
                 self.catalog.cabinet = Default::default();
+                self.catalog.offices.clear();
                 self.catalog.cabinet_link = None;
                 self.minister_tip = None;
             }
@@ -1547,7 +1574,7 @@ impl App {
                 });
             }
             AgentServerMessage::SessionProjects { catalog_identity, items, pinned_sessions, .. } => self.apply_session_projects(&catalog_identity, items, pinned_sessions),
-            AgentServerMessage::SessionProjectsChanged => if self.conversations_dashboard() { self.refresh_catalog(); },
+            AgentServerMessage::SessionProjectsChanged => if self.conversations_dashboard() || self.mobile_pairing.all { self.refresh_catalog(); },
             AgentServerMessage::ProjectSessionPage { catalog_identity, directory, requested_cursor, threads, next_cursor, .. } => self.apply_project_page(&catalog_identity, &directory, requested_cursor, threads, next_cursor),
             AgentServerMessage::ProjectSessionPageFailed { catalog_identity, directory, requested_cursor, .. } => self.project_page_failed(&catalog_identity, &directory, requested_cursor),
             AgentServerMessage::ThreadListFailed { .. } => self.thread_paging.loading = false,

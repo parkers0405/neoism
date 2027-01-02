@@ -317,12 +317,18 @@ pub(crate) async fn handle_session_projects(
         Err(error) => Err(error.to_string()),
     };
     let message = match result {
-        Ok((items, pinned_sessions)) => AgentServerMessage::SessionProjects {
-            catalog_identity,
-            generation,
-            items,
-            pinned_sessions,
-        },
+        Ok((items, mut pinned_sessions)) => {
+            let keys = inner.catalog_keys(pinned_sessions.iter().filter_map(|p| p["directory"].as_str())).await;
+            for pin in &mut pinned_sessions {
+                if let Some(row) = pin.as_object_mut() {
+                    row.remove("git_repo_key");
+                    if let Some(key) = row.get("directory").and_then(Value::as_str).and_then(|d| keys.get(d)) {
+                        row.insert("git_repo_key".into(), Value::String(key.clone()));
+                    }
+                }
+            }
+            AgentServerMessage::SessionProjects { catalog_identity, generation, items, pinned_sessions }
+        }
         Err(message) => AgentServerMessage::SessionProjectsFailed {
             catalog_identity,
             generation,
@@ -357,7 +363,7 @@ pub(crate) async fn handle_project_sessions(
     let activity_generation = inner.activity_evidence.begin_list();
     let message = match http_get_json(&inner, &path).await {
         Ok(value) => {
-            let mut threads = thread_summaries_from_sessions(&value, 5);
+            let mut threads = catalog_threads(&inner, &value, 5).await;
             if threads
                 .iter()
                 .any(|thread| thread.catalog_activity.is_none())
@@ -404,7 +410,7 @@ pub(crate) async fn fetch_thread_page(
     let activity_generation = inner.activity_evidence.begin_list();
     match http_get_json(&inner, &path).await {
         Ok(value) => {
-            let mut threads = thread_summaries_from_sessions(&value, take);
+            let mut threads = catalog_threads(&inner, &value, take).await;
             if threads
                 .iter()
                 .any(|thread| thread.catalog_activity.is_none())
@@ -500,6 +506,15 @@ pub(crate) fn session_list_path(
     path
 }
 
+async fn catalog_threads(inner: &AgentInner, value: &Value, take: usize) -> Vec<ThreadSummary> {
+    let mut threads = thread_summaries_from_sessions(value, take);
+    let keys = inner.catalog_keys(threads.iter().filter_map(|t| t.directory.as_deref())).await;
+    for thread in &mut threads {
+        thread.git_repo_key = thread.directory.as_ref().and_then(|d| keys.get(d)).cloned();
+    }
+    threads
+}
+
 pub(crate) fn thread_summaries_from_sessions(
     value: &Value,
     take: usize,
@@ -587,6 +602,7 @@ pub(crate) fn thread_summary_from_session(session: &Value) -> Option<ThreadSumma
         session_id,
         title,
         directory,
+        git_repo_key: None,
         model,
         agent,
         external_provider,

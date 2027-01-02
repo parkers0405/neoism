@@ -36,6 +36,7 @@ pub struct ProjectRow {
 }
 
 enum Purpose {
+    Devices,
     Workspace,
     Draft { tab: u64, host: String },
 }
@@ -174,6 +175,7 @@ impl App {
     }
 
     fn rows_for(&self, purpose: &Purpose) -> Vec<ProjectRow> {
+        if matches!(purpose, Purpose::Devices) { return self.device_project_rows(); }
         let remote = self.server.remote();
         let home = if remote { "~".into() } else { normalize_root(&crate::startup::home()) };
         let current = normalize_root(&self.cwd);
@@ -222,7 +224,7 @@ impl App {
     }
 
     pub fn open_project_menu(&mut self) {
-        self.open_project_menu_at(Purpose::Workspace);
+        self.open_project_menu_at(if self.mobile_pairing.all { Purpose::Devices } else { Purpose::Workspace });
     }
 
     pub(crate) fn open_composer_project_menu(&mut self) {
@@ -241,6 +243,17 @@ impl App {
 
     /// Choose a project root, or browse for a folder without switching workspace tabs.
     pub fn activate_project(&mut self, value: &str) {
+        if self.project_menu.as_ref().is_some_and(|m| matches!(m.purpose, Purpose::Devices)) {
+            let menu = self.project_menu.take().unwrap();
+            if self.mobile_pairing.all && menu.rows.iter().any(|r| r.value == value) {
+                self.collapsed_projects.remove(value);
+                self.mobile_pairing.project = (value != ALL_PROJECTS).then(|| value.to_owned());
+                self.conv_selected = 0;
+                self.conv_header = None;
+                self.conv_follow.request();
+            }
+            return;
+        }
         if let Some(ProjectMenu { purpose: Purpose::Draft { tab, host }, rows, .. }) = self.project_menu.take() {
             if host != super::task_state::host(self) || !rows.iter().any(|r| r.value == value && !r.disabled) { return; }
             if let Some(t) = self.tabs.get_mut(self.active) && t.id == tab && t.pending_prompt.is_none()
@@ -303,7 +316,7 @@ impl App {
 /// field over an accent rule, then the projects, the current one badged with a check.
 pub fn view(app: &App) -> El {
     let Some(menu) = &app.project_menu else { return el() };
-    let key = match menu.purpose { Purpose::Workspace => "conv-header:projects", Purpose::Draft { .. } => "mobile-composer-folder" };
+    let key = match menu.purpose { Purpose::Workspace | Purpose::Devices => "conv-header:projects", Purpose::Draft { .. } => "mobile-composer-folder" };
     let Some(anchor) = app.rects.get(key).copied() else { return el() };
     let p = app.pal;
     let s = app.ty.scale();

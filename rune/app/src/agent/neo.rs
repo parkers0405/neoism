@@ -14,11 +14,13 @@ fn paired_workspace(target: &Target) -> bool {
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) host_id: Option<String>,
+    pub(crate) preview_resolution: Option<&'static str>,
     pub(crate) greeting: crate::ui::neo::Greeting,
     target: Option<Target>,
     id: Option<String>,
     catalog_id: Option<String>,
-    pub(super) attention: Option<String>,
+    pub(crate) attention: Option<String>,
     pending: Option<oneshot::Receiver<Result<Value, String>>>,
     paired_pending: Option<PairedOpen>,
     chat: Option<PersonalChat>,
@@ -27,6 +29,13 @@ pub(crate) struct State {
     watches: std::cell::RefCell<std::collections::HashMap<String, (std::rc::Weak<()>, Option<Instant>)>>,
     workspace: String,
 }
+
+impl State {
+    pub(crate) fn catalog_session(&self) -> Option<&str> { self.id.as_deref().or(self.catalog_id.as_deref()) }
+}
+
+mod leader;
+pub(crate) use leader::{Continuity, Journal, Owner, Resolution};
 
 struct PairedOpen {
     loading: super::skeleton::FirstHistory,
@@ -62,7 +71,7 @@ pub(crate) fn session_is_neo(session: &Value) -> bool {
 }
 
 impl App {
-    pub(super) fn neo_sidebar_id(&self) -> Option<&str> {
+    pub(crate) fn neo_sidebar_id(&self) -> Option<&str> {
         self.neo.id.as_deref().or_else(|| self.tabs.iter().find_map(|tab| {
             let crate::tabs::TabKind::Agent { session: Some(id) } = &tab.kind else { return None };
             (self.is_neo_session(id) && !self.families.is_child(id)).then_some(id.as_str())
@@ -89,7 +98,7 @@ impl App {
     }
 
     pub(super) fn neo_seen(&self, id: &str) -> bool {
-        matches!(&self.active_tab().kind, crate::tabs::TabKind::Agent { session: Some(s) } if s == id)
+        !self.mobile_pairing.background && matches!(&self.active_tab().kind, crate::tabs::TabKind::Agent { session: Some(s) } if s == id)
             && !crate::shells::chat_first::drawer_covers_chat(self)
             && self.settings.is_none() && self.workflows.is_none() && self.skills_page().is_none()
             && self.modal.is_none() && self.browser.is_none()
@@ -123,6 +132,7 @@ impl App {
     }
 
     pub(crate) fn press_neo(&mut self, clock: f64, poke: bool) {
+        if self.mobile_pairing.all { return self.request_leader(); }
         self.conv_query.focused = false;
         let drawer = crate::shells::chat_first::drawer_covers_chat(self);
         let selected = self.is_neo() && self.active_session().is_some_and(|id| self.sidebar_neo(&id));
@@ -139,6 +149,7 @@ impl App {
 
     /// Open/resume the server's persistent root assistant; repeated clicks are single-flight.
     pub fn open_neo(&mut self) {
+        if self.mobile_pairing.all { return self.request_leader(); }
         let Some(daemon) = &self.daemon else { return self.neo_error("Reconnect to this system before opening Neo.".into()); };
         let target = daemon.http_target();
         if let Some(current) = &self.server.link.current
@@ -305,6 +316,7 @@ impl App {
 
     fn finish_paired_neo(&mut self, id: String) {
         let loading = self.neo.paired_pending.take().unwrap().loading;
+        if self.mobile_pairing.all { return; }
         self.neo.id = Some(id.clone());
         self.open_neo_session(&id);
         if let Some(client) = self.personal_client() {
@@ -393,6 +405,7 @@ impl App {
         match result {
             Ok(session) if session_is_neo(&session) => {
                 if let Some(id) = session["id"].as_str().filter(|id| !id.is_empty()) {
+                    if self.mobile_pairing.all { return true; }
                     self.neo.id = Some(id.to_owned());
                     if self.workspace_id == self.neo.workspace { self.open_neo_session(id); }
                 } else { self.neo_error("Neo returned no session ID".into()); }
@@ -471,6 +484,7 @@ impl App {
 
     // The sidebar needs the host identity even when the active tab is Build.
     fn sync_workspace_profile(&mut self) -> bool {
+        if self.mobile_pairing.all { return false; }
         let Some(selection) = self.server.link.current.as_ref() else { return false };
         if !self.workspace_profile_device() { return false; }
         let mut changed = false;

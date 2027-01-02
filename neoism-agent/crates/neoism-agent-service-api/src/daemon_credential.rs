@@ -301,7 +301,8 @@ pub fn system_workflow_allows(method: &str, path: &str) -> bool {
         return false;
     }
     match parts.as_slice() {
-        ["v2", "neo", "session"] => method == "POST",
+        ["v2", "neo", "session" | "resolve"] => method == "POST",
+        ["v2", "office-sync"] => method == "POST",
         ["v2", "health" | "meta" | "capabilities" | "providers" | "agents"
         | "commands" | "skills" | "tools" | "session-projects" | "directories" | "events"] => {
             method == "GET"

@@ -80,6 +80,7 @@ pub(crate) fn window() -> rune::App<App> {
                 fixture(app);
                 let items = [("preview-history-3", "Piper", 5), ("preview-history-2", "Atlas", 12)]
                     .into_iter().map(|(id, name, avatar)| CabinetEntry {
+                        office_id: None,
                         session_id: id.into(), directory: "/projects/neoism".into(),
                         minister: Minister { name: name.into(), avatar, responsibility: match name {
                             "Piper" => "Review release notes and verify desktop and mobile builds before publication",
@@ -349,6 +350,32 @@ pub(crate) fn window() -> rune::App<App> {
             ("queued", |app| queued(app, false)),
             ("neo-queued", |app| queued(app, true)),
             ("history", |app| { fixture(app); open_history(app); }),
+            ("device-history", super::pairing::history_scene),
+            ("device-cabinet", |app| super::pairing::cabinet_scene(app, "local")),
+            ("device-leader", |app| super::pairing::cabinet_scene(app, "remote")),
+            ("device-leader-offline", |app| super::pairing::cabinet_scene(app, "offline")),
+            ("device-leader-reconnected", |app| super::pairing::cabinet_scene(app, "reconnected")),
+            ("device-ambiguous", |app| super::pairing::cabinet_scene(app, "ambiguous")),
+            ("device-moved", |app| super::pairing::cabinet_scene(app, "moved")),
+            ("device-lost", |app| super::pairing::cabinet_scene(app, "lost")),
+            ("device-ineligible", |app| super::pairing::cabinet_scene(app, "ineligible")),
+            ("device-busy", |app| super::pairing::cabinet_scene(app, "busy")),
+            ("device-restore", |app| super::pairing::cabinet_scene(app, "restore")),
+            ("device-replicas", |app| super::pairing::cabinet_scene(app, "replicas")),
+            ("device-office-copy", |app| super::pairing::cabinet_scene(app, "copy")),
+            ("device-conflict", super::pairing::conflict_scene),
+            ("device-offline", |app| super::pairing::recovery_scene(app, false)),
+            ("device-recovered", |app| super::pairing::recovery_scene(app, true)),
+            ("device-catalog", |app| {
+                super::pairing::history_scene(app);
+                if std::env::var_os("NEOISM_RUNE_OFFLINE").is_some() { app.preview_device_catalog(); }
+            }),
+            ("device-picker", |app| { super::pairing::history_scene(app); super::open_systems(app, false); }),
+            ("device-settings", |app| {
+                super::pairing::history_scene(app);
+                open_settings(app);
+                app.settings.as_mut().unwrap().category = crate::settings::Category::Agent;
+            }),
             ("neo-wrap", neo_wrap),
             ("chat-emoji", |app| {
                 fixture(app);
@@ -611,6 +638,7 @@ pub(crate) fn init() -> App {
 
 pub(crate) fn init_at(directory: String) -> App {
     let mut app = App::surface_with_chrome(directory, DesktopChrome::load());
+    app.configure_devices(&crate::config::read());
     app.glass_selection_policy.0 = crate::glass_selection::header_supported()
         && app.cursor.liquid_glass && crate::glass_selection::transparency_allowed();
     if !cfg!(target_os = "ios") {
@@ -735,6 +763,7 @@ pub(super) fn minister_chat(app: &mut App, streaming: bool) {
     ]"#);
     app.sessions.get_mut("preview-piper").unwrap().streaming = streaming;
     app.apply_agent(AgentServerMessage::Cabinet(CabinetCatalog { governors: vec![], enabled: true, items: vec![CabinetEntry {
+        office_id: None,
         session_id: "preview-piper".into(), directory: app.cwd.clone(),
         minister: Minister { name: "Piper".into(), avatar: 5, responsibility: "Verify builds".into() },
     }] }));

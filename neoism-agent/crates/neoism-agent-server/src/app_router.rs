@@ -39,7 +39,7 @@ use crate::state::AppState;
 use crate::tool_routes::tool_list;
 use crate::v2_routes::{
     v2_capabilities, v2_compact, v2_context, v2_events, v2_message_list, v2_meta,
-    v2_plugin, v2_plugin_lifecycle, v2_plugins, v2_prompt, v2_prompt_async,
+    v2_plugin, v2_plugin_lifecycle, v2_plugins, v2_desktop_prompt, v2_prompt_async,
     v2_session_catalog_events, v2_session_children, v2_session_list, v2_session_projects, v2_session_runtime,
     v2_wait,
 };
@@ -114,6 +114,8 @@ pub(crate) fn app_with_cors(state: AppState, allowed_origins: &[String]) -> Rout
         .route("/v2/session-projects", get(v2_session_projects))
         .route("/v2/sessions", get(v2_session_list).post(session_create))
         .route("/v2/neo/session", post(crate::session_routes::neo_session))
+        .route("/v2/neo/resolve", post(crate::neo::resolve))
+        .route("/v2/office-sync", post(crate::office_sync::handle))
         // Private local operator endpoint, not a public SDK operation.
         .route("/cabinet", get(crate::state::cabinet::get).post(crate::state::cabinet::post))
         .route(
@@ -173,7 +175,7 @@ pub(crate) fn app_with_cors(state: AppState, allowed_origins: &[String]) -> Rout
         .route(
             "/v2/sessions/:session_id/prompt",
             // The composer allows 20 MiB raw; base64 and JSON need additional room.
-            post(v2_prompt).layer(axum::extract::DefaultBodyLimit::max(28 * 1024 * 1024)),
+            post(v2_desktop_prompt).layer(axum::extract::DefaultBodyLimit::max(28 * 1024 * 1024)),
         )
         .route(
             "/v2/sessions/:session_id/mobile-prompt",
@@ -1103,6 +1105,15 @@ async fn authenticate_request(
             Err(error) => error.into_response(),
         };
     }
+    // Replication operations are internal daemon transactions, not an API
+    // for ordinary session callers, paired workspaces, or hosted agents.
+    if request.uri().path() == "/v2/office-sync" && (!signed_daemon
+        || !claims.as_ref().is_some_and(|c| c.is_system_workflow())
+        || request.method() != Method::POST || request.uri().query().is_some()
+        || state.services().hosted || state.services().workspace_worker.is_some())
+    {
+        return auth_error(StatusCode::FORBIDDEN, "auth.office_sync_forbidden", "Local system workflow required");
+    }
     let system_metadata = claims.as_ref().is_some_and(|c| c.is_system_workflow())
         && system_metadata_path(request.uri().path());
     let mut request_guard = None;
@@ -1416,6 +1427,22 @@ async fn authenticate_request(
     }
     let method = request.method().to_string();
     let path = request.uri().path().to_string();
+    // Keep a terminal, shell or mutation which has passed authorization on
+    // the old owner from racing the last idle check. History stays readable.
+    let _neo_admission = if !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+        if let Some(id) = session_id_from_path(&path) {
+            if id.contains('%') { return auth_error(StatusCode::BAD_REQUEST, "session.id", "Invalid session ID"); }
+            let guard = state.inner.neo_transfer.read().await;
+            if crate::neo::writable(&state, id).await.is_err() {
+                return auth_error(StatusCode::CONFLICT, "neo.moved", "Personal Neo is read-only on this host");
+            }
+            match state.inner.store.get_session(id).await {
+                Ok(Some(info)) if info.is_neo() => Some(guard),
+                Ok(_) => None,
+                Err(_) => return auth_error(StatusCode::SERVICE_UNAVAILABLE, "neo.pending", "Session unavailable"),
+            }
+        } else { None }
+    } else { None };
     let response = next.run(request).await;
     let response = if system_metadata && response.status().is_success() {
         redact_system_metadata_response(response).await

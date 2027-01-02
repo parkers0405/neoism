@@ -4,7 +4,13 @@ pub struct AgentSession {
     inner: Arc<AgentInner>,
 }
 
+type CatalogKeys = HashMap<String, String>;
+type CatalogLookup = fn(&AgentInner, Vec<String>) -> futures::future::BoxFuture<'static, CatalogKeys>;
+
 pub(crate) struct AgentInner {
+    // Only a hosting daemon can resolve directories. Direct clients must not
+    // interpret another machine's catalog paths on their own filesystem.
+    catalog_lookup: Option<CatalogLookup>,
     cabinet_sync: tokio::sync::Mutex<()>,
     host: SessionHost,
     /// Outbound channel; cloned into the spawned task so it can
@@ -39,6 +45,7 @@ impl AgentSession {
     ) -> Self {
         Self {
             inner: Arc::new(AgentInner {
+                catalog_lookup: None,
                 host,
                 tx,
                 agent_http,
@@ -56,6 +63,14 @@ impl AgentSession {
 }
 
 impl AgentInner {
+    async fn catalog_keys<'a>(&self, directories: impl Iterator<Item = &'a str>) -> CatalogKeys {
+        let Some(lookup) = self.catalog_lookup else { return HashMap::new() };
+        let mut seen = std::collections::HashSet::new();
+        let dirs = directories.filter(|dir| !dir.is_empty() && seen.insert(*dir))
+            .take(256).map(str::to_owned).collect();
+        lookup(self, dirs).await
+    }
+
     pub(crate) fn authorize_agent_request(
         &self,
         request: reqwest::RequestBuilder,

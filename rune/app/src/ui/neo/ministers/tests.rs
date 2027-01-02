@@ -91,6 +91,7 @@ fn chat_motion(governor: bool) {
     let mut catalog = CabinetCatalog { governors: vec![], enabled: true, items: vec![] };
     let entries = if governor { &mut catalog.governors } else { &mut catalog.items };
     entries.push(CabinetEntry {
+        office_id: None,
         session_id: "build".into(), directory: a.cwd.clone(),
         minister: Minister { name: "Toast".into(), avatar: 12, responsibility: "Breakfast".into() },
     });

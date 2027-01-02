@@ -1,0 +1,95 @@
+use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use neoism_agent_service_api::server_registry::{ConfigGroup, config_directory};
+use serde::Deserialize;
+use std::{io::Read, net::{IpAddr, SocketAddr}};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{WebSocketStream, tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig}};
+
+pub(super) fn read(path: &Path, max: u64) -> Option<String> {
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > max { return None; }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut text = String::new();
+    opts.open(path).ok()?.take(max + 1).read_to_string(&mut text).ok()?;
+    (text.len() <= max as usize).then_some(text)
+}
+
+pub(crate) fn enabled() -> bool {
+    cfg!(any(target_os = "macos", target_os = "linux", windows))
+        && read(&config_directory().join("config.json"), 4 << 20)
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .is_some_and(|cfg| cfg["agent"]["all-devices"] == true)
+}
+
+#[derive(Deserialize)]
+struct Saved {
+    endpoint: String,
+    token: String,
+    workspace_root: Option<String>,
+}
+
+pub(super) struct Device {
+    pub id: String,
+    pub peer: String,
+    addr: SocketAddr,
+    pin: Vec<u8>,
+    token: String,
+}
+
+impl Saved {
+    fn personal(self) -> Option<Device> {
+        let url = url::Url::parse(&self.endpoint).ok()?;
+        if self.workspace_root.is_some() || url.scheme() != "wss" || url.path() != "/mobile-device/session"
+            || url.as_str() != self.endpoint || url.query().is_some() || !url.username().is_empty()
+            || url.password().is_some() || self.token.len() != 47 || !self.token.starts_with("ndm_") { return None; }
+        let ip = match url.host()? {
+            url::Host::Ipv4(v) if matches!(v.octets(), [100, 64..=127, _, _]) => IpAddr::V4(v),
+            url::Host::Ipv6(v) if v.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0] => IpAddr::V6(v),
+            _ => return None,
+        };
+        let addr = SocketAddr::new(ip, url.port_or_known_default()?);
+        let pin = URL_SAFE_NO_PAD.decode(url.fragment().filter(|s| !s.is_empty() && s.len() <= 1400)?).ok()?;
+        let peer = peer(&self.token);
+        let id = format!("{:x}", Sha256::new().chain_update(&peer).chain_update(self.endpoint).finalize());
+        Some(Device { id, peer, addr, pin, token: self.token })
+    }
+}
+
+pub(super) fn devices() -> BTreeMap<String, Device> {
+    if !enabled() { return BTreeMap::new(); }
+    let path = ConfigGroup::Devices.directory(&config_directory()).join("mobile-devices.json");
+    let Some(saved) = read(&path, 4 << 20).and_then(|s| serde_json::from_str::<Vec<Saved>>(&s).ok()) else { return BTreeMap::new() };
+    let devices: Vec<_> = saved.into_iter().filter_map(Saved::personal).collect();
+    if devices.len() > 64 { return BTreeMap::new(); }
+    let mut addresses = BTreeMap::new();
+    let mut peers = BTreeMap::new();
+    for d in &devices {
+        *addresses.entry(d.addr).or_insert(0) += 1;
+        *peers.entry(d.peer.clone()).or_insert(0) += 1;
+    }
+    devices.into_iter().filter(|d| addresses[&d.addr] == 1 && peers[&d.peer] == 1)
+        .map(|d| (d.id.clone(), d)).collect()
+}
+
+pub(super) type Socket = WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
+impl Device {
+    pub async fn connect(&self) -> Result<Socket> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.pin.clone().into())?;
+        let config = rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+            .with_safe_default_protocol_versions()?.with_root_certificates(roots).with_no_client_auth();
+        let tcp = TcpStream::connect(self.addr).await?;
+        let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config)).connect(self.addr.ip().into(), tcp).await?;
+        let mut request = format!("wss://{}/mobile-device/session", self.addr).into_client_request()?;
+        request.headers_mut().insert("authorization", format!("Bearer {}", self.token).parse()?);
+        request.headers_mut().insert("sec-websocket-protocol", PROTOCOL.parse()?);
+        let limits = WebSocketConfig { max_message_size: Some(LIMIT), max_frame_size: Some(LIMIT), ..Default::default() };
+        let (socket, response) = tokio_tungstenite::client_async_with_config(request, tls, Some(limits)).await?;
+        ensure!(response.headers().get("sec-websocket-protocol").is_some_and(|v| v == PROTOCOL));
+        Ok(socket)
+    }
+}

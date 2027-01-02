@@ -61,6 +61,7 @@ async fn admit_manual_compaction(
 ) -> Result<(), ApiError> {
     ensure_session(state, session_id).await?;
     let admission = crate::execution_activity::admission_guard(state, session_id).await;
+    crate::neo::writable(state, session_id).await?;
     let inserted = state.inner.store.enqueue_compact(session_id).await?;
     wake_prompt_queue(state, session_id).await;
     // Keep admission event/snapshot ordering consistent with Stop and claims.
@@ -186,7 +187,7 @@ pub(crate) async fn enqueue_client_prompt(
     request: PromptRequest,
     delivery: &str,
     mobile: bool,
-    direct: Option<neoism_agent_core::Id>,
+    direct: Option<(neoism_agent_core::Id, bool)>,
 ) -> Result<Option<usize>, ApiError> {
     use sha2::{Digest, Sha256};
     let state = state.clone();
@@ -225,10 +226,11 @@ async fn admit_prompt(
     mut request: PromptRequest,
     delivery: &str,
     receipt: Option<(&str, &str)>,
-    mut direct: Option<neoism_agent_core::Id>,
+    mut direct: Option<(neoism_agent_core::Id, bool)>,
 ) -> Result<Option<usize>, ApiError> {
     let _execution_admission =
         crate::execution_activity::admission_guard(state, session_id).await;
+    crate::neo::writable(state, session_id).await?;
     if let Some(key) = receipt {
         if _execution_admission.is_none() {
             return Err(ApiError::not_found("Session unavailable"));
@@ -262,6 +264,9 @@ async fn admit_prompt(
         ));
     }
     if let Some(message_id) = request.message_id.as_ref() {
+        if state.inner.store.neo_imported(session_id).await? && state.inner.store.message_id_exists(message_id.as_str()).await? {
+            return Err(ApiError::conflict("Personal Neo has already recorded this message"));
+        }
         let queued = state
             .inner
             .store
@@ -341,8 +346,8 @@ async fn admit_prompt(
             return Err(error.into());
         }
     };
-    if let Some((source, mut slots, generation)) = provenance.take() {
-        crate::session_messaging::record_direct(&mut slots, source, &request, generation);
+    if let Some(((source, desktop), mut slots, generation)) = provenance.take() {
+        crate::session_messaging::record_direct(&mut slots, source, &request, generation, desktop);
     }
     wake_prompt_queue(state, session_id).await;
     let queue_len = state

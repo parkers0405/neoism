@@ -97,8 +97,9 @@ pub(crate) fn device_trigger(app: &App) -> El {
     row().key("mobile-systems").label("Choose device").h(44.0).mx(12.0).mb(4.0).px(4.0).gap(8.0).radius(6.0).center_y()
         .hover(rgb(p.hover))
         .child(crate::ui::feather::view(app, Icon::Server, 15.0, p.dim))
-        .child(text(current.unwrap_or("Choose device")).font(app.ty.sans(13.0, 550.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
-        .child_if(current.is_some(), || {
+        .child(text(if app.mobile_pairing.all { "All Devices".to_owned() }
+            else { current.unwrap_or("Choose device").to_owned() }).font(app.ty.sans(13.0, 550.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
+        .child_if(current.is_some() && !app.mobile_pairing.all, || {
             let dot = el().w(6.0).h(6.0).radius(3.0).fill(rgb(if connected { p.green } else { p.muted }));
             #[cfg(test)]
             let dot = dot.key(if connected { "selector-green" } else { "selector-gray" });
@@ -124,16 +125,25 @@ pub(in super::super) fn device_picker(app: &App, top: f32, bottom: f32) -> El {
     let mut devices = col().key(super::DEVICE_LIST).w_full().max_h(list_h).shrink().scroll(rune::ScrollSpec { stick_bottom: false })
         .on_layout(|a: &mut App, r| { a.rects.insert(super::DEVICE_LIST.into(), r); })
         .on_scroll_offset(move |pos| mirror.set((pos.offset[1], pos.max[1], pos.viewport[1])));
+    let offset = usize::from(state.enabled);
+    if state.enabled {
+        devices = devices.child(row().key("device-all").label("All Devices").w_full().h(44.0).px(10.0).gap(9.0).center_y()
+            .radius(7.0).fill(fill(0, state.all)).hover(rgb(p.hover))
+            .child(crate::ui::feather::view(app, Icon::Server, 15.0, if state.all { p.blue } else { p.dim }))
+            .child(text("All Devices").font(app.ty.sans(13.0, 550.0)).color(rgb(p.fg)).grow(1.0))
+            .child_if(state.all, || text(crate::ui::theme::glyph::CHECK).font(app.ty.icon_sized(12.0)).color(rgb(p.blue)))
+            .on_press(|a: &mut App| a.filter_devices(true)));
+    }
     if let Some(name) = app.mobile_pairing.local_name.as_ref() {
-        let selected = app.server.link.current.is_none();
+        let selected = !state.all && app.server.link.current.is_none();
         let local = row().key("device-local").grow(1.0).shrink().min_w(0.0).h(44.0).px(10.0).gap(9.0).center_y()
-            .radius(7.0).fill(fill(0, selected)).hover(rgb(p.hover))
+            .radius(7.0).fill(fill(offset, selected)).hover(rgb(p.hover))
             .child(crate::ui::feather::view(app, Icon::Server, 15.0, if selected { p.blue } else { p.dim }))
             .child(text(name.clone()).font(app.ty.sans(13.0, 550.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
             .child_if(selected, || text(crate::ui::theme::glyph::CHECK).font(app.ty.icon_sized(12.0)).color(rgb(p.blue)))
             .on_press(select_local_device);
         devices = devices.child(row().w_full().h(44.0).gap(4.0).center_y().hover_group_focus().child(local)
-            .child_if(!cfg!(target_os = "ios") && selected, || {
+            .child_if(!cfg!(target_os = "ios") && !app.server.remote(), || {
                 let copying = app.device_invite.as_ref().is_some_and(crate::ui::phone_share::PendingInvite::copies_link) || app.pairing_copy.is_some();
                 el().key("device-copy-local").label(if copying { "Generating pairing link" } else { "Copy pairing link" })
                     .help("Copy a one-time link granting full file and terminal access").w(36.0).h(36.0).radius(7.0).center().hover(rgb(p.hover))
@@ -145,13 +155,13 @@ pub(in super::super) fn device_picker(app: &App, top: f32, bottom: f32) -> El {
         devices = devices.child(el().px(10.0).py(10.0).child(text("No paired devices").font(app.ty.sans(13.0, 450.0)).color(rgb(p.muted))));
     }
     for (i, device) in app.mobile_pairing.saved.iter().enumerate() {
-        let selected = app.server.link.current.as_ref().is_some_and(|s| s.endpoint == device.endpoint);
+        let selected = !state.all && app.server.link.current.as_ref().is_some_and(|s| s.endpoint == device.endpoint);
         let device = device.clone();
         let endpoint = device.endpoint.clone();
         let forget = el().key(format!("forget:{endpoint}")).label(format!("Forget {}", device.name)).w(44.0).h(44.0).center().radius(7.0).hover(rgb(p.hover))
             .child(crate::ui::feather::view(app, Icon::Trash, 16.0, p.dim)).on_press(move |a: &mut App| ask_forget(a, &endpoint));
         devices = devices.child(row().w_full().h(44.0).child(row().key(format!("device:{}", device.endpoint)).grow(1.0).shrink().h(44.0).px(10.0).gap(9.0).center_y()
-            .radius(7.0).fill(fill(i + usize::from(state.local_name.is_some()), selected)).hover(rgb(p.hover))
+            .radius(7.0).fill(fill(offset + i + usize::from(state.local_name.is_some()), selected)).hover(rgb(p.hover))
             .child(crate::ui::feather::view(app, Icon::Server, 15.0, if selected { p.blue } else { p.dim }))
             .child(text(device.name.clone()).font(app.ty.sans(13.0, 550.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
             .child_if(selected, || text(crate::ui::theme::glyph::CHECK).font(app.ty.icon_sized(12.0)).color(rgb(p.blue)))

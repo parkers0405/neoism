@@ -5,6 +5,7 @@
 //! and the workspace daemon.
 
 pub mod agent;
+pub mod office_sync;
 pub mod auth;
 pub mod config;
 pub mod config_intelligence;

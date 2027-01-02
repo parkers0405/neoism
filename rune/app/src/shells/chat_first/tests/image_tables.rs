@@ -10,6 +10,7 @@ fn fixture(dir: &str, source: &str) -> App {
         {"id":"result","kind":"Assistant","role":"Assistant","text":source}
     ]).to_string());
     app.apply_agent(M::Cabinet(CabinetCatalog { governors: vec![], enabled:true,items:vec![CabinetEntry {
+        office_id: None,
         directory:app.cwd.clone(),session_id:"studio".into(),minister:Minister { name:"Piper".into(),avatar:5,responsibility:"Verify builds".into() }
     }] }));
     app

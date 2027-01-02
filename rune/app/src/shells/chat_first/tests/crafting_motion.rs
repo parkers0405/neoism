@@ -8,6 +8,7 @@ fn conversation(governor: bool, height: f32) -> Runtime<App> {
     let mut app = App::new_surface("/demo".into());
     app.load_fixture("live", "Camera framing", r#"[{"id":"ask","kind":"User","role":"User","text":"Can you check why the orcs look tilted?"}]"#);
     let mut cabinet = CabinetCatalog { enabled:true, governors:vec![], items:vec![CabinetEntry {
+        office_id: None,
         session_id:"live".into(), directory:app.cwd.clone(),
         minister:Minister {name:if governor {"Governor of Oob"} else {"Minister of Art"}.into(), avatar:12, responsibility:"Camera framing".into()},
     }] };

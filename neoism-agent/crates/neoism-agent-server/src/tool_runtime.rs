@@ -498,6 +498,9 @@ async fn execute_stateful_tool_call(
                 metadata: Some(json!({ "todos": todos })),
             }))
         }
+        "device_build" => {
+            crate::device_build::execute(state, session_id, message_id, &input, permissions).await.map(Some)
+        }
         "session_message" => {
             crate::session_messaging::execute_native(state, session_id.as_str(), message_id, &input, permissions).await.map(Some)
         }

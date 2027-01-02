@@ -249,6 +249,7 @@ impl App {
     }
 
     pub(crate) fn close_tab_now(&mut self, index: usize) {
+        self.checkpoint_identity_draft();
         if index >= self.tabs.len() { return; }
         if self.active == index { self.park_management_tab(); }
         let removed = self.tabs.remove(index);
@@ -324,7 +325,12 @@ impl App {
     }
 
     pub fn submit(&mut self) {
+        if self.reading_copy() { return; }
         let index = self.active;
+        if self.mobile_pairing.all && self.is_neo() && !self.can_send_to_leader() {
+            self.modal = Some(crate::ui::modal::Modal::notice("Neo unavailable", "Your draft is still here. Reconnect to the original personal host and open Neo from All Devices."));
+            return;
+        }
         let text = self.expanded_composer_text(index).trim().to_owned();
         if text.is_empty() { self.replay_empty_wordmark(); return; }
         if matches!(self.tabs[index].kind, TabKind::Agent { .. }) {
@@ -352,7 +358,8 @@ impl App {
                     Some((_, quoted)) => format!("> {quoted}\n\n{text}"),
                     None => text,
                 };
-                self.submit_prompt(&session_id, text)
+                self.submit_prompt(&session_id, text);
+                self.checkpoint_identity_draft();
             }
             TabKind::Agent { session: None } => self.create_thread(index, text),
             TabKind::Skills | TabKind::Automations | TabKind::Editor { .. } | TabKind::Image { .. } | TabKind::Database { .. } | TabKind::GitDiff => {}

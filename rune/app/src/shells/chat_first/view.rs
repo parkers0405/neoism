@@ -106,7 +106,7 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
     let nav_height = if workspace_tabs && content_tabs { 84.0 } else { HEADER_HEIGHT };
     let titlebar_height = if native_titlebar { chrome.height } else if desktop_chrome { 30.0 } else { 0.0 };
     let header_bottom = top + nav_height + titlebar_height;
-    let chat_visible = app.workflows.is_none() && app.skills_page().is_none();
+    let chat_visible = !app.reading_copy() && app.workflows.is_none() && app.skills_page().is_none();
     let resolving = app.resolving_neo_view(chat_width);
     let opening_neo = resolving.is_some();
     let minister = session.as_deref().filter(|_| !opening_neo && !app.is_neo())
@@ -234,6 +234,8 @@ pub(crate) fn root(app: &App, cx: &mut Cx<App>) -> El {
             .child(if pairing {
                 let height = app.window[1] - top - bottom - titlebar_height;
                 pairing_view(app, chat_width, height)
+            } else if app.reading_copy() {
+                crate::agent::replicas::transcript(app)
             } else if let Some(loading) = resolving {
                 if floating { col().pt(profile_inset(app)).child(loading.h(0.0).grow(1.0)) } else { loading }
             } else if split || content_tabs {

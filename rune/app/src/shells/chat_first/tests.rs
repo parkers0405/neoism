@@ -37,6 +37,7 @@ fn paired_cabinet_refresh_is_read_only_and_never_reports_a_failed_save() {
     use neoism_protocol::agent::{AgentServerMessage as M, CabinetCatalog, CabinetEntry, CabinetFailure, Minister};
     let mut capture = cabinet_renderer();
     let catalog = CabinetCatalog { enabled: true, items: vec![], governors: vec![CabinetEntry {
+        office_id: None,
         session_id: "build".into(), directory: "/projects/studio".into(),
         minister: Minister { name: "Governor of studio".into(), avatar: 5, responsibility: "Check releases".into() },
     }] };
@@ -115,7 +116,7 @@ fn cabinet_fresh_and_upgraded_governor_visibility() {
         assert_eq!(rt.elements().iter().any(|e| !e.exiting && e.text.as_deref() == Some("Piper")), available);
         assert_eq!(rt.find("minister-avatar:build").is_some(), available);
     }
-    catalog.governors.push(CabinetEntry { session_id: "build".into(), directory: "/projects/studio".into(),
+    catalog.governors.push(CabinetEntry { office_id: None, session_id: "build".into(), directory: "/projects/studio".into(),
         minister: Minister { name: "Rowan".into(), avatar: 5, responsibility: "Review releases".into() } });
     for (available, directory, visible) in [(false, "/projects/studio", false), (true, "/projects/studio", true),
         (true, "/projects/studio/sub", false)] {
@@ -182,7 +183,7 @@ fn two_governors_share_a_project_not_a_profile() {
     assert!(rt.state.cabinet_profile("release").is_none());
     let mut second = writes(&rt.state)[0].clone().unwrap();
     assert_eq!(second.name, "Rowan");
-    catalog.governors.push(CabinetEntry { directory: original.directory.clone(), session_id: "release".into(), minister: second.clone() });
+    catalog.governors.push(CabinetEntry { office_id: None, directory: original.directory.clone(), session_id: "release".into(), minister: second.clone() });
     let acknowledge = |rt: &mut rune::Runtime<App>, snapshot: &neoism_protocol::agent::CabinetCatalog| {
         let saved = serde_json::to_vec(snapshot).unwrap();
         rt.update(|a,_| { a.apply_agent(M::Cabinet(serde_json::from_slice(&saved).unwrap())); });
@@ -250,7 +251,7 @@ fn minister_context_appointment_persists_while_editing_another_chat() {
     let writes = |app: &App| app.agent_sent.borrow().iter().filter_map(|raw| match serde_json::from_str(raw).ok()? {
         AgentClientMessage::SetMinister { session_id, directory, minister: Some(minister) } => {
             assert_eq!((&*session_id, &*directory), ("build", "/projects/studio"));
-            Some(CabinetEntry { session_id, directory, minister })
+            Some(CabinetEntry { office_id: None, session_id, directory, minister })
         }
         _ => None,
     }).collect::<Vec<_>>();

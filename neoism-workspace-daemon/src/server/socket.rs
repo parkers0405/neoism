@@ -237,6 +237,7 @@ pub(crate) async fn handle_socket(
     mut output_rx: crate::sessions::SessionOutputSubscription,
     device: Option<crate::auth::DeviceRecord>,
     upgrade_auth_reason: Option<&'static str>,
+    sync_scope: Option<std::path::PathBuf>,
     peer_ip: Option<String>,
     workspace_manager: WorkspaceManager,
     pairing_tokens: PairingTokenStore,
@@ -266,7 +267,7 @@ pub(crate) async fn handle_socket(
     let editor_query_tx = push_tx.clone();
     let git_blame_tx = push_tx.clone();
     let mut harness_jobs = tokio::task::JoinSet::new();
-    let mut subagent_picker_jobs = tokio::task::JoinSet::new();
+    let mut agent_request_jobs = tokio::task::JoinSet::new();
     // Bounded FIFO; SQLite reads/writes cannot stall PTY forwarding or spawn
     // unbounded workers. Replies use a separate bounded lane for backpressure.
     let (database_tx, mut database_requests) = tokio::sync::mpsc::channel::<(u64, Option<String>, neoism_protocol::database::DatabaseRequest)>(8);
@@ -442,7 +443,7 @@ pub(crate) async fn handle_socket(
         // receiver could starve `stream.next()` indefinitely, leaving a
         // joined workspace's ListDir request waiting unread on the socket.
         let frame = tokio::select! {
-            Some(result) = subagent_picker_jobs.join_next(), if !subagent_picker_jobs.is_empty() => {
+            Some(result) = agent_request_jobs.join_next(), if !agent_request_jobs.is_empty() => {
                 if let Ok((request_id, message)) = result {
                     if send_json(&mut sink, &ServiceServerMessage::AgentReply { request_id, message }).await.is_err() {
                         return;
@@ -1923,6 +1924,55 @@ pub(crate) async fn handle_socket(
                 } => {
                     use neoism_protocol::agent::AgentClientMessage;
                     use crate::agent::subagent_picker;
+                    if matches!(&message, AgentClientMessage::ListOfficeReplicas { .. } | AgentClientMessage::OfficeHistory { .. }) {
+                        use neoism_protocol::agent::AgentServerMessage as Reply;
+                        // Replica reads are for a local, authenticated desktop only. Never
+                        // convert a host workspace grant into access to other pairings.
+                        let operator = agent_session.sync_operator() && device.is_none() && sync_scope.is_none()
+                            && upgrade_auth_reason == Some("valid daemon token")
+                            && peer_ip.as_deref().and_then(|ip| ip.parse::<std::net::IpAddr>().ok()).is_some_and(|ip| ip.is_loopback());
+                        if !operator || agent_request_jobs.len() >= 4 {
+                            let message = Reply::Error { message: "Office history unavailable on this connection".into() };
+                            if send_json(&mut sink, &ServiceServerMessage::AgentReply { request_id, message }).await.is_err() { return; }
+                        } else {
+                            agent_request_jobs.spawn(async move {
+                                let reply = match message {
+                                    AgentClientMessage::ListOfficeReplicas { request_id } => Reply::OfficeReplicas {
+                                        request_id, entries: crate::office_sync::replicas().await,
+                                    },
+                                    AgentClientMessage::OfficeHistory { request_id, office_id, before } => {
+                                        let page = if office_id.len() <= 270 && before.as_ref().is_none_or(|s| s.len() <= 256) {
+                                            crate::office_sync::history(&office_id, before).await
+                                        } else { None };
+                                        let (records, more) = page.map_or((None, false), |(rows, more)| (Some(rows), more));
+                                        Reply::OfficeHistory { request_id, office_id, records, more }
+                                    }
+                                    _ => unreachable!(),
+                                };
+                                (request_id, reply)
+                            });
+                        }
+                        continue;
+                    }
+                    if let AgentClientMessage::ProjectSync { directory, git_repo_key, enabled } = message {
+                        let operator = agent_session.sync_operator() && sync_scope.is_none()
+                            && peer_ip.as_deref().and_then(|ip| ip.parse::<std::net::IpAddr>().ok()).is_some_and(|ip| ip.is_loopback())
+                            && upgrade_auth_reason != Some("valid workspace device token");
+                        let scoped_query = enabled.is_none() && sync_scope.as_ref().is_some_and(|root|
+                            std::path::Path::new(&directory).starts_with(root));
+                        if enabled.is_some() || device.is_some() || !(operator || scoped_query) || agent_request_jobs.len() >= 4 {
+                            let message = neoism_protocol::agent::AgentServerMessage::Error {
+                                message: "Project sync unavailable on this connection".into(),
+                            };
+                            if send_json(&mut sink, &ServiceServerMessage::AgentReply { request_id, message }).await.is_err() { return; }
+                        } else {
+                            agent_request_jobs.spawn(async move {
+                                let reply = crate::project_sync::request(directory, git_repo_key, enabled).await;
+                                (request_id, reply)
+                            });
+                        }
+                        continue;
+                    }
                     if matches!(&message, AgentClientMessage::GetSubagentDefault { .. }
                         | AgentClientMessage::GetSubagentModels { .. }
                         | AgentClientMessage::SetSubagentDefault { .. })
@@ -1933,7 +1983,7 @@ pub(crate) async fn handle_socket(
                         let error = if denied {
                             Some(if write { "Changing the subagent default requires AgentUse and WriteFiles" }
                                 else { "Using the subagent picker requires AgentUse" })
-                        } else if subagent_picker_jobs.len() >= 4 {
+                        } else if agent_request_jobs.len() >= 4 {
                             Some("The subagent picker is busy; retry shortly")
                         } else { None };
                         if let Some(error) = error {
@@ -1947,7 +1997,7 @@ pub(crate) async fn handle_socket(
                         let active_workspace = connection_workspace.active_workspace.clone();
                         let workspaces = workspace_manager.clone();
                         let session = agent_session.clone();
-                        subagent_picker_jobs.spawn(async move {
+                        agent_request_jobs.spawn(async move {
                             let resolved = tokio::task::spawn_blocking(move || {
                                 subagent_picker_root(&workspaces, workspace_id.as_deref(), active_workspace.as_deref(), workspace_root.as_deref())
                             }).await;

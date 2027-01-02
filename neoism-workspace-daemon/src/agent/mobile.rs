@@ -111,6 +111,7 @@ fn validate_photos(attachments: &[Attachment]) -> Result<(), &'static str> {
 
 pub(crate) struct MobileAgent {
     agent: AgentSession,
+    personal_grant: Option<String>,
     jobs: JoinSet<()>,
     prompts: JoinSet<(u64, Reply)>,
     label: String,
@@ -120,7 +121,11 @@ impl MobileAgent {
     pub(crate) fn new(endpoint: String, label: String, tx: AgentReplySender) -> Self {
         let agent = AgentSession::with_endpoint(None, String::new(), tx, endpoint);
         *agent.inner.host.authority.lock() = super::AgentAuthority::MobileChat;
-        Self { agent, jobs: JoinSet::new(), prompts: JoinSet::new(), label }
+        Self { agent, jobs: JoinSet::new(), prompts: JoinSet::new(), label, personal_grant: None }
+    }
+
+    pub(crate) fn allow_personal_handoff(&mut self, grant: String) {
+        self.personal_grant = Some(grant);
     }
 
     fn busy(&self) -> bool { self.jobs.len() + self.prompts.len() >= 16 }
@@ -180,6 +185,22 @@ impl MobileAgent {
                 return Ok(());
             }
             _ => (),
+        }
+        if let Request::NeoHandoff { request_id, session_id, op, source } = message {
+            if let Some(grant) = self.personal_grant.clone().filter(|_| !self.busy() && local_endpoint(&inner.agent_server)) {
+                self.jobs.spawn(super::shared_neo::handoff(inner, request_id, session_id, op, source, grant));
+            } else {
+                let _ = inner.tx.send(super::shared_neo::pending(request_id));
+            }
+            return Ok(());
+        }
+        if let Request::ResolveNeo { request_id, expected } = message {
+            if self.busy() || !local_endpoint(&inner.agent_server) {
+                let _ = inner.tx.send(super::shared_neo::pending(request_id));
+            } else {
+                self.jobs.spawn(super::shared_neo::resolve(inner, request_id, expected));
+            }
+            return Ok(());
         }
         if let Request::OpenNeo { request_id } = message {
             if self.busy() || !local_endpoint(&inner.agent_server) {
@@ -242,6 +263,8 @@ impl MobileAgent {
         let author = self.label.clone();
         // Reject unknown capabilities before spawning anything.
         match &message {
+            Request::ProjectSync { directory, git_repo_key, enabled: None }
+                if directory.len() <= 4096 && git_repo_key.len() <= 80 => (),
             Request::ListSessionProjects { .. } | Request::ListProjectSessions { .. }
             | Request::ListThreads { .. } | Request::SearchThreads { .. }
             | Request::ListProviders | Request::ListModelCatalog { .. } | Request::GetConfigDefaults { .. }
@@ -277,6 +300,11 @@ impl MobileAgent {
             let tx = inner.tx.clone();
             if tokio::time::timeout(Duration::from_secs(30), async move {
                 match message {
+                    Request::ProjectSync { directory, git_repo_key, enabled: None } => {
+                        // The coordinator only reports exact catalog observations.
+                        let reply = crate::project_sync::request(directory, git_repo_key, None).await;
+                        let _ = inner.tx.send(reply);
+                    }
                     Request::GetNeoTaskActivity { session_id } => handle_neo_task_activity(inner, session_id).await,
                     Request::GetChatImage { session_id, source, accept_base64, preview_first } =>
                         super::chat_image::handle(inner, session_id, source, accept_base64, preview_first).await,

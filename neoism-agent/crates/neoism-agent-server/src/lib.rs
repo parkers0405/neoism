@@ -104,6 +104,8 @@ mod session_queue;
 mod session_retry;
 mod session_routes;
 mod neo;
+mod office_sync;
+pub mod device_build;
 mod session_run;
 mod session_transfer;
 mod session_undo;
@@ -450,6 +452,7 @@ async fn listen_impl(
         "server state opened"
     );
     state.start_session_list_backfill();
+    neo::resume(&state);
     if actual.ip().is_loopback() {
         let _ = state.inner.wake_listener.set(actual);
     }

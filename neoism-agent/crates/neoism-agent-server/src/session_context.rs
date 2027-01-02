@@ -90,6 +90,7 @@ async fn compact_owned(
     let admission = crate::execution_activity::admission_guard(state, session_id)
         .await
         .ok_or_else(|| ApiError::not_found(format!("session {session_id} not found")))?;
+    crate::neo::writable(state, session_id).await?;
     crate::execution_activity::finish_if_quiescent_locked(state, session_id, None).await;
     let started = now_millis();
     let run = SessionRun {
@@ -233,6 +234,7 @@ async fn compact_session_context_inner(
     } else {
         let _execution_admission =
             crate::execution_activity::admission_guard(state, session_id).await;
+        crate::neo::writable(state, session_id).await?;
         let run = SessionRun {
             id: Id::ascending(IdKind::Event).to_string(),
             started_at: started,

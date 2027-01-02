@@ -57,6 +57,7 @@ pub(crate) async fn reply_to_delegation(
 
 // Never reconstruct a turn receipt from history, roles, or a peer envelope.
 pub(crate) struct DirectPrompt {
+    desktop: bool,
     source: Id,
     prompt: Id,
     digest: [u8; 32],
@@ -66,7 +67,7 @@ pub(crate) struct DirectPrompt {
     upstream: Option<(Id, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
 }
 
-pub(crate) fn record_direct(slots: &mut std::collections::HashMap<Id, DirectPrompt>, source: Id, request: &PromptRequest, generation: Option<String>) {
+pub(crate) fn record_direct(slots: &mut std::collections::HashMap<Id, DirectPrompt>, source: Id, request: &PromptRequest, generation: Option<String>, desktop: bool) {
     let mut texts = 0;
     let valid = request.parts.iter().all(|part| match part {
         PromptPart::Text { text } => { texts += 1; !text.trim().is_empty() },
@@ -80,7 +81,7 @@ pub(crate) fn record_direct(slots: &mut std::collections::HashMap<Id, DirectProm
     let Some(prompt) = request.message_id.clone() else { return };
     if slots.get(&source).is_some_and(|d| d.prompt == prompt) { return; }
     slots.insert(source.clone(), DirectPrompt {
-        generation, upstream: None,
+        desktop, generation, upstream: None,
         appointed: false,
         source, prompt, digest: Sha256::digest(serde_json::to_vec(&request.parts).expect("prompt parts")).into(), run: None,
     });
@@ -104,6 +105,15 @@ pub(crate) fn independent_recipient(neo: &SessionInfo, chat: &SessionInfo) -> bo
     crate::neo::legacy_owned(chat) && chat.parent_id.is_none() && chat.task_parent_id().is_none()
         && !chat.is_neo() && !chat.extra.contains_key("externalAgent")
         && chat.extra.get("neoSessionId").is_none_or(|owner| owner == neo.id.as_str())
+}
+
+pub(crate) async fn desktop_neo_turn(state: &AppState, session: &Id, assistant: &Id) -> Result<(), String> {
+    let denied = "Requires a direct desktop personal Neo turn";
+    let source = state.inner.store.get_session(session.as_str()).await.map_err(|_| denied)?.ok_or(denied)?;
+    let slots = state.inner.direct_prompt.lock().await;
+    let receipt = slots.get(session).filter(|r| r.desktop && r.generation.is_none() && r.upstream.is_none()).ok_or(denied)?;
+    direct_turn(state, &source, Some(assistant), Some(receipt)).await.map_err(|_| denied)?;
+    Ok(())
 }
 
 async fn authorization(state: &AppState, source: &SessionInfo, target: &SessionInfo, assistant: Option<&Id>) -> Result<Id, String> {
@@ -622,6 +632,7 @@ async fn execute_with_reply_policy(state: &AppState, session_id: &str, input: &V
             // Stage by message ID, not session ID. Bind only on actual queue
             // consumption; never hold the receipt lock while taking admission.
             slots.insert(id.clone(), DirectPrompt {
+                desktop: false,
                 source: target.id.clone(), prompt: id.clone(), run: None, appointed: true,
                 digest: Sha256::digest(serde_json::to_vec(&request.parts).map_err(|e| e.to_string())?).into(),
                 generation: Some(token.clone()), upstream: Some((source.id.clone(), cancel.clone())),

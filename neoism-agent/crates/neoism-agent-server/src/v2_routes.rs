@@ -1074,10 +1074,11 @@ pub(crate) async fn v2_session_list(
 pub(crate) async fn v2_message_list(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    claims: Option<Extension<crate::caller::CallerClaims>>,
     Query(query): Query<MessageListQuery>,
 ) -> Result<Json<Page<MessageWithParts>>, ApiError> {
     let requested_limit = query.limit.filter(|limit| *limit > 0);
-    let Json(items) = message_list(State(state), Path(session_id), Query(query)).await?;
+    let Json(items) = message_list(State(state), Path(session_id), claims, Query(query)).await?;
     // Message history is a real cursor-paginated collection. Returning an
     // empty PageCursor made clients which honor the canonical V2 envelope
     // stop after the first bounded page. The desktop happened to reconstruct
@@ -1097,13 +1098,26 @@ pub(crate) async fn v2_message_list(
     }))
 }
 
+pub(crate) async fn v2_desktop_prompt(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    claims: Option<Extension<crate::caller::CallerClaims>>,
+    headers: HeaderMap,
+    Json(request): Json<V2PromptRequest>,
+) -> Result<Response, ApiError> {
+    let desktop = claims.as_ref().is_some_and(|Extension(c)| c.is_system_workflow())
+        && headers.get("x-neoism-desktop-prompt").is_some_and(|v| v == "1");
+    submit_prompt(state, session_id, claims, request, false, desktop).await
+}
+
+#[cfg(test)]
 pub(crate) async fn v2_prompt(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     claims: Option<Extension<crate::caller::CallerClaims>>,
     Json(request): Json<V2PromptRequest>,
 ) -> Result<Response, ApiError> {
-    submit_prompt(state, session_id, claims, request, false).await
+    submit_prompt(state, session_id, claims, request, false, false).await
 }
 
 pub(crate) async fn v2_mobile_prompt(
@@ -1112,7 +1126,7 @@ pub(crate) async fn v2_mobile_prompt(
     claims: Option<Extension<crate::caller::CallerClaims>>,
     Json(request): Json<V2PromptRequest>,
 ) -> Result<Response, ApiError> {
-    submit_prompt(state, session_id, claims, request, true).await
+    submit_prompt(state, session_id, claims, request, true, false).await
 }
 
 async fn submit_prompt(
@@ -1121,6 +1135,7 @@ async fn submit_prompt(
     claims: Option<Extension<crate::caller::CallerClaims>>,
     mut request: V2PromptRequest,
     mobile: bool,
+    desktop: bool,
 ) -> Result<Response, ApiError> {
     // The local daemon authenticates both interactive bridges as SystemWorkflow.
     // The mobile endpoint itself (or the displayed device label) proves nothing.
@@ -1146,7 +1161,7 @@ async fn submit_prompt(
         let info = ensure_session(&state, &session_id).await?;
         let direct = operator && (crate::neo::personal(&state, &info).await? || crate::state::cabinet::governor(&state, &info).await?.is_some());
         if let Some(len) = crate::session_queue::enqueue_client_prompt(
-            &state, &session_id, prompt.clone(), &delivery, true, direct.then_some(info.id),
+            &state, &session_id, prompt.clone(), &delivery, true, direct.then_some((info.id, false)),
         ).await? {
             publish_prompt_queue_changed(&state, &session_id, "enqueue", Some(&prompt), Some(&delivery), 0).await;
             publish_prompt_queue_status(&state, &session_id, len).await;
@@ -1165,7 +1180,7 @@ async fn submit_prompt(
         crate::execution_activity::finish_if_quiescent(&state, &session_id).await;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    enqueue_v2_prompt(&state, &session_id, prompt, &delivery, operator).await?;
+    enqueue_v2_prompt(&state, &session_id, prompt, &delivery, operator, desktop).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1181,7 +1196,7 @@ pub(crate) async fn v2_prompt_if_idle(
         bind_authenticated_author(&mut request, &claims);
     }
     let prompt = request.into_prompt_request()?;
-    enqueue_v2_prompt(&state, &session_id, prompt, "if-idle", operator).await?;
+    enqueue_v2_prompt(&state, &session_id, prompt, "if-idle", operator, false).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1196,7 +1211,7 @@ pub(crate) async fn v2_prompt_async(
         bind_authenticated_author(&mut request, &claims);
     }
     let prompt = request.into_prompt_request()?;
-    enqueue_v2_prompt(&state, &session_id, prompt, "queue", operator)
+    enqueue_v2_prompt(&state, &session_id, prompt, "queue", operator, false)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1247,12 +1262,13 @@ async fn enqueue_v2_prompt(
     request: PromptRequest,
     delivery: &str,
     operator: bool,
+    desktop: bool,
 ) -> Result<(), ApiError> {
     let info = ensure_session(state, session_id).await?;
     let direct = operator && (crate::neo::personal(state, &info).await? || crate::state::cabinet::governor(state, &info).await?.is_some());
     let event_request = request.clone();
     let queue_len = crate::session_queue::enqueue_client_prompt(
-        state, session_id, request, delivery, false, direct.then_some(info.id),
+        state, session_id, request, delivery, false, direct.then_some((info.id, desktop)),
     ).await?.unwrap_or_default();
     publish_prompt_queue_changed(
         state,

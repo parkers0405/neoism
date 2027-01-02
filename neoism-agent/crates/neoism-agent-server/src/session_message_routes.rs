@@ -19,15 +19,24 @@ pub(crate) struct MessageListQuery {
 pub(crate) async fn message_list(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    claims: Option<axum::Extension<crate::caller::CallerClaims>>,
     Query(query): Query<MessageListQuery>,
 ) -> Result<Json<Vec<MessageWithParts>>, ApiError> {
     let started = crate::perf::now();
-    state
+    let session = state
         .inner
         .store
         .get_session(&session_id)
         .await?
         .ok_or_else(|| ApiError::not_found("Session not found"))?;
+    if session.is_neo() && session.id.as_str() == session_id {
+        if let Some(items) = state
+            .neo_history_page(&session, claims.as_ref().map(|c| &c.0), &query)
+            .await?
+        {
+            return Ok(Json(items));
+        }
+    }
     // Page in SQL (cursor + limit) instead of loading the whole transcript and
     // slicing in memory — "load older" on a huge session no longer re-reads
     // every message each request.

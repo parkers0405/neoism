@@ -8,7 +8,7 @@ pub(crate) fn tool_allowed_for_session(tool: &str, session: &neoism_agent_core::
         // Root sessions delegate to an explicit workspace, not a nested child.
         tool != "task"
     } else {
-        tool != "neo_task"
+        !matches!(tool, "neo_task" | "device_build")
     }
 }
 

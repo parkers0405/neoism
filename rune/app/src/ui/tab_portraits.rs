@@ -23,10 +23,12 @@ fn mixed() -> (Runtime<App>, [u64; 4]) {
     app.sessions.get_mut("personal").unwrap().selection.get_or_insert_with(Default::default).agent = "neo".into();
     app.catalog.cabinet.enabled = true;
     app.catalog.cabinet.items.push(CabinetEntry {
+        office_id: None,
         session_id: "minister".into(), directory: app.cwd.clone(),
         minister: Minister { name: "Minister of Releases".into(), avatar: 12, responsibility: "Builds".into() },
     });
     app.catalog.cabinet.governors.push(CabinetEntry {
+        office_id: None,
         session_id: "governor".into(), directory: app.cwd.clone(),
         minister: Minister { name: "Rowan".into(), avatar: 5, responsibility: "Project review".into() },
     });

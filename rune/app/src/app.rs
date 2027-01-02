@@ -603,6 +603,12 @@ impl App {
     }
 
     pub(crate) fn apply(&mut self, event: Inbound) {
+        if matches!(event, Inbound::Disconnected(_) | Inbound::Connected { again: true } | Inbound::Woke | Inbound::PairedRecovered) {
+            self.personal_link_changed();
+        }
+        if let Inbound::Reply { family, message, .. } = &event && family == "Workspace" && let Some(ack) = message.get("HelloAck") {
+            self.neo.host_id = ack["connected_host_id"].as_str().map(str::to_owned);
+        }
         if let Inbound::Reply { family, request_id, message } = &event {
             if matches!(family.as_str(), "Files" | "Config") {
                 if let Some(error) = message.get("Error") { self.editor_save_error(Some(*request_id), error["message"].as_str().unwrap_or("Save rejected")); }
@@ -612,6 +618,7 @@ impl App {
             // Retrying must not reset the quiet window or hide an initial connection failure.
             Inbound::Connecting => if matches!(self.connection, Connection::Connecting | Connection::Connected) { self.connection = Connection::Connecting },
             Inbound::Connected { again } => {
+                if again { self.reset_catalog_requests(); }
                 self.mobile_outbox.connected();
                 if !self.workspace_profile_device() { self.neo_profile.disconnect(); }
                 self.connection = Connection::Connected;

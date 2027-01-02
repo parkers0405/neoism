@@ -399,8 +399,8 @@ impl App {
                 Some(Row::new(t.title.clone(), if t.pinned { format!("{project}  \u{b7}  pinned") } else { project }, state, t.session_id.clone())
                     .status(status).current(Some(&t.session_id) == current.as_ref()))
             }
-            ConvRow::More { directory } => Some(Row::new(if self.catalog.loading(&directory) { "Loading\u{2026}" } else { "Load more" }, "", "", format!("{MORE}{directory}"))),
-            ConvRow::Child { .. } => None,
+            ConvRow::More { directory, .. } => Some(Row::new(if self.catalog.loading(&directory) { "Loading\u{2026}" } else { "Load more" }, "", "", format!("{MORE}{directory}"))),
+            ConvRow::Child { .. } | ConvRow::DeviceNeo(_) | ConvRow::Copy(_) => None,
         }).collect()
     }
 

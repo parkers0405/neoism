@@ -91,6 +91,7 @@ pub(crate) async fn append_prompt_admission(
         .session_coordinator
         .prompt_admission_guard(session_id)
         .await;
+    crate::neo::writable(state, session_id).await?;
     let mut info = state
         .inner
         .store

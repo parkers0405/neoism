@@ -65,6 +65,7 @@ pub(crate) struct InnerState {
     /// Serializes each parent's list/check/enqueue reconciliation so sibling
     /// completions cannot race through queue dedupe.
     pub(crate) subtask_parent_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pub(crate) neo_transfer: tokio::sync::RwLock<()>,
     pub(crate) execution_activity_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pub(crate) execution_owner_id: String,
     pub(crate) background_jobs_revision: std::sync::atomic::AtomicU64,
@@ -194,6 +195,10 @@ pub(crate) mod composition_checkpoints;
 #[path = "tool_composition_wait.rs"]
 pub(crate) mod composition_wait;
 pub(crate) mod cabinet;
+mod office_sync;
+mod shared_neo;
+mod neo_history;
+mod neo_transfer;
 
 #[derive(Clone)]
 pub(crate) struct SessionStore {
@@ -1204,6 +1209,7 @@ impl AppState {
                 pending_session_moves: Mutex::new(HashMap::new()),
                 subtask_completion_locks: Mutex::new(HashMap::new()),
                 subtask_parent_locks: Mutex::new(HashMap::new()),
+                neo_transfer: tokio::sync::RwLock::new(()),
                 execution_activity_locks: Mutex::new(HashMap::new()),
                 execution_owner_id,
                 background_jobs_revision: std::sync::atomic::AtomicU64::new(0),
@@ -2322,6 +2328,9 @@ impl SessionStore {
         self.db.execute(composition_wait::CREATE_TABLE, Vec::new()).await?;
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_neo_workspace ON sessions(json_extract(info_json, '$.neoWorkspace')) WHERE json_extract(info_json, '$.neoWorkspace') IS NOT NULL", Vec::new()).await?;
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_neo_root_owner ON sessions(json_extract(info_json, '$.neoOwnerKey')) WHERE json_extract(info_json, '$.neoOwnerKey') IS NOT NULL", Vec::new()).await?;
+        self.db.execute(shared_neo::CREATE, Vec::new()).await?;
+        self.db.execute(neo_transfer::FENCES, Vec::new()).await?;
+        self.db.execute(neo_transfer::COPIES, Vec::new()).await?;
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_sessions_neo_owner ON sessions(json_extract(info_json, '$.neoSessionId')) WHERE json_extract(info_json, '$.neoSessionId') IS NOT NULL", Vec::new()).await?;
         // List metadata lives in a compact sidecar. Creating it is constant
         // time even for legacy databases whose session JSON is many gigabytes.
@@ -2810,6 +2819,7 @@ impl SessionStore {
             Vec::new(),
         ).await?;
         self.init_cabinet().await?;
+        self.init_office_sync().await?;
         // One row per ancestor request (session_message send or explicit task
         // follow-up). Each row authorizes exactly one upward reply from the child.
         self.db.execute(

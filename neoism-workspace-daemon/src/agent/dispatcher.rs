@@ -6,6 +6,11 @@ use super::*;
 pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
     let inner = session.inner.clone();
     match msg {
+        // Only the hosting socket can authenticate a local desktop operator.
+        AgentClientMessage::ListOfficeReplicas { .. } | AgentClientMessage::OfficeHistory { .. }
+        | AgentClientMessage::ProjectSync { .. } => {
+            let _ = inner.tx.send(AgentServerMessage::Error { message: "Project sync requires the local daemon".into() });
+        }
         // The socket owns workspace admission and outer request correlation.
         request @ (AgentClientMessage::GetSubagentModels { .. }
         | AgentClientMessage::GetSubagentDefault { .. }
@@ -610,6 +615,13 @@ pub fn dispatch(session: &AgentSession, msg: AgentClientMessage) {
         }
         AgentClientMessage::OpenNeo { request_id } => {
             let _ = inner.tx.send(AgentServerMessage::NeoOpened { request_id, session_id: None });
+        }
+        AgentClientMessage::ResolveNeo { request_id, .. }
+        | AgentClientMessage::NeoHandoff { request_id, .. } => {
+            // Only the authenticated mobile chat bridge handles owner resolution.
+            let _ = inner.tx.send(AgentServerMessage::NeoResolved {
+                request_id, status: "pending".into(), session_id: None,
+            });
         }
         AgentClientMessage::Ping => {
             let _ = inner.tx.send(AgentServerMessage::Pong);

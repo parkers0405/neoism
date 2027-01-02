@@ -197,8 +197,8 @@ impl AppState {
                     let generation = if governor { neoism_agent_core::new_session_id().to_string() } else { String::new() };
                     let title_only = check(self, &chat).await.is_err();
                     let changed = self.inner.store.db.execute(
-                        "INSERT INTO session_cabinet (session_id, directory, minister, governor, tenant, title_only)
-                         SELECT id, ?1, ?2, ?3, ?5, ?6 FROM sessions WHERE id = ?4 AND tenant_id IN ('local',?5) AND json_extract(info_json, '$.directory') = ?1
+                        "INSERT INTO session_cabinet (session_id, directory, minister, governor, tenant, title_only, appointment)
+                         SELECT id, ?1, ?2, ?3, ?5, ?6, lower(hex(randomblob(16))) FROM sessions WHERE id = ?4 AND tenant_id IN ('local',?5) AND json_extract(info_json, '$.directory') = ?1
                           ON CONFLICT(session_id) DO UPDATE SET minister=excluded.minister, governor=excluded.governor,
                             title_only=MAX(session_cabinet.title_only,excluded.title_only)
                           WHERE session_cabinet.tenant=excluded.tenant AND session_cabinet.directory=excluded.directory AND (session_cabinet.governor='')=(excluded.governor='')",
@@ -233,7 +233,7 @@ impl AppState {
             anyhow::ensure!(directory == Some(s.directory.as_str()) && check(self, s).await.is_ok(), "Invalid Cabinet scope");
         }
         let rows = self.inner.store.db.fetch_all(
-            "SELECT c.session_id, c.directory, c.minister, c.governor, c.tenant, c.title_only, s.info_json, COALESCE(m.enabled, 1) AS messaging
+            "SELECT c.session_id, c.directory, c.minister, c.governor, c.tenant, c.title_only, c.appointment, (SELECT origin FROM office_identity WHERE slot=1) AS origin, s.info_json, COALESCE(m.enabled, 1) AS messaging
              FROM session_cabinet c JOIN sessions s ON s.id = c.session_id
              LEFT JOIN session_messaging_settings m ON m.session_id = c.session_id
               WHERE s.tenant_id IN ('local',c.tenant) AND (?1 = '' OR c.directory = ?1)
@@ -263,6 +263,9 @@ impl AppState {
             }
             let entries = if row.get_str("governor")?.is_empty() { &mut catalog.items } else { &mut catalog.governors };
             entries.push(CabinetEntry {
+                office_id: if row.get_i64("title_only")? == 0 && row.get_str("tenant")? == "local" && !row.get_str("appointment")?.is_empty() {
+                    Some(format!("office:v1:{}:{}", row.get_str("origin")?, row.get_str("appointment")?))
+                } else { None },
                 session_id,
                 directory: chat.directory,
                 minister,

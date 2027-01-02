@@ -51,6 +51,10 @@ impl Lights {
 
     pub(crate) fn follows_host(&self) -> bool { self.local.is_some() }
 
+    pub(crate) fn local_profile(&self) -> (&str, Look) {
+        self.local.as_ref().map_or((&self.name, self.look), |a| (&a.name, a.look))
+    }
+
     pub(crate) fn avatar(&self) -> NeoAvatar {
         NeoAvatar { name: self.name.clone(), look: self.look }
     }

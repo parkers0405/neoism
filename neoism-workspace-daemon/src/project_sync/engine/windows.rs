@@ -1,0 +1,315 @@
+//! Only validated handle-relative publication can mutate Git storage.
+use super::*;
+#[path = "publish.rs"]
+mod publish;
+use nt::{child, Access, Dirs};
+pub(super) use publish::publish_objects;
+use std::os::windows::fs::MetadataExt;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+use super::names::{unique, valid};
+
+pub(super) fn pin_checkout(
+    root: &Path,
+    state: &Path,
+) -> Result<(Dirs, Dirs, nt::Volume)> {
+    let mut dirs = Dirs::absolute(root)?;
+    let volume = nt::Volume::pin(root, &dirs)?;
+    let state = Dirs::absolute(state)?;
+    let project = nt::identity(dirs.last())?;
+    let storage = nt::identity(state.last())?;
+    ensure!(project.0 == storage.0, "State on different volume");
+    for item in &state.0 {
+        ensure!(nt::identity(item)? != project, "State inside project");
+    }
+    for item in &dirs.0 {
+        ensure!(nt::identity(item)? != storage, "Project inside state");
+    }
+    dirs.push(".git", false)?;
+    for part in ["HEAD", "config"] {
+        child(dirs.last(), part, Access::Read)?.context("Missing Git file")?;
+    }
+    // Reject linked Git metadata before libgit2 reads it. There are no
+    // checkout, object, index or reference writes via libgit2 on Windows.
+    for (i, entry) in walkdir::WalkDir::new(root.join(".git"))
+        .max_open(4)
+        .into_iter()
+        .enumerate()
+    {
+        ensure!(
+            i < 150_000
+                && entry?.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT
+                    == 0,
+            "Indirect Git storage"
+        );
+    }
+    Ok((dirs, state, volume))
+}
+
+// Check the journal even when a crash left the index or branch temporarily
+// absent. HEAD stays symbolic throughout the transaction.
+pub(super) fn interrupted(
+    git: &File,
+    state: &File,
+    key: &str,
+    peer: &str,
+) -> Result<bool> {
+    let head = child(git, "HEAD", Access::Read)?.context("Missing HEAD")?;
+    let data = bytes(&head)?;
+    let branch = std::str::from_utf8(&data)?
+        .trim_end()
+        .strip_prefix("ref: ")
+        .context("Detached HEAD")?;
+    let name = format!(
+        "live-{}",
+        digest(&serde_json::to_vec(&(peer, key, branch))?)
+    );
+    let Some(dir) = child(state, &name, Access::Directory)? else {
+        return Ok(false);
+    };
+    Ok(child(&dir, "pending", Access::Read)?.is_some())
+}
+
+pub(super) fn state_directory(_: &Path, state: &Path, id: &str) -> Result<PathBuf> {
+    let mut dirs = Dirs::absolute(state)?;
+    let name = format!("live-{id}");
+    dirs.push(&name, true)?;
+    Ok(state.join(name))
+}
+
+pub(super) fn lock(root: &Path) -> Result<File> {
+    let mut dirs = Dirs::absolute(root)?;
+    dirs.push(".git", false)?;
+    // Unlike a path-based lockfile cleanup this removes exactly the inode
+    // we created, including after a crash. Never remove an existing Git lock.
+    child(dirs.last(), "index.lock", Access::Lock)?.context("Index busy")
+}
+
+pub(super) fn load(path: &Path, blobs: &mut Blobs) -> Result<Option<Manifest>> {
+    let dirs = Dirs::absolute(path.parent().context("Missing state directory")?)?;
+    child(dirs.last(), "baseline", Access::Read)?
+        .map(|mut f| baseline::read(&mut f, blobs))
+        .transpose()
+}
+
+pub(super) fn save(path: &Path, target: &Manifest, blobs: &Blobs) -> Result<()> {
+    let dirs = Dirs::absolute(path.parent().context("Missing state directory")?)?;
+    let mut f = child(dirs.last(), "baseline-new", Access::Private)
+        .context("Open private staging file")?
+        .context("Cannot create baseline")?;
+    let result = (|| -> Result<()> {
+        baseline::write(&mut f, target, blobs).context("Write staging file")?;
+        f.sync_all().context("Flush staging file")?;
+        nt::rename(&f, dirs.last(), "baseline", true).context("Publish baseline")
+    })();
+    if result.is_err() {
+        // A failed publication must not strand our newly created staging
+        // file and block every retry. Never remove anything by path.
+        let _ = nt::remove(&f);
+    }
+    result
+}
+
+fn parent(root: &Path, path: &str, create: bool) -> Result<Option<Dirs>> {
+    ensure!(
+        valid(path) && root.as_os_str().len() + path.len() + 1 < 240,
+        "Unsafe Windows path"
+    );
+    let mut dirs = Dirs::absolute(root)?;
+    if let Some((parent, _)) = path.rsplit_once('/') {
+        for name in parent.split('/') {
+            if create {
+                dirs.push(name, true)?;
+            } else if let Some(dir) = child(dirs.last(), name, Access::Directory)? {
+                dirs.0.push(dir);
+            } else {
+                return Ok(None);
+            }
+            // A directory here produces a type mismatch, also a rejection.
+            ensure!(
+                child(dirs.last(), ".git", Access::Read)?.is_none(),
+                "Nested repository"
+            );
+        }
+    }
+    Ok(Some(dirs))
+}
+
+fn leaf(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or_default()
+}
+
+pub(super) fn allowed(repo: &Repository, path: &str) -> bool {
+    let Some(root) = repo.workdir() else {
+        return false;
+    };
+    let pinned = match parent(root, path, false) {
+        Ok(dirs) => dirs,
+        Err(_) => return false,
+    };
+    if let Some(ref dir) = pinned {
+        if child(dir.last(), leaf(path), Access::Read).is_err() {
+            return false;
+        }
+    }
+    matches!(repo.status_should_ignore(Path::new(path)), Ok(false))
+}
+
+fn bytes(file: &File) -> Result<Vec<u8>> {
+    let len = file.metadata()?.len();
+    ensure!(len <= FILE as u64, "Oversized Windows file");
+    let mut data = Vec::new();
+    file.take(FILE as u64 + 1).read_to_end(&mut data)?;
+    ensure!(data.len() as u64 == len, "File changed during read");
+    Ok(data)
+}
+
+pub(super) fn scan(repo: &Repository, blobs: &mut Blobs) -> Result<Manifest> {
+    let root = repo.workdir().context("No checkout")?;
+    let index = repo.index()?;
+    let mut result = Manifest::new();
+    let mut total = 0;
+    let mut walk = walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .max_open(4)
+        .into_iter();
+    while let Some(item) = walk.next() {
+        let item = item?;
+        let path = item
+            .path()
+            .strip_prefix(root)?
+            .to_str()
+            .context("Non-Unicode path")?
+            .replace('\\', "/");
+        if !policy::path(&path) {
+            if item.file_type().is_dir() {
+                walk.skip_current_dir();
+            }
+            continue;
+        }
+        ensure!(
+            item.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "Reparse point"
+        );
+        if repo.status_should_ignore(Path::new(&path))? {
+            if item.file_type().is_dir() {
+                walk.skip_current_dir();
+            }
+            continue;
+        }
+        if item.file_type().is_dir() {
+            continue;
+        }
+        let dirs = parent(root, &path, false)?.context("Changed parent")?;
+        let file =
+            child(dirs.last(), leaf(&path), Access::Read)?.context("Missing file")?;
+        let data = bytes(&file)?;
+        if policy::secret(&data) {
+            continue;
+        }
+        total += data.len();
+        ensure!(
+            total <= TOTAL && result.len() < COUNT,
+            "Project exceeds sync limits"
+        );
+        let mode = index
+            .get_path(Path::new(&path), 0)
+            .map_or(0o100644, |e| e.mode);
+        ensure!(matches!(mode, 0o100644 | 0o100755), "Unsupported Git entry");
+        result.insert(path, insert(blobs, data, mode == 0o100755));
+    }
+    unique(result.keys())?;
+    Ok(result)
+}
+
+pub(super) fn apply(
+    repo: &Repository,
+    dir: &Path,
+    hello: &Hello,
+    head: Oid,
+    before: &Manifest,
+    after: &Manifest,
+    blobs: &Blobs,
+    advance: Option<Oid>,
+    link: Option<&mut Link<'_>>,
+) -> Result<()> {
+    let root = repo.workdir().context("Missing checkout")?;
+    let paths: BTreeSet<_> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|p| before.get(*p) != after.get(*p))
+        .collect();
+    let prep = (|| -> Result<_> {
+        let handle_budget: usize = paths
+            .iter()
+            .map(|p| p.matches('/').count() + root.components().count() + 2)
+            .sum();
+        ensure!(
+            paths.len() <= 128 && handle_budget <= 2048 && after.len() <= COUNT,
+            "Unsafe Windows plan"
+        );
+        unique(before.keys().chain(after.keys()))?;
+        ensure!(
+            after
+                .values()
+                .all(|e| blobs.get(&e.hash).is_some_and(|v| v.len() == e.len))
+                && after.values().map(|e| e.len).sum::<usize>() <= TOTAL,
+            "Invalid Windows manifest"
+        );
+        history::verify(repo, hello, head)?;
+        ensure!(
+            scan(repo, &mut Blobs::new())? == *before,
+            "Local edits during sync"
+        );
+        let state = Dirs::absolute(dir)?;
+        let mut operations = Vec::new();
+        let next_tree = advance.map(|id| repo.find_commit(id)?.tree()).transpose()?;
+        for path in &paths {
+            ensure!(allowed(repo, path), "Excluded path");
+            if let Some(entry) = after.get(*path) {
+                let executable = if let Some(tree) = &next_tree {
+                    tree.get_path(Path::new(path))?.filemode() == 0o100755
+                } else {
+                    repo.index()?
+                        .get_path(Path::new(path), 0)
+                        .is_some_and(|e| e.mode == 0o100755)
+                };
+                ensure!(
+                    entry.executable == executable
+                        && !policy::secret(&blobs[&entry.hash]),
+                    "Unsupported mode or content"
+                );
+            }
+            let dirs = parent(root, path, true)?.context("Missing destination")?;
+            let old = child(dirs.last(), leaf(path), Access::Move)?;
+            match (&old, before.get(*path)) {
+                (Some(file), Some(entry)) => {
+                    ensure!(digest(&bytes(file)?) == entry.hash, "Concurrent edit")
+                }
+                (None, None) => (),
+                _ => bail!("Concurrent creation or deletion"),
+            }
+            operations.push((dirs, old));
+        }
+        Ok((state, operations))
+    })();
+    if let Some(link) = link {
+        ensure!(link.exchange(&prep.is_ok())?, "Peer not ready");
+    } else {
+        ensure!(advance.is_some(), "Missing peer");
+    }
+    let (state, ops) = prep?;
+    if ops.is_empty() && advance.is_none() {
+        return Ok(());
+    }
+    let mut batch = publish::Batch::new(state.last());
+    for ((dirs, old), path) in ops.into_iter().zip(paths) {
+        batch.add(
+            dirs,
+            path,
+            old,
+            after.get(path).map(|e| blobs[&e.hash].as_ref()),
+        )?;
+    }
+    batch.commit(repo, hello, head, advance, after)
+}

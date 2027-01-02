@@ -16,6 +16,7 @@ fn desktop(governor: bool, neo: bool) -> Runtime<App> {
         a.restore_composer_selection();
     } else {
         let mut catalog = CabinetCatalog { enabled:true, governors:vec![], items:vec![CabinetEntry {
+            office_id: None,
             session_id:ID.into(), directory:a.cwd.clone(), minister:Minister {
                 name:if governor { "Governor of Trails" } else { "Minister of Maps" }.into(),
                 avatar:12, responsibility:"Trail guide".into(),

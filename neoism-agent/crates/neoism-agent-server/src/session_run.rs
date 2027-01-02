@@ -86,6 +86,10 @@ pub(crate) async fn start_session_run_for_prompt(
         cancel: Arc::new(AtomicBool::new(false)),
     };
     let session_key = session_id.to_string();
+    if crate::neo::writable(state, &session_key).await.is_err() {
+        run.cancel.store(true, std::sync::atomic::Ordering::Release);
+        return Err(run);
+    }
     state
         .inner
         .session_coordinator

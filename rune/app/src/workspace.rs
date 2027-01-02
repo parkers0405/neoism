@@ -397,6 +397,8 @@ use crate::daemon::{Daemon, Inbox};
 use crate::home::Terminal;
 use crate::tabs::Tab;
 use neoism_protocol::agent::ThreadSummary;
+
+pub(crate) mod devices;
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 
@@ -448,6 +450,11 @@ pub struct State {
     // Session IDs and job revisions are local to a host, not to the window.
     neo: crate::agent::neo::State,
     thread_activity: HashMap<String, String>,
+    awaiting_finish: std::collections::HashSet<String>,
+    stream_owner: HashMap<String, String>,
+    stream_extra: std::collections::HashSet<String>,
+    stream_pace: crate::agent::StreamPace,
+    prefetching: std::collections::HashSet<String>,
     finished: std::collections::HashSet<String>,
     neo_completed: std::collections::HashSet<String>,
     background_jobs: HashMap<String, usize>,
@@ -526,6 +533,11 @@ impl State {
             neo_profile: app.neo_profile,
             neo: app.neo,
             thread_activity: app.thread_activity,
+            awaiting_finish: app.awaiting_finish,
+            stream_owner: app.stream_owner,
+            stream_extra: app.stream_extra,
+            stream_pace: app.stream_pace,
+            prefetching: app.prefetching,
             finished: app.finished,
             neo_completed: app.neo_completed,
             background_jobs: app.background_jobs,
@@ -641,6 +653,11 @@ impl State {
         std::mem::swap(&mut self.neo_profile, &mut app.neo_profile);
         std::mem::swap(&mut self.neo, &mut app.neo);
         std::mem::swap(&mut self.thread_activity, &mut app.thread_activity);
+        std::mem::swap(&mut self.awaiting_finish, &mut app.awaiting_finish);
+        std::mem::swap(&mut self.stream_owner, &mut app.stream_owner);
+        std::mem::swap(&mut self.stream_extra, &mut app.stream_extra);
+        std::mem::swap(&mut self.stream_pace, &mut app.stream_pace);
+        std::mem::swap(&mut self.prefetching, &mut app.prefetching);
         std::mem::swap(&mut self.finished, &mut app.finished);
         std::mem::swap(&mut self.neo_completed, &mut app.neo_completed);
         std::mem::swap(&mut self.background_jobs, &mut app.background_jobs);
@@ -740,6 +757,7 @@ impl App {
     }
 
     pub fn select_workspace(&mut self, index: usize) {
+        self.checkpoint_identity_draft();
         if self.workspace_closing.is_some() || index >= self.workspaces.len() || index == self.workspace_active {
             return;
         }
@@ -787,9 +805,13 @@ impl App {
         if self.workspace_closing.is_some() {
             return;
         }
+        if cfg!(target_os = "ios") && opening.target.is_none() { return; }
+        let state = self.new_connection(opening);
+        self.activate_connection(state);
+    }
+
+    fn new_connection(&mut self, opening: Opening) -> State {
         let Opening { id, title, cwd, target, link } = opening;
-        if cfg!(target_os = "ios") && target.is_none() { return; }
-        let server = link.current.as_ref().map(|s| s.id.clone());
         let mut fresh = App::new_surface(cwd.clone());
         fresh.workspace_id = id;
         fresh.cwd = cwd;
@@ -815,11 +837,15 @@ impl App {
             fresh.daemon = Some(daemon);
             fresh.inbox = Some(inbox);
         }
+        State::from_app(fresh)
+    }
+
+    fn activate_connection(&mut self, state: State) {
         self.workspaces.push(Entry {
-            id: fresh.workspace_id.clone(),
-            title: fresh.workspace_name.clone(),
-            server,
-            state: Some(State::from_app(fresh)),
+            id: state.workspace_id.clone(),
+            title: state.workspace_name.clone(),
+            server: state.link.current.as_ref().map(|s| s.id.clone()),
+            state: Some(state),
         });
         self.select_workspace(self.workspaces.len() - 1);
     }
@@ -1027,6 +1053,7 @@ impl App {
         if next > closing {
             self.workspace_active -= 1;
         }
+        self.sync_device_catalogs(false);
         self.retain_window_rects();
         self.tab_hover = None;
         self.workspace_hover = None;
@@ -1046,7 +1073,7 @@ impl App {
     pub(crate) fn drain_budgeted(&mut self, deadline: std::time::Instant, limit: usize) -> (bool, bool) {
         static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("NEOISM_RUNE_TRACE_POLL").is_some());
         let started = std::time::Instant::now();
-        let ids: Vec<String> = self
+        let mut ids: Vec<String> = self
             .workspaces
             .iter()
             .enumerate()
@@ -1058,6 +1085,7 @@ impl App {
                 }
             })
             .collect();
+        ids.extend(self.mobile_pairing.catalogs.iter().map(|s| s.workspace_id.clone()));
         if ids.is_empty() { return (false, false); }
         let mut next = self.inbox_next.as_ref().and_then(|id| ids.iter().position(|candidate| candidate == id))
             .unwrap_or(self.workspace_active.min(ids.len() - 1));
@@ -1071,7 +1099,8 @@ impl App {
             self.inbox_next = Some(ids[next].clone());
             let original = self.workspace_id.clone();
             let Some(i) = self.workspace_index(id) else {
-                empty += 1;
+                let count = self.drain_device_catalog(id, deadline, (limit - applied).min(16));
+                if count == 0 { empty += 1; } else { applied += count; changed = true; empty = 0; }
                 continue;
             };
             // Personal chat has its own worker. Drain existing parked sockets too,
@@ -1094,6 +1123,7 @@ impl App {
                 continue;
             };
             empty = 0;
+            self.mobile_pairing.background = i != self.workspace_active;
             self.swap_workspace(i);
             let mut event = first;
             for turn in 0..16 {
@@ -1108,6 +1138,7 @@ impl App {
             if let Some(i) = self.workspace_index(&original) {
                 self.swap_workspace(i);
             }
+            self.mobile_pairing.background = false;
         }
         let remaining: usize = self.workspaces.iter().enumerate().map(|(i, entry)| {
             let inbox = if i == self.workspace_active { self.inbox.as_ref() } else { entry.state.as_ref().and_then(|state| state.inbox.as_ref()) };
@@ -1117,7 +1148,7 @@ impl App {
         if *TRACE && (applied > 0 || remaining > 0) {
             eprintln!("[inbox] events={applied} remaining={remaining} elapsed_us={}", started.elapsed().as_micros());
         }
-        (changed, remaining > 0)
+        (changed, remaining > 0 || self.mobile_pairing.catalogs.iter().any(|s| s.inbox.as_ref().is_some_and(|q| !q.lock().unwrap().is_empty())))
     }
 
     /// Give a completion access to its parked workspace without changing the visible selection
@@ -1128,7 +1159,9 @@ impl App {
         } else if let Some(index) = self.workspace_index(id) {
             let Some(mut state) = self.workspaces[index].state.take() else { return };
             state.swap(self);
+            let background = std::mem::replace(&mut self.mobile_pairing.background, true);
             apply(self);
+            self.mobile_pairing.background = background;
             state.swap(self);
             self.workspaces[index].state = Some(state);
         }

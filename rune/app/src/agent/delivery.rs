@@ -35,6 +35,11 @@ struct Item {
     attempts: u32,
     #[serde(skip)]
     due: Option<Instant>,
+    // Only the explicit submit in this connection may release a personal turn.
+    #[serde(skip)]
+    personal_admitted: bool,
+    #[serde(default)]
+    personal_once: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
@@ -56,6 +61,9 @@ pub(crate) fn forget(endpoint: &str, token: &str, root: &Path) {
 }
 
 impl Item {
+    fn blocked_personal_replay(&self) -> bool {
+        self.personal_once && (!self.personal_admitted || self.attempts != 0)
+    }
     fn has_photos(&self) -> bool {
         matches!(&self.prompt, Request::SubmitPrompt { attachments, .. } if !attachments.is_empty())
     }
@@ -111,6 +119,7 @@ impl Outbox {
     }
 
     pub(crate) fn connected(&mut self) {
+        for item in &mut self.items { item.personal_admitted = false; }
         self.ready = false;
         self.legacy_after = None;
         self.recovering = self.items.iter().any(|m| m.state == State::Reliable);
@@ -133,7 +142,11 @@ impl Outbox {
     }
 
     pub(super) fn enqueue(&mut self, prompt: Request, deferred: bool) {
-        let mut item = Item { prompt, deferred, attempts: 0, state: State::Queued, due: None };
+        self.queue_prompt(prompt, deferred, false);
+    }
+
+    pub(super) fn queue_prompt(&mut self, prompt: Request, deferred: bool, personal_once: bool) {
+        let mut item = Item { prompt, deferred, attempts: 0, state: State::Queued, due: None, personal_admitted: true, personal_once };
         if item.save(self.dir.as_deref()).is_err() { item.state = State::Failed("Storage unavailable".into()); }
         self.items.push(item);
     }
@@ -215,6 +228,17 @@ impl App {
         if matches!(state, "sheet" | "legacy" | "timeout") { self.delivery_options("preview-neo", &id); }
     }
 
+    pub(crate) fn preview_interrupted_turn(&mut self, session: &str) {
+        if std::env::var_os("NEOISM_RUNE_OFFLINE").is_none() || self.daemon.is_some() { return; }
+        self.submit_prompt(session, "Review the last change".into());
+        let Some(item) = self.mobile_outbox.items.last_mut() else { return };
+        item.state = State::Reliable;
+        item.attempts = 1;
+        self.mobile_outbox.connected();
+        let eligible = self.mobile_outbox.items.iter().filter(|item| !item.blocked_personal_replay()).count();
+        eprintln!("[personal fixture] interrupted attempts=1 reconnect eligible={eligible}");
+    }
+
     pub(super) fn delivery_options(&mut self, sid: &str, id: &str) {
         use crate::ui::modal::{Action, Button, Modal};
         let Some(failure) = self.mobile_outbox.failure(sid, id) else { return };
@@ -270,6 +294,7 @@ impl App {
                 }
             }
             item.state = State::Reliable;
+            item.personal_admitted = true;
             item.attempts = 0;
             item.due = None;
         }
@@ -282,6 +307,9 @@ impl App {
         let Some(target) = daemon.http_target() else { return false };
         let Some(token) = &target.auth_token else { return false };
         if !self.server.link.current.as_ref().is_some_and(|s| s.endpoint == target.url && s.auth_token == target.auth_token) { return false; }
+        let personal = self.mobile_pairing.all;
+        let permit = personal && self.can_send_to_leader();
+        let active = self.active_session();
         let queue = &mut self.mobile_outbox;
         if let Some(dir) = &queue.dir && dir.file_name() != directory(&target.url, token, Path::new("")).file_name() { return false; }
         if !queue.ready {
@@ -305,6 +333,21 @@ impl App {
         for item in &mut queue.items {
             // Serialize submissions within each conversation, not across conversations.
             if matches!(item.state, State::Failed(_)) || seen.contains(item.ids().0) { continue; }
+            if item.personal_once || (personal && matches!(&item.prompt, Request::SubmitPrompt { mode, .. } if mode.as_deref() == Some("neo"))) {
+                item.personal_once = true;
+                if item.personal_admitted && let Some(due) = item.due && due > now {
+                    tx.wake_after(due - now);
+                    continue;
+                }
+                if item.blocked_personal_replay() {
+                    item.state = State::Failed("Check history before resending".into());
+                    let _ = item.save(queue.dir.as_deref());
+                    check_history.insert(item.ids().0.to_owned());
+                    changed = true;
+                    continue;
+                }
+                if !permit || active.as_deref() != Some(item.ids().0) { continue; }
+            }
             if let Some(due) = item.due && due > now {
                 seen.insert(item.ids().0.to_owned());
                 tx.wake_after(due - now);

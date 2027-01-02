@@ -1,0 +1,109 @@
+use super::*;
+use neoism_protocol::office_sync::{Operation, Reply, Request};
+
+pub(super) type Projects = BTreeMap<String, String>;
+
+fn canonical(path: &Path) -> bool {
+    #[cfg(windows)]
+    let actual = dunce::canonicalize(path);
+    #[cfg(not(windows))]
+    let actual = path.canonicalize();
+    path.is_absolute() && actual.is_ok_and(|v| v.as_os_str() == path.as_os_str()) && path.is_dir()
+}
+
+fn identity(dir: &Path) -> Option<String> {
+    if dir.parent().is_none() || !canonical(dir) || !canonical(&dir.join(".git")) { return None; }
+    crate::agent::catalog_git::from_config(&pairing::read(&dir.join(".git/config"), 256 << 10)?)
+}
+
+pub(super) async fn projects(scope: Option<&Path>) -> Result<Projects> {
+    let paths = timeout(Duration::from_secs(6), crate::agent::sync_projects()).await?
+        .ok_or_else(|| anyhow::anyhow!("catalog unavailable"))?;
+    ensure!(paths.len() <= 4096);
+    let scope = scope.map(Path::to_owned);
+    tokio::task::spawn_blocking(move || {
+        let mut projects = Projects::new();
+        let mut seen = BTreeSet::new();
+        let mut ambiguous = BTreeSet::new();
+        for path in paths {
+            let dir = Path::new(&path);
+            if scope.as_ref().is_some_and(|root| !dir.starts_with(root)) || projects.contains_key(&path) { continue; }
+            if let Some(key) = identity(dir) {
+                if !seen.insert(key.clone()) { ambiguous.insert(key.clone()); }
+                projects.insert(path, key);
+            }
+        }
+        projects.retain(|_, key| !ambiguous.contains(key));
+        ensure!(projects.len() <= 1024);
+        Ok(projects)
+    }).await?
+}
+
+pub(super) struct Local {
+    pub projects: Projects,
+    pub peer: String,
+    device: Option<String>,
+    url: reqwest::Url,
+    http: reqwest::Client,
+}
+
+impl Local {
+    pub fn new(peer: String, projects: Projects, device: Option<String>) -> Result<Self> {
+        let mut url = reqwest::Url::parse(&crate::agent::configured_agent_server())?;
+        ensure!(url.scheme() == "http" && url.username().is_empty() && url.password().is_none()
+            && url.query().is_none() && url.fragment().is_none() && url.path() == "/");
+        if url.host_str() == Some("localhost") { url.set_host(Some("127.0.0.1"))?; }
+        ensure!(matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+            || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback()));
+        url.set_path("/v2/office-sync");
+        let http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10)).build()?;
+        Ok(Self { projects, peer, device, url, http })
+    }
+
+    pub async fn verify(&self, key: Option<&str>) -> Result<()> {
+        let device = self.device.clone();
+        let peer = self.peer.clone();
+        let root = key.map(|k| self.directory(k).map(|p| (p.to_owned(), k.to_owned()))).transpose()?;
+        tokio::task::spawn_blocking(move || {
+            if let Some(id) = device {
+                ensure!(pairing::devices().contains_key(&id));
+            } else {
+                ensure!(enabled());
+                ensure!(crate::server::mobile_device::office_upgrade::personal().iter().any(|(id,scope)| {
+                    *id == peer && root.as_ref().is_none_or(|(path, _)| Path::new(path).starts_with(scope))
+                }));
+            }
+            if let Some((path, key)) = root { ensure!(identity(Path::new(&path)).as_ref() == Some(&key)); }
+            Ok(())
+        }).await?
+    }
+
+    pub fn directory(&self, key: &str) -> Result<&str> {
+        self.projects.iter().find_map(|(dir,k)| (key == k).then_some(dir.as_str()))
+            .ok_or_else(|| anyhow::anyhow!("unknown office project"))
+    }
+
+    pub async fn call(&self, op: Operation) -> Result<Reply> {
+        let key = match &op {
+            Operation::Catalog | Operation::Replicas => None,
+            Operation::Cursor { office } | Operation::Pull { office, .. } | Operation::Ack { office, .. }
+                | Operation::History { office, .. } => Some(office.git_repo_key.as_str()),
+            Operation::Apply { page, directory } => {
+                ensure!(self.directory(&page.office.git_repo_key)? == directory);
+                Some(page.office.git_repo_key.as_str())
+            }
+        };
+        self.verify(key).await?;
+        let request = Request { op, peer: self.peer.clone(), projects: self.projects.clone() };
+        let auth = crate::server::mint_system_agent_credential().map_err(|_| anyhow::anyhow!("no local agent"))?;
+        let mut response = self.http.post(self.url.clone()).bearer_auth(auth).json(&request).send().await?;
+        ensure!(response.status().is_success());
+        let mut data = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(data.len() + chunk.len() <= 2 * LIMIT);
+            data.extend_from_slice(&chunk);
+        }
+        Ok(serde_json::from_slice(&data)?)
+    }
+}

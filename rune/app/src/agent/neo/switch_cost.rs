@@ -59,6 +59,7 @@ fn sidebar_switch_cost() {
     app.sessions.entry("personal".into()).or_default().selection.get_or_insert_with(Default::default).agent = "neo".into();
     app.hide_neo_session("personal");
     app.apply_agent(M::Cabinet(CabinetCatalog { governors: vec![], enabled:true, items:vec![CabinetEntry {
+        office_id: None,
         session_id:"minister".into(), directory:app.cwd.clone(),
         minister: Minister { name:"Toast".into(), avatar:look.to_minister_avatar().unwrap(), responsibility:"Build checks".into() },
     }] }));

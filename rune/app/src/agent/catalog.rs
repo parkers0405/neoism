@@ -25,6 +25,7 @@ struct Page {
 
 #[derive(Default)]
 pub struct Catalog {
+    pub(crate) offices: Vec<ThreadSummary>,
     pub(crate) cabinet: neoism_protocol::agent::CabinetCatalog,
     pub(crate) cabinet_link: Option<(u32, u64)>,
     pub(crate) minister_saves: HashMap<String, crate::ui::context::MinisterSave>,
@@ -49,6 +50,7 @@ fn pinned_summary(session: &Value) -> Option<ThreadSummary> {
         session_id: session["id"].as_str()?.to_owned(),
         title: session["title"].as_str().unwrap_or("Untitled").to_owned(),
         directory: session["directory"].as_str().map(str::to_owned),
+        git_repo_key: session["git_repo_key"].as_str().map(str::to_owned),
         model: session["model"].as_str().map(str::to_owned),
         agent: session["agent"].as_str().map(str::to_owned),
         external_provider: session["parentId"].is_null().then(|| session["externalAgent"]["provider"].as_str().map(str::to_owned)).flatten(),
@@ -62,6 +64,17 @@ fn pinned_summary(session: &Value) -> Option<ThreadSummary> {
 }
 
 impl Catalog {
+    // Cabinet snapshots can include authorized chats outside the first history page.
+    // Retain the host's exact directory and session, never infer identity from a title.
+    pub(super) fn update_offices(&mut self) {
+        self.offices = self.cabinet.governors.iter().chain(&self.cabinet.items).filter_map(|entry| {
+            if entry.directory.is_empty() || entry.session_id.is_empty() { return None; }
+            let mut row = pinned_summary(&serde_json::json!({ "id":entry.session_id, "directory":entry.directory, "title":entry.minister.name }))?;
+            row.pinned = false;
+            Some(row)
+        }).collect();
+    }
+
     /// Whether `directory` has chats the daemon has not been asked for yet.
     pub fn more_in(&self, directory: &str) -> bool { self.pages.get(directory).is_some_and(|p| p.next.is_some()) }
     pub fn loading(&self, directory: &str) -> bool { self.pages.get(directory).is_some_and(|p| p.loading) }
@@ -71,11 +84,14 @@ impl Catalog {
     pub fn more_projects(&self) -> usize { self.projects.len().saturating_sub(self.wanted) }
 
     /// The pins, then each loaded project's chats, each conversation once.
+    pub(crate) fn summaries(&self) -> impl Iterator<Item = &ThreadSummary> {
+        self.pinned.iter().chain(self.projects.iter().filter_map(|d| self.pages.get(d)).flat_map(|p| p.threads.iter()))
+    }
+
     fn flat(&self) -> Vec<ThreadSummary> {
         let mut seen = std::collections::HashSet::new();
         let mut threads = Vec::new();
-        let pages = self.projects.iter().filter_map(|d| self.pages.get(d)).flat_map(|p| p.threads.iter());
-        for thread in self.pinned.iter().chain(pages) {
+        for thread in self.summaries() {
             if seen.insert(thread.session_id.clone()) { threads.push(thread.clone()); }
         }
         threads
@@ -110,6 +126,11 @@ impl App {
         self.catalog.generation.set(self.catalog.generation.get() + 1);
         let generation = self.catalog.generation.get();
         self.send_agent(AgentClientMessage::ListSessionProjects { catalog_identity: IDENTITY.into(), generation });
+    }
+
+    pub(crate) fn reset_catalog_requests(&mut self) {
+        self.catalog.pending = 0;
+        for page in self.catalog.pages.values_mut() { page.loading = false; }
     }
 
     fn request_project_page(&mut self, directory: &str, cursor: Option<String>) {

@@ -716,7 +716,9 @@ impl AgentSession {
             current: Mutex::new(None),
         };
         let token = std::env::var("NEOISM_AGENT_TOKEN").ok().filter(|token| !token.trim().is_empty());
-        Self::connect(host, tx, agent_http, agent_server, token)
+        let mut session = Self::connect(host, tx, agent_http, agent_server, token);
+        Arc::get_mut(&mut session.inner).expect("new session is unshared").catalog_lookup = Some(catalog_git::lookup);
+        session
     }
 
     /// Send a user prompt to the direct Claude proxy (layer 1).
@@ -804,6 +806,11 @@ impl AgentInner {
     fn authorize_agent_path(&self, path: &str, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let authority = self.host.authority.lock().clone();
         let local = local_bind_target(&self.agent_server).is_some();
+        // Both desktop and phone use SystemWorkflow. Only a local operator
+        // prompt may originate a new cross-device Build.
+        let request = if local && matches!(authority, AgentAuthority::Operator) && path.ends_with("/prompt") {
+            request.header("x-neoism-desktop-prompt", "1")
+        } else { request };
         let token = match authority {
             // Never disclose a local capability to a remote server.
             AgentAuthority::Operator if !local => self.agent_server_token.clone(),
@@ -835,8 +842,27 @@ impl AgentInner {
     }
 }
 
+pub(crate) mod catalog_git;
+
+pub(crate) async fn sync_projects() -> Option<Vec<String>> {
+    let endpoint = configured_agent_server();
+    local_bind_target(&endpoint)?;
+    let (tx, _rx) = reply_queue::channel();
+    let session = AgentSession::with_endpoint(None, String::new(), tx, endpoint);
+    session.authorize_as_peer(true, None);
+    let data = http_get_json(&session.inner, "/v2/session-projects").await.ok()?;
+    data["items"].as_array()?.iter().map(|item| item["directory"].as_str().map(str::to_owned)).collect()
+}
+
+impl AgentSession {
+    pub(crate) fn sync_operator(&self) -> bool {
+        matches!(*self.inner.host.authority.lock(), AgentAuthority::Operator)
+            && local_bind_target(&self.inner.agent_server).is_some()
+    }
+}
 mod preferences;
 mod admission;
+pub(crate) mod device_build;
 pub(crate) use admission::{local_request_slot, loopback_agent};
 mod readiness;
 mod error;
@@ -848,6 +874,7 @@ pub(crate) mod events;
 mod goals;
 pub(crate) mod handlers;
 pub(crate) mod mobile;
+mod shared_neo;
 mod chat_image;
 pub(crate) mod subagent_picker;
 pub(crate) mod http;

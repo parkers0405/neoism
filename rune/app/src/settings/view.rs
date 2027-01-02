@@ -59,7 +59,7 @@ type DesktopSection = (&'static str, Category, &'static str, &'static str, &'sta
 fn desktop_sections() -> [DesktopSection; 7] {
     [
         ("Chat", Category::Layout, "Layout", "mobile-settings-top-chrome", "header style show chat title chat width input bar neo activity delegated sessions bubble footer window show content tabs show workspace tabs show status bar show skills show automations"),
-        ("Chat", Category::Agent, Category::Agent.label(), "mobile-settings-models", "models default model providers connect manage accounts"),
+        ("Chat", Category::Agent, Category::Agent.label(), "mobile-settings-models", "models default model providers connect manage accounts all devices experimental agent.all-devices paired hosts projects chats sync matching projects branch edits deletions commits"),
         ("Appearance", Category::Themes, "Themes", "mobile-settings-themes", "colors light dark"),
         ("Appearance", Category::Backgrounds, "Backgrounds", "mobile-settings-backgrounds", "wallpaper image"),
         ("Editing", Category::Vi, "Vim & Cursor", "mobile-settings-vi", "editor glass"),
@@ -85,7 +85,15 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
     let body = if category == Category::Agent {
         col().key("settings-models-scroll").w_full().h(0.0).grow(1.0).scroll(ScrollSpec { stick_bottom: false })
             .child(col().w_full().padding(24.0).gap(10.0)
-            .child(text("Models").font(app.ty.sans(16.0, 600.0)).color(rgb(p.fg)))
+                .child(mobile_toggle(app, s, "all-devices-toggle", "All Devices (experimental)", app.mobile_pairing.enabled)
+                    .on_press(App::toggle_all_devices))
+                .child(text(if cfg!(target_os = "ios") {
+                    "Browse chats across paired devices. Desktops on the same Git repository and branch can sync edits, deletions and local commits. This phone does not sync files."
+                } else {
+                    "Browse chats across paired devices. Desktops on the same Git repository and branch can sync edits, deletions and local commits."
+                }).font(app.ty.chat_sized(13.0)).color(rgb(p.dim)).wrap())
+                .child_if(settings.phone_sender.is_none(), || col().w_full().gap(10.0)
+                .child(text("Models").font(app.ty.sans(16.0, 600.0)).color(rgb(p.fg)))
             .child(row().key("settings-default-model").label("Choose default model").w_full().h(70.0).px(14.0).gap(12.0).center_y()
                 .radius(10.0).fill(rgb(p.surface)).border(1.0, rgb(p.border)).hover(rgb(p.hover))
                 .child(col().grow(1.0).shrink().gap(4.0)
@@ -99,7 +107,7 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
                 .radius(9.0).border(1.0, rgb(p.border)).hover(rgb(p.hover))
                 .child(text("Connect or manage accounts").font(app.ty.sans(14.0, 500.0)).color(rgb(p.fg)).grow(1.0).shrink().truncate())
                 .child(crate::ui::feather::view(app, crate::ui::feather::Icon::Right, 15.0, p.dim))
-                .on_press(App::open_connect)))
+                    .on_press(App::open_connect))))
     } else if category == Category::Ui && !cfg!(target_os = "ios") {
         col().key("system-options").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false })
             .child(col().w_full().padding(20.0).gap(10.0)
@@ -160,9 +168,16 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
             .child(crate::ui::feather::view(app, crate::ui::feather::Icon::Right, 15.0, p.dim))
             .on_press(move |a: &mut App| if let Some(s) = a.settings.as_mut() { s.category = category; })
         };
+        let query = settings.category_search.text.trim().to_lowercase();
         let root = col().w_full().padding(20.0).gap(10.0)
+            .child(row().w_full().h(36.0).center_y().gap(8.0).px(10.0).radius(8.0).fill(rgb(p.surface))
+                .child(icon(glyph::SEARCH_LINE, 16.0, p.dim))
+                .child(rune::text_input(&settings.category_search, app.ty.sans(14.0, 450.0)).key("settings-category-search").single_line()
+                    .placeholder("Search settings", rgb(p.dim)).color(rgb(p.fg)).grow(1.0).shrink()
+                    .on_edit(|a: &mut App| &mut a.settings.as_mut().expect("settings open").category_search)));
+        let root = if query.is_empty() { root
             .child_if(settings.phone_sender.is_some(), || super::phone_sender::view(app, settings.phone_sender.as_ref().unwrap()))
-            .child_if(settings.phone_sender.is_none(), || item("mobile-settings-models", Category::Agent))
+            .child(item("mobile-settings-models", Category::Agent))
             .child(text("Appearance").font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
             .child(profile_header_toggle(app, s))
             .child(item("mobile-settings-themes", Category::Themes))
@@ -171,7 +186,15 @@ pub(crate) fn mobile_view(app: &App, horizontal_inset: f32) -> El {
             .child_if(settings.phone_sender.is_none(), || text("Editing").mt(8.0).font(app.ty.sans(12.0, 550.0)).color(rgb(p.dim)))
             .child_if(settings.phone_sender.is_none(), || item("mobile-settings-vi", Category::Vi))
             .child_if(settings.phone_sender.is_none(), || item("mobile-settings-controls", Category::Keybinds))
-            .child_if(!cfg!(target_os = "ios"), || item("mobile-settings-system", Category::Ui));
+            .child_if(!cfg!(target_os = "ios"), || item("mobile-settings-system", Category::Ui))
+        } else {
+            let mut results = root;
+            for (group, category, label, key, keywords) in desktop_sections() {
+                if settings.phone_sender.is_some() && matches!(category, Category::Vi | Category::Keybinds | Category::Ui) { continue; }
+                if format!("{group} {label} {keywords}").to_lowercase().contains(&query) { results = results.child(item(key, category)); }
+            }
+            results
+        };
         col().key("mobile-settings-root-scroll").w_full().h(0.0).grow(1.0).min_h(0.0)
             .scroll(ScrollSpec { stick_bottom: false }).child(root)
     };

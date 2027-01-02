@@ -1,0 +1,64 @@
+//! Select only the dedicated personal desktop subprotocol. Regular chat and
+//! handoff keep their own existing admission path.
+use super::*;
+use crate::office_sync;
+use std::sync::{LazyLock, Weak};
+
+// Hold no credential open. Offline reads consult the same live registry as
+// upgrades, including revocation and root validation after daemon restarts.
+type Registry = (Weak<Mutex<Credentials>>, PathBuf);
+static HOST: LazyLock<Mutex<Option<Registry>>> = LazyLock::new(Default::default);
+
+pub(super) fn register(state: &MobileState) {
+    *HOST.lock() = Some((Arc::downgrade(&state.credentials), state.workspace_root.clone()));
+}
+
+fn directory(file_scope: Option<FileScope>, root: &FsPath) -> Option<PathBuf> {
+    let scope = match file_scope {
+        Some(s) => s,
+        None => FileScope::workspace_default(root)?,
+    };
+    let original = scope.path().to_owned();
+    let scope = scope.validate()?;
+    (scope.path() == original).then(|| PathBuf::from(original))
+}
+
+pub(crate) fn personal() -> Vec<(String, PathBuf)> {
+    let Some((weak, root)) = HOST.lock().clone() else { return vec![] };
+    let Some(registry) = weak.upgrade() else { return vec![] };
+    let grants: Vec<_> = registry.lock().devices.iter()
+        .filter(|(_, d)| !d.workspace && d.alive.is_some())
+        .map(|(hash, d)| (office_sync::peer_digest(hash), d.file_scope.clone())).collect();
+    grants.into_iter().filter_map(|(id, scope)| Some((id, directory(scope, &root)?))).collect()
+}
+
+pub(super) async fn dispatch(
+    State(state): State<MobileState>, uri: Uri, headers: HeaderMap, ws: WebSocketUpgrade,
+) -> Result<Response, StatusCode> {
+    let protocol = headers.get(header::SEC_WEBSOCKET_PROTOCOL);
+    if !protocol.is_some_and(|p| p.as_bytes().starts_with(b"neoism.office-sync.")) {
+        return upgrade(State(state), uri, headers, ws).await;
+    }
+    if uri.query().is_some() || !protocol.is_some_and(|p| p == office_sync::PROTOCOL) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let token = extract_bearer(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let AuthenticatedDevice { mut alive, file_scope, .. } = state.credentials.lock().authenticate(&token)
+        .filter(|d| !d.workspace).ok_or(StatusCode::UNAUTHORIZED)?;
+    let peer = office_sync::peer(&token);
+    let permit = state.sessions.try_acquire_owned().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let root = state.workspace_root;
+    let scope = tokio::task::spawn_blocking(move || {
+        if !office_sync::enabled() { return None; }
+        directory(file_scope, &root)
+    }).await.ok().flatten().ok_or(StatusCode::FORBIDDEN)?;
+    Ok(ws.protocols([office_sync::PROTOCOL]).max_message_size(office_sync::LIMIT)
+        .max_frame_size(office_sync::LIMIT).on_upgrade(move |socket| async move {
+            let _permit = permit;
+            tokio::select! {
+                biased;
+                _ = alive.changed() => {},
+                _ = office_sync::serve(socket, peer, scope) => {},
+            }
+        }))
+}

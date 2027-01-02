@@ -23,7 +23,7 @@ fn desktop(role: &str, tabs: bool) -> Runtime<App> {
     } else if !role.is_empty() {
         let mut catalog = CabinetCatalog { enabled: true, governors: vec![], items: vec![] };
         let list = if role.starts_with("Governor") { &mut catalog.governors } else { &mut catalog.items };
-        list.push(CabinetEntry { session_id: "map".into(), directory: app.cwd.clone(),
+        list.push(CabinetEntry { office_id: None, session_id: "map".into(), directory: app.cwd.clone(),
             minister: Minister { name: role.into(), avatar: 12, responsibility: "Trail guide".into() } });
         app.apply_agent(AgentServerMessage::Cabinet(catalog));
     }

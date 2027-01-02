@@ -104,7 +104,7 @@ fn setup(app: &mut App, waker: rune::Waker) {
     app.images = Some(images);
     // Pairing owns the local daemon on desktop and the selected remote on iOS.
     chat_first::restore_device(app);
-    if cfg!(target_os = "ios") { return; }
+    if cfg!(target_os = "ios") { return app.sync_device_catalogs(false); }
     #[cfg(target_os = "macos")]
     let documents = app.launch_documents.take();
     #[cfg(target_os = "macos")]
@@ -114,6 +114,7 @@ fn setup(app: &mut App, waker: rune::Waker) {
     let (fresh, files) = (startup::fresh_window(), startup::files());
     // An explicit open never restores an unrelated workspace over the requested one.
     app.recover_session(fresh);
+    app.sync_device_catalogs(false);
     for file in files { app.open_file(&file.to_string_lossy(), None); }
 }
 
@@ -141,7 +142,13 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let changed = changed | goal_celebration::poll(app, tx);
     let changed = changed | connection_celebration::poll(app, tx);
     #[cfg(target_os = "ios")]
-    app.chat_activation(rune::activation_count());
+    {
+        let generation = rune::activation_count();
+        if app.mobile_pairing.activation != generation {
+            app.mobile_pairing.activation = generation;
+            app.activate_device_chats(generation);
+        }
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1);
     // Reserve one turn for the separate personal socket, even under sustained load.
     let (inbound_changed, inbound_pending) = app.drain_budgeted(deadline, 256 - 16);
@@ -160,6 +167,7 @@ fn poll_frame(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let fonts_changed = app.sync_font_families(tx);
     let changed = changed | inbound_changed | mcp_changed | fonts_changed | app.take_decoded_previews() | app.poll_server() | app.sync_terminals(tx);
     let changed = changed | chat_first::poll_pairing(app) | app.poll_background_import();
+    let changed = changed | app.device_history_tick(tx);
     let changed = changed | crate::ui::phone_share::poll(app, tx);
     #[cfg(target_os = "ios")]
     let changed = changed | crate::mobile_dictation::poll(app, tx);

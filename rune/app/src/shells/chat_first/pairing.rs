@@ -15,6 +15,20 @@ use crate::device_pair::ChatProfile;
 
 #[derive(Default)]
 pub(crate) struct Pairing {
+    pub(crate) enabled: bool,
+    pub(crate) all: bool,
+    pub(crate) background: bool,
+    #[cfg(target_os = "ios")]
+    pub(crate) activation: usize,
+    pub(crate) catalogs: Vec<crate::workspace::State>,
+    pub(crate) project: Option<String>,
+    pub(crate) conflicts: crate::agent::device_conflicts::Conflicts,
+    pub(crate) leader: Option<crate::agent::neo::Owner>,
+    pub(crate) resolution: Option<crate::agent::neo::Resolution>,
+    pub(crate) leader_loaded: bool,
+    pub(crate) continuity: crate::agent::neo::Continuity,
+    pub(crate) journal: crate::agent::neo::Journal,
+    pub(crate) copies: crate::agent::replicas::Copies,
     pub(super) local_name: Option<String>,
     pub(super) gate: bool,
     pub(super) adding: bool,
@@ -56,6 +70,49 @@ fn is_instance(endpoint: &str) -> bool {
 }
 
 impl App {
+    pub(crate) fn toggle_all_devices(&mut self) {
+        let enabled = !self.mobile_pairing.enabled;
+        if let Err(error) = crate::config::update_at(&crate::config::dir(), &[
+            ("agent.all-devices", enabled.into()),
+            ("agent.sync-matching-projects", (enabled && !cfg!(target_os = "ios")).into()),
+        ]) {
+            self.modal = Some(crate::ui::modal::Modal::notice("Could not save All Devices", &error.to_string()));
+            return;
+        }
+        self.configure_devices(&serde_json::json!({"agent":{"all-devices":enabled}}));
+    }
+
+    pub(crate) fn configure_devices(&mut self, config: &serde_json::Value) -> bool {
+        let enabled = config["agent"]["all-devices"].as_bool().unwrap_or(false);
+        if enabled == self.mobile_pairing.enabled { return false; }
+        self.mobile_pairing.enabled = enabled;
+        self.filter_devices(enabled);
+        true
+    }
+
+    fn filter_devices(&mut self, all: bool) {
+        self.mobile_pairing.conflicts = Default::default();
+        self.mobile_pairing.copies = Default::default();
+        self.mobile_pairing.resolution = None;
+        self.mobile_pairing.devices = false;
+        self.mobile_pairing.project = None;
+        self.mobile_pairing.all = all && self.mobile_pairing.enabled;
+        self.conv_selected = 0;
+        self.close_project_menu();
+        if self.mobile_pairing.all { self.sync_device_catalogs(true); }
+        else { self.mobile_pairing.catalogs.clear(); }
+    }
+
+    pub(crate) fn device_name(&self, current: Option<&crate::servers::Selection>) -> Option<&str> {
+        let Some(current) = current else { return self.mobile_pairing.local_name.as_deref() };
+        self.mobile_pairing.saved.iter().find(|d| current.endpoint == d.endpoint
+            && current.auth_token.as_deref() == Some(&d.token)).map(|d| d.name.as_str())
+    }
+
+    pub(crate) fn saved_selections(&self) -> impl Iterator<Item = crate::servers::Selection> + '_ {
+        self.mobile_pairing.saved.iter().map(Device::selection)
+    }
+
     pub(crate) fn agent_instance(&self) -> bool {
         self.server.link.current.as_ref().is_some_and(|s| is_instance(&s.endpoint))
     }
@@ -136,7 +193,9 @@ fn picker_opens_tab(app: &App) -> bool {
 }
 
 fn select_local_device(app: &mut App) {
-    if picker_opens_tab(app) {
+    let new_tab = picker_opens_tab(app);
+    if app.mobile_pairing.devices && app.mobile_pairing.all { app.filter_devices(false); }
+    if new_tab {
         app.mobile_pairing.devices = false;
         app.new_workspace_from_strip();
         return;
@@ -154,8 +213,18 @@ fn select_local_device(app: &mut App) {
     }
 }
 
+pub(crate) fn device_opening(selection: crate::servers::Selection) -> crate::workspace::Opening {
+    let target = crate::daemon::Target { url: selection.endpoint.clone(), auth_token: selection.auth_token.clone(), pairing_token: selection.pairing_token.clone() };
+    let mut link = crate::servers::flow::Link::default();
+    link.current = Some(selection.clone());
+    if selection.paired_workspace.is_none() { link.adopt = Some(crate::servers::flow::Adopt::Resolve); }
+    let cwd = selection.paired_workspace.unwrap_or_else(|| "~".into());
+    crate::workspace::Opening { id: crate::workspace::new_id(), title: selection.name, cwd, target: Some(target), link }
+}
+
 fn select_device(app: &mut App, device: Device) {
     let new_tab = picker_opens_tab(app);
+    if app.mobile_pairing.devices && app.mobile_pairing.all { app.filter_devices(false); }
     app.mobile_pairing.devices = false;
     app.mobile_pairing.adding = false;
     let history_open = app.sidebar == Some(Sidebar::Conversations);
@@ -164,13 +233,7 @@ fn select_device(app: &mut App, device: Device) {
     if !new_tab && !replaced && let Some(index) = app.workspaces.iter().position(|entry| entry.server.as_deref() == Some(&selection.id)) {
         app.select_workspace(index);
     } else {
-        let target = crate::daemon::Target { url: selection.endpoint.clone(), auth_token: selection.auth_token.clone(), pairing_token: selection.pairing_token.clone() };
-        let mut link = crate::servers::flow::Link::default();
-        link.current = Some(selection.clone());
-        if selection.paired_workspace.is_none() { link.adopt = Some(crate::servers::flow::Adopt::Resolve); }
-        let cwd = selection.paired_workspace.unwrap_or_else(|| "~".into());
-        app.open_workspace(crate::workspace::Opening { id: crate::workspace::new_id(), title: selection.name.clone(), cwd, target: Some(target),
-            link });
+        app.open_workspace(device_opening(selection.clone()));
         if replaced { drop_parked(app, &selection.id); }
     }
     if history_open { app.sidebar = Some(Sidebar::Conversations); }
@@ -218,6 +281,7 @@ fn forget_at(app: &mut App, path: &std::path::Path) {
         }
     }
     drop_parked(app, &id);
+    if app.mobile_pairing.all { app.sync_device_catalogs(false); }
 }
 
 // Drop parked sockets and reconnect targets, not the remote workspace.
@@ -234,6 +298,7 @@ fn remember_device(app: &mut App, device: Device) {
     if let Err(error) = remember_device_at(&mut app.mobile_pairing.saved, device, &devices_path()) {
         app.modal = Some(crate::ui::modal::Modal::notice("Could not remember device", &error.to_string()));
     }
+    if app.mobile_pairing.all { app.sync_device_catalogs(false); }
 }
 
 fn remember_device_at(saved: &mut Vec<Device>, device: Device, path: &std::path::Path) -> std::io::Result<()> {
@@ -442,7 +507,7 @@ const DEVICE_LIST: &str = "device-options";
 const PAIR_ROW: &str = "mobile-pair-another";
 
 impl Pairing {
-    fn pair_index(&self) -> usize { self.saved.len() + usize::from(self.local_name.is_some()) }
+    fn pair_index(&self) -> usize { self.saved.len() + usize::from(self.local_name.is_some()) + usize::from(self.enabled) }
 
     #[cfg(test)]
     pub(super) fn fixture_computers(&mut self) {
@@ -493,9 +558,10 @@ pub(crate) fn device_key(app: &mut App, event: &rune::KeyEvent) -> bool {
         (Key::End, _, false) | (_, "G", false) => last,
         (Key::Escape, _, false) => { state.devices = false; return true; }
         (Key::Enter, _, false) => {
-            let i = state.device_focus;
-            if i == last { pair_another(app); }
-            else if i == 0 && state.local_name.is_some() { select_local_device(app); }
+            if state.device_focus == last { pair_another(app); return true; }
+            if state.enabled && state.device_focus == 0 { app.filter_devices(true); return true; }
+            let i = state.device_focus - usize::from(state.enabled);
+            if i == 0 && state.local_name.is_some() { select_local_device(app); }
             else if let Some(device) = state.saved.get(i - usize::from(state.local_name.is_some())).cloned() {
                 select_device(app, device);
             }
@@ -519,8 +585,149 @@ pub(crate) fn open_systems(app: &mut App, keyboard: bool) {
     state.device_focus = app.server.link.current.as_ref().and_then(|current| {
         state.saved.iter().position(|d| d.endpoint == current.endpoint)
     }).map_or(0, |i| i + usize::from(state.local_name.is_some()));
+    if state.all { state.device_focus = 0; } else { state.device_focus += usize::from(state.enabled); }
     state.device_follow = Default::default();
     state.device_follow.request();
+}
+
+/// Offline, two hosts with colliding session ids. Only the first pair shares a remote.
+pub(super) fn history_scene(app: &mut App) {
+    if std::env::var_os("NEOISM_RUNE_OFFLINE").is_none() { return; }
+    app.mobile_pairing.local_name = Some("Laptop".into());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let device = parse_instance("https://studio.invalid", "preview", "Studio").unwrap();
+    app.mobile_pairing.saved.push(device.clone());
+    let local = app.workspace_active;
+    for (remote, host) in [(false, "Laptop"), (true, "Studio")] {
+        if remote { app.open_workspace(device_opening(device.selection())); }
+        app.conv_all = true;
+        app.connection = Connection::Connected;
+        app.workspace_ready = true;
+        for (id, folder, key, age, title) in [
+            ("unknown", "/src/notes", None, 120, if remote { "Collect design feedback" } else { "Sketch the launch plan" }),
+            ("different", "/src/tools", Some(if remote { "b" } else { "c" }), 45, if remote { "Review build scripts" } else { "Check release tooling" }),
+            ("same", if remote { "/work/site" } else { "/src/site" }, Some("a"), 4, if remote { "Review homepage typography" } else { "Polish the mobile navigation" }),
+        ] {
+            app.cwd = folder.into();
+            app.load_fixture(id, title, &serde_json::json!([{"id":"reply", "kind":"Assistant", "role":"Assistant", "text":format!("Opened on {host}: {folder}")}]).to_string());
+            let row = app.threads.last_mut().unwrap();
+            row.git_repo_key = key.map(|digit| format!("git:v1:{}", digit.repeat(64)));
+            row.updated_at = now.saturating_sub((age + u64::from(remote)) * 60_000);
+            row.pinned = remote && id == "same";
+            app.tabs[app.active].draft = rune::TextEdit::new(format!("Unsent on {host}"));
+        }
+        if remote { app.finished.insert("same".into()); }
+    }
+    app.select_workspace(local);
+    super::open_history(app);
+}
+
+pub(super) fn conflict_scene(app: &mut App) {
+    if std::env::var_os("NEOISM_RUNE_OFFLINE").is_none() { return; }
+    history_scene(app);
+    app.apply_agent(neoism_protocol::agent::AgentServerMessage::ProjectSyncStatus {
+        directory: app.cwd.clone(), git_repo_key: app.threads.last().unwrap().git_repo_key.clone().unwrap(),
+        enabled: true, state: "conflict".into(), branch: Some("main".into()),
+        detail: Some("Both devices edited src/header.css. Compare the two versions before resolving the conflict.".into()),
+    });
+}
+
+/// Two personal peers plus a workspace grant. Identical session ids, office
+/// titles and checkout basenames across hosts are intentional.
+pub(super) fn cabinet_scene(app: &mut App, mode: &str) {
+    use neoism_protocol::agent::{AgentServerMessage, CabinetCatalog, CabinetEntry, Minister};
+    if std::env::var_os("NEOISM_RUNE_OFFLINE").is_none() { return; }
+    app.mobile_pairing.local_name = Some("Laptop".into());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    for (i, name) in ["Laptop", "Studio", "Mini", "Build"].iter().enumerate() {
+        if i > 0 {
+            let path = if i == 3 { crate::device_pair::WORKSPACE } else { crate::device_pair::SESSION };
+            let device = Device { name: name.to_string(), endpoint: format!("wss://{}.invalid{path}", name.to_lowercase()),
+                token: format!("preview-{i}"), workspace_root: (i == 3).then(|| "/src/site".into()), profile: None, neo_look: None };
+            app.open_workspace(device_opening(device.selection()));
+            app.mobile_pairing.saved.push(device);
+        }
+        app.connection = Connection::Connected;
+        app.workspace_ready = true;
+        app.conv_all = true;
+        app.cwd = format!("/{name}/site");
+        let handoff = matches!(mode, "moved" | "lost" | "ineligible" | "busy" | "restore");
+        let personal = if handoff && i >= 1 { "ses_2".into() }
+            else if i == 3 { "ses_0".to_owned() } else if mode == "ambiguous" { "ses_1".to_owned() } else { format!("ses_{}", i + 1) };
+        app.neo.preview_resolution = match (mode, i) {
+            ("moved" | "busy", 1) => Some("moved"),
+            ("lost" | "moved", 2) | (_, 3) => Some("primary"),
+            ("busy", 2) => Some("busy"),
+            _ => None,
+        };
+        app.load_fixture(&personal, "Neo", &serde_json::json!([{"id":"leader", "kind":"Assistant", "role":"Assistant", "text":format!("Personal history on {name}")}]).to_string());
+        app.threads.last_mut().unwrap().agent = Some("neo".into());
+        app.tabs[app.active].draft = rune::TextEdit::new(format!("Personal draft on {name}"));
+        if handoff && (i == 2 || mode == "restore") { app.tabs[app.active].draft.clear(); }
+        app.preview_leader(&personal, i == 1 && !matches!(mode, "local" | "ambiguous"));
+        if mode == "reconnected" && i == 1 { app.preview_interrupted_turn(&personal); }
+        let mut catalog = CabinetCatalog { enabled: true, ..Default::default() };
+        for (id, title) in [("governor", "Governor of site"), ("minister", "Minister of Design"), ("pin", "Review the release notes")] {
+            if (id == "governor" && i > 1) || (id == "minister" && i == 3) || (id == "pin" && i != 1) { continue; }
+            app.load_fixture(id, title, &serde_json::json!([{"id":"reply", "kind":"Assistant", "role":"Assistant", "text":format!("{title} on {name}")}]).to_string());
+            let t = app.threads.last_mut().unwrap();
+            t.git_repo_key = Some(format!("git:v1:{}", "a".repeat(64)));
+            t.updated_at = now - (i as u64 + 1) * 60_000;
+            t.pinned = id == "pin";
+            app.tabs[app.active].draft = rune::TextEdit::new(format!("Draft for {title} on {name}"));
+            if t.pinned { continue; }
+            let office_id = (mode == "replicas").then(|| format!("{id}-{}", if i == 2 { 1 } else { i }));
+            let entry = CabinetEntry { office_id, session_id: id.into(), directory: app.cwd.clone(), minister: Minister {
+                name: title.into(), avatar: 3 + i as u32, responsibility: if id == "governor" { "Coordinate the launch" } else { "Review the new navigation" }.into(),
+            }};
+            if id == "governor" { catalog.governors.push(entry); } else { catalog.items.push(entry); }
+        }
+        app.apply_agent(AgentServerMessage::Cabinet(catalog));
+        if i == 1 && matches!(mode, "offline" | "reconnected" | "lost" | "ineligible") {
+            app.apply(crate::daemon::Inbound::Disconnected("Asleep".into()));
+            if mode == "reconnected" {
+                app.apply(crate::daemon::Inbound::Connected { again: true });
+                app.apply(crate::daemon::Inbound::PairedRecovered);
+            }
+        }
+    }
+    app.select_workspace(if mode == "local" { 1 } else { 0 });
+    if mode == "copy" {
+        use neoism_protocol::office_sync::{Entry, Office, Cursor, Kind};
+        app.mobile_pairing.copies.preview = true;
+        app.mobile_pairing.copies.entries.push(Entry { directory: app.cwd.clone(), cursor: Cursor { revision: 2, digest: "preview".into() },
+            office: Office { origin_id: "Studio".into(), appointment_id: "design".into(), session_id: "ses_design".into(), kind: Kind::Minister,
+                git_repo_key: format!("git:v1:{}", "a".repeat(64)), revoked: false,
+                profile: Minister { name: "Minister of Design".into(), avatar: 8, responsibility: "Review navigation".into() } } });
+    }
+    super::open_history(app);
+}
+
+pub(super) fn recovery_scene(app: &mut App, reconnect: bool) {
+    use crate::daemon::Inbound;
+    use neoism_protocol::agent::{AgentServerMessage as Reply, SessionProjectSummary};
+    if std::env::var_os("NEOISM_RUNE_OFFLINE").is_none() { return; }
+    history_scene(app);
+    let id = app.workspaces[1].id.clone();
+    app.with_workspace(&id, |a| {
+        a.apply(Inbound::Disconnected("Studio asleep".into()));
+        if !reconnect { return; }
+        a.apply(Inbound::Connected { again: true });
+        let mut threads = a.threads.clone();
+        let items = threads.iter().map(|t| SessionProjectSummary { directory: t.directory.clone().unwrap(), updated_ms: t.updated_at }).collect();
+        a.apply_agent(Reply::SessionProjects { catalog_identity: "rune-sidebar".into(), generation: 1, items, pinned_sessions: Vec::new() });
+        for mut t in threads.drain(..) {
+            if t.session_id == "same" { t.title = "Studio after reconnect".into(); }
+            a.apply_agent(Reply::ProjectSessionPage { catalog_identity: "rune-sidebar".into(), generation: 1,
+                directory: t.directory.clone().unwrap(), requested_cursor: None, threads: vec![t], next_cursor: None });
+        }
+        let messages = serde_json::from_value(serde_json::json!([
+            {"id":"reply", "kind":"Assistant", "role":"Assistant", "text":"Opened on Studio: /work/site"},
+            {"id":"later", "kind":"Assistant", "role":"Assistant", "text":"Caught up after wake"}
+        ])).unwrap();
+        a.apply_agent(Reply::HistoryChunk { session_id: "same".into(), messages, next_cursor: None });
+    });
+    app.apply(Inbound::Woke);
 }
 
 pub(super) fn preview_instance(app: &mut App) {

@@ -624,8 +624,9 @@ impl App {
             }
             let mut changed = false;
             if shared { changed |= self.set_editor_vi(crate::config::vim_mode(&value)); }
-            if shared && !remote {
-                changed |= self.update_default_model(value["agent"]["model"].as_str());
+        if shared && !remote {
+            changed |= self.configure_devices(&value);
+            changed |= self.update_default_model(value["agent"]["model"].as_str());
                 changed |= self.select_theme(crate::config::theme_id(&value));
                 let (size, weight) = crate::config::font_metrics(&value);
                 changed |= (self.ty.size, self.ty.weight) != (size, weight);

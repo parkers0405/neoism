@@ -1,6 +1,7 @@
 //! `Alt+C`: the conversations sidebar (`reference/04-sidebar-conversations.png`).
 
 use crate::app::App;
+use crate::ui::ChildIf;
 use crate::tabs::TabKind;
 use crate::ui::theme::{NERD, glyph, rgb};
 use neoism_protocol::agent::ThreadSummary;
@@ -38,14 +39,16 @@ pub enum ConvHeader {
 
 /// One keyboard stop in the panel: a project folder (dashboard only) or a conversation.
 pub enum ConvRow<'a> {
+    DeviceNeo(Option<crate::workspace::devices::Source<'a>>),
+    Copy(&'a neoism_protocol::office_sync::Entry),
     Project { directory: String, label: String, open: bool },
-    Thread { thread: &'a ThreadSummary, nested: bool },
+    Thread { thread: &'a ThreadSummary, nested: bool, source: Option<crate::workspace::devices::Source<'a>> },
     /// A sub-agent of the conversation above it, while it works and for a moment after.
     /// `last`: no later sibling under the same parent. `through`: the levels above it whose
     /// own line still runs on past this row to a later sibling.
-    Child { member: &'a super::family::Member, root: &'a str, nested: bool, last: bool, through: Vec<usize> },
+    Child { member: &'a super::family::Member, root: &'a str, nested: bool, last: bool, through: Vec<usize>, source: Option<(crate::workspace::devices::Source<'a>, &'a str)> },
     /// "Load more" under a project's chats: its next five.
-    More { directory: String },
+    More { directory: String, source: Option<crate::workspace::devices::Source<'a>> },
 }
 
 /// The catalog directory for a workspace root (`workspace_catalog_scope`): the home directory
@@ -74,6 +77,7 @@ fn header_rect_key(header: ConvHeader) -> &'static str {
 
 impl App {
     pub(crate) fn conversation_list_key(&self) -> String {
+        if self.mobile_pairing.all { return "conversation-list:all-devices".into(); }
         let entry = &self.workspaces[self.workspace_active];
         match &entry.server {
             Some(server) => format!("conversation-list:remote:{server}:{}", entry.id),
@@ -112,7 +116,7 @@ impl App {
         let threads = self.threads.iter().filter(matches);
         // A conversation's sub-agents follow it, in the family's order.
         let with_children = |rows: &mut Vec<ConvRow<'a>>, thread: &'a ThreadSummary, nested: bool| {
-            rows.push(ConvRow::Thread { thread, nested });
+            rows.push(ConvRow::Thread { thread, nested, source: None });
             let children: Vec<_> = self.families.roster(&thread.session_id).iter()
                 .filter(|m| self.families.sidebar_visible(m) || self.cabinet_profile(&m.id).is_some()).collect();
             // A level's line runs on while a later row sits at that level before the family
@@ -120,7 +124,7 @@ impl App {
             let runs_on = |from: usize, level: usize| children[from + 1..].iter().take_while(|m| m.depth >= level).any(|m| m.depth == level);
             for (i, member) in children.iter().enumerate() {
                 let through = (1..member.depth).filter(|level| runs_on(i, *level)).collect();
-                rows.push(ConvRow::Child { member, root: &thread.session_id, nested, last: !runs_on(i, member.depth), through });
+                rows.push(ConvRow::Child { member, root: &thread.session_id, nested, last: !runs_on(i, member.depth), through, source: None });
             }
         };
         if self.agent_instance() || !self.conversations_dashboard() {
@@ -159,7 +163,7 @@ impl App {
                 });
                 for thread in entries { with_children(&mut rows, thread, true); }
                 let page = directory.trim_end_matches('/');
-                if needle.is_empty() && self.catalog.more_in(page) { rows.push(ConvRow::More { directory: page.into() }); }
+                if needle.is_empty() && self.catalog.more_in(page) { rows.push(ConvRow::More { directory: page.into(), source: None }); }
             }
         }
         rows
@@ -178,10 +182,12 @@ impl App {
     fn visible_stop(&self, stop: ConvHeader) -> bool {
         use ConvHeader::*;
         match stop {
-            Projects | AddProject => !self.agent_instance(),
+            Projects => self.mobile_pairing.all || !self.agent_instance(),
+            AddProject => !self.agent_instance(),
             Skills => !cfg!(target_os = "ios") && self.chat_chrome.show_skills,
             Automations => !cfg!(target_os = "ios") && self.chat_chrome.show_automations,
             Neo => {
+                if self.mobile_pairing.all { return false; }
                 let query = self.conv_query.text.trim();
                 query.is_empty() || self.neo_lights.name.to_lowercase().contains(&query.to_lowercase())
             }
@@ -192,7 +198,7 @@ impl App {
     // Flatten only for movement. The catalog and its scroll anchors keep their own indices.
     fn conversation_move(&mut self, delta: isize) {
         use ConvHeader::*;
-        let count = self.conversation_rows().len();
+        let count = self.panel_rows().len();
         let stops: Vec<_> = [Computer, Search, Projects, AddProject, NewChat, Skills, Automations, Neo]
             .into_iter().filter(|s| self.visible_stop(*s)).collect();
         let first = stops.len();
@@ -272,12 +278,12 @@ impl App {
             Key::Up => { self.conv_query.focused = false; self.conv_header = Some(ConvHeader::Computer); }
             Key::Tab | Key::Right if event.key == Key::Tab || self.conv_query.text.is_empty() => {
                 self.conv_query.focused = false;
-                self.conv_header = Some(if self.agent_instance() { ConvHeader::NewChat } else { ConvHeader::Projects });
+                self.conv_header = Some(if !self.visible_stop(ConvHeader::Projects) { ConvHeader::NewChat } else { ConvHeader::Projects });
             }
             Key::Enter => {
                 self.conv_query.focused = false;
                 self.conv_header = None;
-                let first = self.conversation_rows().iter().position(|r| matches!(r, ConvRow::Thread { .. }));
+                let first = self.panel_rows().iter().position(|r| matches!(r, ConvRow::Thread { .. }));
                 if let Some(first) = first { self.conv_selected = first; self.open_catalog_row(); }
             }
             _ => return false,
@@ -303,15 +309,23 @@ impl App {
     }
 
     fn open_catalog_row(&mut self) {
-        enum Pick { Project(String), Thread(String), Child(String, String), More(String) }
-        let pick = match self.conversation_rows().get(self.conv_selected) {
-            Some(ConvRow::Project { directory, .. }) => Pick::Project(directory.clone()),
-            Some(ConvRow::Thread { thread, .. }) => Pick::Thread(thread.session_id.clone()),
-            Some(ConvRow::Child { member, root, .. }) => Pick::Child((*root).to_owned(), member.id.clone()),
-            Some(ConvRow::More { directory }) => Pick::More(directory.clone()),
+        enum Pick { Project(String), Thread(String), Child(String, String), More(String), Neo, Copy(String) }
+        let (owner, pick) = match self.panel_rows().get(self.conv_selected) {
+            Some(ConvRow::DeviceNeo(_)) => (None, Pick::Neo),
+            Some(ConvRow::Copy(e)) => (None, Pick::Copy(e.office.id())),
+            Some(ConvRow::Project { directory, .. }) => (None, Pick::Project(directory.clone())),
+            Some(ConvRow::Thread { thread, source, .. }) => (source.map(|s| s.id.to_owned()), Pick::Thread(thread.session_id.clone())),
+            Some(ConvRow::Child { member, root, source, .. }) => (source.map(|(s, _)| s.id.to_owned()), Pick::Child((*root).to_owned(), member.id.clone())),
+            Some(ConvRow::More { directory, source }) => (source.map(|s| s.id.to_owned()), Pick::More(directory.clone())),
             None => return,
         };
+        if let Some(owner) = owner {
+            if let Pick::More(directory) = &pick { return self.load_device_chats(&owner, directory); }
+            if !self.select_chat_owner(&owner) { return; }
+        }
         match pick {
+            Pick::Neo => self.open_neo(),
+            Pick::Copy(id) => self.open_copy(id),
             Pick::Project(directory) => self.toggle_project(&directory),
             Pick::Thread(id) => self.open_conversation(&id),
             Pick::Child(root, child) => self.open_child(&root, &child),
@@ -407,26 +421,38 @@ pub fn conversations(app: &App) -> El {
     // A dashboard project folder: chevron, folder and name on one quiet line.
     let project_row = |index: usize, directory: &str, label: &str, open: bool| {
         let directory_owned = directory.to_owned();
-        keyboard_row(index, row().key(format!("project:{directory}")).w_full().h(30.0 * s).px(12.0 * s).mt(6.0 * s).center_y().gap(8.0 * s).radius(8.0 * s)
+        let folder = row().key(format!("project:{directory}")).w_full().h(30.0 * s).px(12.0 * s).mt(6.0 * s).center_y().gap(8.0 * s).radius(8.0 * s)
             .hover(rgb(p.hover))
             .child(text(if open { crate::ui::icons::FOLDER_OPEN } else { crate::ui::icons::FOLDER_CLOSED }).font(app.ty.icon_sized(13.0)).color(rgb(p.folder)))
             .child(text(label.to_owned()).font(TextStyle::new(12.5 * s, 500.0)).color(rgb(p.dim)).truncate().shrink().grow(1.0))
             .child(text(if open { "\u{f078}" } else { "\u{f054}" }).font(TextStyle::new(8.0 * s, 400.0).family(NERD)).color(rgb(p.muted)))
-            .on_press(move |a: &mut App| a.toggle_project(&directory_owned)))
+            .on_press(move |a: &mut App| a.toggle_project(&directory_owned));
+        if !app.mobile_pairing.all || !app.mobile_pairing.conflicts.has(directory) { return keyboard_row(index, folder); }
+        let key = directory.to_owned();
+        keyboard_row(index, row().w_full().center_y().child(folder.shrink().grow(1.0))
+            .child(row().key(format!("project-conflict:{directory}")).label(format!("Review {label} sync conflict")).px(7.0).h(36.0).center().radius(8.0)
+                .hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
+                .child(text("Conflict").font(app.ty.sans(12.0, 550.0)).color(rgb(p.yellow)))
+                .on_press(move |a: &mut App| a.show_device_conflict(&key))))
     };
-    let row_for = |index: usize, t: &ThreadSummary| {
+    let row_for = |index: usize, t: &ThreadSummary, source: Option<crate::workspace::devices::Source<'_>>| {
         let id = t.session_id.clone();
+        let owner = source.map(|s| s.id.to_owned());
+        let scoped = source.map_or_else(|| id.clone(), |s| format!("{}:{id}", s.id));
         // A title cut short slides to show the rest while the pointer is on its row.
-        let minister = app.cabinet_profile(&id);
+        let minister = match source {
+            Some(s) => s.office(&id, t.directory.as_deref().unwrap_or_default()).map(|(_, m)| m),
+            None => app.cabinet_profile(&id),
+        };
         let title = minister.map_or(&t.title, |c| &c.name);
-        let (title_key, title_w) = (format!("thread:{}", t.session_id), crate::ui::marquee::natural(title, title_font) * 0.86);
+        let (title_key, title_w) = (format!("thread:{scoped}"), crate::ui::marquee::natural(title, title_font) * 0.86);
         let role = minister.map(|m| m.responsibility.trim())
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(title.trim()));
         let mut role_hover = None;
         let name = app.title(&title_key, title.clone(), title_font, rgb(p.fg), None);
         let mark = framework_mark(app, t, 14.0 * s);
         let (label, trailing) = if let Some(description) = role {
-            let key = format!("minister-role:{id}");
+            let key = format!("minister-role:{scoped}");
             let subtitle = app.role_marquee.line(app, &key, description.into(), meta, rgb(p.muted), None);
             role_hover = Some((key, rune::text::measure(description, &[], meta, None).0));
             let line = row().w_full().center_y().gap(8.0 * s)
@@ -434,7 +460,7 @@ pub fn conversations(app: &App) -> El {
             (col().w(0.0).grow(1.0).min_w(0.0).gap(2.0 * s)
                 .child(name.w_full()).child(line), None)
         } else { (name.grow(1.0), Some(mark)) };
-        let open = app.workflows.is_none() && app.skills_page().is_none() && matches!(&app.active_tab().kind, TabKind::Agent { session: Some(s) }
+        let open = source.is_none_or(|s| s.id == app.workspace_id) && app.workflows.is_none() && app.skills_page().is_none() && matches!(&app.active_tab().kind, TabKind::Agent { session: Some(s) }
             if *s == t.session_id || app.families.root_of(s) == t.session_id);
         let directory = t.directory.as_deref().unwrap_or_default().trim_end_matches('/');
         let home = crate::startup::home();
@@ -443,16 +469,18 @@ pub fn conversations(app: &App) -> El {
         let padding = if role.is_some() { 7.0 * s } else if minister.is_some() {
             9.0 * s - (face - rune::text::measure(title, &[], title_font, None).1).max(0.0) * 0.5
         } else { 9.0 * s };
-        let item = col().key(format!("thread:{}", t.session_id)).w_full()
+        let item = col().key(title_key.clone()).w_full()
             .px(12.0 * s).py(padding).gap(5.0 * s).radius(9.0 * s);
         let item = keyboard_row(index, item);
         // A conversation at work turns the loader beside its age: the theme's ink while it
         // runs, red for background work, yellow while it waits on a permission.
-        let status = Status::for_conversation(app, &t.session_id, Some(app.activity_of(t)));
+        let status = source.map_or_else(|| Status::for_conversation(app, &t.session_id, Some(app.activity_of(t))), |s| s.status(app, t));
         let item = item.fill(if open { rgb(p.surface).alpha(0.45) } else { Color::TRANSPARENT })
             .hover(if open { rgb(p.surface).alpha(0.45) } else { rgb(p.hover).alpha(0.7) })
             .child(row().w_full().center_y().gap(6.0 * s)
-                .child(if app.agent_instance() { el().grow(1.0) } else {
+                .child(if let Some(s) = source {
+                    text(s.name.to_owned()).font(meta).color(rgb(p.muted)).truncate().shrink().grow(1.0)
+                } else if app.agent_instance() { el().grow(1.0) } else {
                     text(project.unwrap_or_else(|| "No project".into())).font(meta).color(rgb(p.muted)).truncate().shrink().grow(1.0)
                 })
                 .children(t.pinned.then(|| text(glyph::PIN).font(app.ty.icon_sized(12.0)).color(rgb(p.muted))))
@@ -460,9 +488,9 @@ pub fn conversations(app: &App) -> El {
                 .child(if status == Status::Idle { text(ago(t.updated_at)).font(meta).color(rgb(p.muted)) } else { status_mark(app, status) }))
             .child(row().w_full().center_y().gap(8.0 * s)
                 .children(minister.map(|c| row().w(face).h(face).center()
-                    .child(crate::ui::neo::chat_portrait(app, c.avatar, face, &t.session_id, "sidebar",
-                        Some(if app.has_direct_prompt(&t.session_id) { Status::NeedsYou } else { status }))
-                        .key(format!("minister-avatar:{id}")))))
+                    .child(crate::ui::neo::chat_portrait(app, c.avatar, face, &scoped, "sidebar",
+                        Some(if source.is_none_or(|s| s.id == app.workspace_id) && app.has_direct_prompt(&t.session_id) { Status::NeedsYou } else { status }))
+                        .key(format!("minister-avatar:{scoped}")))))
                 .child(label)
                 .children(trailing))
             .on_hover_change(move |a: &mut App, inside: bool, _: &mut rune::Tx| {
@@ -471,16 +499,21 @@ pub fn conversations(app: &App) -> El {
                 a.title_hover(&title_key, title_w, animate);
                 if let Some((key, width)) = &role_hover { a.role_marquee.hover(key, *width, animate); }
             })
-            .on_press({ let id = id.clone(); move |s: &mut App| s.open_conversation(&id) })
+            .on_press({ let id = id.clone(); move |s: &mut App| {
+                if owner.as_ref().is_none_or(|o| s.select_chat_owner(o)) { s.open_conversation(&id); }
+            }});
+        if source.is_some() { return item; }
+        let item = item
             // Right-click or a mobile long press: pin, rename or delete the chat.
             .on_secondary_press(move |a: &mut App, at: rune::PointerPress, _: &mut rune::Tx| a.open_chat_context(&id, [at.x, at.y]));
         item.touch_context_menu()
     };
     // A sub-agent under its conversation (`render_subagent_row`): one 24 pt step in per level,
     // joined to the row above by a line that turns in to its title; the last one ends the line.
-    let child_row = |index: usize, m: &super::family::Member, root: &str, last: bool, through: &[usize]| {
+    let child_row = |index: usize, m: &super::family::Member, root: &str, last: bool, through: &[usize], source: Option<(crate::workspace::devices::Source<'_>, &str)>| {
         let (root, id) = (root.to_owned(), m.id.clone());
-        let viewed = matches!(&app.active_tab().kind, TabKind::Agent { session: Some(session) } if *session == m.id);
+        let owner = source.map(|(s, _)| s.id.to_owned());
+        let viewed = owner.as_ref().is_none_or(|o| *o == app.workspace_id) && matches!(&app.active_tab().kind, TabKind::Agent { session: Some(session) } if *session == m.id);
         let base = 12.0 * s;
         let indent = base + 24.0 * s * m.depth as f32;
         // The connector: down from the row above to this row's elbow, then across to the
@@ -509,36 +542,36 @@ pub fn conversations(app: &App) -> El {
             Some(image) => el().key(format!("child-mark:{}", m.id)).w(13.0 * s).h(13.0 * s).pixels(image.pixels()),
             None => crate::ui::neoism_mark(app, 13.0 * s, &format!("child-mark:{}", m.id)),
         });
-        let title = app.cabinet_profile(&m.id).map_or(&m.title, |p| &p.name);
+        let title = match source { Some((s, dir)) => s.office(&id, dir).map(|(_, m)| m), None => app.cabinet_profile(&id) }.map_or(&m.title, |p| &p.name);
         let context_id = m.id.clone();
-        let (title_key, title_w) = (format!("child:{}", m.id), crate::ui::marquee::natural(title, title_font) * 0.86);
+        let (title_key, title_w) = (owner.as_ref().map_or_else(|| format!("child:{id}"), |o| format!("child:{o}:{id}")), crate::ui::marquee::natural(title, title_font) * 0.86);
         let status = match dot {
             None => loader(app, p.fg),
             Some(color) => el().w(10.0 * s).h(10.0 * s).center().child(el().w(6.0 * s).h(6.0 * s).radius(3.0 * s).fill(rgb(color))),
         };
-        let item = col().key(format!("child:{}", m.id)).w_full().pl(indent).pr(12.0 * s).py(8.0 * s).gap(4.0 * s).radius(9.0 * s);
-        keyboard_row(index, item)
+        let item = col().key(title_key.clone()).w_full().pl(indent).pr(12.0 * s).py(8.0 * s).gap(4.0 * s).radius(9.0 * s);
+        let item = keyboard_row(index, item)
             .fill(if viewed { rgb(p.surface).alpha(0.45) } else { Color::TRANSPARENT })
             .hover(if viewed { rgb(p.surface).alpha(0.45) } else { rgb(p.hover).alpha(0.7) })
             .children(lines)
             .child(row().w_full().center_y().gap(6.0 * s)
-                .child(text(super::slash::harness_name(agent).unwrap_or(agent).to_owned()).font(meta).color(rgb(p.muted)).grow(1.0).truncate().shrink())
+                .child(text(source.map_or_else(|| super::slash::harness_name(agent).unwrap_or(agent).to_owned(), |(s, _)| format!("{} · {agent}", s.name))).font(meta).color(rgb(p.muted)).grow(1.0).truncate().shrink())
                 .child(text(label).font(meta).color(rgb(p.muted)))
                 .child(status))
             .child(row().w_full().center_y().gap(8.0 * s)
                 .child(app.title(&title_key, title.clone(), title_font, rgb(if viewed { p.accent } else { p.fg }), None).grow(1.0))
                 .child(mark))
             .on_hover_change(move |a: &mut App, inside: bool, _: &mut rune::Tx| a.title_hover(&title_key, title_w, inside))
-            .on_secondary_press(move |a: &mut App, at: rune::PointerPress, _: &mut rune::Tx| a.open_chat_context(&context_id, [at.x, at.y]))
-            .on_press(move |a: &mut App| a.open_child(&root, &id))
+            .on_press(move |a: &mut App| if owner.as_ref().is_none_or(|o| a.select_chat_owner(o)) { a.open_child(&root, &id); });
+        if source.is_some() { item } else { item.on_secondary_press(move |a: &mut App, at: rune::PointerPress, _: &mut rune::Tx| a.open_chat_context(&context_id, [at.x, at.y])) }
     };
     // "Load more": a quiet line under a project's chats.
-    let more_row = |index: usize, key: String, label: String, directory: String| {
+    let more_row = |index: usize, key: String, label: String, directory: String, owner: Option<String>| {
         keyboard_row(index, row().key(key).w_full().h(28.0 * s).px(12.0 * s).gap(6.0 * s).center_y().radius(8.0 * s)
             .hover(rgb(p.hover).alpha(0.7))
             .child(text(label).font(TextStyle::new(12.0 * s, 500.0)).color(rgb(p.dim)))
             .child(text("\u{f078}").font(TextStyle::new(7.0 * s, 400.0).family(NERD)).color(rgb(p.muted)))
-            .on_press(move |a: &mut App| a.load_more_chats(&directory)))
+            .on_press(move |a: &mut App| if let Some(o) = &owner { a.load_device_chats(o, &directory); } else { a.load_more_chats(&directory); }))
     };
     let mirror = app.conv_follow.scroll.clone();
     let saved_offset = mirror.get().0;
@@ -546,13 +579,43 @@ pub fn conversations(app: &App) -> El {
     let layout_key = list_key.clone();
     let notch = 3.0 * crate::editor::view::line_height(app);
     let mut list = col().w_full().px(8.0 * s).pt(4.0 * s).pb(12.0 * s).gap(ROW_GAP * s);
-    let rows = app.conversation_rows();
+    let rows = app.panel_rows();
     for (index, entry) in rows.iter().enumerate() {
         list = list.child(match entry {
             ConvRow::Project { directory, label, open } => project_row(index, directory, label, *open),
-            ConvRow::Thread { thread, .. } => row_for(index, thread),
-            ConvRow::Child { member, root, last, through, .. } => child_row(index, member, root, *last, through),
-            ConvRow::More { directory } => more_row(index, format!("more:{directory}"), if app.catalog.loading(directory) { "Loading\u{2026}".into() } else { "Load more".into() }, directory.clone()),
+            ConvRow::Copy(e) => {
+                let id = e.office.id();
+                keyboard_row(index, col().key(format!("copy:{id}")).w_full().px(12.0 * s).py(9.0 * s).gap(5.0 * s)
+                    .radius(9.0 * s).hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
+                    .child(text(format!("{} · Offline", e.office.origin_id)).font(meta).color(rgb(p.muted)).truncate())
+                    .child(row().center_y().gap(8.0 * s)
+                        .child(crate::ui::neo::chat_portrait(app, e.office.profile.avatar, face, &id, "sidebar", None))
+                        .child(text(e.office.profile.name.clone()).font(title_font).color(rgb(p.fg)).shrink().truncate()))
+                    .on_press(move |a: &mut App| a.open_copy(id.clone())))
+            }
+            ConvRow::DeviceNeo(source) => {
+                let owner = app.mobile_pairing.leader.as_ref();
+                let name = source.map(|s| s.neo).or_else(|| owner.map(|o| o.name.as_str())).filter(|name| !name.is_empty()).unwrap_or("Neo");
+                let look = source.map(|s| s.look).or_else(|| owner.map(|o| o.look)).unwrap_or_default();
+                let connection = if app.mobile_pairing.resolution.is_some() { Some("Connecting…") }
+                    else if !source.is_some_and(|s| s.personal_ready()) { Some("Reconnect") } else { None };
+                keyboard_row(index, row().key("open-neo").label("Personal Neo").w_full().h(44.0 * s).px(12.0 * s).center_y().gap(8.0 * s).radius(8.0 * s).hover(rgb(p.hover)).cursor(rune::Cursor::Pointer)
+                    .child(crate::ui::neo::portrait(app, face, crate::ui::neo::picker_look(look), false))
+                    .child(col().min_w(0.0).grow(1.0).shrink().gap(2.0 * s)
+                        .child(text(name.to_owned()).font(title_font).color(rgb(p.fg)).truncate())
+                        .children((!name.trim().eq_ignore_ascii_case("Supreme Leader")).then(||
+                            text("Supreme Leader").font(meta).color(rgb(p.muted)).truncate())))
+                    .children(connection.map(|caption| text(caption).font(meta).color(rgb(p.blue)).truncate()))
+                    .children(source.map(|s| status_mark(app, s.neo_status)))
+                    .on_press_tx(|a: &mut App, tx| a.press_neo(tx.clock(), false)))
+            }
+            ConvRow::Thread { thread, source, .. } => row_for(index, thread, *source),
+            ConvRow::Child { member, root, last, through, source, .. } => child_row(index, member, root, *last, through, *source),
+            ConvRow::More { directory, source } => {
+                let loading = source.map_or(&app.catalog, |s| s.catalog).loading(directory);
+                let label = if loading { "Loading\u{2026}" } else { "Load more" };
+                more_row(index, format!("more:{}:{directory}", source.map_or("", |s| s.id)), source.map_or_else(|| label.into(), |s| format!("{label} · {}", s.name)), directory.clone(), source.map(|s| s.id.to_owned()))
+            }
         });
     }
     let show_neo = app.visible_stop(ConvHeader::Neo);
@@ -575,13 +638,13 @@ pub fn conversations(app: &App) -> El {
     let header = row().key("sidebar-heading").w_full().h(48.0).pl(16.0 * s).pr(10.0 * s).center_y().gap(2.0 * s)
         .child(text(glyph::SEARCH_LINE).font(app.ty.icon_sized(13.0)).color(rgb(p.muted)).mr(8.0 * s))
         .child(search);
-    let header = if app.agent_instance() { header } else { header
-        .child(header_button(app, ConvHeader::Projects, glyph::FILTER, 15.0, app.project_menu.is_some()).key("project-directory")
+    let header = if !app.visible_stop(ConvHeader::Projects) { header } else { header
+        .child(header_button(app, ConvHeader::Projects, glyph::FILTER, 15.0, app.project_menu.is_some() || app.mobile_pairing.project.is_some()).key("project-directory")
             .on_press(|s: &mut App| {
                 s.conv_query.focused = false;
                 if s.project_menu.is_some() { s.close_project_menu(); } else { s.open_project_menu(); }
             }))
-        .child(header_button(app, ConvHeader::AddProject, glyph::FOLDER_PLUS_LINE, 14.5, app.project_add.is_some()).key("add-project").label("Add project")
+        .child_if(!app.agent_instance(), || header_button(app, ConvHeader::AddProject, glyph::FOLDER_PLUS_LINE, 14.5, app.project_add.is_some()).key("add-project").label("Add project")
             .on_press(|s: &mut App| { s.conv_query.focused = false; s.open_project_add(); })) };
     let header = header
         .child(header_button(app, ConvHeader::NewChat, glyph::COMPOSE, 12.5, false).key("new-chat")
@@ -662,7 +725,7 @@ impl Status {
         Self::for_conversation(app, id, activity)
     }
 
-    fn for_conversation(app: &App, id: &str, activity: Option<&str>) -> Self {
+    pub(crate) fn for_conversation(app: &App, id: &str, activity: Option<&str>) -> Self {
         let activity = match activity {
             // A just-started turn or a sub-agent may only have a local session status.
             None | Some("idle") if app.session_live(id) => "running",

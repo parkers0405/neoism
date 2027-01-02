@@ -2897,7 +2897,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-agent-core"
-version = "0.7.228-nightly.chat-first.20270102.2"
+version = "0.7.228-nightly.chat-first.20270102.3"
 dependencies = [
  "getrandom 0.2.17",
  "rand 0.8.8",
@@ -2908,7 +2908,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-agent-service-api"
-version = "0.7.228-nightly.chat-first.20270102.2"
+version = "0.7.228-nightly.chat-first.20270102.3"
 dependencies = [
  "base64 0.22.1",
  "dirs",
@@ -2928,7 +2928,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-crdt"
-version = "0.7.228-nightly.chat-first.20270102.2"
+version = "0.7.228-nightly.chat-first.20270102.3"
 dependencies = [
  "serde",
  "thiserror 1.0.69",
@@ -2938,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-customization"
-version = "0.7.228-nightly.chat-first.20270102.2"
+version = "0.7.228-nightly.chat-first.20270102.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2947,7 +2947,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-drawing"
-version = "0.7.228-nightly.chat-first.20270102.2"
+version = "0.7.228-nightly.chat-first.20270102.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2957,7 +2957,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-protocol"
-version = "0.7.228-nightly.chat-first.20270102.2"
+version = "0.7.228-nightly.chat-first.20270102.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -3033,7 +3033,7 @@ dependencies = [
 
 [[package]]
 name = "neoism-workspace-domain"
-version = "0.7.228-nightly.chat-first.20270102.2"
+version = "0.7.228-nightly.chat-first.20270102.3"
 dependencies = [
  "base64 0.22.1",
  "image",
